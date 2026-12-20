@@ -46,7 +46,7 @@ use crate::types::overrides::{OverrideStep, overridden_declarations};
 use crate::types::reified_infer::{
     BareGenericCall, ParametricIsPlan, ReifiedOverrideError, TypeParamCells, WrittenTarget,
     constructor_specialization, forwarded_override_error, inferred_call_type_arguments,
-    solved_type_arguments, type_test_plan, untestable_solved_type_argument,
+    solved_type_arguments, type_test_plan, type_test_plan_of, untestable_solved_type_argument,
     untestable_type_argument, written_unbound_read,
 };
 use crate::types::runtime_spelling::RuntimeSite;
@@ -647,10 +647,11 @@ impl<'a, 'db> RuntimeReadChecker<'a, 'db> {
             return;
         };
         let written = WrittenTarget::checked(target, self.in_check_order);
-        let plan = type_test_plan(
+        let plan = type_test_plan_of(
             self.db,
             self.env,
             self.file,
+            value,
             value_ty,
             target_ty,
             Some(written),

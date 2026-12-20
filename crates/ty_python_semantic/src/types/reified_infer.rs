@@ -28,7 +28,7 @@ use ruff_python_ast::{self as ast, PythonVersion, name::Name};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{KnownModule, SearchPath, file_to_module};
-use ty_python_core::definition::{Definition, DefinitionKind};
+use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, NodeWithScopeRef, ScopeId, ScopeKind};
 use ty_python_core::symbol::Symbol;
 use ty_python_core::{ProgramFile, semantic_index};
@@ -53,6 +53,7 @@ use crate::types::runtime_spelling::{RuntimeSite, RuntimeSpelling, SpellingHelpe
 use crate::types::signatures::Signature;
 use crate::types::told_classes::{told_classes_of_class, told_classes_of_type};
 use crate::types::tuple::Tuple;
+use crate::types::type_arguments::empty_slice_spells_an_empty_run;
 use crate::types::typevar::{BindingContext, BoundTypeVarInstance, TypeVarKind};
 use crate::types::variance::TypeVarVariance;
 use crate::types::visitor::any_over_type;
@@ -1163,9 +1164,20 @@ fn spell_specialization_of<'db>(
     if is_its_unsubscriptable_class(db, env, alias) {
         return Some(name);
     }
-    let arguments =
+    let mut arguments =
         spell_specialization_arguments(db, env, file, origin, alias.specialization(db), cells)
             .ok()?;
+    // `V[()]` with `class V[*Ts]` takes no arguments at all, which a subscript writes as the
+    // empty tuple: python reads `V[()]` as a subscript of no arguments
+    if arguments.is_empty() {
+        if !origin
+            .generic_context(db)
+            .is_some_and(|context| empty_slice_spells_an_empty_run(db, context))
+        {
+            return None;
+        }
+        arguments = RuntimeSpelling::text("()");
+    }
     let class = Type::ClassLiteral(origin);
     if crate::types::subscript::subscript_calls_the_class(db, env, class) {
         return Some(RuntimeSpelling::helper_subscript(
@@ -1815,8 +1827,19 @@ pub(crate) fn constructor_specialization<'db>(
     if crate::types::subscript::subscript_calls_the_class(db, env, Type::ClassLiteral(origin)) {
         return Err(ReifiedInferenceError::NoBinding);
     }
-    let spelling =
+    let mut spelling =
         spell_specialization_arguments(db, env, file, origin, alias.specialization(db), cells)?;
+    // `V()` with `class V[*Ts]` solving `Ts` to nothing is `V[()]()`, as python reads a subscript
+    // of no arguments
+    if spelling.is_empty() {
+        if !origin
+            .generic_context(db)
+            .is_some_and(|context| empty_slice_spells_an_empty_run(db, context))
+        {
+            return Err(ReifiedInferenceError::NoBinding);
+        }
+        spelling = RuntimeSpelling::text("()");
+    }
     if let Some(site) = site
         && let Some((name, binding)) = spelling.unbound_read(db, env, site)
     {
@@ -1886,8 +1909,8 @@ fn spell_class_literal<'db>(
 /// How a parametric type test (`x is C[args]`, keyword form) resolves.
 ///
 /// A test means `type(value) <: C[args]` (isinstance-with-parameters
-/// semantics, so it respects `C`'s declared variance). It is answered from
-/// static types at compile time wherever possible; the runtime residue is an
+/// semantics, so it respects `C`'s declared variance). It is answered at run
+/// time from the value it is given, never from the value's static type: an
 /// equality check of reified type-param cells or a variance-aware
 /// `__orig_class__` probe. The probe only works when the target's instances
 /// carry `__orig_class__` — a user-defined generic. Against a builtin
@@ -1895,13 +1918,19 @@ fn spell_class_literal<'db>(
 /// answer exists and the test is an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParametricIsPlan {
-    /// statically decided — the test lowers to a constant
+    /// decided by the target alone: every value has it (`object`) or none does
+    /// (`Never`), so the test lowers to a constant
     Fold(bool),
     /// conjunction of runtime equality checks of reified type-param cells
-    /// against target arguments, each spelled by its source range in the rhs
-    TokenEq(Vec<(Name, TextRange)>),
-    /// not decidable from static types, but the target is a user-defined
-    /// generic whose instances carry `__orig_class__` — probe it at runtime,
+    /// against target arguments, each spelled by its source range in the rhs,
+    /// after an `isinstance` check of the value against `class` where the
+    /// value's type is a specialization of it rather than the parameter itself
+    TokenEq {
+        class: Option<RuntimeSpelling>,
+        tokens: Vec<(Name, TextRange)>,
+    },
+    /// the target is a user-defined generic whose instances carry
+    /// `__orig_class__` — probe it at runtime,
     /// matching each argument by the target's effective variance (one entry
     /// per type parameter). a legitimate, unwarned runtime test
     Probe {
@@ -1913,15 +1942,20 @@ pub enum ParametricIsPlan {
         /// source spells this target on its own: one arm of a union
         target: TargetSpelling,
         variances: Box<[ArgVariance]>,
+        /// the target is a builtin collection's specialization, whose instances can't hold the
+        /// record the probe reads: a plain `list` answers `False` to `list[int]`. a cast doesn't
+        /// hold arguments the runtime can't see against the value, so it probes all the same,
+        /// and an `is` test rejects it (`ParametricIsPlan::for_type_test`)
+        holds_no_record: bool,
     },
-    /// basedpython: not decidable from static types, and the target is a
-    /// protocol — but every data member's specialized type has a runtime
-    /// spelling, so the value's reified annotations can be checked structurally
-    /// against the protocol's members. one entry per member to verify
+    /// basedpython: the target is a protocol — but every data member's
+    /// specialized type has a runtime spelling, so the value's reified
+    /// annotations can be checked structurally against the protocol's members.
+    /// one entry per member to verify
     ProtocolStructural(Box<[ProtocolMemberCheck]>),
-    /// not decidable from static types, and the target's instances never carry
-    /// a usable `__orig_class__`, so no sound runtime probe exists — the test
-    /// is an error. the reason picks the diagnostic wording
+    /// the target's instances never carry a usable `__orig_class__`, so no
+    /// sound runtime probe exists — the test is an error. the reason picks the
+    /// diagnostic wording
     ErasedTarget(ErasedTargetReason),
     /// `isinstance(value, <spelling>)` — the target is a plain class, which is
     /// exactly what `isinstance` was built to answer. `None` where the source
@@ -2025,7 +2059,7 @@ impl ParametricIsPlan {
             // a cell holds whatever it was given, and a value that records no arguments isn't one
             // of `list[int]` as far as a test can tell, in the cell as in place
             Self::Cell(_)
-            | Self::TokenEq(_)
+            | Self::TokenEq { .. }
             | Self::Probe { .. }
             | Self::ProtocolStructural(_)
             | Self::Conformance { .. }
@@ -2034,14 +2068,24 @@ impl ParametricIsPlan {
         }
     }
 
-    /// whether this plan proves the test can never hold, so the guarded branch
-    /// is dead. only a static fold proves that; every runtime residue leaves
-    /// the answer to the value
-    pub(crate) fn never_holds(&self) -> bool {
+    /// the plan an `is` test runs: a probe whose target's instances can't hold the record it
+    /// reads is rejected, since a value made without one answers `False` though it has the type.
+    /// a union with such an arm is rejected whole, as one with any other rejected arm is: the
+    /// other arms holding doesn't make that arm's answer right
+    fn for_type_test(self) -> Self {
         match self {
-            Self::Fold(holds) => !holds,
-            Self::Union(arms) => arms.iter().all(Self::never_holds),
-            _ => false,
+            Self::Probe {
+                holds_no_record: true,
+                ..
+            } => Self::ErasedTarget(ErasedTargetReason::BuiltinCollection),
+            Self::Union(arms) => {
+                let arms: Vec<Self> = arms.into_iter().map(Self::for_type_test).collect();
+                match arms.iter().find(|arm| matches!(arm, Self::ErasedTarget(_))) {
+                    Some(rejected) => rejected.clone(),
+                    None => Self::Union(arms.into_boxed_slice()),
+                }
+            }
+            plan => plan,
         }
     }
 
@@ -2055,6 +2099,7 @@ impl ParametricIsPlan {
         }
         match self {
             Self::Cell(cell) => vec![cell],
+            Self::TokenEq { class, .. } => class.iter().collect(),
             Self::Probe { target, .. }
             | Self::Isinstance(target)
             | Self::Identity(target)
@@ -2074,7 +2119,6 @@ impl ParametricIsPlan {
                 .collect(),
             Self::Union(arms) => arms.iter().flat_map(Self::spellings).collect(),
             Self::Fold(_)
-            | Self::TokenEq(_)
             | Self::ErasedTarget(_)
             | Self::IsCallable
             | Self::IsNone
@@ -2099,7 +2143,7 @@ impl ParametricIsPlan {
             Self::Conformance { declared_in, .. } => declared_in.clone(),
             Self::Union(arms) => arms.iter().flat_map(Self::conformance_modules).collect(),
             Self::Fold(_)
-            | Self::TokenEq(_)
+            | Self::TokenEq { .. }
             | Self::Probe { .. }
             | Self::ProtocolStructural(_)
             | Self::ErasedTarget(_)
@@ -2223,6 +2267,148 @@ pub struct ErasedUnion {
     /// annotation can put them back (`dict[str, int] | dict[str, bool]` keeps
     /// `str` in position 0)
     pub fixed: Vec<(usize, RuntimeSpelling)>,
+}
+
+/// how the `is` test `value is target` is tested, where `value` is the expression the test reads:
+/// a test on a parameter declared with an [`ErasedUnion`] is answered from the call
+/// ([`erased_union_parameter_plan`]), and any other by [`type_test_plan`], with a probe that
+/// can't be answered rejected ([`ParametricIsPlan::for_type_test`])
+pub(crate) fn type_test_plan_of<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: File,
+    value: &ast::Expr,
+    value_ty: Type<'db>,
+    target: Type<'db>,
+    written: Option<WrittenTarget<'_, 'db>>,
+) -> ParametricIsPlan {
+    erased_union_parameter(db, env, file, value)
+        .and_then(|declared| erased_union_parameter_plan(db, env, file, declared, target, written))
+        .unwrap_or_else(|| type_test_plan(db, env, file, value_ty, target, written).for_type_test())
+}
+
+/// the declared type of the parameter `value` reads, when it reads a parameter of a function
+/// whose annotation is an [`ErasedUnion`], which the transpiler answers type tests on from the
+/// call. the call hands the function a pep 695 closure cell, so python older than 3.12 has none,
+/// and the union is left as it is written
+///
+/// the read has to see the parameter's own binding, which the cell describes: the function binds
+/// the name nowhere else, nothing nested rebinds it through `nonlocal`, and every scope between
+/// the read and the function, a comprehension or a nested function, only reads it
+///
+/// ```by
+/// def f(data: list[int] | list[str], other: list[int] | list[str]):
+///     [data is list[int]]  # the cell answers
+///     data = other
+///     data is list[int]  # `data` may hold `other`, which the cell says nothing about
+/// ```
+fn erased_union_parameter<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: File,
+    value: &ast::Expr,
+) -> Option<Type<'db>> {
+    let ast::Expr::Name(name) = value else {
+        return None;
+    };
+    if env.python_version(db) < PythonVersion::PY312 {
+        return None;
+    }
+    let program_file = ProgramFile::new(db, file, env.program(db));
+    let index = semantic_index(db, program_file);
+    let read_scope = index.try_expression_scope_id(value)?;
+    let (owner, symbol_id) =
+        index
+            .visible_ancestor_scopes(read_scope)
+            .find_map(|(scope_id, _)| {
+                let table = index.place_table(scope_id);
+                let symbol_id = table.symbol_id(&name.id)?;
+                let symbol = table.symbol(symbol_id);
+                (symbol.is_bound()
+                    || symbol.is_declared()
+                    || symbol.is_global()
+                    || symbol.is_nonlocal())
+                .then_some((scope_id, symbol_id))
+            })?;
+    if !matches!(index.scope(owner).node(), NodeWithScopeKind::Function(_)) {
+        return None;
+    }
+    let symbol = index.place_table(owner).symbol(symbol_id);
+    if !symbol.is_local()
+        || !symbol.is_declared()
+        || symbol.is_reassigned()
+        || symbol.is_bound_in_loop()
+        || super::place_stability::nonlocal_rebound_names(db, program_file)
+            .contains(&(owner, name.id.clone()))
+    {
+        return None;
+    }
+    let use_def = index.use_def_map(db, owner);
+    let parameter = use_def
+        .end_of_scope_symbol_bindings(symbol_id)
+        .find_map(|binding| binding.binding.definition())?;
+    if !matches!(
+        parameter.kind(db),
+        DefinitionKind::Parameter(ParameterDefinitionNodeKind::Parameter(..))
+    ) {
+        return None;
+    }
+    let declared = binding_type(db, parameter);
+    erased_union(db, env, file, declared)
+        .is_some()
+        .then_some(declared)
+}
+
+/// how `value is target` is tested where `value` reads a parameter declared with the
+/// [`ErasedUnion`] `declared`, if the test is one the parameter's cell answers
+///
+/// the transpiler makes such a parameter generic over the argument its arms differ in and
+/// reifies that type parameter, so each call hands the function the arm its argument was
+/// written as. a target of the union's own class is then answered from that cell, as a test on a
+/// type parameter's own value is. the cell is the transpiler's and has no name in the source, so
+/// the plan compares no cell the checker could name: it says only that the class is asked of the
+/// value and the arguments of the cell
+///
+/// ```by
+/// def f(data: list[int] | list[str]):
+///     if data is list[int]: ...   # `isinstance(data, list) and __by_erased_0 == int`
+/// ```
+fn erased_union_parameter_plan<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: File,
+    declared: Type<'db>,
+    target: Type<'db>,
+    written: Option<WrittenTarget<'_, 'db>>,
+) -> Option<ParametricIsPlan> {
+    let Type::Union(union) = declared else {
+        return None;
+    };
+    let origin = union.elements(db).iter().find_map(|element| {
+        let Type::NominalInstance(instance) = element else {
+            return None;
+        };
+        let ClassType::Generic(alias) = instance.class(db, env) else {
+            return None;
+        };
+        Some(alias.origin(db))
+    })?;
+    let Type::NominalInstance(target_instance) = target else {
+        return None;
+    };
+    let ClassType::Generic(target_alias) = target_instance.class(db, env) else {
+        return None;
+    };
+    if target_alias.origin(db) != origin {
+        return None;
+    }
+    Some(match class_guard(db, env, file, origin, written) {
+        Ok(class) => ParametricIsPlan::TokenEq {
+            class: Some(class),
+            tokens: Vec::new(),
+        },
+        Err(reason) => ParametricIsPlan::ErasedTarget(reason),
+    })
 }
 
 /// classify `ty` as an [`ErasedUnion`], or `None` when it is anything else.
@@ -2392,6 +2578,42 @@ fn erased_target_reason<'db>(
     None
 }
 
+/// whether a tuple's element tested against `target` would have to be answered from a record the
+/// element can't hold: a builtin collection's specialization other than a tuple's, which the probe
+/// asks of the element as a value, as part of a union or of a tuple inside it
+fn element_needs_record<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    target: Type<'db>,
+) -> bool {
+    match target {
+        Type::Union(union) => union
+            .elements(db)
+            .iter()
+            .any(|element| element_needs_record(db, env, *element)),
+        // `tuple[X]` with `type X = list[int]` asks the element for a `list[int]`
+        Type::TypeAlias(alias) => element_needs_record(db, env, alias.value_type(db)),
+        Type::NominalInstance(instance) => {
+            let ClassType::Generic(alias) = instance.class(db, env) else {
+                return false;
+            };
+            let origin = alias.origin(db);
+            if origin.is_known(db, KnownClass::Tuple) {
+                return alias.specialization(db).tuple(db).is_some_and(|tuple| {
+                    tuple
+                        .iter_element_types(db)
+                        .any(|element| element_needs_record(db, env, element))
+                });
+            }
+            matches!(
+                erased_target_reason(db, origin),
+                Some(ErasedTargetReason::BuiltinCollection)
+            )
+        }
+        _ => false,
+    }
+}
+
 /// The target specialization a parametric `is` test is checking against, drawn
 /// from the inferred type of the rhs. It is a `GenericAlias` when the rhs is a
 /// subscripted generic (`list[int]`) or an implicit alias bound to one
@@ -2454,7 +2676,7 @@ pub(crate) fn parametric_cast_target<'db>(
 /// Only a directly-subscripted target exposes its type arguments as syntax, so
 /// the reified-cell token-equality path (which spells `T == <arg>`) is
 /// available for a subscript rhs but not for an alias name; an alias name falls
-/// back to the static fold or the runtime probe.
+/// back to the runtime probe.
 pub(crate) fn classify_parametric_is<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -2471,7 +2693,7 @@ pub(crate) fn classify_parametric_is<'db>(
         },
         _ => Vec::new(),
     };
-    let plan = classify_value(
+    let mut plan = classify_value(
         db,
         env,
         file,
@@ -2480,26 +2702,43 @@ pub(crate) fn classify_parametric_is<'db>(
         &target_args_ast,
         written,
     );
-    // the runtime probe unwinds the value's `__orig_class__` and its class's
-    // generic bases across the mro, so a builtin-collection target is checkable
-    // after all: a concrete subclass that fixes the arguments (`class B(list[int])`)
-    // records `list[int]` in `__orig_bases__`. a protocol's instances never
-    // record the protocol, so `__orig_class__` can't answer it — but basedpython
-    // reifies class attribute annotations, so a protocol whose members are all
-    // spellable data members can still be checked structurally against those
-    // annotations. only a protocol that also has a method member (unrecoverable
-    // from an annotation) stays an error
-    if let ParametricIsPlan::Probe { .. } = plan
-        && let Some(ErasedTargetReason::Protocol) = erased_target_reason(db, target_origin)
+    // a builtin collection's instances can't hold the record the probe reads, so a plain list
+    // answers `False` to `list[int]`, and an `is` test could only be right where it was never
+    // needed. a protocol's instances never record the protocol, so `__orig_class__` can't
+    // answer it either — but basedpython reifies class attribute annotations, so a protocol
+    // whose members are all spellable data members can still be checked structurally against
+    // those annotations. only a protocol that also has a method member (unrecoverable from an
+    // annotation) stays an error
+    if let ParametricIsPlan::Probe {
+        holds_no_record, ..
+    } = &mut plan
     {
-        return protocol_structural_members(db, env, file, ClassType::Generic(rhs_alias))
-            .map(|checks| ParametricIsPlan::ProtocolStructural(checks.into_boxed_slice()))
-            .unwrap_or(ParametricIsPlan::ErasedTarget(ErasedTargetReason::Protocol));
+        match erased_target_reason(db, target_origin) {
+            Some(ErasedTargetReason::Protocol) => {
+                return protocol_structural_members(db, env, file, ClassType::Generic(rhs_alias))
+                    .map(|checks| ParametricIsPlan::ProtocolStructural(checks.into_boxed_slice()))
+                    .unwrap_or(ParametricIsPlan::ErasedTarget(ErasedTargetReason::Protocol));
+            }
+            // a tuple records nothing either, but it can't change, so the probe asks its
+            // elements, each against its own target. an element target only a record answers is
+            // the same dead end one level down
+            Some(ErasedTargetReason::BuiltinCollection)
+                if target_origin.is_known(db, KnownClass::Tuple) =>
+            {
+                *holds_no_record = rhs_alias.specialization(db).tuple(db).is_some_and(|tuple| {
+                    tuple
+                        .iter_element_types(db)
+                        .any(|element| element_needs_record(db, env, element))
+                });
+            }
+            Some(ErasedTargetReason::BuiltinCollection) => *holds_no_record = true,
+            Some(reason) => return ParametricIsPlan::ErasedTarget(reason),
+            None => {}
+        }
     }
     // both remaining runtime residues write the target *as spelled* into the
     // emitted python — `_parametric_is(x, list[int], …)` and `T == list[int]` —
-    // so a target the runtime refuses to subscript leaves nothing to evaluate.
-    // a static fold emits a constant instead and is unaffected
+    // so a target the runtime refuses to subscript leaves nothing to evaluate
     //
     // here the target is the source's own type expression rather than something
     // invented, so the threshold is the opposite one: reject only on positive
@@ -2507,7 +2746,7 @@ pub(crate) fn classify_parametric_is<'db>(
     // `x is Sequence[int]` — which runs perfectly well — into an error
     if matches!(
         plan,
-        ParametricIsPlan::Probe { .. } | ParametricIsPlan::TokenEq(_)
+        ParametricIsPlan::Probe { .. } | ParametricIsPlan::TokenEq { .. }
     ) && runtime_subscript(db, env, target_origin) == RuntimeSubscript::Unsupported
     {
         // what a bare test reads the class as decides whether it is a test of the class alone,
@@ -2573,6 +2812,45 @@ pub(crate) fn type_test_plan<'db>(
         return ParametricIsPlan::ErasedTarget(ErasedTargetReason::NotAtRuntime(name, binding));
     }
     plan
+}
+
+/// what the types settle the answer of `value is target` to, where `plan` is how it is tested:
+/// `Some(false)` where the value can't have the target, `Some(true)` where it always does and
+/// the runtime test says so of every such value, and `None` where the value has to be asked
+///
+/// a test answered by what a value records says `False` of a value made where nothing recorded
+/// it, though the value has the type, so the types settle such a test only as `False`. the
+/// lowering never folds on this: the value's type is the checker's claim about it, and the test
+/// is what checks the claim
+pub(crate) fn settled_type_test<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    value_ty: Type<'db>,
+    target: Type<'db>,
+    plan: &ParametricIsPlan,
+) -> Option<bool> {
+    if let ParametricIsPlan::Fold(holds) = plan {
+        return Some(*holds);
+    }
+    // an `Unknown` target is not evidence of anything: every value is a subtype of it
+    if target.is_dynamic() {
+        return None;
+    }
+    // the type of a parameter written without one is what the body asks of it, and this test is
+    // among what it asks: `def f(x): assert x is int` makes `x` an `int` by the assertion alone
+    if any_over_type(db, env, value_ty, false, |part| {
+        matches!(
+            part,
+            Type::TypeVar(typevar)
+                if typevar.typevar(db).kind(db) == TypeVarKind::InferredParameter
+        )
+    }) {
+        return None;
+    }
+    if value_ty.is_subtype_of(db, env, target) {
+        return plan.narrows_negatively().then_some(true);
+    }
+    value_ty.is_disjoint_from(db, env, target).then_some(false)
 }
 
 /// why a value cannot be tested against `ty` through a type parameter holding it, if it cannot:
@@ -2756,13 +3034,16 @@ fn type_test_plan_seen<'db>(
     if target.is_dynamic() {
         return runtime_test_plan(db, env, file, value_ty, target, written, open);
     }
-    // a target that resolves statically needs no runtime residue at all, and
-    // answering it here keeps every unspellable-but-decidable target working:
-    // `x is Never` is `False` without the runtime ever seeing `Never`
-    if value_ty.is_subtype_of(db, env, target) {
+    // a test is answered by the value it is given, never by the value's static type: that type
+    // is the checker's claim, which may rest on a narrowing a call has since undone. a target
+    // every value has, or none does, is answered by the target alone, which keeps a target
+    // the runtime has no form of working: `x is Never` is `False` without the runtime ever
+    // seeing `Never`
+    let every_value = Type::object();
+    if every_value.is_subtype_of(db, env, target) {
         return ParametricIsPlan::Fold(true);
     }
-    if value_ty.is_disjoint_from(db, env, target) {
+    if every_value.is_disjoint_from(db, env, target) {
         return ParametricIsPlan::Fold(false);
     }
     runtime_test_plan(db, env, file, value_ty, target, written, open)
@@ -2851,6 +3132,23 @@ fn runtime_test_plan<'db>(
                 arms.push(arm);
             }
             ParametricIsPlan::Union(arms.into_boxed_slice())
+        }
+
+        // a predicate's result is a `bool` at run time, whatever it says of its argument, so a
+        // test written against one asks for a `bool`. a type parameter holding one holds the
+        // `typing` form, which no runtime test takes
+        Type::TypeIs(_) | Type::TypeGuard(_)
+            if written.is_some_and(|written| !written.is_held()) =>
+        {
+            runtime_test_plan(
+                db,
+                env,
+                file,
+                value_ty,
+                KnownClass::Bool.to_instance(db, env),
+                written.map(WrittenTarget::part),
+                open,
+            )
         }
 
         // a literal type holds exactly the values equal to it, which is what
@@ -3645,102 +3943,166 @@ fn classify_value<'db>(
     target_args_ast: &[&ast::Expr],
     written: Option<WrittenTarget<'_, 'db>>,
 ) -> ParametricIsPlan {
-    let target_origin = rhs_alias.origin(db);
     // when the value's type is carried by a reified type parameter, the answer
     // lives in a runtime cell rather than the static type — extract the cell
     // comparisons before falling back to static subtyping
     if value_ty.has_typevar(db, env)
-        && let Some(plan) = try_token_eq(
-            db,
-            env,
-            value_ty,
-            target_origin,
-            rhs_alias,
-            target_args_ast,
-            written.and_then(WrittenTarget::node),
-        )
+        && let Some(plan) =
+            try_token_eq(db, env, file, value_ty, rhs_alias, target_args_ast, written)
     {
         return plan;
     }
 
-    // `a is C[args]` means `type(a) <: C[args]`, so the static answer is a
-    // subtype question — this respects `C`'s declared variance for free
-    let target_instance = Type::instance(db, env, ClassType::Generic(rhs_alias));
-    if value_ty.is_subtype_of(db, env, target_instance) {
-        ParametricIsPlan::Fold(true)
-    } else if value_ty.is_disjoint_from(db, env, target_instance) {
-        ParametricIsPlan::Fold(false)
-    } else {
-        // undecidable statically; `classify_parametric_is` turns this into a
-        // runtime probe (user generic) or an erased-target error (builtin)
-        // the source's own spelling is preferred: a name it wrote is in scope,
-        // and the runtime probe unwraps a `TypeAliasType` for itself
-        let target = match written_or_spelled(db, env, written, true, || {
-            let class = ClassType::Generic(rhs_alias);
-            written
-                .and_then(|written| spell_target_at(db, env, file, class, written))
-                .or_else(|| spell_class(db, env, file, class))
-        }) {
-            Ok(target) => target,
-            Err(reason) => return ParametricIsPlan::ErasedTarget(reason),
-        };
-        ParametricIsPlan::Probe {
-            target,
-            variances: target_variances(db, rhs_alias),
-        }
+    // otherwise the arguments are read off the value, which records the specialization it was
+    // made as. the source's own spelling is preferred: a name it wrote is in scope, and the
+    // runtime probe unwraps a `TypeAliasType` for itself
+    let target = match written_or_spelled(db, env, written, true, || {
+        let class = ClassType::Generic(rhs_alias);
+        written
+            .and_then(|written| spell_target_at(db, env, file, class, written))
+            .or_else(|| spell_class(db, env, file, class))
+    }) {
+        Ok(target) => target,
+        Err(reason) => return ParametricIsPlan::ErasedTarget(reason),
+    };
+    ParametricIsPlan::Probe {
+        target,
+        variances: target_variances(db, rhs_alias),
+        holds_no_record: false,
     }
 }
 
 /// The reified-cell comparisons for a value whose static type is (or is built
 /// from) a reified type parameter — `x: T` against `C[args]` is `T == C[args]`,
-/// `x: list[T]` against `list[int]` is `T == int`. `None` when the value is
-/// not so shaped (the caller then resolves it statically).
+/// `x: list[T]` against `list[int]` is `isinstance(x, list) and T == int`. `None`
+/// when the value is not so shaped (the caller then reads the value's record).
+///
+/// the arguments come from the cells, but the class comes from the value: that `x` is a
+/// `list` is the checker's claim about it, which a test must not take on trust. a union
+/// value is answered the same way when exactly one of its arms is of the target's class
+/// and every other arm is disjoint from that class, so the class check alone tells the
+/// arms apart: `x: list[T] | None` against `list[int]`
 fn try_token_eq<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
+    file: File,
     value_ty: Type<'db>,
-    target_origin: ClassLiteral<'db>,
     rhs_alias: crate::types::class::GenericAlias<'db>,
     target_args_ast: &[&ast::Expr],
-    rhs_node: Option<&ast::Expr>,
+    written: Option<WrittenTarget<'_, 'db>>,
 ) -> Option<ParametricIsPlan> {
-    match value_ty {
+    let target_origin = rhs_alias.origin(db);
+    let rhs_node = written.and_then(WrittenTarget::node);
+    let of_target_class = |ty: Type<'db>| match ty {
+        Type::NominalInstance(instance) => match instance.class(db, env) {
+            ClassType::Generic(alias) if alias.origin(db) == target_origin => Some(alias),
+            _ => None,
+        },
+        _ => None,
+    };
+    let arm = match value_ty {
         // `x: T is <target>` compares the reified `T` cell against the target
         // *as spelled*. that is only sound when the source evaluates to the
         // specialization itself — a direct subscript. an alias name would
         // compare against the alias object (or, for a PEP 695 alias, a
-        // `TypeAliasType` wrapper), so it falls through to the static resolution
+        // `TypeAliasType` wrapper), so it falls through to the value's record
         Type::TypeVar(bound_typevar)
             if is_reified_function_typevar(db, bound_typevar)
-                && matches!(rhs_node, Some(ast::Expr::Subscript(_))) =>
+                && let Some(subscript @ ast::Expr::Subscript(_)) = rhs_node =>
         {
-            Some(ParametricIsPlan::TokenEq(vec![(
-                bound_typevar.name(db).clone(),
-                rhs_node.expect("guarded above").range(),
-            )]))
+            return Some(ParametricIsPlan::TokenEq {
+                class: None,
+                tokens: vec![(bound_typevar.name(db).clone(), subscript.range())],
+            });
         }
-        Type::NominalInstance(instance) => {
-            let ClassType::Generic(alias) = instance.class(db, env) else {
-                return None;
-            };
-            if alias.origin(db) != target_origin {
-                return None;
+        Type::Union(union) => {
+            let any_of_target_class =
+                Type::instance(db, env, target_origin.default_specialization(db));
+            let mut matching = None;
+            for element in union.elements(db).iter().copied() {
+                if let Some(alias) = of_target_class(element) {
+                    if matching.replace(alias).is_some() {
+                        return None;
+                    }
+                } else if !element.is_disjoint_from(db, env, any_of_target_class) {
+                    return None;
+                }
             }
-            let mut tokens = Vec::new();
-            unify_specializations(
-                db,
-                env,
-                target_origin,
-                alias.specialization(db),
-                rhs_alias.specialization(db),
-                Some(target_args_ast),
-                &mut tokens,
-            )
-            .ok()
-            .filter(|()| !tokens.is_empty())
-            .map(|()| ParametricIsPlan::TokenEq(tokens))
+            matching?
         }
-        _ => None,
+        _ => of_target_class(value_ty)?,
+    };
+    let mut tokens = Vec::new();
+    unify_specializations(
+        db,
+        env,
+        target_origin,
+        arm.specialization(db),
+        rhs_alias.specialization(db),
+        Some(target_args_ast),
+        &mut tokens,
+    )
+    .ok()?;
+    // arguments no cell answers are read off the value's record, as any other value's are
+    if tokens.is_empty() {
+        return None;
+    }
+    Some(match class_guard(db, env, file, target_origin, written) {
+        Ok(class) => ParametricIsPlan::TokenEq {
+            class: Some(class),
+            tokens,
+        },
+        Err(reason) => ParametricIsPlan::ErasedTarget(reason),
+    })
+}
+
+/// how the `isinstance` check a [`ParametricIsPlan::TokenEq`] makes of its value spells the class
+/// `origin`, or why nothing can where the test runs
+///
+/// the class as the source writes it, the value of the target's subscript, names it where the
+/// test is written, so it is preferred: `x is boxmod.Box[int]` checks `isinstance(x, boxmod.Box)`
+/// and `x is Outer.Box[int]` checks `isinstance(x, Outer.Box)`, neither of which a bare name
+/// spells. without such a subscript, the class is spelled by a name of the module's or a builtin's,
+/// which has to hold the class where the test runs
+fn class_guard<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: File,
+    origin: ClassLiteral<'db>,
+    written: Option<WrittenTarget<'_, 'db>>,
+) -> Result<RuntimeSpelling, ErasedTargetReason> {
+    if let Some(written) = written
+        && let Some(ast::Expr::Subscript(subscript)) = written.node()
+    {
+        let class_node = &*subscript.value;
+        match (written.inferred, written.scope(db, env, file)) {
+            (Some(inferred), Some((program_file, scope))) => {
+                if let Some((class, name)) =
+                    written_class_at(db, env, program_file, scope, class_node)
+                    && class == origin
+                    && written_unbound_read(db, env, class_node, inferred).is_none()
+                {
+                    return Ok(name);
+                }
+            }
+            // what names the class where the test is written is asked once the file is
+            // inferred, and the question reports if nothing does. until then, the source's
+            // own spelling is taken to hold
+            _ => {
+                if let Some(dotted) = ast::name::UnqualifiedName::from_expr(class_node) {
+                    return Ok(RuntimeSpelling::text(dotted.to_string()));
+                }
+            }
+        }
+    }
+    let spelling =
+        spell_class_literal(db, env, file, origin).ok_or(ErasedTargetReason::Unspellable)?;
+    match written
+        .and_then(|written| written.site(db))
+        .and_then(|site| spelling.unbound_read(db, env, site))
+    {
+        None => Ok(spelling),
+        Some((name, binding)) => Err(ErasedTargetReason::NotAtRuntime(name, binding)),
     }
 }
 
@@ -3816,7 +4178,7 @@ fn target_variances<'db>(db: &'db dyn Db, alias: GenericAlias<'db>) -> Box<[ArgV
 /// Match the value's specialization against the target's, position by
 /// position, collecting a runtime token comparison for each reified type
 /// variable found on the value side. `Err(())` means the two do not unify to
-/// a set of token comparisons (the caller then resolves the test statically).
+/// a set of token comparisons (the caller then reads the value's record).
 fn unify_specializations<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,

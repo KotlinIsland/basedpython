@@ -61,6 +61,10 @@ bitflags! {
         /// `IS_DECLARED`, which any annotation sets.
         const IS_KEYWORD_DECLARED   = 1 << 9;
         const HAS_SCOPE_DECLARATION = 1 << 10;
+        /// basedpython: a binding of the symbol may run more than once in one call of its
+        /// scope, because it sits in a loop of the scope, or is a walrus in a comprehension,
+        /// which binds the name in the scope around the comprehension once per element
+        const IS_BOUND_IN_LOOP      = 1 << 11;
     }
 }
 
@@ -188,6 +192,17 @@ impl Symbol {
 
     pub const fn is_reassigned(&self) -> bool {
         self.flags.contains(SymbolFlags::IS_REASSIGNED)
+    }
+
+    /// basedpython: whether a binding of the symbol may run more than once in one call of its
+    /// scope: one in a loop, or a walrus in a comprehension. With [`Self::is_reassigned`], this
+    /// tells whether the scope may rebind the symbol once it has a value
+    pub const fn is_bound_in_loop(&self) -> bool {
+        self.flags.contains(SymbolFlags::IS_BOUND_IN_LOOP)
+    }
+
+    pub(super) fn mark_bound_in_loop(&mut self) {
+        self.insert_flags(SymbolFlags::IS_BOUND_IN_LOOP);
     }
 
     pub(crate) fn is_parameter(&self) -> bool {

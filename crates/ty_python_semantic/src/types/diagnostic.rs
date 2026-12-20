@@ -292,6 +292,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&UNSOUND_CAST);
     registry.register_lint(&NON_OVERLAPPING_CAST);
     registry.register_lint(&NON_OVERLAPPING_TYPE_TEST);
+    registry.register_lint(&REDUNDANT_TYPE_TEST);
     registry.register_lint(&OPTIONAL_OBJECT_CONVERSION);
     registry.register_lint(&BOOL_AS_INT);
     registry.register_lint(&UNUSED_RETURN_VALUE);
@@ -4124,6 +4125,39 @@ declare_lint! {
     pub(crate) static NON_OVERLAPPING_TYPE_TEST = {
         summary: "detects `is` type tests between non-overlapping types",
         status: LintStatus::stable("0.0.62"),
+        default_level: Level::Warn,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for an `is` / `is not` type test whose tested value always has the
+    /// type it is tested against.
+    ///
+    /// ## Why is this bad?
+    /// The test has a constant answer: `is` is always `True` and `is not` is
+    /// always `False`. Either the branch it guards always runs, or the wrong type
+    /// was named.
+    ///
+    /// The test still runs: the value's type is what the checker knows of it,
+    /// and the test is what asks the value itself.
+    ///
+    /// A test answered by what a value records, such as `x is Box[int]`, is not
+    /// reported: a `Box` made where nothing recorded its type argument answers
+    /// `False`, so the test is not a constant.
+    ///
+    /// ## Examples
+    /// ```by
+    /// def f(x: int, o: object):
+    ///     if x is int:          # warning: every `int` is an `int`
+    ///         ...
+    ///     if o is int:          # ok — an `object` need not be an `int`
+    ///         ...
+    /// ```
+    pub(crate) static REDUNDANT_TYPE_TEST = {
+        summary: "detects `is` type tests that always hold",
+        status: LintStatus::stable("0.0.10"),
         default_level: Level::Warn,
         ty_compat: TyCompat::BasedPython,
     }

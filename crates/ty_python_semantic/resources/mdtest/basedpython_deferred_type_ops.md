@@ -438,6 +438,7 @@ a value excluded from every part of the reduced form leaves nothing
 ```by
 def exhausted[T: A](t: T):
     x = t.f()
+    # error: [redundant-type-test] "`T.f() & not str` is a subtype of `None`, so this test is always `False`"
     if not isinstance(x, str) and x is not None:
         reveal_type(x)  # revealed: Never
 ```

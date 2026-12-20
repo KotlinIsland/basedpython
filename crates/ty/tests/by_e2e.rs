@@ -25406,9 +25406,10 @@ print(sorted(s))
 }
 
 #[test]
-fn parametric_is_folds_and_lowers() {
-    // a concrete value folds statically; a dynamic value against a builtin
-    // erases to `False`, but against a user generic probes `__orig_class__`
+fn parametric_is_rejects_a_builtin_and_probes_a_user_generic() {
+    // a list records nothing about its arguments, so a test against a builtin specialization is
+    // rejected and lowers to `False`, whatever the value's type says. a user generic's instance
+    // records its specialization in `__orig_class__`, which the probe reads
     let out = transpile_at_313(
         "\
 class A[T]:
@@ -25416,7 +25417,6 @@ class A[T]:
 
 xs = [1, 2]
 a = xs is list[int]
-b = xs is list[str]
 
 def f(x) -> bool:
     return x is list[int]
@@ -25426,16 +25426,12 @@ def p(x) -> bool:
 ",
     );
     assert!(
-        out.contains("a = True"),
-        "concrete match folds true:\n{out}"
+        out.contains("a = False"),
+        "a builtin target is rejected:\n{out}"
     );
     assert!(
-        out.contains("b = False"),
-        "concrete mismatch folds false:\n{out}"
-    );
-    assert!(
-        out.contains("return False"),
-        "dynamic value against an erased builtin folds false:\n{out}"
+        out.contains("def f(x) -> bool:\n    return False"),
+        "a builtin target is rejected for a dynamic value too:\n{out}"
     );
     assert!(
         out.contains("return _parametric_is(x, A[int], ("),
@@ -25444,11 +25440,10 @@ def p(x) -> bool:
 }
 
 #[test]
-fn parametric_is_builtin_target_probes_at_runtime() {
-    // a builtin-specialization target is probed, not rejected: the runtime
-    // unwinds the value's mro. `A(True)` is not a `list`, so `is list[bool]`
-    // is `False`; its `__orig_class__` makes `is A[bool]` `True`. no
-    // erased-type-check error
+fn parametric_cast_to_a_builtin_target_probes_at_runtime() {
+    // a cast to a builtin specialization is probed, not rejected: the runtime unwinds the
+    // value's mro. `A(True)` is not a `list`, so `cast? list[bool]` is `None`; its
+    // `__orig_class__` makes `is A[bool]` `True`. no erased-type-check error
     let dir = tempdir().expect("tempdir");
     fs::write(
         dir.path().join("main.by"),
@@ -25457,7 +25452,7 @@ class A[T]:
     def __init__(self, t: T): ...
 
 def x(a: object):
-    print(a is list[bool])
+    print((a cast? list[bool]) is not None)
     print(a is A[bool])
 
 x(A(True))
@@ -25475,7 +25470,7 @@ x(A(True))
     let stderr = output_text(&output.stderr);
     assert!(
         output.status.success(),
-        "a builtin target now probes rather than erroring:\n{stderr}"
+        "a cast to a builtin target probes rather than erroring:\n{stderr}"
     );
     assert!(
         !stderr.contains("erased-type-check"),
@@ -25644,7 +25639,7 @@ x(a)
 ",
     );
     assert!(
-        out.contains("print((__by_erased_0 == int))"),
+        out.contains("print((isinstance(a, list) and __by_erased_0 == int))"),
         "the test reads the reified cell rather than probing the value:\n{out}"
     );
     assert!(

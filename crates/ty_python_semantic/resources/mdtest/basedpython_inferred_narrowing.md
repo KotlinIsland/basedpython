@@ -528,6 +528,7 @@ the body assigned — and reading that as a claim about the argument would narro
 ```by
 def rebound(a: object):
     a = 1
+    # error: [redundant-type-test]
     return a is int
 
 def f(x: str):

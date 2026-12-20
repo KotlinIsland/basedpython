@@ -308,7 +308,7 @@ mod tests {
                 middle(list[int]())
         "});
         assert!(
-            out.contains("if (__by_erased_0 == int):"),
+            out.contains("if (isinstance(data, list) and __by_erased_0 == int):"),
             "the test reads the reified cell: {out}"
         );
         assert!(

@@ -493,6 +493,7 @@ fn mdtest_analysis_settings(
     let AnalysisSettings {
         return_type_inference: return_type_inference_default,
         strict_generic_narrowing: strict_generic_narrowing_default,
+        narrow_unstable: narrow_unstable_default,
         strict_equality_semantics: strict_equality_semantics_default,
         respect_type_ignore_comments: respect_type_ignore_comments_default,
         allowed_unresolved_imports: allowed_unresolved_imports_default,
@@ -566,6 +567,7 @@ fn mdtest_analysis_settings(
         strict_generic_narrowing: options
             .strict_generic_narrowing
             .unwrap_or(strict_generic_narrowing_default),
+        narrow_unstable: options.narrow_unstable.unwrap_or(narrow_unstable_default),
         strict_equality_semantics: options
             .strict_equality_semantics
             .unwrap_or(strict_equality_semantics_default),

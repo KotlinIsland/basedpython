@@ -60,7 +60,7 @@ class Default[T]:
 
 assert Default[int]().value == 0
 assert Default[str]().value == ""
-assert Default[None]().value is None
+assert Default[None]().value == None
 ```
 
 ## `reified` declares reification outright
@@ -446,9 +446,6 @@ class A[T]:
 
     def lacks(self, x: object) -> bool:
         return x is not T
-
-    def has_list(self, x: object) -> bool:
-        return x is list[T]
 
     @classmethod
     def own(cls, x: object) -> bool:

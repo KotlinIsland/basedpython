@@ -242,27 +242,27 @@ assert (GetBool() is Get[str]) is False, "return bool is not str"
 # whatever `T` is, so `T` must never be reported as list's argument
 class Odd[T](list[int]): ...
 
-assert (Odd[str]() is list[int]) is True, "explicit argument, base still fixed"
-assert (Odd[str]() is list[str]) is False, "an explicit argument is not the base's either"
+assert (Odd[str]() cast? list[int]) is not None, "explicit argument, base still fixed"
+assert (Odd[str]() cast? list[str]) is None, "an explicit argument is not the base's either"
 
 # a base may also *reorder* its arguments
 class Swap[A, B](dict[B, A]): ...
 
-assert (Swap[int, str]() is dict[str, int]) is True, "the base's order is followed"
-assert (Swap[int, str]() is dict[int, str]) is False, "not the subclass's order"
+assert (Swap[int, str]() cast? dict[str, int]) is not None, "the base's order is followed"
+assert (Swap[int, str]() cast? dict[int, str]) is None, "not the subclass's order"
 
 # a base may nest the parameter
 class Wrap[T](list[dict[str, T]]): ...
 
-assert (Wrap[int]() is list[dict[str, int]]) is True, "a nested parameter substitutes"
-assert (Wrap[int]() is list[dict[str, bool]]) is False, "and stays exact"
+assert (Wrap[int]() cast? list[dict[str, int]]) is not None, "a nested parameter substitutes"
+assert (Wrap[int]() cast? list[dict[str, bool]]) is None, "and stays exact"
 
 # plain (non-generic) inheritance is still followed to the generic base
 class Plain(list[int]): ...
 
 class Deeper(Plain): ...
 
-assert (Deeper() is list[int]) is True, "a plain subclass inherits the specialization"
+assert (Deeper() cast? list[int]) is not None, "a plain subclass inherits the specialization"
 
 # a *literal* type argument (`A[True]`) specializes the member to
 # `Literal[True]`, rebuilt at runtime by `_by_lit`. an invariant data member
@@ -383,19 +383,19 @@ class DefaultNever[T = Never](list[T]): ...
 
 class DefaultInt[T = int](list[T]): ...
 
-assert (DefaultNever() is list[Never]) is True, "a defaulted parameter resolves to its default"
-assert (DefaultNever() is list[int]) is False, "the default is not some other argument"
-assert (DefaultInt() is list[int]) is True, "a non-Never default resolves too"
+assert (DefaultNever() cast? list[Never]) is not None, "a defaulted parameter resolves to its default"
+assert (DefaultNever() cast? list[int]) is None, "the default is not some other argument"
+assert (DefaultInt() cast? list[int]) is not None, "a non-Never default resolves too"
 
 # an *explicit* specialization wins over the default: reading the default over
 # the top of it would report an argument the value never had
-assert (DefaultInt[str]() is list[str]) is True, "the explicit argument matches"
-assert (DefaultInt[str]() is list[int]) is False, "the default must not leak in"
+assert (DefaultInt[str]() cast? list[str]) is not None, "the explicit argument matches"
+assert (DefaultInt[str]() cast? list[int]) is None, "the default must not leak in"
 
 # a parameter with no default stays unknown, so it matches nothing
 class NoDefault[T](list[T]): ...
 
-assert (NoDefault() is list[int]) is False, "an unknown argument matches nothing"
+assert (NoDefault() cast? list[int]) is None, "an unknown argument matches nothing"
 
 # a parameter that appears *only* in the class's own identity is recorded in no
 # base at all, so it is read straight off `__type_params__`. `Never` has no
@@ -528,7 +528,7 @@ class FloatList(list[float]): ...
 class IntList(list[int]): ...
 
 def floats(v: object) -> bool:
-    return v is Floats
+    return (v cast? Floats) is not None
 
 assert floats(FloatList()) is True, "a list subclass of float is a list[float]"
 assert floats(IntList()) is False, "a list subclass of int is not"
@@ -683,7 +683,7 @@ assert is_float(3.5) is True
 assert is_float(3) is False, "an int is not a float"
 
 def is_floats(v: object) -> bool:
-    return v is list[float]
+    return (v cast? list[float]) is not None
 
 def is_y(v: object) -> bool:
     return v is typeof y
@@ -718,16 +718,16 @@ class Odd[T](list[int]): ...
 class Swap[A, B](dict[B, A]): ...
 
 def is_list_int(x: object) -> bool:
-    return x is list[int]
+    return (x cast? list[int]) is not None
 
 def is_list_str(x: object) -> bool:
-    return x is list[str]
+    return (x cast? list[str]) is not None
 
 def is_dict_str_int(x: object) -> bool:
-    return x is dict[str, int]
+    return (x cast? dict[str, int]) is not None
 
 def is_dict_int_str(x: object) -> bool:
-    return x is dict[int, str]
+    return (x cast? dict[int, str]) is not None
 
 assert is_list_int(Odd[str]()), "the base fixes `int`"
 assert not is_list_str(Odd[str]()), "`T` is not list's argument"

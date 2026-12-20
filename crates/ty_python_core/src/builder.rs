@@ -2683,6 +2683,14 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             .into_iter()
             .map(|place| self.add_place(place))
             .collect();
+        // basedpython: each of these is bound once per pass, the loop's target included
+        for place in &bound_places {
+            if let ScopedPlaceId::Symbol(symbol) = place {
+                self.current_place_table_mut()
+                    .symbol_mut(*symbol)
+                    .mark_bound_in_loop();
+            }
+        }
 
         // Rebinding `x` also invalidates `x.attr` and `x[index]`. These places need their own
         // headers so that the invalidation reaches uses before the assignment on later
@@ -3240,6 +3248,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             if !containing_symbol.is_nonlocal() && !containing_symbol.is_bound() {
                 containing_symbol.mark_bound();
             }
+            // the comprehension runs the walrus once for each element
+            containing_symbol.mark_bound_in_loop();
 
             self.current_place_table_mut()
                 .symbol_mut(symbol)

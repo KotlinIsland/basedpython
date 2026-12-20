@@ -1342,6 +1342,15 @@ def _by_unpacked(element):
         return element.__args__[0]
     return None
 
+def _by_variadic_index(klass):
+    # the position of the `*Ts` among `klass`'s type parameters, which takes a run of arguments
+    import typing
+    variadic = getattr(typing, "TypeVarTuple", ())
+    return next(
+        (index for index, param in enumerate(_by_type_params(klass)) if isinstance(param, variadic)),
+        None,
+    )
+
 def _by_type_params(klass):
     # a class the pep 695 polyfill wrote declares its parameters through
     # `Generic[...]`, which records them in `__parameters__` and leaves
@@ -1521,7 +1530,9 @@ def _parametric_is(value, alias, variances):
         if recorded is None and _by_tuple_args(type(value)) == (None, True):
             return _by_tuple_value_is(value, alias)
         return _by_tuple_is_sub(recorded if recorded is not None else type(value), alias, None, False)
-    if len(target_args) != len(variances):
+    # a `*Ts` takes a run of arguments of any length, so only a class without one has as many
+    # arguments as it has parameters
+    if len(target_args) != len(variances) and _by_variadic_index(origin) is None:
         return False
     # the base of a tuple is specialized with what its elements are, as a tuple's own target is
     if type(value) is tuple and variances == (1,):
@@ -2570,13 +2581,16 @@ def _by_arguments_ok(origin, actual, expected, codes, seen=None):
     # code each for `expected`. a `*Ts` takes the run the other parameters leave, and either
     # side may leave that open
     params = _by_type_params(origin)
-    if not any(_by_unpacked(argument) is not None for argument in (*actual, *expected)):
-        return len(actual) == len(expected) == len(codes) and all(
+    # `typing` spells a run as the arguments it is (`V[int, str]`), so a run of other than one
+    # argument is told apart from a parameter each by its length alone
+    if (
+        not any(_by_unpacked(argument) is not None for argument in (*actual, *expected))
+        and len(actual) == len(expected) == len(codes)
+    ):
+        return all(
             _by_variance_ok(x, y, code, seen) for x, y, code in zip(actual, expected, codes)
         )
-    import typing
-    variadic = getattr(typing, "TypeVarTuple", ())
-    index = next((i for i, param in enumerate(params) if isinstance(param, variadic)), None)
+    index = _by_variadic_index(origin)
     if index is None:
         return False
     declared = _by_told_variance(origin, len(params))

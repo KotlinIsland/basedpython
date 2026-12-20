@@ -131,19 +131,22 @@ declaration: `c = 1` is a `Literal[1]`, and a constructor call is
 whose runtime class is exactly `A`'s, and therefore not a `str` and not a
 subclass of `A` either.
 
-a [parametric target](parametric-type-tests.md) is judged by the same fold that
-decides the test, so a use-site variance projection (`a is A[out int]`) that
+a [parametric target](parametric-type-tests.md) is judged by the same subtyping
+the runtime probe follows, so a use-site variance projection (`a is A[out int]`) that
 makes the test possible keeps it quiet. a union target is reported only when no
 arm can hold: any arm matching makes the whole test hold
 
 ## a settled test is its answer
 
-where the value's type decides the question, the test *is* that answer, and the
-branch it guards is decided with it:
+where the value's type decides the question, the checker reads the test as that
+answer, and the branch it guards is decided with it. the test still runs: the
+value's type is what the checker believes, and a test is how a program checks
+it. `redundant-type-test` warns when the answer is always `True`, as
+`non-overlapping-type-test` does when it is always `False`:
 
 ```by
 def f(x: int):
-    reveal_type(x is int)  # revealed: True
+    reveal_type(x is int)  # revealed: True; warning: [redundant-type-test]
 ```
 
 an undecidable test is `bool`. the identity folds python applies to the same

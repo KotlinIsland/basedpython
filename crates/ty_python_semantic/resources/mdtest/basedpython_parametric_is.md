@@ -1,12 +1,16 @@
 # basedpython: parametric type tests
 
-`x is C[args]` (keyword form) tests a value against a *specialization*. The test is resolved
-rust-style from static types wherever possible. When it can't be — the value's type is dynamic or a
-mixed union — the last resort is a runtime probe that unwinds the value: its reified
-`__orig_class__` (stamped on a user generic by `A[int](…)`) and every generic base declared across
-`type(value).__mro__` (`__orig_bases__`). A concrete subclass that fixes its arguments
-(`class B(list[int])`) is checkable this way, even against a builtin or abc target. A bare `list`
-records nothing and answers `False`; the narrowing is positive-only, so that `False` is sound.
+`x is C[args]` (keyword form) tests a value against a *specialization*. The test always runs: the
+value's static type is what the checker claims of it, and the test is what asks the value itself.
+Where the value is a type parameter's, the test compares the type argument the call supplied. Where
+it isn't, a runtime probe unwinds the value: its reified `__orig_class__` (stamped on a user generic
+by `A[int](…)`) and every generic base declared across `type(value).__mro__` (`__orig_bases__`). A
+concrete subclass that fixes its arguments (`class B(Sequence[int])`) is checkable this way. A value
+made where nothing recorded its arguments answers `False`; the narrowing is positive-only, so that
+`False` is sound.
+
+A builtin collection other than a tuple can't hold a record at all, so a test against its
+specialization (`list[int]`) is rejected unless the arguments come from a type parameter.
 
 A protocol target has no `__orig_class__` to unwind, but basedpython reifies annotations, so a
 protocol is checked structurally against them instead: a data member against the value class's
@@ -14,18 +18,72 @@ annotation, a method member against the value method's reified parameter (contra
 (covariant) annotations. Only a protocol with a member whose specialized type has no runtime
 spelling (a callable attribute, a dynamic type) has no runtime residue and stays an error.
 
-## statically decided tests raise no `erased-type-check`
+## a builtin collection's specialization is rejected
 
-A fold needs no runtime probe, so the erased-target error never applies to one. A fold to `False` is
-still reported as a [non-overlapping test](#a-test-that-can-never-hold-is-reported).
+A `list` records nothing about its arguments, so `[1, 2]` would answer `False` to `list[int]`. The
+test could only be right where the checker already knew the answer, so it is rejected, whatever the
+value's type says:
 
 ```by
 xs = [1, 2]
-ys: list[object] = [1]
 
+# error: [erased-type-check] "`is list[int]` cannot be checked at runtime: a builtin collection's instances don't record their type arguments"
 b1 = xs is list[int]
-# error: [non-overlapping-type-test]
-b2 = ys is list[int]
+
+def f(x: object) -> bool:
+    # error: [erased-type-check]
+    return x is list[int]
+
+def g(x) -> bool:
+    # error: [erased-type-check]
+    return x is dict[str, int]
+```
+
+An alias names the same specialization, and is rejected the same way:
+
+```by
+X = list[int]
+type Y = list[int]
+
+def f(x: object) -> bool:
+    # error: [erased-type-check]
+    return x is X
+
+def g(x: object) -> bool:
+    # error: [erased-type-check]
+    return x is Y
+```
+
+## a tuple target tests each element
+
+A tuple can't change, so its elements say what it is, and a tuple target is tested element by
+element:
+
+```by
+def f(x: object) -> bool:
+    return x is (int, str)
+
+assert f((1, "a"))
+assert not f((1, 2))
+```
+
+An element that is itself a builtin collection's specialization is rejected, as it would be on its
+own:
+
+```by
+def g(x: object) -> bool:
+    # error: [erased-type-check]
+    return x is (int, list[int])
+```
+
+So is one an alias names:
+
+```by
+type Ints = list[int]
+
+def h(x: object) -> bool:
+    # error: [erased-type-check]
+    return x is tuple[Ints]
 ```
 
 ## reified type parameters carry the answer
@@ -41,14 +99,20 @@ def g[T](x: list[T]) -> bool:
     return x is list[int]
 ```
 
-## a builtin union probes each value
-
-A union of builtin specializations is probed, not rejected: the runtime unwinds each value's mro. A
-bare `list` in either arm records no arguments and answers `False` — no element-witness guessing.
+The arguments come from the cell, and the class from the value, which is asked for it as the target
+writes it. A class no bare name spells, such as one nested in another, is checked all the same:
 
 ```by
-def f(x: list[int] | list[str]) -> bool:
-    return x is list[int]
+class Outer:
+    class Box[T]:
+        def __init__(self, t: T):
+            self.t = t
+
+def h[U](x: Outer.Box[U]) -> bool:
+    return x is Outer.Box[int]
+
+print(h(Outer.Box[int](1)))  # True
+print(h(Outer.Box[str]("a")))  # False
 ```
 
 ## a concrete subclass fixes the arguments
@@ -74,68 +138,76 @@ assert f(B())
 assert not f(object())
 ```
 
-The same subclass is checkable against the builtin origin it fixes, while a bare `list` — which
-records no arguments — answers `False`.
+A test against the builtin origin itself is still rejected, though `B` records it: a plain list
+records nothing, so the test would answer `False` for one that is a `list[int]`.
 
 ```by
 class B(list[int]): ...
 
 def g(x: object) -> bool:
+    # error: [erased-type-check]
     return x is list[int]
-
-assert g(B())
-assert not g([1, 2])
 ```
 
 ## a base's arguments are resolved, not assumed positional
 
 A subclass's type arguments are resolved *down the declared base chain*, so a base that fixes or
-reorders its arguments is followed faithfully. `Odd` is a `list[int]` whatever `T` is.
+reorders its arguments is followed faithfully. `Odd` is a `Box[int]` whatever `T` is.
 
 ```by
-class Odd[T](list[int]): ...
+class Box[T]:
+    value: T
 
-class Swap[A, B](dict[B, A]): ...
+class Pair[K, V]:
+    key: K
+    value: V
 
-def is_list_int(x: object) -> bool:
-    return x is list[int]
+class Odd[T](Box[int]): ...
 
-def is_list_str(x: object) -> bool:
-    return x is list[str]
+class Swap[A, B](Pair[B, A]): ...
 
-def is_dict_str_int(x: object) -> bool:
-    return x is dict[str, int]
+def is_box_int(x: object) -> bool:
+    return x is Box[int]
 
-def is_dict_int_str(x: object) -> bool:
-    return x is dict[int, str]
+def is_box_str(x: object) -> bool:
+    return x is Box[str]
 
-assert is_list_int(Odd[str]())  # the base fixes `int`
-assert not is_list_str(Odd[str]())  # `T` is not list's argument
-assert is_dict_str_int(Swap[int, str]())  # the base reorders
-assert not is_dict_int_str(Swap[int, str]())
+def is_pair_str_int(x: object) -> bool:
+    return x is Pair[str, int]
+
+def is_pair_int_str(x: object) -> bool:
+    return x is Pair[int, str]
+
+assert is_box_int(Odd[str]())  # the base fixes `int`
+assert not is_box_str(Odd[str]())  # `T` is not the box's argument
+assert is_pair_str_int(Swap[int, str]())  # the base reorders
+assert not is_pair_int_str(Swap[int, str]())
 ```
 
 ## a pep 696 default fixes the arguments
 
-A class records its generic bases *unsubstituted* — `class L[T = Never](list[T])` stores `list[T]`,
-never `list[Never]` — so the probe resolves a type parameter left at its default to that default. An
+A class records its generic bases *unsubstituted* — `class L[T = Never](Box[T])` stores `Box[T]`,
+never `Box[Never]` — so the probe resolves a type parameter left at its default to that default. An
 explicit specialization wins over the default, which must never be read over the top of it.
 
 ```by
-class L[T = Never](list[T]): ...
+class Box[T]:
+    value: T
 
-class M[T = int](list[T]): ...
+class L[T = Never](Box[T]): ...
+
+class M[T = int](Box[T]): ...
 
 def f(x: object) -> bool:
-    return x is list[Never]
+    return x is Box[Never]
 
 def g(x: object) -> bool:
-    return x is list[int]
+    return x is Box[int]
 
 def h(x: object) -> bool:
-    return x is list[str]
+    return x is Box[str]
 
-assert f(L())  # `T` defaults to `Never`, so `L()` is a `list[Never]`
+assert f(L())  # `T` defaults to `Never`, so `L()` is a `Box[Never]`
 assert not g(L())
 assert g(M())  # the same for a non-`Never` default
 assert h(M[str]())  # an explicit argument is used as written
@@ -163,8 +235,7 @@ assert not g(Own())
 ## variance is respected
 
 `a is C[args]` means `type(a) <: C[args]`, so it follows `C`'s declared variance. With a covariant
-`out T`, `A[int]` is an `A[object]` (because `int <: object`), and a statically-`A[int]` value folds
-the test to `True`.
+`out T`, `A[int]` is an `A[object]` (because `int <: object`), so an `A[int]` passes the test.
 
 ```by
 class A[out T]:
@@ -180,8 +251,7 @@ def g(a: A[object]) -> bool:
 ## use-site variance is respected
 
 A target may spell its own variance (`A[out int]`), which projects an invariant `T` covariantly for
-this one test — so `A[bool]` is an `A[out int]`, exactly as it is assignable to one. The projection
-applies to the runtime probe too, not just the static fold.
+this one test — so `A[bool]` is an `A[out int]`, exactly as it is assignable to one.
 
 ```by
 class A[in out T]:
@@ -341,34 +411,6 @@ class A[T]:
 
 def f(x: A[int] | A[str]) -> bool:
     return x is A[int]
-```
-
-## a builtin target on a dynamic value probes
-
-A dynamic value against a builtin target probes: a subclass that fixes the arguments matches, a bare
-`list` answers `False`.
-
-```by
-def f(x) -> bool:
-    return x is list[int]
-```
-
-## a builtin target through a local probes
-
-The value reaches the test through a local `list` literal. It probes just the same — a bare list
-records no arguments, so it answers `False`.
-
-```by
-def f[T](x: T) -> bool:
-    y = [x]
-    return y is list[int]
-```
-
-## a wide static type against a builtin probes
-
-```by
-def f(x: object) -> bool:
-    return x is list[int]
 ```
 
 ## a value built inside a generic function records its specialization
@@ -614,8 +656,8 @@ def f(x: object) -> bool:
     return x is HasA[bool]
 ```
 
-A concrete value is still decided statically — the structural runtime check is only the residue for
-an undecidable value.
+A value whose class has the members is checked all the same: its type is what the checker claims of
+it, and the test is what asks the value.
 
 ```by
 from typing import Protocol
@@ -627,7 +669,7 @@ class C:
     a: bool
 
 def f(c: C) -> bool:
-    reveal_type(c is HasA[bool])  # revealed: True
+    reveal_type(c is HasA[bool])  # revealed: bool
     return c is HasA[bool]
 ```
 
@@ -762,24 +804,6 @@ def f(a: object) -> bool:
     return a is HasA[int] | int
 ```
 
-## a decidable protocol target folds silently
-
-Only the runtime-probe case errors; a statically provable protocol target folds like any other.
-
-```by
-from typing import Protocol
-
-class P[T](Protocol):
-    def get(self) -> T: ...
-
-class C:
-    def get(self) -> int:
-        return 1
-
-def f(c: C) -> bool:
-    return c is P[int]
-```
-
 ## a tuple target compares each element cell
 
 `x: tuple[T, U]` carries both parameters in reified cells, so the test unifies position by position
@@ -831,8 +855,8 @@ def f(x: object) -> bool:
 
 ## a declared-contravariant target follows its variance
 
-With `in T`, `Sink[int]` is a `Sink[bool]` (because `bool <: int`), so a statically-`Sink[int]`
-value folds the test to `True`.
+With `in T`, `Sink[int]` is a `Sink[bool]` (because `bool <: int`), so a `Sink[int]` passes the
+test.
 
 ```by
 class Sink[in T]:
@@ -844,18 +868,6 @@ def f(s: Sink[int]) -> bool:
 
 def g(s: Sink[bool]) -> bool:
     return s is Sink[int]
-```
-
-## a decidable builtin target does not error
-
-The erased-target error only fires when the test would fall back to a runtime probe. A value whose
-static type settles the test — here a union disjoint from the target — folds silently even against a
-builtin.
-
-```by
-def f(x: int | str) -> bool:
-    # error: [non-overlapping-type-test]
-    return x is list[int]
 ```
 
 ## an alias name targets its specialization
@@ -874,17 +886,6 @@ def f(y: object) -> bool:
     return y is X
 ```
 
-## an alias to a builtin specialization probes
-
-Just like the spelled-out form.
-
-```by
-X = list[int]
-
-def f(y: object) -> bool:
-    return y is X
-```
-
 ## a PEP 695 type alias targets its value
 
 `type X = A[int]` resolves to `A[int]` the same way; the runtime probe unwraps the alias.
@@ -895,15 +896,6 @@ class A[T]:
         self.v: list[T] = [t]
 
 type X = A[int]
-
-def f(y: object) -> bool:
-    return y is X
-```
-
-## a PEP 695 alias to a builtin probes
-
-```by
-type X = list[int]
 
 def f(y: object) -> bool:
     return y is X
@@ -944,9 +936,9 @@ def f(y: object) -> bool:
 
 ## a test that can never hold is reported
 
-A fold to `False` means the value's static type rules the specialization out, so the test is a
-constant. `non-overlapping-type-test` reports it — the answer is decided by the same fold, so a
-use-site variance projection that makes the test possible keeps it quiet.
+Where the value's type rules the specialization out, the test is a constant, and
+`non-overlapping-type-test` reports it. A use-site variance projection that makes the test possible
+keeps it quiet.
 
 ```by
 class A[in out T]:
@@ -975,9 +967,8 @@ def f(a: A[bool]) -> bool:
 ## a union target tests each arm
 
 `a is T1 | T2` matches when `a` matches any arm, so it lowers to the disjunction of the per-arm
-tests — each arm resolved by its own kind (a bare class by `isinstance`, a specialization by a probe
-or fold). It never builds a runtime `isinstance(a, T1 | T2)`, which would fail on a parameterized
-arm.
+tests — each arm resolved by its own kind (a bare class by `isinstance`, a specialization by a
+probe). It never builds a runtime `isinstance(a, T1 | T2)`, which would fail on a parameterized arm.
 
 ```by
 class A[T]:
@@ -985,7 +976,7 @@ class A[T]:
         self.v: list[T] = [t]
 
 def f(a: object) -> bool:
-    return a is A[int] | object
+    return a is A[int] | str
 
 def g(a: object) -> bool:
     return a is int | str | bytes
@@ -1001,13 +992,14 @@ def f(a: object) -> bool:
     return a is int | None
 ```
 
-## a builtin arm of a union probes
+## a builtin arm of a union is rejected
 
-A builtin-specialization arm probes just like a standalone builtin target; the arm is
-`_parametric_is` in the disjunction, next to the bare-class arm's `isinstance`.
+An arm that is a builtin collection's specialization is rejected, as it is on its own: the other
+arms holding doesn't make its answer right.
 
 ```by
 def f(a: object) -> bool:
+    # error: [erased-type-check] "`is list[int] | int` cannot be checked at runtime: a builtin collection's instances don't record their type arguments"
     return a is list[int] | int
 ```
 
@@ -1073,6 +1065,13 @@ stamp. The specialization is a static fact about the *binding*, known wherever t
 written, so it travels with the call instead: the parameter is given a reified type parameter and
 the test compares that cell.
 
+The cell is a python 3.12 type parameter:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
 This is invisible in the checker — the parameter keeps the union it was declared with:
 
 ```by
@@ -1087,10 +1086,33 @@ print(f(list[int]()))  # ints
 print(f(list[str]()))  # strs
 ```
 
+## an erased union is rejected before python 3.12
+
+Older python has no type parameter cell for the call to fill, so the test is a test of a `list`
+alone, and is rejected:
+
+```toml
+[environment]
+python-version = "3.11"
+```
+
+```by
+def f(data: list[int] | list[str]) -> str:
+    # error: [erased-type-check]
+    if data is list[int]:
+        return "ints"
+    return "strs"
+```
+
 ## an erased union survives a forwarding hop
 
 An intermediate function that only passes the value along is reified from its own signature, so the
 specialization is not lost at the boundary:
+
+```toml
+[environment]
+python-version = "3.12"
+```
 
 ```by
 def inner(data: list[int] | list[str]) -> str:
@@ -1103,6 +1125,51 @@ def outer(data: list[int] | list[str]) -> str:
 
 print(outer(list[int]()))  # ints
 print(outer(list[str]()))  # strs
+```
+
+## an erased union is answered where the parameter's binding is read
+
+The cell describes the argument the call passed, so a test reads it wherever the parameter still
+holds that argument, a comprehension or a nested function included:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```by
+def listed(data: list[int] | list[str]) -> list[bool]:
+    return [data is list[int] for _ in range(1)]
+
+def nested(data: list[int] | list[str]) -> bool:
+    def inner() -> bool:
+        return data is list[int]
+    return inner()
+
+print(listed([1]))  # [True]
+print(nested(["a"]))  # False
+```
+
+Once the function puts another value in the parameter, the cell says nothing about it, and the test
+is a test of a `list` alone:
+
+```by
+def rebound(data: list[int] | list[str], other: list[int] | list[str]) -> bool:
+    data = other
+    # error: [erased-type-check]
+    return data is list[int]
+```
+
+The class is asked as the target writes it, so a parameter that hides the builtin's name leaves the
+test intact:
+
+```by
+import builtins
+
+def hidden(data: builtins.list[int] | builtins.list[str], list: int) -> bool:
+    return data is builtins.list[int]
+
+print(hidden([1], 2))  # True
 ```
 
 ## the target is a type expression
@@ -1135,10 +1202,15 @@ A tuple names the tuple *type*, not the "any of these" that `isinstance` spells 
 union for that.
 
 ```by
-def f(v: int) -> None:
-    # error: [non-overlapping-type-test] "`int` and `(int, str)` are non-overlapping types, so this test is always `False`"
-    print(v is (int, str))
-    print(v is int | str)
+def is_pair(v: object) -> bool:
+    return v is (int, str)
+
+def is_either(v: object) -> bool:
+    return v is int | str
+
+assert not is_pair(1)
+assert is_pair((1, "a"))
+assert is_either(1)
 ```
 
 ## a target with no runtime form is rejected
@@ -1290,6 +1362,7 @@ is not — so a test against it is decided by the pattern.
 def f(s: str) -> None:
     print(s is f"item-{int}")
 
+# error: [redundant-type-test] "`"item-12"` is a subtype of `f"item-{int}"`, so this test is always `True`"
 reveal_type("item-12" is f"item-{int}")  # revealed: True
 # error: [non-overlapping-type-test] "`"item-ab"` and `f"item-{int}"` are non-overlapping types, so this test is always `False`"
 reveal_type("item-ab" is f"item-{int}")  # revealed: False
@@ -1491,6 +1564,9 @@ assert chk[Out[Later]](S())
 ```by
 class Out[out T]: pass
 
+class Box[T]:
+    value: T
+
 def chk[T](x: object) -> bool:
     return x is T
 
@@ -1500,17 +1576,17 @@ class A[T]:
     def holds(self, x: object) -> bool:
         return chk[T](x)
 
-class C[U](A[list[U]]): pass
+class C[U](A[Box[U]]): pass
 class D(C[str]): pass
 class G[U](A[Out[U]]): pass
-class Same[T](A[list[T]]):
+class Same[T](A[Box[T]]):
     def own(self) -> object:
         return T
 
-assert C[int]().t() == list[int]
-assert D().t() == list[str]
+assert C[int]().t() == Box[int]
+assert D().t() == Box[str]
 assert G[bool]().holds(Out[bool]())
-assert Same[int]().t() == list[int]
+assert Same[int]().t() == Box[int]
 assert Same[int]().own() == int
 ```
 

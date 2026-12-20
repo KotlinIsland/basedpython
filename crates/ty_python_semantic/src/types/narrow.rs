@@ -21,6 +21,7 @@ use crate::types::narrowing_guards::{
     GuardRoot, guard_root, guard_type_at_call, narrowed_place, narrowed_receiver_place,
     narrowed_scope_place, receiver_is_first_parameter,
 };
+use crate::types::place_stability::place_stability;
 use crate::types::signatures::NarrowingGuardKind;
 use crate::types::special_form::TypeQualifier;
 use crate::types::tuple::{TupleElement, TupleLength, TupleSpec, TupleSpecBuilder, TupleType};
@@ -36,7 +37,7 @@ use crate::types::{
     pattern_binding_fallthrough_type, same_enum_or_pattern_type, sequence_pattern_type_builder,
     singleton_pattern_type, starred_sequence_pattern_type, typed_dict_matches_class_pattern,
 };
-use crate::{Db, ProgramEnvironment};
+use crate::{Db, NarrowUnstable, ProgramEnvironment};
 use ty_python_core::ast_ids::HasScopedUseId;
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::expression::Expression;
@@ -122,6 +123,16 @@ pub(crate) fn infer_narrowing_constraints<'db>(
     Option<NarrowingConstraint<'db>>,
     Option<NarrowingConstraint<'db>>,
 ) {
+    // basedpython: a place that may be rebound between the test and the read is narrowed only
+    // as far as `analysis.narrow-unstable` allows
+    if let Some(scope) = narrowing_predicate_scope(db, predicate.node) {
+        let narrow_unstable = db.analysis_settings(scope.file(db)).narrow_unstable;
+        if narrow_unstable != NarrowUnstable::All
+            && !narrow_unstable.narrows(place_stability(db, env, scope, place))
+        {
+            return (None, None);
+        }
+    }
     let constraints = match predicate.node {
         PredicateNode::Expression(expression) => {
             let constraints = if reads_own_expression(db, env, expression) {
@@ -199,6 +210,30 @@ pub(crate) fn infer_narrowing_constraints<'db>(
         constraints
     } else {
         (constraints.1, constraints.0)
+    }
+}
+
+/// the scope a narrowing predicate is evaluated in, for a predicate that narrows a place. the
+/// places it narrows are that scope's: their ids index its place table
+fn narrowing_predicate_scope<'db>(
+    db: &'db dyn Db,
+    node: PredicateNode<'db>,
+) -> Option<ScopeId<'db>> {
+    match node {
+        PredicateNode::Expression(expression) => Some(expression.scope(db)),
+        PredicateNode::Pattern(pattern) => Some(pattern.scope(db)),
+        PredicateNode::SubjectElementPattern(subject_element) => {
+            Some(subject_element.pattern.scope(db))
+        }
+        PredicateNode::AssertsCall(call) => Some(call.call_expr(db).scope(db)),
+        PredicateNode::ContextManagerSuppresses { .. }
+        | PredicateNode::FinallyNormalPathImpossible { .. }
+        | PredicateNode::IsNonTerminalCall(_)
+        | PredicateNode::IsNonEmptyIterable(_)
+        | PredicateNode::OrPatternAlternative(_)
+        | PredicateNode::StarImportPlaceholder(_)
+        | PredicateNode::CaseNameCapture(_)
+        | PredicateNode::ReadAsType { .. } => None,
     }
 }
 

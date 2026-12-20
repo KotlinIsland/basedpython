@@ -638,11 +638,11 @@ mod tests {
             ),
             "print(f\"{(a if a is not None else b)=}\")"
         );
-        // the same test against a value that cannot be `None` folds to a constant, which
-        // is text the author did not write — that field is still taken apart
+        // a test of a class lowers to `isinstance`, which is text the author did not
+        // write — that field is still taken apart
         assert_eq!(
-            lowered("def go(a: int) -> None:\n    print(f\"{(a is not None)=}\")\n"),
-            "print(f\"(a is not None)={(True)!r}\")"
+            lowered("def go(a: object) -> None:\n    print(f\"{(a is int)=}\")\n"),
+            "print(f\"(a is int)={(isinstance(a, int))!r}\")"
         );
     }
 

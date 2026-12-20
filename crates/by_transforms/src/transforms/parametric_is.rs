@@ -283,8 +283,17 @@ pub(crate) fn fragments_for_plan(
         }
         ParametricIsPlan::Fold(false) => vec![Fragment::Lit("False".to_owned())],
         ParametricIsPlan::Fold(true) => vec![Fragment::Lit("True".to_owned())],
-        ParametricIsPlan::TokenEq(tokens) => {
+        ParametricIsPlan::TokenEq { class, tokens } => {
             let mut frags = vec![Fragment::Lit("(".to_owned())];
+            // the cells give the arguments, and the value is asked for the class
+            if let Some(class) = &class {
+                needs.references_value = true;
+                frags.push(Fragment::Lit(format!("{}(", written.builtin("isinstance"))));
+                frags.push(value_ref(Place::Argument));
+                frags.push(Fragment::Lit(", ".to_owned()));
+                frags.push(Fragment::Code(written.spelled(class)));
+                frags.push(Fragment::Lit(") and ".to_owned()));
+            }
             for (index, (name, target)) in tokens.iter().enumerate() {
                 let lead = if index == 0 { "" } else { " and " };
                 frags.push(Fragment::Lit(format!("{lead}{name} == ")));
@@ -293,7 +302,18 @@ pub(crate) fn fragments_for_plan(
             frags.push(Fragment::Lit(")".to_owned()));
             frags
         }
-        ParametricIsPlan::Probe { target, variances } => {
+        // an `is` test against a target only a record could answer is the checker's error, and
+        // lowers as a rejected arm does
+        ParametricIsPlan::Probe {
+            holds_no_record: true,
+            ..
+        } if probe == ProbeStrictness::Strict => {
+            needs.erased = true;
+            vec![Fragment::Lit("False".to_owned())]
+        }
+        ParametricIsPlan::Probe {
+            target, variances, ..
+        } => {
             needs.parametric_runtime = true;
             needs.references_value = true;
             let codes: Vec<u8> = variances.iter().copied().map(variance_code).collect();
@@ -926,39 +946,19 @@ mod tests {
     }
 
     #[test]
-    fn concrete_mismatch_folds_false() {
-        let out = out(indoc! {"
-            xs: list[object] = [1]
-            print(xs is list[int])
-        "});
-        assert!(out.contains("print(False)"), "should fold false: {out}");
+    fn a_builtin_collection_target_is_rejected() {
+        // a list records nothing about its arguments, so the checker rejects the test, and
+        // the lowering is the constant a rejected test is, whatever the value's type says
+        for value in ["[1, 2]", "\"s\"", "list[object]()"] {
+            let out = out(&format!("x = {value}\nprint(x is list[int])\n"));
+            assert!(out.contains("print(False)"), "{value}: {out}");
+        }
     }
 
     #[test]
-    fn concrete_match_folds_true() {
-        let out = out(indoc! {"
-            xs = [1, 2]
-            print(xs is list[int])
-        "});
-        assert!(out.contains("print(True)"), "should fold true: {out}");
-    }
-
-    #[test]
-    fn disjoint_class_folds_false() {
-        let out = out(indoc! {"
-            x = \"s\"
-            print(x is list[int])
-        "});
-        assert!(
-            out.contains("print(False)"),
-            "str excludes list[int]: {out}"
-        );
-    }
-
-    #[test]
-    fn covariant_subtype_folds_true() {
-        // `A[int]` is an `A[object]` when `T` is covariant (`out T`), so a
-        // statically-`A[int]` value folds the test to True
+    fn a_value_of_the_target_type_is_still_tested() {
+        // `A[int]` is an `A[object]` when `T` is covariant (`out T`), but the value's type is
+        // the checker's claim, and the test is what checks it
         let out = out(indoc! {"
             class A[out T]:
                 def __init__(self): ...
@@ -966,8 +966,8 @@ mod tests {
                 return a is A[object]
         "});
         assert!(
-            out.contains("return True"),
-            "covariant A[int] is an A[object]: {out}"
+            out.contains("return _parametric_is(a, A[object], (1,))"),
+            "covariant A[int] is probed: {out}"
         );
     }
 
@@ -1034,9 +1034,9 @@ mod tests {
     }
 
     #[test]
-    fn use_site_covariant_target_folds_true() {
-        // `A[bool]` is an `A[out int]` statically, so this folds rather than
-        // probing — the fold must agree with assignability, not contradict it
+    fn use_site_covariant_target_probes_its_projection() {
+        // `A[bool]` is an `A[out int]`, and the probe asks the value with the projection the
+        // target spells, so it agrees with assignability
         let out = out(indoc! {"
             class A[in out T]:
                 def __init__(self): ...
@@ -1044,7 +1044,7 @@ mod tests {
                 return a is A[out int]
         "});
         assert!(
-            out.contains("return True"),
+            out.contains("return _parametric_is(a, A[_by_out(int)], (1,))"),
             "A[bool] is an A[out int]: {out}"
         );
     }
@@ -1073,7 +1073,7 @@ mod tests {
                 return x is tuple[int, str]
         "});
         assert!(
-            out.contains("return (T == int and U == str)"),
+            out.contains("return (isinstance(x, tuple) and T == int and U == str)"),
             "tuple target compares each cell: {out}"
         );
     }
@@ -1089,7 +1089,7 @@ mod tests {
                 return x is A[list[int]]
         "});
         assert!(
-            out.contains("return (T == int)"),
+            out.contains("return (isinstance(x, A) and T == int)"),
             "nested value unifies to the inner cell: {out}"
         );
     }
@@ -1251,7 +1251,10 @@ mod tests {
             def f(x: object) -> bool:
                 return x is P[int]
         "});
-        assert!(out.contains("return False"), "protocol target folds: {out}");
+        assert!(
+            out.contains("def f(x: object) -> bool:\n    return False"),
+            "protocol target is a constant: {out}"
+        );
         assert!(
             !out.contains("_by_protocol_is"),
             "no structural check for an unspellable member: {out}"
@@ -1346,9 +1349,9 @@ mod tests {
     }
 
     #[test]
-    fn protocol_concrete_value_folds_statically() {
-        // a value whose static type already answers the structural question is
-        // resolved at compile time, with no runtime residue
+    fn protocol_concrete_value_is_checked_structurally() {
+        // a value whose static type has the members is checked all the same: the type is the
+        // checker's claim, and the test is what checks it
         let out = out(indoc! {"
             from typing import Protocol
             class A[T](Protocol):
@@ -1359,12 +1362,8 @@ mod tests {
                 return c is A[bool]
         "});
         assert!(
-            out.contains("return True"),
-            "concrete value structurally satisfies the protocol: {out}"
-        );
-        assert!(
-            !out.contains("_by_protocol_is"),
-            "no runtime residue for a statically decided test: {out}"
+            out.contains("return _by_protocol_is(c, [(\"attr\", \"a\", bool, 0)])"),
+            "the value is checked against the protocol: {out}"
         );
     }
 
@@ -1388,16 +1387,16 @@ mod tests {
     }
 
     #[test]
-    fn implicit_alias_builtin_target_probes() {
-        // an alias to a builtin specialization probes just like the direct form
+    fn implicit_alias_builtin_target_is_rejected() {
+        // an alias to a builtin specialization is rejected just like the direct form
         let out = out(indoc! {"
             X = list[int]
             def f(y: object) -> bool:
                 return y is X
         "});
         assert!(
-            out.contains("return _parametric_is(y, list[int], (0,))"),
-            "alias to a builtin probes against the specialization: {out}"
+            out.contains("def f(y: object) -> bool:\n    return False"),
+            "alias to a builtin is rejected: {out}"
         );
     }
 
@@ -1523,14 +1522,20 @@ mod tests {
     }
 
     /// a narrowing predicate written as the type tested against is a type, not a test of its
-    /// own, wherever it is in that type
+    /// own, wherever it is in that type: what a predicate returns is a `bool`
     #[test]
     fn a_predicate_tested_against_is_no_test() {
         for (test, written) in [
-            ("fn(1) is (x is int)", "print(((fn(1), True)[1]))"),
-            ("fn(1) is not (x is int)", "print(((fn(1), False)[1]))"),
+            ("fn(1) is (x is int)", "print((isinstance(fn(1), bool)))"),
+            (
+                "fn(1) is not (x is int)",
+                "print((not isinstance(fn(1), bool)))",
+            ),
             ("fn(1) is list[(x is int)]", "print((fn(1), False)[1])"),
-            ("fn(1) is ((x is int) | None)", "print(((fn(1), True)[1]))"),
+            (
+                "fn(1) is ((x is int) | None)",
+                "print(((lambda _by_is_value: (isinstance(_by_is_value, bool) or _by_is_value is None))(fn(1))))",
+            ),
             (
                 "fn(1) is (n: (x is int), m: int)",
                 "print((fn(1), False)[1])",
@@ -1616,15 +1621,16 @@ mod tests {
     }
 
     #[test]
-    fn effectful_lhs_preserved_in_fold() {
+    fn effectful_lhs_preserved_in_a_constant() {
+        // a rejected test lowers to a constant, and the value it was given still runs
         let out = out(indoc! {"
             def g() -> list[int]:
                 return [1]
             print(g() is list[int])
         "});
         assert!(
-            out.contains("print((g(), True)[1])"),
-            "side effects must survive the fold: {out}"
+            out.contains("print((g(), False)[1])"),
+            "side effects must survive the constant: {out}"
         );
     }
 
@@ -1651,7 +1657,7 @@ mod tests {
                 return x is list[int]
         "});
         assert!(
-            out.contains("return (T == int)"),
+            out.contains("return (isinstance(x, list) and T == int)"),
             "list[T] vs list[int] unifies to T == int: {out}"
         );
     }
@@ -1689,19 +1695,16 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_value_against_builtin_probes_mro() {
-        // a builtin collection target is checkable after all: the probe unwinds
-        // the value's mro/`__orig_bases__`, so a concrete subclass that fixes
-        // the arguments (`class B(list[int])`) answers True while a bare list
-        // answers False — sound, since the test narrows only its positive branch
-        let out = out(indoc! {"
-            def f(x) -> bool:
-                return x is list[int]
-        "});
-        assert!(
-            out.contains("return _parametric_is(x, list[int], (0,))"),
-            "builtin target probes via mro: {out}"
-        );
+    fn dynamic_value_against_builtin_is_rejected() {
+        // a concrete subclass that fixes the arguments (`class B(list[int])`) records them,
+        // but a bare list doesn't, and would answer `False` though it may be a `list[int]`
+        for target in ["list[int]", "dict[str, int]"] {
+            let out = out(&format!("def f(x) -> bool:\n    return x is {target}\n"));
+            assert!(
+                out.contains("def f(x) -> bool:\n    return False"),
+                "{target}: {out}"
+            );
+        }
     }
 
     #[test]
@@ -1716,7 +1719,7 @@ mod tests {
                 return x is list[int]
         "});
         assert!(
-            out.contains("return (__by_erased_0 == int)"),
+            out.contains("return (isinstance(x, list) and __by_erased_0 == int)"),
             "builtin union compares the reified cell: {out}"
         );
     }
@@ -1740,17 +1743,16 @@ mod tests {
     }
 
     #[test]
-    fn a_target_outside_the_union_can_never_hold() {
-        // no arm matches `list[bytes]`, so this can never be true — and the
-        // constraint `(int, str)` on the reified parameter says so statically,
-        // before any runtime residue is reached
+    fn a_target_outside_the_union_compares_the_cell() {
+        // no arm matches `list[bytes]`, which the checker reports, and the cell the call
+        // supplied answers it all the same
         let out = out(indoc! {"
             def f(x: list[int] | list[str]) -> bool:
                 return x is list[bytes]
         "});
         assert!(
-            out.contains("return False"),
-            "a target outside the union can never hold: {out}"
+            out.contains("return (isinstance(x, list) and __by_erased_0 == bytes)"),
+            "a target outside the union compares the cell: {out}"
         );
     }
 
@@ -1780,20 +1782,6 @@ mod tests {
         assert!(
             out.contains("print(xs is list[int])"),
             "=== stays identity: {out}"
-        );
-    }
-
-    #[test]
-    fn builtin_multi_arg_target_probes() {
-        // a two-argument builtin target probes with a variance code per
-        // parameter; the runtime unwinds `dict`-fixing subclasses via the mro
-        let out = out(indoc! {"
-            def f(x) -> bool:
-                return x is dict[str, int]
-        "});
-        assert!(
-            out.contains("return _parametric_is(x, dict[str, int], (0, 0))"),
-            "builtin dict target probes: {out}"
         );
     }
 

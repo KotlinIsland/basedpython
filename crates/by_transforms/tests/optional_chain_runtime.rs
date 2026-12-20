@@ -274,7 +274,7 @@ def raises_on(f: () -> object) -> bool:
     return False
 
 wrapped: str?? = Some("a")
-assert force(wrapped) is wrapped and force(3) == 3 and raises_on(lambda: force(None))
+assert force(wrapped) === wrapped and force(3) == 3 and raises_on(lambda: force(None))
 assert kind(wrapped) == "Optional" and kind(3) == "int" and kind(None) is None
 
 print("ok")

@@ -221,6 +221,10 @@ pub struct AnalysisSettings {
     /// Whether narrowing with generic classes uses the top materialization.
     pub strict_generic_narrowing: bool,
 
+    /// basedpython: which places whose value can change behind a test's back a test still
+    /// narrows. See [`NarrowUnstable`].
+    pub narrow_unstable: NarrowUnstable,
+
     /// Whether ty should use conservative equality and inequality semantics.
     pub strict_equality_semantics: bool,
 
@@ -506,6 +510,7 @@ impl AnalysisSettings {
                 ReturnTypeInference::Never
             },
             strict_generic_narrowing: basedpython,
+            narrow_unstable: NarrowUnstable::All,
             strict_equality_semantics: false,
             respect_type_ignore_comments: true,
             allowed_unresolved_imports: ModuleGlobSet::empty(),
@@ -596,6 +601,47 @@ impl ReturnTypeInference {
 }
 
 impl ty_combine::Combine for ReturnTypeInference {
+    fn combine_with(&mut self, _other: Self) {}
+}
+
+/// basedpython: which unstable places a test narrows.
+///
+/// A place is stable when nothing between a test of it and a later read can rebind it: a local
+/// variable no nested function rebinds through `nonlocal`, a free variable that an enclosing
+/// function binds once, outside any loop, and that none rebinds through `nonlocal`, and a name
+/// declared `Final` or `let`. Any other place is unstable. An attribute or a subscript reads
+/// whatever the object holds at the time, which a call in between may change, and so does a
+/// local another function rebinds through `nonlocal`. A free variable its owner binds again can
+/// change while the nested function runs, when the owner is a generator or a coroutine that
+/// resumes, or runs on another thread. A
+/// module-level name is unstable too, since any function may rebind it through `global`, but
+/// it is set apart because it is rebound much less often than an attribute.
+///
+/// ```python
+/// class A:
+///     x: int | None
+///
+/// def f(a: A) -> int:
+///     if a.x is not None:
+///         reset(a)  # may set `a.x` back to `None`
+///         return a.x  # `int` under `all`, `int | None` under `module-names` and `none`
+///     return 0
+/// ```
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, get_size2::GetSize)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum NarrowUnstable {
+    /// Every place narrows, stable or not.
+    #[default]
+    All,
+    /// Of the unstable places, only module-level names narrow.
+    ModuleNames,
+    /// No unstable place narrows: a test narrows a stable place only.
+    None,
+}
+
+impl ty_combine::Combine for NarrowUnstable {
     fn combine_with(&mut self, _other: Self) {}
 }
 

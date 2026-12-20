@@ -751,7 +751,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.contains("x = _try_cast_pred(data, lambda _by_cast_value: (T == int))"),
+            out.contains("x = _try_cast_pred(data, lambda _by_cast_value: (isinstance(_by_cast_value, list) and T == int))"),
             "reified cell compared: {out}"
         );
         assert!(

@@ -41,7 +41,8 @@ use crate::types::reified_infer::{
 use crate::types::runtime_spelling::RuntimeSite;
 use crate::types::soundness::CastCheck;
 use crate::types::type_arguments::{
-    TypeArgumentBinding, TypeArgumentParameter, bind_type_arguments, type_argument_nodes,
+    EmptySlice, TypeArgumentBinding, TypeArgumentParameter, bind_type_arguments,
+    empty_slice_reading, type_argument_nodes,
 };
 use crate::types::{
     BoundMethodType, BoundTypeVarInstance, ClassLiteral, ClassPatternPositionalResult,
@@ -1343,13 +1344,7 @@ impl<'db> SemanticModel<'db> {
             }
             _ => None,
         };
-        context
-            .and_then(|context| context.variables(db).next())
-            .is_some_and(|first| {
-                !first.is_paramspec(db)
-                    && !first.is_typevartuple(db)
-                    && !first.typevar(db).is_keyword_variadic(db)
-            })
+        context.is_some_and(|context| empty_slice_reading(db, context) == EmptySlice::EmptyTuple)
     }
 
     /// basedpython: whether `func`, called, is `typing.cast`, whose first argument is a type. a

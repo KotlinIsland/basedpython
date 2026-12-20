@@ -52,10 +52,10 @@ use ty_python_semantic::lint::{Level, LintRegistry, LintSource, RuleSelection};
 use ty_python_semantic::types::ProgramEnvironment;
 use ty_python_semantic::types::return_value_markers::names_a_marked_declaration;
 use ty_python_semantic::{
-    AnalysisSettings, ExperimentalSettings, PythonEnvironment, PythonVersionFileSource,
-    PythonVersionSource, PythonVersionWithSource, ReturnTypeInference, SitePackagesDiscoveryError,
-    SitePackagesPaths, SoundTypesImplications, SysPrefixPathOrigin, TypeCheckingPreset,
-    inferred_python_version_source_annotation,
+    AnalysisSettings, ExperimentalSettings, NarrowUnstable, PythonEnvironment,
+    PythonVersionFileSource, PythonVersionSource, PythonVersionWithSource, ReturnTypeInference,
+    SitePackagesDiscoveryError, SitePackagesPaths, SoundTypesImplications, SysPrefixPathOrigin,
+    TypeCheckingPreset, inferred_python_version_source_annotation,
 };
 use ty_static::EnvVars;
 
@@ -2874,6 +2874,44 @@ pub struct AnalysisOptions {
     )]
     pub strict_generic_narrowing: Option<bool>,
 
+    /// Which unstable places a test narrows.
+    ///
+    /// A test narrows the place it reads for the code it guards, which is sound only while the
+    /// place still holds the value the test saw. A local variable keeps it, and so does a name
+    /// declared `Final` or `let`. An attribute or a subscript may be changed by any call between
+    /// the test and the read, as may a local that a nested function rebinds through `nonlocal`,
+    /// and a module-level name may be rebound by any function through `global`. A nested
+    /// function's free variable keeps its value when the enclosing function binds it once,
+    /// outside any loop; otherwise the enclosing function may rebind it while the nested one
+    /// runs, as a generator or a coroutine that resumes, or on another thread:
+    ///
+    /// ```python
+    /// def f(a: A) -> int:
+    ///     if a.x is not None:
+    ///         reset(a)  # may set `a.x` back to `None`
+    ///         return a.x
+    ///     return 0
+    /// ```
+    ///
+    /// - `"all"`: every place narrows, stable or not.
+    /// - `"module-names"`: of the unstable places, only module-level names narrow.
+    /// - `"none"`: only stable places narrow. Copy an attribute into a local to narrow it:
+    ///   `x = a.x`, or `let x = a.x` in a `.by` file.
+    ///
+    /// Only what a test narrows is affected: an assignment to an attribute narrows it under
+    /// every setting.
+    ///
+    /// Defaults to `"all"`.
+    #[option(
+        default = r#""all""#,
+        value_type = r#""all" | "module-names" | "none""#,
+        example = r#"
+            # Narrow locals, `let` names and module-level names, but not attributes
+            narrow-unstable = "module-names"
+        "#
+    )]
+    pub narrow_unstable: Option<NarrowUnstable>,
+
     /// Configure ty's behavior regarding type inference and narrowing of equality
     /// checks.
     ///
@@ -3733,6 +3771,7 @@ impl Combine for AnalysisOptions {
         let Self {
             return_type_inference,
             strict_generic_narrowing,
+            narrow_unstable,
             strict_equality_semantics,
             respect_type_ignore_comments,
             allowed_unresolved_imports,
@@ -3766,6 +3805,7 @@ impl Combine for AnalysisOptions {
             .combine_with(return_type_inference);
         self.strict_generic_narrowing
             .combine_with(strict_generic_narrowing);
+        self.narrow_unstable.combine_with(narrow_unstable);
         self.strict_equality_semantics
             .combine_with(strict_equality_semantics);
         self.respect_type_ignore_comments
@@ -3869,6 +3909,7 @@ impl AnalysisOptions {
         let Self {
             return_type_inference,
             strict_generic_narrowing,
+            narrow_unstable,
             strict_equality_semantics,
             respect_type_ignore_comments,
             allowed_unresolved_imports,
@@ -3911,6 +3952,7 @@ impl AnalysisOptions {
         let AnalysisSettings {
             return_type_inference: return_type_inference_default,
             strict_generic_narrowing: strict_generic_narrowing_default,
+            narrow_unstable: narrow_unstable_default,
             strict_equality_semantics: strict_equality_semantics_default,
             respect_type_ignore_comments: respect_type_ignore_default,
             allowed_unresolved_imports: allowed_unresolved_imports_default,
@@ -3980,6 +4022,7 @@ impl AnalysisOptions {
             return_type_inference: return_type_inference.unwrap_or(return_type_inference_default),
             strict_generic_narrowing: strict_generic_narrowing
                 .unwrap_or(strict_generic_narrowing_default),
+            narrow_unstable: narrow_unstable.unwrap_or(narrow_unstable_default),
             strict_equality_semantics: strict_equality_semantics
                 .unwrap_or(strict_equality_semantics_default),
             respect_type_ignore_comments: respect_type_ignore_comments

@@ -120,16 +120,34 @@ def f() -> a is int:
 ## what a predicate returns can be tested against one
 
 A predicate written as a type is a type, so a test against one tests the value for that type, and
-the predicate inside it tests nothing.
+the predicate inside it tests nothing: what a predicate returns is a `bool`, so the test asks for
+one.
 
 ```by
 def is_int(x: object) -> x is int:
     return isinstance(x, int)
 
+def is_result(v: object) -> bool:
+    return v is (x is int)
+
+def is_optional_result(v: object) -> bool:
+    return v is ((x is int) | None)
+
+assert is_result(is_int(1))
+assert is_result(False)
+assert not is_result(1)
+assert is_optional_result(None)
+```
+
+A value of the predicate's type always is one, which the test reports as it reports any test that
+always holds:
+
+```by
+def is_int(x: object) -> x is int:
+    return isinstance(x, int)
+
+# error: [redundant-type-test] "`TypeIs[int]` is a subtype of `TypeIs[int]`, so this test is always `True`"
 reveal_type(is_int(1) is (x is int))  # revealed: True
-assert is_int(1) is (x is int)
-assert not (is_int(1) is not (x is int))
-assert is_int(1) is ((x is int) | None)
 ```
 
 ## a predicate in another type

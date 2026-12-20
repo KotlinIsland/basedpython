@@ -53340,7 +53340,7 @@ fn a_definition_left_to_the_interpreter_is_lowered_knowing_the_modules_it_reads(
 from shapes import Box, Round, made
 
 def tested(x: object) -> bool:
-    return x is list[Round]
+    return x is Box[Round]
 
 def named() -> str:
     return str(Box[(int, str)])

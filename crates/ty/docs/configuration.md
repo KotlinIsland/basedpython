@@ -813,6 +813,61 @@ Entries are named as for [`ignorable-return-value`](#ignorable-return-value).
 
 ---
 
+### `narrow-unstable`
+
+Which unstable places a test narrows.
+
+A test narrows the place it reads for the code it guards, which is sound only while the
+place still holds the value the test saw. A local variable keeps it, and so does a name
+declared `Final` or `let`. An attribute or a subscript may be changed by any call between
+the test and the read, as may a local that a nested function rebinds through `nonlocal`,
+and a module-level name may be rebound by any function through `global`. A nested
+function's free variable keeps its value when the enclosing function binds it once,
+outside any loop; otherwise the enclosing function may rebind it while the nested one
+runs, as a generator or a coroutine that resumes, or on another thread:
+
+```python
+def f(a: A) -> int:
+    if a.x is not None:
+        reset(a)  # may set `a.x` back to `None`
+        return a.x
+    return 0
+```
+
+- `"all"`: every place narrows, stable or not.
+- `"module-names"`: of the unstable places, only module-level names narrow.
+- `"none"`: only stable places narrow. Copy an attribute into a local to narrow it:
+  `x = a.x`, or `let x = a.x` in a `.by` file.
+
+Only what a test narrows is affected: an assignment to an attribute narrows it under
+every setting.
+
+Defaults to `"all"`.
+
+**Default value**: `"all"`
+
+**Type**: `"all" | "module-names" | "none"`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.analysis]
+    # Narrow locals, `let` names and module-level names, but not attributes
+    narrow-unstable = "module-names"
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [analysis]
+    # Narrow locals, `let` names and module-level names, but not attributes
+    narrow-unstable = "module-names"
+    ```
+
+---
+
 ### `overlapping-condition-assume-truthy-instances`
 
 Whether an instance with no `__bool__` and no `__len__` counts as always truthy when
@@ -3245,6 +3300,67 @@ Entries are named as for [`ignorable-return-value`](#ignorable-return-value).
     # Everything `fluent` declares may be discarded, except what `build` returns
     ignorable-return-value = ["fluent"]
     must-use-return-value = ["fluent.Builder.build"]
+    ```
+
+---
+
+#### `narrow-unstable`
+
+Which unstable places a test narrows.
+
+A test narrows the place it reads for the code it guards, which is sound only while the
+place still holds the value the test saw. A local variable keeps it, and so does a name
+declared `Final` or `let`. An attribute or a subscript may be changed by any call between
+the test and the read, as may a local that a nested function rebinds through `nonlocal`,
+and a module-level name may be rebound by any function through `global`. A nested
+function's free variable keeps its value when the enclosing function binds it once,
+outside any loop; otherwise the enclosing function may rebind it while the nested one
+runs, as a generator or a coroutine that resumes, or on another thread:
+
+```python
+def f(a: A) -> int:
+    if a.x is not None:
+        reset(a)  # may set `a.x` back to `None`
+        return a.x
+    return 0
+```
+
+- `"all"`: every place narrows, stable or not.
+- `"module-names"`: of the unstable places, only module-level names narrow.
+- `"none"`: only stable places narrow. Copy an attribute into a local to narrow it:
+  `x = a.x`, or `let x = a.x` in a `.by` file.
+
+Only what a test narrows is affected: an assignment to an attribute narrows it under
+every setting.
+
+Defaults to `"all"`.
+
+**Default value**: `"all"`
+
+**Type**: `"all" | "module-names" | "none"`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.analysis]
+    # Narrow locals, `let` names and module-level names, but not attributes
+    narrow-unstable = "module-names"
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.analysis]
+    # Narrow locals, `let` names and module-level names, but not attributes
+    narrow-unstable = "module-names"
     ```
 
 ---

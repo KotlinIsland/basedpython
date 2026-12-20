@@ -101,13 +101,14 @@ use crate::types::diagnostic::{
     NARROWING_GUARD_AS_VALUE, NON_EXHAUSTIVE_STATEMENT_EXPRESSION, NON_OVERLAPPING_CAST,
     NON_OVERLAPPING_TYPE_TEST, NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION,
     POSSIBLY_MISSING_IMPLICIT_CALL, POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR,
-    REDUNDANT_FORCE_UNWRAP, REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING, SHARED_FIELD_DEFAULT,
-    SLICED_QUERYSET_CHANGE, TRAILING_LAMBDA_PARAMETERS, UNANNOTATED_MODEL_FIELD,
-    UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS, UNNAMED_AGGREGATE, UNRESOLVED_GLOBAL,
-    UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD, UNSUPPORTED_OPERATOR,
-    USED_UNDERSCORE_NAME, YieldKind, add_mismatched_name_fix, autofix_with_notimplementederror,
-    display_required_elements, hint_if_stdlib_attribute_exists_on_other_versions,
-    refutable_unpacking_applies, report_attempted_instantiation_of_abstract_class,
+    REDUNDANT_FORCE_UNWRAP, REDUNDANT_TYPE_TEST, REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING,
+    SHARED_FIELD_DEFAULT, SLICED_QUERYSET_CHANGE, TRAILING_LAMBDA_PARAMETERS,
+    UNANNOTATED_MODEL_FIELD, UNAVAILABLE_IMPLICIT_SUPER_ARGUMENTS, UNNAMED_AGGREGATE,
+    UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_CAST, UNSOUND_YIELD,
+    UNSUPPORTED_OPERATOR, USED_UNDERSCORE_NAME, YieldKind, add_mismatched_name_fix,
+    autofix_with_notimplementederror, display_required_elements,
+    hint_if_stdlib_attribute_exists_on_other_versions, refutable_unpacking_applies,
+    report_attempted_instantiation_of_abstract_class,
     report_attempted_instantiation_of_sealed_class, report_attempted_protocol_instantiation,
     report_bad_dunder_delattr_call, report_bad_dunder_delete_call, report_bool_as_int,
     report_bool_as_int_assignment, report_call_to_abstract_method,
@@ -13108,7 +13109,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // the cast shares the parametric `is` engine, so a target the engine can
         // decide in full assumes nothing: a reified type parameter compares its
         // runtime cell (`def f[T](x: list[T])` casting to `list[int]` lowers to
-        // `T == int`), and a static fold needs no check at all
+        // `T == int`), and a target every value has needs no check at all
         if let Some(alias) = crate::types::reified_infer::parametric_cast_target(db, env, target)
             && matches!(
                 crate::types::reified_infer::classify_parametric_is(
@@ -13121,7 +13122,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         type_arg
                     )),
                 ),
-                crate::types::reified_infer::ParametricIsPlan::TokenEq(_)
+                crate::types::reified_infer::ParametricIsPlan::TokenEq { .. }
                     | crate::types::reified_infer::ParametricIsPlan::Fold(_)
             )
         {
@@ -19492,9 +19493,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// `target` is the *type* the right-hand side names, already inferred as a
     /// type expression, so an invalid target has been reported as
     /// `invalid-type-form` before this runs. What is left to decide is whether
-    /// that type can be tested at runtime at all, and whether the test could
-    /// ever hold. Reachability is decided by narrowing rather than by the
-    /// identity folds, so this never returns anything but `bool`.
+    /// that type can be tested at runtime at all, and whether the types settle
+    /// the test's answer.
     fn check_type_test(
         &mut self,
         left: &ast::Expr,
@@ -19505,10 +19505,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     ) -> Type<'db> {
         let db = self.db();
         let env = self.program_environment();
-        let plan = crate::types::reified_infer::type_test_plan(
+        let plan = reified_infer::type_test_plan_of(
             db,
             env,
             self.file(),
+            left,
             left_ty,
             target,
             Some(reified_infer::WrittenTarget::unchecked(right)),
@@ -19534,61 +19535,58 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // a target with no runtime test has already been rejected, and
             // saying it can also never hold would pile a second report on one
             // mistake
-            self.report_non_overlapping_type_test(
-                left,
-                right,
-                left_ty,
-                target,
-                op,
-                plan.never_holds(),
-            );
-        }
-        // a test the static types settle *is* its answer, and saying so is what
-        // lets a reader — and the editor's data-flow view — see that the branch
-        // it guards is decided. an undecidable test stays `bool`: the identity
-        // folds python would apply to the same operator have no place here,
-        // since the right-hand side names a type rather than the class object
-        // the same source spells as a value
-        match plan {
-            crate::types::reified_infer::ParametricIsPlan::Fold(holds) => {
-                Type::bool_literal(holds == (op == ast::CmpOp::Is))
+            let holds = reified_infer::settled_type_test(db, env, left_ty, target, &plan);
+            self.report_settled_type_test(left, right, left_ty, target, op, holds);
+            // a test the types settle *is* its answer, and saying so is what lets a reader — and
+            // the editor's data-flow view — see that the branch it guards is decided. the
+            // identity folds python would apply to the same operator have no place here, since
+            // the right-hand side names a type rather than the class object the same source
+            // spells as a value
+            if let Some(holds) = holds {
+                return Type::bool_literal(holds == (op == ast::CmpOp::Is));
             }
-            _ => KnownClass::Bool.to_instance(db, env),
         }
+        KnownClass::Bool.to_instance(db, env)
     }
 
-    /// Warn when a type test asks whether a value has a type it can never have.
-    /// The test is then a constant — `is` never holds and `is not` always does —
-    /// so either the guarded branch is dead or the wrong type was named.
-    /// `Any`/`Unknown` overlap everything, so those never fire.
-    fn report_non_overlapping_type_test(
+    /// Warn on a type test the types settle: one asking whether a value has a type it can never
+    /// have, or one it always has. The test is then a constant, so either the branch it guards
+    /// is dead or always taken, or the wrong type was named. `Any`/`Unknown` overlap
+    /// everything, so those never fire.
+    fn report_settled_type_test(
         &self,
         left: &ast::Expr,
         right: &ast::Expr,
         left_ty: Type<'db>,
         target: Type<'db>,
         op: ast::CmpOp,
-        never_holds: bool,
+        holds: Option<bool>,
     ) {
-        if !never_holds {
+        let Some(holds) = holds else {
             return;
-        }
+        };
         let db = self.db();
         let env = self.program_environment();
         let range = TextRange::new(left.start(), right.end());
-        let Some(builder) = self.context.report_lint(&NON_OVERLAPPING_TYPE_TEST, range) else {
-            return;
-        };
-        let always = if op == ast::CmpOp::Is {
-            "False"
-        } else {
+        let always = if holds == (op == ast::CmpOp::Is) {
             "True"
+        } else {
+            "False"
         };
-        builder.into_diagnostic(format_args!(
-            "`{}` and `{}` are non-overlapping types, so this test is always `{always}`",
-            left_ty.display(db, env),
-            target.display(db, env),
-        ));
+        let value = left_ty.display(db, env);
+        let target = target.display(db, env);
+        if holds {
+            if let Some(builder) = self.context.report_lint(&REDUNDANT_TYPE_TEST, range) {
+                builder.into_diagnostic(format_args!(
+                    "`{value}` is a subtype of `{target}`, so this test is always `{always}`",
+                ));
+            }
+        } else if let Some(builder) = self.context.report_lint(&NON_OVERLAPPING_TYPE_TEST, range) {
+            builder.into_diagnostic(format_args!(
+                "`{value}` and `{target}` are non-overlapping types, so this test is always \
+                `{always}`",
+            ));
+        }
     }
 
     /// `reification` names the owner of this list, which decides whether a

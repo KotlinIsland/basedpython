@@ -29,7 +29,7 @@ use ty_python_semantic::dependency::{
     DependencyDistribution, DependencyMetadata, DependencyProject, DependencyProjectKind,
 };
 use ty_python_semantic::lint::Level;
-use ty_python_semantic::{ReturnTypeInference, TypeCheckingPreset};
+use ty_python_semantic::{NarrowUnstable, ReturnTypeInference, TypeCheckingPreset};
 
 #[derive(Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -288,6 +288,9 @@ pub(crate) struct Analysis {
 
     /// Whether narrowing with generic classes uses the top materialization.
     pub(crate) strict_generic_narrowing: Option<bool>,
+
+    /// Which unstable places a test narrows.
+    pub(crate) narrow_unstable: Option<NarrowUnstable>,
 
     /// Whether equality-based checks should preserve possible subclass behavior.
     #[serde(alias = "strict-literal-narrowing")]

@@ -115,11 +115,14 @@ def f(x: object):
 ## A test the types settle is its answer
 
 Where the value's type decides the question, the test *is* that answer — which is what lets a reader
-see that the branch it guards is already decided.
+see that the branch it guards is already decided. A test that always holds is reported, as one that
+never can is: the branch it guards always runs, or the wrong type was named.
 
 ```by
 def f(x: int):
+    # error: [redundant-type-test] "`int` is a subtype of `int`, so this test is always `True`"
     reveal_type(x is int)  # revealed: True
+    # error: [redundant-type-test] "`int` is a subtype of `int`, so this test is always `False`"
     reveal_type(x is not int)  # revealed: False
 ```
 
@@ -195,6 +198,7 @@ def f(x: None):
         ...
 
 def g(x: int):
+    # error: [redundant-type-test] "`int` is a subtype of `int | str`, so this test is always `True`"
     if x is int | str:
         ...
 ```

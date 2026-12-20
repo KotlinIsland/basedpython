@@ -170,14 +170,14 @@ def f(x: object) -> bool:
         "isinstance(x, shapes.Circle) or isinstance(x, shapes.Circle.Edge)",
     ),
     (
-        "list_test.by",
+        "generic_test.by",
         "\
-from shapes import Round
+from shapes import Box, Round
 
 def f(x: object) -> bool:
-    return x is list[Round]
+    return x is Box[Round]
 ",
-        "_parametric_is(x, list[Round], (0,))",
+        "_parametric_is(x, Box[Round], (0,))",
     ),
     (
         "box_test.by",
@@ -462,9 +462,9 @@ enum class Own:
     case One, Two
 
 def f(x: object) -> object:
-    return (made[int](), Box[(int, str)], x is list[Round])
+    return (made[int](), Box[(int, str)], x is Box[Round])
 ",
-        "Box[tuple[int, str]], _parametric_is(x, list[Round], (0,))",
+        "Box[tuple[int, str]], _parametric_is(x, Box[Round], (0,))",
     ),
     (
         "erased.by",

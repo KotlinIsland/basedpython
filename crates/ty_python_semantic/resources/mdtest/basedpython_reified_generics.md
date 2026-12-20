@@ -418,13 +418,16 @@ def base[T]() -> None:
 parameter rather than the narrowed value
 
 ```by
+class Box[U]:
+    value: U
+
 def g[U]() -> object:
     return U
 
 def guarded[T](x: object) -> object:
     if isinstance(T, type):
         print(x is T)  # no diagnostic
-        print(x is list[T])  # no diagnostic
+        print(x is Box[T])  # no diagnostic
         print(g[T]())  # no diagnostic
         y: list[T] = []  # no diagnostic
         return T()
@@ -958,8 +961,11 @@ def show[T]() -> object:
 def hands_on[U]() -> object:
     return show[U]()
 
+class Box[U]:
+    value: U
+
 def nested[T](x: object) -> bool:
-    return x is list[T]
+    return x is Box[T]
 
 show[UserId]()  # no diagnostic
 show[TD]()  # no diagnostic

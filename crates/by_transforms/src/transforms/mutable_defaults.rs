@@ -1293,8 +1293,8 @@ mod tests {
     fn default_lowerings_survive() {
         // the default is re-emitted in the body through a `Src` passthrough, so
         // the lowerings written inside it land in the guard rather than being
-        // dropped with the signature they came from. `1 is int` is a type test
-        // the checker settles, so what lands is the constant it settled on
+        // dropped with the signature they came from. `1 is int` is a type test,
+        // so what lands is the `isinstance` it lowers to
         check(
             indoc! {"
                 def f(x = [1 is int]):
@@ -1306,7 +1306,7 @@ mod tests {
                 _MISSING: Any = _by_default(\"[1 is int]\", __name__, \"_MISSING\")
                 def f(x = _MISSING):
                     if x is _MISSING:
-                        x = [True]
+                        x = [isinstance(1, int)]
                     return x
             "},
         );
@@ -1317,7 +1317,7 @@ mod tests {
         // the sentinel and the `is` lowering claim the *same* span. the sentinel
         // relocates the default, so it decides the signature and the lowering
         // materializes in the guard — which holds even here, where the lowering
-        // settles to a constant and so replaces the span just as flatly
+        // replaces the whole span
         check(
             indoc! {"
                 def f(x = 1 is int):
@@ -1329,7 +1329,7 @@ mod tests {
                 _MISSING: Any = _by_default(\"1 is int\", __name__, \"_MISSING\")
                 def f(x = _MISSING):
                     if x is _MISSING:
-                        x = True
+                        x = isinstance(1, int)
                     return x
             "},
         );

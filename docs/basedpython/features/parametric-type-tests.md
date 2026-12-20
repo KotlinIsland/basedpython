@@ -14,20 +14,22 @@ b is Box[object]   # True — Box is covariant, and int <: object
 
 ## why `isinstance` can't answer this
 
-plain `isinstance` cannot answer a parameterized test — `x is list[int]`:
-`isinstance(x, list[int])` is a runtime `TypeError`, and the builtins erase
-their type arguments anyway. basedpython resolves it from static types at
-compile time, keeping a runtime residue only where one is needed
+plain `isinstance` cannot answer a parameterized test — `x is A[int]`:
+`isinstance(x, A[int])` is a runtime `TypeError`. basedpython answers it at run
+time from what the value records about its type arguments, and chooses how
+from the static types
 
 ## how a test resolves
 
-the value's static type decides the strategy:
+the value's static type and the target decide how the test runs:
 
-- **statically provable → folded**. when `type(x)` is a subtype of `C[args]`
-    the test folds to `True`; when the two are disjoint, to `False`. this uses
-    ty's own subtyping, so it respects variance automatically — a covariant
-    `Box[int]` is a `Box[object]`, an invariant `list[object]` is not a
-    `list[int]`. side effects in the tested expression are preserved
+- **never from the value's type**. a value's static type is what the checker
+    believes, and a test is how a program checks it, so a test always runs.
+    where the types settle the answer anyway, the checker reports it:
+    `redundant-type-test` when the test always holds,
+    `non-overlapping-type-test` when it never does. only a target every value
+    is, such as `object`, or one no value is, such as `Never`, is answered
+    without running
 
 - **reified type parameter → token equality**. a value typed by a reified
     type parameter carries the specialization in that parameter's runtime cell,
@@ -60,12 +62,14 @@ the value's static type decides the strategy:
     type parameter and the test compares that cell. see
     [below](#an-erased-union-parameter-carries-its-specialization)
 
-- **undecidable, builtin target → error**. any other runtime `list` / `dict` /
-    `set` / `tuple` carries no record of its type arguments, so it cannot be
-    checked at runtime. this is an
-    [`erased-type-check`](#the-erased-type-check-error) error — there is
-    deliberately no "check the first element" heuristic, since an empty
-    collection has no element and a builtin's element type is erased
+- **builtin collection target → error**. any other test against a `list` /
+    `dict` / `set` / `frozenset` specialization is an
+    [`erased-type-check`](#the-erased-type-check-error) error, whatever the
+    value's static type: a runtime collection carries no record of its type
+    arguments. there is deliberately no "check the first element" heuristic,
+    since an empty collection has no element. a `tuple` target is checked
+    element by element, which is exact because a tuple can't change, so only a
+    builtin collection nested in it is rejected
 
 - **undecidable, target the runtime cannot subscript → error**. both runtime
     residues name the target as written, and a c type is generic to the checker
@@ -105,12 +109,12 @@ def f(a: object):
 
 A bare class name that is *not* a specialization (`a is int`) stays an ordinary instance test. One
 limitation: the [reified-cell](#how-a-test-resolves) path spells `T == <arg>` from the target's
-syntax, so it needs a literal subscript — `x: T is X` through an alias falls back to the fold or the
-probe rather than the cell comparison.
+syntax, so it needs a literal subscript — `x: T is X` through an alias falls back to the probe rather
+than the cell comparison.
 
 ## variance
 
-both the fold and the probe read the *effective* variance of each type
+the probe reads the *effective* variance of each type
 argument: the declared variance combined with any [use-site
 projection](variance.md#use-site-variance) the target spells. so an invariant
 `T` can be matched covariantly for one test by asking for it:
@@ -149,8 +153,8 @@ def f(x: A[int] | A[str]):
 
 ## the erased-type-check error
 
-a parametric test against a builtin collection that isn't statically
-decidable is reported under the `erased-type-check` rule:
+a parametric test against a builtin collection is reported under the
+`erased-type-check` rule:
 
 ```by
 def f(x):
@@ -315,12 +319,12 @@ re-verifying what the checker already concluded.
 ## an erased union parameter carries its specialization
 
 A union of specializations of one erased origin is undecidable at runtime — `list[int]` and
-`list[str]` are the same `list`, and a builtin rejects the `__orig_class__` stamp. Probing the value
-answered `False` for every arm, which is sound (only the positive branch narrows) but useless:
+`list[str]` are the same `list`, and a builtin rejects the `__orig_class__` stamp. Looking at the
+value can't tell the arms apart:
 
 ```by
 def f(data: list[int] | list[str]):
-    if data is list[int]: ...   # every arm answered False
+    if data is list[int]: ...   # which list is it?
     if data is list[str]: ...
 ```
 
@@ -352,7 +356,8 @@ middle(list[int]())             # supplies the specialization
 
 - **below python 3.12.** Reification compiles the type parameter into a PEP 695 closure cell, which
     needs native type-parameter syntax in the output. On an older target the parameter keeps its
-    union and the test keeps the probe it always had.
+    union, and the test is an [`erased-type-check`](#the-erased-type-check-error) error, as any
+    other test against a builtin collection is.
 - **a union the runtime can already discriminate.** Different origins (`list[int] | set[int]`) are
     separated by `isinstance`, and a user-defined generic carries `__orig_class__`.
 - **more than one differing argument.** `dict[str, int] | dict[bool, str]` varies in two positions,

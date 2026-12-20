@@ -4199,9 +4199,9 @@ mod subsumed_lowerings {
             case(
                 "ParametricIsPass",
                 &[Lowering::ClassSubscript],
-                "def f(x: int):\n    return x is zip[int]\n",
-                &["return False"],
-                &["_by_subscript(zip"],
+                "def f(x: object):\n    return x is zip[int]\n",
+                &["return _parametric_is(x, _by_subscript(zip, int), (1,))"],
+                &[],
             ),
             case(
                 "CheckedCastPass",
@@ -4380,8 +4380,8 @@ mod subsumed_lowerings {
 
     /// a checked cast and a type test build their check from the checker's reading of the
     /// target, so a lowering of the target as written is not what they print: the check
-    /// spells what the target means, or, where the operand's type cannot hold the target,
-    /// is settled without it
+    /// spells what the target means, or, where the target has no runtime test, is the
+    /// constant the checker reports
     fn type_test_target_cases() -> Vec<Case> {
         let cast = |operand: &str, target: &str| {
             format!("y = 1\n\ndef f(x: {operand}) -> object:\n    return x cast! {target}\n")
@@ -4389,20 +4389,19 @@ mod subsumed_lowerings {
         let test = |operand: &str, target: &str| {
             format!("y = 1\n\ndef f(x: {operand}) -> bool:\n    return x is {target}\n")
         };
-        let never = "_checked_cast_pred(x, lambda _by_cast_value: False)";
         let mut cases = vec![
             case(
                 "CheckedCastPass",
                 &[Lowering::AnonNamedTuple],
-                &cast("str", "(a: int, b: str)"),
-                &[never],
+                &cast("object", "(a: int, b: str)"),
+                &["_checked_cast(x, _AnonNamedTuple_"],
                 &["(a: int"],
             ),
             case(
                 "CheckedCastPass",
                 &[Lowering::Callable],
-                &cast("str", "list[(int) -> str]"),
-                &[never],
+                &cast("object", "list[(int) -> str]"),
+                &["_parametric_is_lenient(_by_cast_value, list[Callable[[int], str]], (0,))"],
                 &["(int) ->"],
             ),
             case(
@@ -4415,15 +4414,15 @@ mod subsumed_lowerings {
             case(
                 "CheckedCastPass",
                 &[Lowering::FloatConst],
-                &cast("str", "float.inf"),
-                &[never],
+                &cast("object", "float.inf"),
+                &["_checked_cast(x, float)"],
                 &["float.inf"],
             ),
             case(
                 "CheckedCastPass",
                 &[Lowering::JustFloat],
-                &cast("int", "float"),
-                &[never],
+                &cast("object", "float"),
+                &["_checked_cast(x, float)"],
                 &["cast! float"],
             ),
             case(
@@ -4436,8 +4435,8 @@ mod subsumed_lowerings {
             case(
                 "CheckedCastPass",
                 &[Lowering::LiteralType],
-                &cast("str", "1"),
-                &[never],
+                &cast("object", "1 | str"),
+                &["(type(_by_cast_value) is int and _by_cast_value == 1)"],
                 &["Literal[1]"],
             ),
             case(
@@ -4487,14 +4486,14 @@ mod subsumed_lowerings {
             case(
                 "ParametricIsPass",
                 &[Lowering::AnonNamedTuple],
-                &test("str", "(a: int, b: str)"),
+                &test("object", "(a: int, b: str)"),
                 &["return False"],
                 &["(a: int"],
             ),
             case(
                 "ParametricIsPass",
                 &[Lowering::Callable],
-                &test("str", "list[(int) -> str]"),
+                &test("object", "list[(int) -> str]"),
                 &["return False"],
                 &["(int) ->"],
             ),
@@ -4508,9 +4507,9 @@ mod subsumed_lowerings {
             case(
                 "ParametricIsPass",
                 &[Lowering::JustFloat],
-                &test("object", "list[float]"),
-                &["_parametric_is(x, list[float], (0,))"],
-                &["list[JustFloat]"],
+                &test("object", "(float, int)"),
+                &["_parametric_is(x, tuple[float, int], (1,))"],
+                &["JustFloat"],
             ),
             case(
                 "ParametricIsPass",

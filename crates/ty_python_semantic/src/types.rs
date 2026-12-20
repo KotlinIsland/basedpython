@@ -262,6 +262,7 @@ pub(crate) mod optional_chain;
 mod overlapping;
 mod overrides;
 mod passed_operand;
+pub(crate) mod place_stability;
 mod protocol_class;
 pub(crate) mod range_object;
 pub(crate) mod receivers;

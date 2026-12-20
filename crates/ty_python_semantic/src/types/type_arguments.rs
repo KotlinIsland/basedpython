@@ -439,6 +439,58 @@ fn assign<'a>(
     }
 }
 
+/// basedpython: what the slice `()` of a subscript of a generic with `context` writes, read as
+/// python reads it.
+///
+/// a `.by` file writes the empty tuple type as `()`, so for a first parameter that takes one type
+/// `A[()]` is `A[tuple[()]]`. python reads `X[()]` as a subscript of no arguments, which is what it
+/// means where the first parameter takes a run of them, `V[()]` with `class V[*Ts]`, and where the
+/// generic has a keyword pack, `K[()]` with `class K[**Kwargs]`, whose subscript is lowered to a
+/// list of the pack's parts. a `ParamSpec` given no arguments is an error to python, so `P[()]` is
+/// the one argument a parameter list writes, the empty one, and a `*Ts` with a default is given
+/// the default, so `D[()]` with `class D[*Ts = *tuple[int]]` is `D[tuple[()]]`, and its empty
+/// run is written `D[*tuple[()]]`. the checker and the transpiler both
+/// read the slice by this rule, so what is checked is what runs
+pub(crate) fn empty_slice_reading(db: &dyn Db, context: GenericContext<'_>) -> EmptySlice {
+    if context
+        .variables(db)
+        .any(|typevar| typevar.typevar(db).is_keyword_variadic(db))
+    {
+        return EmptySlice::NoArguments;
+    }
+    match context.variables(db).next() {
+        // python gives a `*Ts` with a default that default for `D[()]`, so `()` can't write its
+        // empty run, and is the one argument it writes for any other parameter
+        Some(first) if first.is_typevartuple(db) && first.default_type(db).is_none() => {
+            EmptySlice::NoArguments
+        }
+        Some(first) if first.is_paramspec(db) => EmptySlice::EmptyParameters,
+        _ => EmptySlice::EmptyTuple,
+    }
+}
+
+/// basedpython: whether `X[()]` gives the first parameter of a generic with `context`, a `*Ts`,
+/// its empty run where it runs. python fills in a default it has instead, so `D[()]` with
+/// `class D[*Ts = *tuple[int]]` is `D[int]` there ([`empty_slice_reading`])
+pub(crate) fn empty_slice_spells_an_empty_run(db: &dyn Db, context: GenericContext<'_>) -> bool {
+    empty_slice_reading(db, context) == EmptySlice::NoArguments
+        && context
+            .variables(db)
+            .next()
+            .is_some_and(|first| first.is_typevartuple(db))
+}
+
+/// basedpython: what the slice `()` of a generic's subscript writes ([`empty_slice_reading`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmptySlice {
+    /// no type arguments at all: an empty run for a first `*Ts`, an empty keyword pack
+    NoArguments,
+    /// the one type argument `tuple[()]`
+    EmptyTuple,
+    /// the one argument a parameter list writes, with no parameters in it
+    EmptyParameters,
+}
+
 /// the type arguments `slice` writes for a generic with `context`, and whether they are the
 /// elements of a list of type arguments rather than the whole slice read as one
 pub(crate) fn type_argument_nodes<'a>(
@@ -479,11 +531,14 @@ pub(crate) fn type_argument_nodes<'a>(
         // `Iterable[tuple[K, V]]`), a single type argument. unparenthesized
         // tuples remain the standard multi-arg subscript form
         // (`dict[K, V]`).
-        // `A[()]` on a keyword-pack context is the empty pack, not the empty tuple type
+        // `A[()]` is one argument unless python reads it as none (see [`empty_slice_reading`])
         ast::Expr::Tuple(tuple)
             if tuple.parenthesized
                 && basedpython
-                && !(tuple.elts.is_empty() && has_keyword_pack) =>
+                && (!tuple.elts.is_empty()
+                    || context.is_none_or(|context| {
+                        empty_slice_reading(db, context) != EmptySlice::NoArguments
+                    })) =>
         {
             (std::slice::from_ref(slice), false)
         }
