@@ -150,6 +150,154 @@ a.y(object())
 reveal_type(a.x())  # revealed: object
 ```
 
+## a contravariant type parameter widens
+
+a type parameter that the class only consumes is contravariant, and a use widens it the same way:
+each argument is something put into the parameter, so the specialization accumulates them
+
+```py
+class Bag[T]:
+    def __init__(self, t: T):
+        self._items = [t]
+
+    def add(self, t: T):
+        self._items.append(t)
+
+b = Bag(1)
+reveal_type(b)  # revealed: Bag[int]
+
+b.add(1)
+reveal_type(b)  # revealed: Bag[int]
+
+b.add("a")
+reveal_type(b)  # revealed: Bag[int | str]
+```
+
+a declared type locks it as it locks any other
+
+```py
+def _():
+    b = Bag(1)
+    declared: Bag[int] = b
+    b.add("a")  # error: [invalid-argument-type]
+```
+
+## widening stays within what the creation allows
+
+a widened view is one the value could have been created as, so the call that created it has to
+accept its arguments under that view. `Bag(1)` only says that `T` holds an `int`, but a handler made
+from `takes_int` says that `T` is at most `int`: widening it to `Handler[int | str]` would hand
+`takes_int` a `str`
+
+```py
+from collections.abc import Callable
+
+class Handler[T]:
+    def __init__(self, f: Callable[[T], None]):
+        self.f = f
+
+    def handle(self, t: T):
+        self.f(t)
+
+def takes_int(x: int) -> None: ...
+
+h = Handler(takes_int)
+# error: [invalid-argument-type] "Argument to bound method `Handler.handle` is incorrect: Expected `int`, found `Literal["x"]`"
+h.handle("x")
+reveal_type(h)  # revealed: Handler[int]
+```
+
+a declared type is adopted under the same condition
+
+```py
+h2 = Handler(takes_int)
+# error: [invalid-assignment] "Object of type `Handler[int]` is not assignable to `Handler[int | str]`"
+wider: Handler[int | str] = h2
+```
+
+a gradual declared type can't widen the parameter past what the creation allows either. handing the
+handler to a `Handler[Any]` adopts nothing, so it still rejects a `str`
+
+```py
+from typing import Any
+
+def wants_any(h: Handler[Any]) -> None: ...
+
+h3 = Handler(takes_int)
+wants_any(h3)
+reveal_type(h3)  # revealed: Handler[int]
+# error: [invalid-argument-type] "Argument to bound method `Handler.handle` is incorrect: Expected `int`, found `Literal["x"]`"
+h3.handle("x")
+```
+
+nor can a use in a nested scope, which is checked against the binding's public type
+
+```py
+h4 = Handler(takes_int)
+
+def later():
+    # error: [invalid-argument-type] "Argument to bound method `Handler.handle` is incorrect: Expected `int`, found `Literal["q"]`"
+    h4.handle("q")
+
+reveal_type(h4)  # revealed: Handler[int]
+```
+
+nor a use of a narrowed binding
+
+```py
+class Tagged: ...
+
+h5 = Handler(takes_int)
+if isinstance(h5, Tagged):
+    # error: [invalid-argument-type] "Argument to bound method `Handler.handle` is incorrect: Expected `int`, found `Literal["x"]`"
+    h5.handle("x")
+reveal_type(h5)  # revealed: Handler[int]
+```
+
+a literal that a use puts in is promoted only where the creation allows the promoted type. a pair
+made from a callback that takes `Literal[1, 2]` is never one of `int`, so it keeps the literals it
+is given, and its public type keeps them too
+
+```py
+from typing import Literal
+
+class Pair[T]:
+    def __init__(self, f: Callable[[T], None], t: T):
+        self.f = f
+
+    def put(self, t: T):
+        self.f(t)
+
+def takes_one_or_two(x: Literal[1, 2]) -> None: ...
+
+p = Pair(takes_one_or_two, 1)
+p.put(2)  # ok
+reveal_type(p)  # revealed: Pair[Literal[1, 2]]
+# error: [invalid-argument-type] "Argument to bound method `Pair.put` is incorrect: Expected `Literal[1, 2]`, found `Literal[3]`"
+p.put(3)
+
+q = Pair(takes_one_or_two, 1)
+
+def later_put():
+    # error: [invalid-argument-type] "Argument to bound method `Pair.put` is incorrect: Expected `Literal[1]`, found `Literal[3]`"
+    q.put(3)
+```
+
+the creation's arguments are read under the view, as an annotated assignment would read them, so an
+empty collection passed to the constructor takes whatever a use puts in
+
+```py
+class Box[T]:
+    def __init__(self, items: list[T]):
+        self.items = items
+
+    def add(self, t: T): ...
+
+b = Box([])
+b.add(1)  # ok
+reveal_type(b)  # revealed: Box[int]
+```
+
 ## reads don't lock
 
 covariant operations (subscript loads, truthiness tests, iteration, bare reads, read-only method
@@ -694,11 +842,10 @@ a method call or subscript store widens the binding to the view its arguments ne
 the use is valid under that view. a use that no widening makes valid adopts nothing: it is reported
 against the view the binding already has, and that view is unchanged
 
-`Sink` only ever consumes `T`, so a widened `Sink[int]` accepts less than `int`, and no view of it
-accepts a `str`:
+`Sink`'s `T` is bounded by `int`, so no view of it accepts a `str`:
 
 ```py
-class Sink[T]:
+class Sink[T: int]:
     def __init__(self, value: T) -> None: ...
     def put(self, value: T) -> None: ...
 
@@ -712,7 +859,7 @@ s.put(2)  # ok
 the same holds for a subscript store:
 
 ```py
-class Store[T]:
+class Store[T: int]:
     def __init__(self, value: T) -> None: ...
     def __setitem__(self, key: int, value: T) -> None: ...
 

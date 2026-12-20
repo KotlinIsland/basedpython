@@ -84,6 +84,39 @@ classified:
 - *escapes* — any use the checker can't analyze (aliasing to another name, storing in a
     container, an un-called bound method, ...) — promote the current specialization and lock it
 
+a type parameter widens whatever its variance: what a use puts into a contravariant one is
+something it holds, as it is for an invariant one, so the values two uses put in accumulate
+
+```python
+class Bag[T]:
+    def __init__(self, t: T): ...
+    def add(self, t: T): ...
+
+b = Bag(1)    # Bag[int]
+b.add("a")    # Bag[int | str]
+```
+
+a widened or adopted specialization is always one the value could have been created as: the
+constructor call has to give it where it is the call's declared type. `Bag(1)` only says that `T`
+holds an `int`, but a handler made from a callback that takes an `int` says that `T` is at most
+`int`, and widening it would hand the callback a `str`
+
+```python
+from collections.abc import Callable
+
+class Handler[T]:
+    def __init__(self, f: Callable[[T], None]): ...
+    def handle(self, t: T): ...
+
+def takes_int(x: int): ...
+
+h = Handler(takes_int)  # Handler[int]
+h.handle("x")           # error: the handler can't be widened to `Handler[int | str]`
+```
+
+the constructor's arguments are read under the specialization, so an empty list passed to a
+parameter typed `list[T]` takes whatever a later use puts in
+
 a subscript load declared to give a type, as an annotated assignment's value or a `return`'s,
 bounds the element it gives from above, which decides an element nothing is put into. an element
 something is put into is decided by what is put in, and a read expecting something else is an error
@@ -98,7 +131,9 @@ first: str = names[0]  # names: list[str]
 
 a declared type with a gradual type argument counts as constraining the typevars: a parameter
 typed `Future[Any]` relies on `Future[Any]` as much as one typed `Future[int]` relies on
-`Future[int]`, so `fut = Future()` passed to it becomes `Future[Any]`
+`Future[int]`, so `fut = Future()` passed to it becomes `Future[Any]`. it can't widen past what
+the creation allows, though: `h` above passed to a `Handler[Any]` adopts nothing, and still rejects
+a `str`
 
 contexts that are blind to the class typevars (e.g. `print(a)`, `len(a)`, a parameter typed
 `object`) place no requirements on the specialization and don't lock the binding. neither do
