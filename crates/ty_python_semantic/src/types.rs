@@ -12689,6 +12689,11 @@ impl<'db> Type<'db> {
             // specialization substitutes the type parameter, `Dim + 1` with `Dim = 5`
             // folds to `Literal[6]` (and stays symbolic while still unresolved).
             Type::Deferred(deferred) => {
+                if let Some(mapped) = deferred.map_call_through_receiver(db, env, |ty| {
+                    ty.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
+                }) {
+                    return mapped;
+                }
                 let is_call = matches!(deferred.operation(db), DeferredOperation::Call);
                 let operands = deferred
                     .operands(db)

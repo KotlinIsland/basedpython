@@ -918,6 +918,181 @@ def calls[T: D](t: T):
         y: str = 1
 ```
 
+## methods that wrap their arguments for each other's call terminate
+
+methods that call each other with an argument wrapped would make a new call each time round:
+`A().k(A(), 0)` calls `m` with a `list[int]`, which calls `k` with a `list[list[int]]`, and so on.
+so a call through a type parameter is resolved as a call written on its receiver is: the calls the
+methods make are resolved once, against the arguments as the methods pass them, and the call's own
+arguments are substituted into the result. resolved that way, `k`'s call of `m` leads back to `k`, a
+cycle, which settles as one does without type parameters: on `Divergent` for a pair that returns
+nothing else.
+
+```by
+class A:
+    def k[T: A](self, t: T, u):
+        return t.m(t, [u])
+
+    def m[T: A](self, t: T, u):
+        return t.k(t, [u])
+
+def calls():
+    reveal_type(A().k(A(), 0))  # revealed: Divergent
+```
+
+a value one of the methods returns is what every call is given, through a concrete receiver and
+through a type parameter alike.
+
+```by
+class B:
+    def k[T: B](self, t: T, u):
+        return t.m(t, [u])
+
+    def m[T: B](self, t: T, u):
+        return t.j(t, (u,))
+
+    def j[T: B](self, t: T, u):
+        if u:
+            return 1
+        return t.k(t, {u})
+
+def calls[T: B](t: T):
+    x: int = t.k(t, 0)  # ok
+    # error: [invalid-assignment]
+    y: str = t.k(t, 0)
+
+reveal_type(B().k(B(), 0))  # revealed: 1
+```
+
+a method that returns its argument returns it at every depth the calls reach, `int`, `list[int]`,
+`list[list[int]]` and so on without end. past the depth a return type read off a body may nest, what
+the calls return is not known, and the type says so with `Unknown` rather than leaving out the
+deeper values the calls do return. so the type is not assignable to the type of any one depth:
+
+```by
+class C:
+    def k[T: C](self, t: T, u, n: int):
+        if n == 0:
+            return u
+        return t.m(t, [u], n - 1)
+
+    def m[T: C](self, t: T, u, n: int):
+        if n == 0:
+            return u
+        return t.k(t, [u], n - 1)
+
+def calls():
+    # error: [invalid-assignment]
+    x: int = C().k(C(), 0, 10)
+    # error: [invalid-assignment]
+    y: list[int] = C().m(C(), 0, 10)
+```
+
+a call through a type parameter that is still symbolic is reduced the same way, and keeps the type
+parameter a method returns: `pick` returns `other`'s call, which returns its argument.
+
+```by
+class D:
+    def other[T: D](self, t: T):
+        return t
+
+    def pick[T: D](self, t: T):
+        return t.other(t)
+
+def picks[T: D](t: T) -> T:
+    return t.pick(t)  # ok
+```
+
+a method that wraps its argument only for a call that narrows it terminates too:
+
+```by
+class E:
+    def m[T: E](self, t: T, u):
+        if isinstance(u, list):
+            return u
+        return t.n(t, [u])
+
+    def n[T: E](self, t: T, u):
+        return t.m(t, u)
+
+def calls():
+    # error: [invalid-assignment]
+    x: list[int] = E().m(E(), 0)
+```
+
+## overloaded methods that return each other's call settle on what they return
+
+an overloaded method has no single return type to resolve its calls against, so a call of one
+through a type parameter reduces through the overload it matches. `k` of an `int` returns `m`'s call
+or an `int`, and `m` of an `int` returns `k`'s call: the two reduce to each other, and settle on the
+`int` the cycle returns.
+
+```by
+from typing import overload
+
+class A:
+    @overload
+    def k[T: A](self, t: T, x: int) -> T.m(T, 0) | int: ...
+    @overload
+    def k[T: A](self, t: T, x: str) -> str: ...
+    def k(self, t, x) -> object:
+        return x
+
+    @overload
+    def m[T: A](self, t: T, x: int) -> T.k(T, 0): ...
+    @overload
+    def m[T: A](self, t: T, x: str) -> bytes: ...
+    def m(self, t, x) -> object:
+        return x
+
+def f[T: A](t: T):
+    # error: [invalid-assignment]
+    b: str = t.k(t, 0)
+    return t.k(t, 0)
+
+reveal_type(f(A()))  # revealed: int
+```
+
+## a static method called through a type parameter is a plain call
+
+a static method does not bind the receiver it is looked up on, so calling one through a type
+parameter calls the function, as `k(t)` would for a function `k`. no specialization changes which
+function that is, so the call is not kept symbolic:
+
+```by
+class A:
+    @staticmethod
+    def k[T: A](t: T, n: int):
+        if n:
+            return "s"
+        return t.m(t, n)
+
+    @staticmethod
+    def m[T: A](t: T, n: int):
+        return t.k(t, n - 1)
+
+def calls[T: A](t: T):
+    reveal_type(t.m(t, 3))  # revealed: "s"
+```
+
+static methods that wrap their arguments for each other's call terminate, as functions that do:
+
+```by
+class B:
+    @staticmethod
+    def k[T: B](t: T, u, n: int):
+        if n == 0:
+            return u
+        return t.m(t, [u], n - 1)
+
+    @staticmethod
+    def m[T: B](t: T, u, n: int):
+        return t.k(t, [u], n - 1)
+
+def calls():
+    return B.k(B(), 0, 4)
+```
+
 ## a call through a type parameter keeps its method when it is mapped
 
 a call made in a generic function is made again with each receiver the function is called with. a

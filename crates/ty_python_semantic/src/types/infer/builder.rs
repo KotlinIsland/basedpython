@@ -13499,7 +13499,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // a method call is symbolic through its receiver, a plain call through its callee: a
         // value of a type parameter's type, `f` in `def g[Fn: (int) -> object](f: Fn)`, which
         // the call type `Fn(int)` names
+        //
+        // a function the attribute reads as is, a static method or a function looked up on a
+        // class, does not bind the receiver, so the receiver is not part of the call: it is a
+        // plain call of a function that is already known, which no specialization changes, as
+        // `k(t)` is for a function `k`
         let receiver_expression = match &*call_expression.func {
+            ast::Expr::Attribute(_) if matches!(callable_type, Type::FunctionLiteral(_)) => {
+                return return_type;
+            }
             ast::Expr::Attribute(method) => &method.value,
             callee => callee,
         };
@@ -13534,12 +13542,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // is when the method is not generic, and an override that annotates its return type is
         // checked against this one. a function with an annotated return type has nothing to
         // infer, and its call stays symbolic
-        let callee = match callable_type {
-            Type::BoundMethod(method) => method.function(self.db()),
-            Type::FunctionLiteral(function) => Some(function),
-            _ => None,
-        };
-        if let Some(function) = callee
+        if let Type::BoundMethod(method) = callable_type
+            && let Some(function) = method.function(self.db())
             && self.encloses_with_inferred_return(function)
         {
             return return_type;

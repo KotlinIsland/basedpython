@@ -49,11 +49,17 @@ use super::infer::{
 use super::visitor::{self, any_over_type};
 use crate::types::ProgramEnvironment;
 use crate::types::call::CallArguments;
+use crate::types::callable::{CallableType, CallableTypeKind};
+use crate::types::constraints::max_constructor_and_typevar_depth;
+use crate::types::function::FunctionType;
+use crate::types::generics::AliasPolicy;
+use crate::types::inferred_signature::RETURN_TYPE_NESTING_LIMIT;
 use crate::types::match_type::{MatchTypeOutcome, evaluate_match_type};
+use crate::types::signatures::CallableSignature;
 use crate::types::type_fn::{
     TypeFnArguments, TypeFnOutcome, declared_return_type, evaluate_type_fn,
 };
-use crate::types::typevar::TypeVarSet;
+use crate::types::typevar::{BoundTypeVarInstance, TypeVarSet};
 use crate::types::{KnownClass, KnownInstanceType, TypeContext};
 use crate::{Db, FxOrderMap, Program};
 
@@ -245,7 +251,7 @@ impl<'db> DeferredType<'db> {
         returns(copy),
         cycle_initial=|_, id, _, _, _| Type::divergent(id),
         cycle_fn=|db, cycle, previous: &Type<'db>, result: Type<'db>, _, program| {
-            result.cycle_normalized(db, &ProgramEnvironment::from_program(program), *previous, cycle)
+            widened_cycle_value(db, &ProgramEnvironment::from_program(program), result, *previous, cycle)
         },
         heap_size=ruff_memory_usage::heap_size
     )]
@@ -304,7 +310,7 @@ impl<'db> DeferredType<'db> {
         returns(copy),
         cycle_initial=|_, id, _, _, _| Type::divergent(id),
         cycle_fn=|db, cycle, previous: &Type<'db>, result: Type<'db>, _, program| {
-            result.cycle_normalized(db, &ProgramEnvironment::from_program(program), *previous, cycle)
+            widened_cycle_value(db, &ProgramEnvironment::from_program(program), result, *previous, cycle)
         },
         heap_size=ruff_memory_usage::heap_size
     )]
@@ -364,6 +370,117 @@ impl<'db> DeferredType<'db> {
         } else {
             built
         }
+    }
+
+    /// basedpython: maps this call, made through a type parameter that `map` makes concrete,
+    /// the way a call written in the method's body on the concrete receiver is mapped: the call
+    /// is evaluated against the arguments as the method passes them, and `map` is then applied
+    /// to its value.
+    ///
+    /// a call on a concrete receiver resolves the callee's return type once, in terms of the
+    /// callee's own type parameters, and specializes it to the arguments of each call. a
+    /// call through a type parameter has to wait for the receiver instead, and evaluated with
+    /// the arguments a specialization gives, it can lead to a call with arguments that no
+    /// call before it had. in
+    ///
+    /// ```by
+    /// class A:
+    ///     def k[T: A](self, t: T, u):
+    ///         return t.m(t, [u])
+    ///     def m[T: A](self, t: T, u):
+    ///         return t.k(t, [u])
+    /// ```
+    ///
+    /// `A().k(A(), 0)` would need `m` of `list[int]`, which would need `k` of
+    /// `list[list[int]]`, and so on without end. evaluated against `[u]`, the call of `m` is
+    /// the same call for every argument `k` is given, so the call of `k` that `m` leads back
+    /// to is the call being evaluated: a cycle, which widens to a fixed point as a recursive
+    /// call on a concrete receiver does.
+    ///
+    /// only a callee that may return a call, as [`may_return_a_call`] decides, is read this
+    /// way, since only it can lead to another. any other callee is evaluated against the
+    /// mapped arguments, so `s.startswith(p)` still folds once both `s` and `p` are literals.
+    /// returns `None` for any other operation, and for a call whose receiver `map` leaves
+    /// symbolic, which [`reduce_method_call`] reduces the same way.
+    pub(crate) fn map_call_through_receiver(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        map: impl Fn(Type<'db>) -> Type<'db>,
+    ) -> Option<Type<'db>> {
+        let call = self.through_receiver(db, env, |typevar| {
+            Some(map(Type::TypeVar(typevar))).filter(|value| !operand_is_symbolic(db, env, *value))
+        })?;
+        let mapped = map(call.evaluated_call(db, env.program(db)));
+        Some(if *self.promotable(db) {
+            mapped.into_promotable_deferred(db)
+        } else {
+            mapped
+        })
+    }
+
+    /// This call with each type parameter of its receiver replaced by the type `value` gives
+    /// for it, when its callee is a method that may return a call and `value` gives a type for
+    /// each. see [`DeferredType::map_call_through_receiver`]
+    fn through_receiver(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        value: impl Fn(BoundTypeVarInstance<'db>) -> Option<Type<'db>>,
+    ) -> Option<Self> {
+        if !matches!(self.operation(db), DeferredOperation::Call) {
+            return None;
+        }
+        let [Type::BoundMethod(method), arguments @ ..] = self.operands(db) else {
+            return None;
+        };
+        if !may_return_a_call(db, env, method.function(db)?) {
+            return None;
+        }
+        let receiver_typevars = match method.self_instance(db).free_typevars(db, env).0 {
+            TypeVarSet::All => return None,
+            typevars => typevars,
+        };
+        let values = receiver_typevars
+            .iter(db)
+            .map(|typevar| Some((typevar, value(typevar)?)))
+            .collect::<Option<Vec<_>>>()?;
+        if values.is_empty() {
+            return None;
+        }
+        let substitute = |ty: Type<'db>| {
+            values.iter().fold(ty, |ty, (typevar, value)| {
+                ty.substitute_one_typevar(db, env, *typevar, *value, AliasPolicy::Preserve)
+            })
+        };
+        // the callee is rebound rather than mapped, for the reason the `Type::Deferred` arm of
+        // `apply_type_mapping_impl` gives: the return type in its signature holds a call
+        let callee = if matches!(method.func(db).free_typevars(db, env).0, TypeVarSet::None) {
+            Type::BoundMethod(method.map_receiver(db, substitute))
+        } else {
+            substitute(Type::BoundMethod(*method))
+        };
+        let operands: Box<[Type<'db>]> = std::iter::once(callee)
+            .chain(arguments.iter().map(|argument| substitute(*argument)))
+            .collect();
+        Some(Self::new(db, DeferredOperation::Call, operands, false))
+    }
+
+    /// The value of a call whose receiver no longer mentions a type parameter, against
+    /// arguments that still may. see [`DeferredType::map_call_through_receiver`]
+    ///
+    /// a cycle of such calls widens as [`widened_cycle_value`] describes
+    #[salsa::tracked(
+        returns(copy),
+        cycle_initial=|_, id, _, _, _| Type::divergent(id),
+        cycle_fn=|db, cycle, previous: &Type<'db>, result: Type<'db>, _, program| {
+            widened_cycle_value(db, &ProgramEnvironment::from_program(program), result, *previous, cycle)
+        },
+        heap_size=ruff_memory_usage::heap_size
+    )]
+    fn evaluated_call(self, db: &'db dyn Db, program: Program<'db>) -> Type<'db> {
+        let env = &ProgramEnvironment::from_program(program);
+        evaluate(db, env, self.operation(db), self.operands(db)).unwrap_or_else(Type::unknown)
     }
 
     /// this operation as the value of an expression, which a new list widens. see
@@ -688,6 +805,150 @@ fn solve_cycle<'db>(
     members.into_iter().zip(values).collect()
 }
 
+/// Whether a call of `function` may return another call, and so lead to one: a method whose
+/// return type is read off its body, or one whose annotation names a call, `-> T.k(T)`.
+///
+/// a return type read off the body is not looked at: the call asking may be part of the cycle
+/// that infers it, which reads it as `Divergent` until the cycle settles
+fn may_return_a_call<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    function: FunctionType<'db>,
+) -> bool {
+    let is_call = |ty: Type<'db>| {
+        let Type::Deferred(deferred) = ty else {
+            return false;
+        };
+        matches!(deferred.operation(db), DeferredOperation::Call)
+    };
+    !function.has_explicit_return_annotation(db)
+        || function
+            .signature(db)
+            .iter()
+            .any(|signature| any_over_type(db, env, signature.return_ty, false, is_call))
+}
+
+/// The reduced form of a call through a type parameter of a method that may return a call:
+/// the method's return type with the calls at its top reduced, [`reduced_return_type`],
+/// specialized to the call's arguments as a call of the method is.
+///
+/// the calls a method's return type holds are written in terms of its own parameters, so they
+/// are reduced once for the method rather than once for each call of it. reducing them after
+/// specializing them to each call's arguments could lead to ever larger arguments: `k`
+/// returning `t.m(t, [u])` and `m` returning `t.k(t, [u])` would reduce `T.k(T, 0)` to
+/// `T.m(T, list[0])`, and that to `T.k(T, list[list[0]])`, without end. reduced for the
+/// methods, `k`'s call of `m` leads back to the reduced return type of `k`: a cycle, which
+/// widens as [`widened_cycle_value`] describes.
+///
+/// `None` for a callee that is not such a method, or a receiver that is not symbolic, whose
+/// call is evaluated instead (see [`DeferredType::map_call_through_receiver`]).
+fn reduce_method_call<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    operands: &[Type<'db>],
+) -> Option<Type<'db>> {
+    let [Type::BoundMethod(method), arguments @ ..] = operands else {
+        return None;
+    };
+    if !operand_is_symbolic(db, env, method.self_instance(db)) {
+        return None;
+    }
+    let function = method.function(db)?;
+    if !may_return_a_call(db, env, function) {
+        return None;
+    }
+    let [signature] = function.signature(db).overloads.as_slice() else {
+        return None;
+    };
+    let signature = CallableSignature::single(
+        signature
+            .clone()
+            .with_return_type(reduced_return_type(db, function)),
+    )
+    .bind_method_receiver(
+        db,
+        env,
+        method.signature_receiver(db),
+        method.typing_self_type(db),
+    );
+    let callee = Type::Callable(CallableType::new(db, signature, CallableTypeKind::Regular));
+    Some(
+        callee
+            .try_call(
+                db,
+                env,
+                &CallArguments::positional(arguments.iter().copied()),
+            )
+            .map_or_else(
+                |_| Type::unknown(),
+                |bindings| bindings.return_type(db, env),
+            ),
+    )
+}
+
+/// The return type of `function`, a method that may return a call, with each call at its top
+/// reduced, or `Unknown` for an overloaded method, which has no single return type. see
+/// [`reduce_method_call`]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, id, _, _| Type::divergent(id),
+    cycle_fn = |db, cycle, previous: &Type<'db>, result: Type<'db>, function: FunctionType<'db>| {
+        let env = &ProgramEnvironment::from_scope(function.literal(db).last_definition.body_scope(db));
+        widened_cycle_value(db, env, result, *previous, cycle)
+    },
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn reduced_return_type<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> Type<'db> {
+    // the return type is read where the function is defined, so it is reduced in that file's
+    // environment rather than in the environment of any one call
+    let env = &ProgramEnvironment::from_scope(function.literal(db).last_definition.body_scope(db));
+    let [signature] = function.signature(db).overloads.as_slice() else {
+        return Type::unknown();
+    };
+    // only the calls are reduced: an operation of another kind leads to no call, and left as it
+    // is it folds against the call's arguments, `u + 1` reading as `6` for `5`
+    substitute_top_level_deferrals(db, env, signature.return_ty, &|operation| {
+        matches!(operation.operation(db), DeferredOperation::Call)
+            .then(|| operation.reduced(db, env))
+    })
+}
+
+/// A round of a fixed-point iteration over the value of deferred operations that lead to one
+/// another, widened so that the iteration reaches its fixed point.
+///
+/// the operations are the calls the methods' bodies make, read in terms of the methods'
+/// parameters, and the operations those calls lead to. their values can nest as a cycle of
+/// return types read off bodies can: `k` returning `u` or `m` of `[u]`, and `m` returning `u` or
+/// `k` of `[u]`, is `u`, `list[u]`, `list[list[u]]` and so on without end. each arm of a round's
+/// value that nests deeper than such a return type may, [`RETURN_TYPE_NESTING_LIMIT`], is given
+/// up as `Unknown`: what the operations return past that depth is not known, and a type that
+/// left it out would claim they never return it.
+///
+/// the arms are widened one at a time, so an arm is kept or given up by its own depth alone: a
+/// round with one deep arm keeps the shallower ones, rather than collapsing to `Unknown` and
+/// leaving the value to whichever round got that deep first
+fn widened_cycle_value<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    result: Type<'db>,
+    previous: Type<'db>,
+    cycle: &salsa::Cycle,
+) -> Type<'db> {
+    let widen = |arm: Type<'db>| {
+        let (depth, _) = max_constructor_and_typevar_depth(db, env, arm);
+        if depth < RETURN_TYPE_NESTING_LIMIT {
+            arm
+        } else {
+            Type::unknown()
+        }
+    };
+    let result = match result {
+        Type::Union(union) => union.map(db, env, |arm| widen(*arm)),
+        _ => widen(result),
+    };
+    result.cycle_normalized(db, env, previous, cycle)
+}
+
 /// Replace each deferred operation at the top of `ty`, in the places
 /// [`for_each_top_level_deferral`] visits, with the type `value` gives for it, keeping each one
 /// it gives none for.
@@ -808,6 +1069,12 @@ fn reduce<'db>(
         .iter()
         .map(|operand| operand.reduce_deferred(db, env))
         .collect();
+
+    if matches!(operation, DeferredOperation::Call)
+        && let Some(reduced) = reduce_method_call(db, env, &operands)
+    {
+        return reduced;
+    }
 
     // an attribute type is the one operation whose receiver has to be substituted rather
     // than merely reduced: looking the member up on the type parameter itself is what

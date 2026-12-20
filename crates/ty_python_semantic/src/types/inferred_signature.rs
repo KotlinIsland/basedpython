@@ -101,7 +101,7 @@ pub(crate) fn inferred_return_type<'db>(
 /// A hand-written return type is a constructor or two deep — `list[int]`,
 /// `dict[str, list[int]]`. Anything far past that inside a cycle was assembled one
 /// layer per iteration rather than written by anybody.
-const RETURN_TYPE_NESTING_LIMIT: u16 = 8;
+pub(crate) const RETURN_TYPE_NESTING_LIMIT: u16 = 8;
 
 /// `value` with a return type that grows a constructor deeper every iteration
 /// replaced by the divergence marker it already stands for.
