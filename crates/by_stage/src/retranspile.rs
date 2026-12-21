@@ -503,9 +503,10 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         record.pinned()?,
         user_config_directory,
     )?;
+    let placement = record.build.placement(&db);
     let copies: Vec<String> = record
         .build
-        .runtime_layout()
+        .runtime_layout(&placement)
         .files()
         .filter_map(|copy| std::fs::read_to_string(run.dir().join(copy)).ok())
         .collect();
@@ -662,7 +663,15 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
             }));
             continue;
         }
-        match transpile_for_running(&db, source, &record.build, &config, &rebuilder, &copies)? {
+        match transpile_for_running(
+            &db,
+            source,
+            &record.build,
+            &placement,
+            &config,
+            &rebuilder,
+            &copies,
+        )? {
             Ok((entry, python)) => {
                 let entry = run.store_retranspiled(entry, &python)?;
                 let transpile = entry.py_path.clone();

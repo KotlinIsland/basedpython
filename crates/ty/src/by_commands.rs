@@ -1557,7 +1557,7 @@ pub(crate) fn cmd_build(
     // is what the digests beside the map are for
     let mut entries: Vec<TracebackEntry> = Vec::new();
     let mut requirements = by_transforms::RuntimeRequirements::default();
-    let mut layout = RuntimeLayout::shipped_in(layout_of_tree, &root);
+    let mut layout = RuntimeLayout::of_tree(staging.placement(), &root);
     let status = render_check_and_transpile(
         &db,
         &handles,
@@ -1717,6 +1717,17 @@ fn print_build_manifest(
     for input in staging.inputs() {
         let relative = input.strip_prefix(root).unwrap_or(input);
         writeln!(stdout, "input {}", relative.display())?;
+    }
+    for (destination, source) in staging.laid_out() {
+        let portable: Vec<_> = destination
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect();
+        let placed = serde_json::json!({
+            "destination": portable.join("/"),
+            "source": source.strip_prefix(root).unwrap_or(source),
+        });
+        writeln!(stdout, "laid-out {placed}")?;
     }
     for package in staged_packages(db, staging, roots, root) {
         match package.kind {
@@ -2015,7 +2026,7 @@ pub(crate) fn cmd_compile(
         .collect();
     let mut entries: Vec<TracebackEntry> = Vec::new();
     let mut requirements = by_transforms::RuntimeRequirements::default();
-    let mut layout = RuntimeLayout::shipped_in(layout_of_tree, &root);
+    let mut layout = RuntimeLayout::of_tree(staging.placement(), &root);
     let emitted = by_stage::emit::check_and_transpile(
         &db,
         &transpilable,

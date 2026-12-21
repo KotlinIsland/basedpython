@@ -6,8 +6,8 @@
 
 A basedpython project is python once it is built, so this backend does the one
 thing that makes it so — run `by build`, which transpiles the `.by` sources and
-carries everything else across unchanged — and then hands the resulting tree to
-`uv_build` to package. Splitting it there is deliberate: everything above the
+carries everything else the packages hold across unchanged — and then hands the
+resulting tree to `uv_build` to package. Splitting it there is deliberate: everything above the
 transpile (core metadata, RECORD, wheel tags, entry points, editable installs) is
 ordinary python packaging with nothing basedpython about it, and a backend that
 reimplemented it would only be a second place for it to be subtly wrong.
@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -36,8 +37,8 @@ import sysconfig
 import tarfile
 import tempfile
 import zipfile
-from contextlib import contextmanager
-from pathlib import Path
+from contextlib import contextmanager, suppress
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from . import _editable
@@ -279,7 +280,7 @@ def _target_version(config_settings: Mapping[str, Any] | None) -> str | None:
 class Staged:
     """What a build read, what it produced, and what the result needs to run."""
 
-    __slots__ = ("namespace_packages", "packages", "requires", "sources")
+    __slots__ = ("laid_out", "namespace_packages", "packages", "requires", "sources")
 
     def __init__(
         self,
@@ -287,8 +288,12 @@ class Staged:
         packages: list[str],
         requires: list[str] | None = None,
         namespace_packages: list[str] | None = None,
+        laid_out: dict[str, str] | None = None,
     ) -> None:
         self.sources = sources
+        # each path of the staged tree laid out from a project file, `/`-separated, and that
+        # file, relative to the project root
+        self.laid_out = laid_out or {}
         # the regular packages at the top of the tree, and the namespace packages the project
         # declares there, which python assembles from every directory of their name
         self.packages = packages
@@ -322,10 +327,14 @@ def _stage(staging: Path, python_version: str | None = None) -> Staged:
     packages: list[str] = []
     namespace_packages: list[str] = []
     requires: list[str] = []
+    laid_out: dict[str, str] = {}
     for line in _run_by(*arguments).splitlines():
         kind, _, value = line.strip().partition(" ")
         if kind == "input":
             sources.append(value)
+        elif kind == "laid-out":
+            placed = json.loads(value)
+            laid_out[placed["destination"]] = placed["source"]
         elif kind == "package":
             packages.append(value)
         elif kind == "namespace-package":
@@ -337,17 +346,18 @@ def _stage(staging: Path, python_version: str | None = None) -> Staged:
         sorted(set(packages)),
         sorted(set(requires)),
         sorted(set(namespace_packages)),
+        laid_out,
     )
 
 
 def _write_staged_pyproject(staging: Path, built: Staged) -> None:
     """Describe the staged tree to the backend that packages it.
 
-    The project's own `pyproject.toml` was copied across by the build, and it
-    names *this* backend — handing it back unchanged would build the project
-    again, forever. So it is replaced by one describing what the staged tree
-    actually is: plain python, packages at the top level, and a version that is
-    settled rather than dynamic.
+    The project's own `pyproject.toml` names *this* backend — handing it back
+    would build the project again, forever. So the staged tree gets one
+    describing what it actually is: plain python, packages at the top level, and
+    a version that is settled rather than dynamic. The files that metadata names
+    are carried in beside it (see `_named_files`).
     """
     project_root = Path.cwd()
     metadata = _read_project_metadata(project_root)
@@ -359,6 +369,13 @@ def _write_staged_pyproject(staging: Path, built: Staged) -> None:
         )
 
     metadata["dependencies"] = _merged_dependencies(metadata, built.requires)
+    carried = _named_files(project_root, metadata, built)
+    if "license-files" in metadata:
+        # the patterns resolved once, against what the build read, so that the backend packaging
+        # the staged tree matches exactly those files rather than what it holds of its own
+        metadata["license-files"] = sorted(
+            spelling for spelling, _ in carried.license_files
+        )
 
     backend: dict[str, Any] = {
         # the staged tree *is* the module root: `by build` already
@@ -381,6 +398,217 @@ def _write_staged_pyproject(staging: Path, built: Staged) -> None:
         "tool": {"uv": {"build-backend": backend}},
     }
     (staging / "pyproject.toml").write_text(_toml(document), encoding="utf-8")
+    _carry(staging, project_root, carried, built)
+
+
+class NamedFiles:
+    """The files the `[project]` table names, each under the spelling the staged
+    tree carries it at, with the file the build read that it is."""
+
+    __slots__ = ("license_files", "named")
+
+    def __init__(
+        self, named: list[tuple[str, str]], license_files: list[tuple[str, str]]
+    ) -> None:
+        # the readme, and a `license = { file = ... }`
+        self.named = named
+        # what `license-files` matches
+        self.license_files = license_files
+
+    def all(self) -> list[tuple[str, str]]:
+        return [*self.named, *self.license_files]
+
+
+def _named_files(
+    project_root: Path, metadata: Mapping[str, Any], built: Staged
+) -> NamedFiles:
+    """The readme and license files `metadata` names, of the files the build read.
+
+    The backend packaging the staged tree reads them from there, at the paths
+    the metadata gives, relative to the project root. The build lays out only
+    the packages and modules a wheel installs, and these sit beside them. Only
+    files the build read are named: they are what the source distribution holds,
+    so the wheel built from it names the same files.
+
+    A path is matched to the file the build read that it is, on disk, rather
+    than by its spelling, as the backend reading it through the file system
+    would: `readme.md` names `README.md` where the file system says they are
+    one file. A `license-files` pattern is matched to the spellings of the files
+    the build read, as `uv_build` matches the files it walks (see
+    `_license_pattern`), and must match one at least.
+    """
+    sources = [source.replace("\\", "/") for source in built.sources]
+    by_spelling = set(sources)
+    identities: dict[tuple[int, int], str] | None = None
+
+    def read(path: str) -> str | None:
+        """The file the build read that `path` is, if it is one."""
+        nonlocal identities
+        spelled = PurePosixPath(path)
+        if spelled.is_absolute() or ".." in spelled.parts:
+            return None
+        normalized = spelled.as_posix()
+        if normalized in by_spelling:
+            return normalized
+        try:
+            named = os.stat(project_root / normalized)
+        except OSError:
+            return None
+        if identities is None:
+            identities = {}
+            for source in sources:
+                with suppress(OSError):
+                    found = os.stat(project_root / source)
+                    identities[found.st_dev, found.st_ino] = source
+        return identities.get((named.st_dev, named.st_ino))
+
+    named: list[tuple[str, str]] = []
+    readme = metadata.get("readme")
+    readme_file = readme.get("file") if isinstance(readme, dict) else readme
+    # a `license` string is an SPDX expression rather than a file
+    license_table = metadata.get("license")
+    license_file = (
+        license_table.get("file") if isinstance(license_table, dict) else None
+    )
+    for path in (readme_file, license_file):
+        if isinstance(path, str) and (source := read(path)) is not None:
+            named.append((PurePosixPath(path).as_posix(), source))
+
+    license_files: list[tuple[str, str]] = []
+    if "license-files" in metadata:
+        patterns = metadata["license-files"]
+        if not isinstance(patterns, list) or not all(
+            isinstance(pattern, str) for pattern in patterns
+        ):
+            raise BuildError("`license-files` has to be a list of glob patterns")
+        matched: set[str] = set()
+        for pattern in patterns:
+            regex = _license_pattern(pattern)
+            matches = [source for source in sources if regex.fullmatch(source)]
+            if not matches:
+                raise BuildError(
+                    f"`license-files` glob `{pattern}` matches no file the build read"
+                )
+            matched.update(matches)
+        for source in sorted(matched):
+            if not _LITERAL_LICENSE_PATH.fullmatch(source) or any(
+                part.startswith("..") for part in source.split("/")
+            ):
+                raise BuildError(
+                    f"`license-files` matches `{source}`, which a PEP 639 glob cannot "
+                    "name on its own: rename it to letters, digits, `_`, `-` and `.`"
+                )
+            license_files.append((source, source))
+    return NamedFiles(named, license_files)
+
+
+# the characters a PEP 639 glob names a file with, which `uv_build` accepts
+_LITERAL_LICENSE_PATH = re.compile(r"[A-Za-z0-9_.\-/]+")
+
+
+def _license_pattern(pattern: str) -> re.Pattern[str]:
+    """The `/`-separated paths a `license-files` glob matches, as a regex.
+
+    This is PEP 639's portable glob, as `uv_build` parses and matches it:
+    letters, digits, `_`, `-`, `.` and `/` stand for themselves, `*` matches
+    within a path segment and `?` one character of one, `[...]` one of the
+    letters, digits, `_`, `-` and `.` it holds (`a-z` a range), and `**` any
+    number of whole segments where it is one itself, and as `*` elsewhere.
+    There is no escape, a segment can't begin `..`, and the match is case
+    sensitive.
+    """
+
+    def invalid(why: str) -> BuildError:
+        return BuildError(f"`license-files` glob `{pattern}` is not valid: {why}")
+
+    if pattern.startswith("/"):
+        raise invalid("a glob is relative to the project root")
+    if any(segment.startswith("..") for segment in pattern.split("/")):
+        raise invalid("a glob can't climb out of the project with `..`")
+    regex = ""
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "*":
+            rest = pattern[index:]
+            stars = len(rest) - len(rest.lstrip("*"))
+            if stars > 2:
+                raise invalid("more than two `*` in a row")
+            if stars == 2:
+                after = index + 2
+                if after < len(pattern) and pattern[after] != "/":
+                    raise invalid("`**` has to be followed by `/` or end the glob")
+                whole = index == 0 or pattern[index - 1] == "/"
+                if whole and after == len(pattern):
+                    regex += ".*"
+                elif whole:
+                    # `**/`: no segment, or any number of them
+                    regex += "(?:.*/)?"
+                    after += 1
+                else:
+                    regex += "[^/]*"
+                index = after
+                continue
+            regex += "[^/]*"
+        elif char == "?":
+            regex += "[^/]"
+        elif char == "[":
+            close = pattern.find("]", index + 1)
+            if close == -1:
+                raise invalid("a `[` has no `]` to close it")
+            members = pattern[index + 1 : close]
+            if not members or not re.fullmatch(r"[A-Za-z0-9_.\-]+", members):
+                raise invalid(
+                    "a `[...]` holds letters, digits, `_`, `-` and `.`, at least one"
+                )
+            regex += "[" + members.replace(".", "\\.") + "]"
+            index = close
+        elif re.fullmatch(r"[A-Za-z0-9_.\-/]", char):
+            regex += re.escape(char)
+        else:
+            raise invalid(f"`{char}` is no character a PEP 639 glob holds")
+        index += 1
+    return re.compile(regex)
+
+
+def _carry(
+    staging: Path, project_root: Path, carried: NamedFiles, built: Staged
+) -> None:
+    """Copy the named files `carried` into `staging`, where the backend packaging
+    it reads them.
+
+    A named file landing where the staged tree already holds a file is refused,
+    rather than carried over it: the wheel would ship the one in place of the
+    other. It is no collision where the file there was laid out from the same file
+    of the project.
+    """
+    copied: dict[tuple[int, int], str] = {}
+    for spelling, source in carried.all():
+        target = staging / spelling
+        if target.exists():
+            there = os.stat(target)
+            if copied.get((there.st_dev, there.st_ino)) == source:
+                continue
+            laid_out = built.laid_out.get(spelling)
+            if laid_out is not None and os.path.samefile(
+                project_root / laid_out, project_root / source
+            ):
+                continue
+            if laid_out is not None:
+                held = f"the build laid out `{laid_out}`"
+            elif spelling == "pyproject.toml":
+                held = "this backend writes the staged `pyproject.toml`"
+            else:
+                held = "the build writes a file of its own"
+            raise BuildError(
+                f"`[project]` names `{source}`, which would be carried into the tree the "
+                f"wheel is packaged from at `{spelling}`, where {held} — rename or move one "
+                "of them"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(project_root / source, target)
+        there = os.stat(target)
+        copied[there.st_dev, there.st_ino] = source
 
 
 # ── tagging a wheel for the python it was lowered for ────────────────────────

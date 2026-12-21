@@ -23275,9 +23275,11 @@ struct Packaging {
 
 impl Packaging {
     /// the stand-in for `uv_build`: a wheel of every file below the directories `module-name`
-    /// names, each of which holds an initializer unless `namespace` is set
+    /// names, each of which holds an initializer unless `namespace` is set, and of the license
+    /// files `license-files` matches, each pattern matching one at least, reading the readme
+    /// `readme` names as `uv_build` does
     const UV_BUILD: &'static str = r#"
-import os, tomllib, zipfile
+import glob, os, tomllib, zipfile
 
 
 def _project():
@@ -23285,12 +23287,30 @@ def _project():
         return tomllib.load(file)
 
 
+def _licenses():
+    files = []
+    for pattern in _project()["project"].get("license-files", []):
+        matched = sorted(path for path in glob.glob(pattern, recursive=True) if os.path.isfile(path))
+        if not matched:
+            raise Exception(f"`license-files` pattern `{pattern}` matches no file")
+        files += matched
+    return files
+
+
 def _stem():
     project = _project()["project"]
     return f"{project['name'].replace('-', '_')}-{project['version']}"
 
 
+def _read_readme():
+    readme = _project()["project"].get("readme")
+    if readme is not None:
+        with open(readme if isinstance(readme, str) else readme["file"], "rb"):
+            pass
+
+
 def prepare_metadata_for_build_wheel(out, settings=None):
+    _read_readme()
     directory = _stem() + ".dist-info"
     os.makedirs(os.path.join(out, directory))
     with open(os.path.join(out, directory, "METADATA"), "w") as file:
@@ -23312,6 +23332,7 @@ def _write(out, files):
 
 
 def build_wheel(out, settings=None):
+    _read_readme()
     backend = _project()["tool"]["uv"]["build-backend"]
     files = {}
     for module in backend["module-name"]:
@@ -23325,6 +23346,9 @@ def build_wheel(out, settings=None):
                 path = os.path.join(directory, name)
                 with open(path, "rb") as file:
                     files[path.replace(os.sep, "/")] = file.read()
+    for path in _licenses():
+        with open(path, "rb") as file:
+            files[_stem() + ".dist-info/licenses/" + path.replace(os.sep, "/")] = file.read()
     return _write(out, files)
 
 
@@ -23624,6 +23648,237 @@ fn a_source_an_ignore_file_hides_is_shipped_nowhere() {
             );
         }
     }
+}
+
+/// the tree `by build --layout wheel` lays out for `basedpython.build` holds only the packages and
+/// top-level modules of the roots a wheel ships packages from: any other file, in the project root
+/// or at the top of `src/`, is read, and so is in the source distribution, but is laid out nowhere,
+/// and two of the same name no longer collide. a package is laid out whole, whatever an ignore
+/// file says of what is no basedpython source, the readme and license files the metadata names are
+/// packaged from the project root, and the mirror `by build` writes holds every file where the
+/// project does
+#[test]
+fn a_wheel_is_laid_out_from_what_its_packaging_roots_hold() {
+    let scratch = Scratch::new("by_cli_wheel_packaging_roots");
+    let project = scratch.join("project");
+    let pyproject = format!(
+        "{PACKAGED}readme = \"README.md\"\nlicense-files = [\"LICENSE\", \"**/LICENSE*\"]\n"
+    );
+    write_project(
+        &project,
+        &[
+            ("pyproject.toml", &pyproject),
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            (".gitignore", "*.so\nbuild/\n"),
+            ("src/.gitignore", "*.so\n"),
+            (".DS_Store", "root\n"),
+            ("src/.DS_Store", "src\n"),
+            ("README.md", "# s\n"),
+            ("LICENSE", "MIT\n"),
+            ("notes.txt", "\n"),
+            ("tests/__init__.py", ""),
+            ("tests/test_app.by", "def test(): pass\n"),
+            ("src/app/__init__.by", "A: int = 1\n"),
+            ("src/app/native.abi3.so", "\n"),
+            ("src/app/data.json", "{}\n"),
+            ("src/app/_vendor/LICENSE.txt", "BSD\n"),
+            ("src/loose.by", "L: int = 1\n"),
+        ],
+    );
+    let paths = |directory: &Path| -> BTreeSet<String> {
+        files_below(directory)
+            .iter()
+            .map(|path| path.display().to_string().replace('\\', "/"))
+            .collect()
+    };
+    let project_files = [
+        ".DS_Store",
+        ".gitignore",
+        "LICENSE",
+        "README.md",
+        "notes.txt",
+        "pyproject.toml",
+        "src/.DS_Store",
+        "src/.gitignore",
+        "src/app/__init__.by",
+        "src/app/_vendor/LICENSE.txt",
+        "src/app/data.json",
+        "src/app/native.abi3.so",
+        "src/loose.by",
+        "tests/__init__.py",
+        "tests/test_app.by",
+    ];
+
+    let staging = scratch.join("staging");
+    let built = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["build", "--layout", "wheel", "--print-manifest", "--out"])
+        .arg(&staging)
+        .current_dir(&project)
+        .output()
+        .expect("failed to spawn by");
+    assert!(built.status.success(), "{built:?}");
+    let inputs: BTreeSet<String> = output_text(&built.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("input "))
+        .map(|path| path.replace('\\', "/"))
+        .collect();
+    assert_eq!(inputs, BTreeSet::from(project_files.map(str::to_owned)));
+    assert_eq!(
+        paths(&staging),
+        BTreeSet::from(
+            [
+                ".by-manifest",
+                "_by_build.json",
+                "_by_sourcemap.py",
+                "app/__init__.by",
+                "app/__init__.py",
+                "app/_by_runtime.py",
+                "app/_vendor/LICENSE.txt",
+                "app/by.typed",
+                "app/data.json",
+                "app/native.abi3.so",
+                "loose.by",
+                "loose.py",
+            ]
+            .map(str::to_owned)
+        )
+    );
+
+    let mirror = scratch.join("mirror");
+    let mirrored = build_out_into(&project, &mirror);
+    assert!(mirrored.status.success(), "{mirrored:?}");
+    let mut expected: BTreeSet<String> = project_files.map(str::to_owned).into();
+    expected.extend(
+        [
+            ".by-manifest",
+            "_by_build.json",
+            "_by_launch.py",
+            "_by_sourcemap.py",
+            "src/app/__init__.py",
+            "src/app/_by_runtime.py",
+            "src/app/by.typed",
+            "src/loose.py",
+            "tests/_by_runtime.py",
+            "tests/test_app.py",
+        ]
+        .map(str::to_owned),
+    );
+    assert_eq!(paths(&mirror), expected);
+
+    let Some(wheel) = Packaging::new(&scratch.join("wheel")) else {
+        return;
+    };
+    let names = wheel.names(&wheel.built(&project, "build_wheel"));
+    for path in ["app/__init__.py", "app/data.json", "app/native.abi3.so"] {
+        assert!(names.contains(path), "{path}: {names:?}");
+    }
+    // the license files are those the patterns match in the project, whatever the staged tree
+    // holds of its own
+    let licenses: BTreeSet<&str> = names
+        .iter()
+        .filter_map(|path| path.strip_prefix("s-0.dist-info/licenses/"))
+        .collect();
+    assert_eq!(
+        licenses,
+        BTreeSet::from(["LICENSE", "src/app/_vendor/LICENSE.txt"])
+    );
+    // the backend packages the packages alone, as `by check` reads a wheel to install them
+    assert!(
+        !names.iter().any(|path| path.ends_with(".DS_Store")
+            || path.ends_with(".gitignore")
+            || path.starts_with("loose.")),
+        "{names:?}"
+    );
+    let source = wheel.built(&project, "build_sdist");
+    let sources = wheel.names(&source);
+    for path in project_files {
+        assert!(
+            sources.contains(&format!("s-0/{path}")),
+            "{path}: {sources:?}"
+        );
+    }
+    let unpacked = scratch.join("unpacked");
+    wheel.extract(&source, &unpacked);
+    let rebuilt = wheel.built(&unpacked.join("s-0"), "build_wheel");
+    assert_eq!(
+        wheel.names(&rebuilt),
+        names,
+        "the wheel of the source distribution"
+    );
+}
+
+/// two roots a wheel ships packages from are laid out in one directory: a file at the top of each
+/// that is no module, a `.gitignore` in both, is read and laid out from neither, while a module of
+/// one name at the top of both is two modules of that name, which the build refuses
+#[test]
+fn a_wheel_lays_two_roots_out_in_one_directory() {
+    let scratch = Scratch::new("by_cli_wheel_two_roots");
+    let project = scratch.join("project");
+    let pyproject = format!("{PACKAGED}\n[tool.ty.environment]\nroot = [\"src\", \"lib\"]\n");
+    write_project(
+        &project,
+        &[
+            ("pyproject.toml", &pyproject),
+            ("src/.gitignore", "src\n"),
+            ("lib/.gitignore", "lib\n"),
+            ("src/app/__init__.py", ""),
+            ("lib/other/__init__.py", ""),
+        ],
+    );
+    let build = |out: &Path| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(["build", "--layout", "wheel", "--print-manifest", "--out"])
+            .arg(out)
+            .current_dir(&project)
+            .output()
+            .expect("failed to spawn by")
+    };
+
+    let staging = scratch.join("staging");
+    let built = build(&staging);
+    assert!(built.status.success(), "{built:?}");
+    let inputs: BTreeSet<String> = output_text(&built.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("input "))
+        .map(|path| path.replace('\\', "/"))
+        .collect();
+    assert!(
+        inputs.contains("src/.gitignore") && inputs.contains("lib/.gitignore"),
+        "{inputs:?}"
+    );
+    let laid_out: BTreeSet<String> = files_below(&staging)
+        .iter()
+        .map(|path| path.display().to_string().replace('\\', "/"))
+        .collect();
+    assert_eq!(
+        laid_out,
+        BTreeSet::from(
+            [
+                ".by-manifest",
+                "_by_build.json",
+                "_by_sourcemap.py",
+                "app/__init__.py",
+                "app/by.typed",
+                "other/__init__.py",
+                "other/by.typed",
+            ]
+            .map(str::to_owned)
+        )
+    );
+
+    write_project(
+        &project,
+        &[("src/m.py", "v = 1\n"), ("lib/m.py", "v = 2\n")],
+    );
+    let refused = build(&scratch.join("refused"));
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = output_text(&refused.stderr);
+    assert!(
+        stderr.contains("both build to `m.py` — they are the same module"),
+        "{stderr}"
+    );
 }
 
 /// a source or stub an ignore file hides speaks for no module the project has python for: `by check`

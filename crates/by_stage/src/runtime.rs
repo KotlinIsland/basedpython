@@ -37,11 +37,12 @@
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use ty_project::ProjectDatabase;
 
 use crate::packages::is_package;
-use crate::staging::TreeLayout;
+use crate::staging::{Placement, TreeLayout, WheelContents};
 
 /// the copies a build writes
 ///
@@ -58,6 +59,9 @@ pub struct RuntimeLayout {
     /// the project root of a tree laid out as a mirror of it, where a package's directory is its
     /// path below the project root rather than its name
     mirror_of: Option<PathBuf>,
+    /// what of the project a tree laid out as a wheel's has a place for, which holds no copy for
+    /// a package it has none for
+    wheel: Option<Arc<WheelContents>>,
 }
 
 impl RuntimeLayout {
@@ -67,11 +71,17 @@ impl RuntimeLayout {
         Self::default()
     }
 
-    /// [`Self::shipped`], of a tree of the project rooted at `root` laid out as `layout` says
-    pub fn shipped_in(layout: TreeLayout, root: &Path) -> Self {
-        Self {
-            mirror_of: (layout == TreeLayout::Mirror).then(|| root.to_path_buf()),
-            ..Self::default()
+    /// [`Self::shipped`], of a tree of the project rooted at `root` placed as `placement` says
+    pub fn of_tree(placement: &Placement, root: &Path) -> Self {
+        match placement {
+            Placement::Mirror => Self {
+                mirror_of: Some(root.to_path_buf()),
+                ..Self::default()
+            },
+            Placement::Wheel(wheel) => Self {
+                wheel: Some(Arc::clone(wheel)),
+                ..Self::default()
+            },
         }
     }
 
@@ -111,6 +121,11 @@ impl RuntimeLayout {
                 name: String::new(),
                 directory: PathBuf::new(),
             });
+        }
+        if let Some(wheel) = &self.wheel
+            && !wheel.lays_out(relative, source)
+        {
+            return None;
         }
         RuntimePackage::of(relative, source, db, self.mirror_of.as_deref())
     }

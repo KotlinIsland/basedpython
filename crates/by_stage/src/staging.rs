@@ -3,22 +3,25 @@
 //! Every file is carried over to the same relative place, `.by` sources being the
 //! ones that change on the way (they are transpiled, and, when `build.sources` is
 //! on, carried over as well so a downstream basedpython project can read them).
-//! The one rearrangement is the module roots: a src-layout project's `src/pkg/a.by`
-//! is the module `pkg.a`, so it lands at `pkg/a.py`, not `src/pkg/a.py`.
+//! A tree laid out as a wheel's rearranges the module roots: a src-layout project's
+//! `src/pkg/a.by` is the module `pkg.a`, so it lands at `pkg/a.py`, not `src/pkg/a.py`,
+//! and of each root a wheel ships packages from, only the directories the wheel ships and
+//! the modules at the top of the root are carried over.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
 use ruff_db::files::{File, system_path_to_file};
-use ruff_db::system::SystemPath;
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use ty_module_resolver::{
     BuildInput, DistributionName, LaidOutTree, MIRROR_IMPORT_RULE, ModuleName, Origin,
     PythonSearch, SCRIPT_IMPORT_RULE, ShadowedModule, ShippedDirectory, Started, WHEEL_IMPORT_RULE,
-    WheelTree, imported_names, left_out_by_the_build, packaging_roots, program_imports,
-    script_head, shadowed_imports, shadowed_modules, started_either_way,
+    WheelTree, imported_names, is_module_file, left_out_by_the_build, packaging_roots,
+    program_imports, script_head, shadowed_imports, shadowed_modules, started_either_way,
 };
 use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::suppressed_reports;
@@ -50,9 +53,9 @@ const MANIFEST_HEADER: &str = "# written by `by build`; delete it and stale outp
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TreeLayout {
-    /// every module root laid out in one directory, each file below the deepest root holding it
-    /// and each file below none relative to the project root, as a wheel installs a project's
-    /// packages
+    /// the packages of the roots a wheel ships packages from and the modules at their top, laid
+    /// out in one directory, each file below the deepest root holding it: any other file, as a
+    /// readme or `src/.gitignore`, is read but not laid out ([`WheelContents`])
     Wheel,
     /// every file at its path below the project root, as the project is: a module root is a
     /// directory of the tree, which the program is given on `PYTHONPATH` in the order the checker
@@ -84,16 +87,13 @@ pub struct Staging {
     /// whether what is laid out is written, or only recorded where it lands, see
     /// [`Self::unwritten`]
     writes: bool,
-    /// how the files are laid out, which says how python searches the tree
-    layout: TreeLayout,
+    /// how the files are laid out, which says how python searches the tree, and what of the
+    /// project the tree has a place for
+    placement: Placement,
     /// how a program run in place out of the tree is started, `None` for a build, whose program
     /// any of its scripts can start
     start: Option<RunStart>,
-    /// for a tree laid out as a wheel's, the directories a wheel ships, by the name each is
-    /// installed as: nothing else is laid out in the directory of such a name, all of which the
-    /// wheel ships
-    shipped: BTreeMap<String, Vec<PathBuf>>,
-    /// the files read that are left out of the tree for that
+    /// the project files read that the tree has no place for
     unshipped: BTreeSet<PathBuf>,
 }
 
@@ -130,9 +130,8 @@ impl Staging {
             marked: false,
             initializers: BTreeMap::new(),
             writes: true,
-            layout: TreeLayout::default(),
+            placement: Placement::Mirror,
             start: None,
-            shipped: BTreeMap::new(),
             unshipped: BTreeSet::new(),
         }
     }
@@ -140,36 +139,9 @@ impl Staging {
     /// a tree into `out`, of the project `db` holds rooted at `root`, laid out as `layout` says
     pub fn laid_out_as(out: &Path, layout: TreeLayout, db: &ProjectDatabase, root: &Path) -> Self {
         Self {
-            layout,
-            shipped: match layout {
-                TreeLayout::Mirror => BTreeMap::new(),
-                TreeLayout::Wheel => shipped_directories(db, root)
-                    .into_iter()
-                    .map(|(name, shipped)| {
-                        let directories = shipped
-                            .into_iter()
-                            .map(|shipped| shipped.path.into_std_path_buf())
-                            .collect();
-                        (name, directories)
-                    })
-                    .collect(),
-            },
+            placement: Placement::of(layout, db, root),
             ..Self::new(out)
         }
-    }
-
-    /// whether `relative` is in a directory all of which a wheel of the project ships, and
-    /// `source`, the project file laid out there, is one it does not
-    fn is_unshipped(&self, relative: &Path, source: &Path) -> bool {
-        relative
-            .components()
-            .next()
-            .and_then(|name| self.shipped.get(name.as_os_str().to_str()?))
-            .is_some_and(|directories| {
-                !directories
-                    .iter()
-                    .any(|directory| source.starts_with(directory))
-            })
     }
 
     /// whether the tree holds a file at `relative`, written from a project file
@@ -177,15 +149,15 @@ impl Staging {
         self.written.contains_key(relative)
     }
 
-    /// a tree laid out as `layout` that is never written: each file laid out in it is only
+    /// a tree placed as `placement` says that is never written: each file laid out in it is only
     /// recorded where it lands, and refused where a build would refuse it, for a command that
     /// runs the project where it is rather than from a tree, which `start` starts
     /// ([`lay_out_modules`]), or that asks what a build would refuse, `start` being `None`
-    fn unwritten(start: Option<&RunStart>, layout: TreeLayout) -> Self {
+    fn unwritten(start: Option<&RunStart>, placement: Placement) -> Self {
         Self {
             writes: false,
             start: start.cloned(),
-            layout,
+            placement,
             ..Self::new(Path::new(""))
         }
     }
@@ -232,7 +204,12 @@ impl Staging {
 
     /// how the files are laid out in the tree
     pub fn layout(&self) -> TreeLayout {
-        self.layout
+        self.placement.layout()
+    }
+
+    /// how the files are laid out, with what of the project the tree has a place for
+    pub fn placement(&self) -> &Placement {
+        &self.placement
     }
 
     /// Every file the build read, in sorted order and without duplicates.
@@ -256,7 +233,7 @@ impl Staging {
 
     /// Every path in the tree produced from a project file, paired with that file: what was
     /// written from a source, and what another writer recorded.
-    pub(crate) fn laid_out(&self) -> impl Iterator<Item = (&Path, &Path)> {
+    pub fn laid_out(&self) -> impl Iterator<Item = (&Path, &Path)> {
         self.written
             .iter()
             .filter_map(|(destination, source)| Some((destination.as_path(), source.as_deref()?)))
@@ -279,14 +256,7 @@ impl Staging {
         source: Option<&Path>,
         contents: &str,
     ) -> anyhow::Result<()> {
-        if let Some(source) = source
-            && self.is_unshipped(relative, source)
-        {
-            self.unshipped.insert(source.to_path_buf());
-            return Ok(());
-        }
-        self.claim(relative, source)?;
-        if !self.writes {
+        if !self.place(relative, source)? || !self.writes {
             return Ok(());
         }
         self.mark_as_output()?;
@@ -349,12 +319,7 @@ impl Staging {
 
     /// Copy `source` to `relative` verbatim.
     pub(crate) fn copy(&mut self, relative: &Path, source: &Path) -> anyhow::Result<()> {
-        if self.is_unshipped(relative, source) {
-            self.unshipped.insert(source.to_path_buf());
-            return Ok(());
-        }
-        self.claim(relative, Some(source))?;
-        if !self.writes {
+        if !self.place(relative, Some(source))? || !self.writes {
             return Ok(());
         }
         self.mark_as_output()?;
@@ -368,6 +333,19 @@ impl Staging {
             )
         })?;
         Ok(())
+    }
+
+    /// claim `relative` for `source`, or, where the tree has no place for the project file
+    /// `source`, record it as read and lay it out nowhere: whether it is laid out
+    fn place(&mut self, relative: &Path, source: Option<&Path>) -> anyhow::Result<bool> {
+        if let Some(source) = source
+            && !self.placement.lays_out(relative, source)
+        {
+            self.unshipped.insert(source.to_path_buf());
+            return Ok(false);
+        }
+        self.claim(relative, source)?;
+        Ok(true)
     }
 
     fn claim(&mut self, relative: &Path, source: Option<&Path>) -> anyhow::Result<()> {
@@ -547,7 +525,7 @@ fn shadowed_module(db: &ProjectDatabase, root: &Path, staging: &Staging) -> anyh
         }
     }
     let environment = db.project().program(db).resolver_environment(db);
-    if staging.layout == TreeLayout::Wheel {
+    if staging.layout() == TreeLayout::Wheel {
         return unshippable_module(db, root);
     }
     let tree = staging.tree(db);
@@ -681,13 +659,7 @@ fn with_wheel<T>(
         left_out_by_the_build(db, root, path, input)
             || ty_project::build_output::leaves_out(db, project, path, input)
     };
-    let roots = packaging_roots(
-        environment
-            .search_paths(db)
-            .first_party_roots()
-            .map(SystemPath::to_path_buf),
-        root,
-    );
+    let roots = wheel_packaging_roots(db, root);
     let distribution = ty_python_core::Db::project_distribution(db)
         .map(|name: String| DistributionName::new(&name));
     ask(&WheelTree::new(
@@ -698,6 +670,120 @@ fn with_wheel<T>(
         distribution.as_ref(),
         &leaves_out,
     ))
+}
+
+/// the roots a wheel of the project `db` holds, rooted at `root`, ships packages from
+/// ([`packaging_roots`])
+fn wheel_packaging_roots(db: &ProjectDatabase, root: &SystemPath) -> Vec<SystemPathBuf> {
+    packaging_roots(
+        db.project()
+            .program(db)
+            .resolver_environment(db)
+            .search_paths(db)
+            .first_party_roots()
+            .map(SystemPath::to_path_buf),
+        root,
+    )
+}
+
+/// how a tree lays the project out, with what of the project a tree laid out as a wheel's has a
+/// place for: the one answer to whether a file of the project is laid out in the tree, which the
+/// build, the tree it predicts without writing, a re-stage into a tree and the runtime's copies
+/// all read
+#[derive(Clone, Debug)]
+pub enum Placement {
+    /// every file at its path below the project root ([`TreeLayout::Mirror`])
+    Mirror,
+    /// what a wheel installs, laid out by module ([`TreeLayout::Wheel`])
+    Wheel(Arc<WheelContents>),
+}
+
+impl Placement {
+    /// how a tree laid out as `layout` places the project `db` holds, rooted at `root`
+    pub(crate) fn of(layout: TreeLayout, db: &ProjectDatabase, root: &Path) -> Self {
+        match layout {
+            TreeLayout::Mirror => Placement::Mirror,
+            TreeLayout::Wheel => Placement::Wheel(Arc::new(WheelContents::of(db, root))),
+        }
+    }
+
+    /// how the tree lays the project out
+    pub(crate) fn layout(&self) -> TreeLayout {
+        match self {
+            Placement::Mirror => TreeLayout::Mirror,
+            Placement::Wheel(_) => TreeLayout::Wheel,
+        }
+    }
+
+    /// whether the tree lays `source`, a project file, out at `relative`, rather than having no
+    /// place for it
+    pub(crate) fn lays_out(&self, relative: &Path, source: &Path) -> bool {
+        match self {
+            Placement::Mirror => true,
+            Placement::Wheel(wheel) => wheel.lays_out(relative, source),
+        }
+    }
+}
+
+/// what of the project's files a tree laid out as a wheel's holds: of each root a wheel ships
+/// packages from, every file of a directory the wheel ships, and every module file at the top of
+/// the root. any other file, one below no such root, as a readme, or one at the top of a root
+/// that is no module, as a `.gitignore`, is nothing python imports from an installed wheel, and
+/// two roots holding a `.gitignore` each would otherwise collide
+#[derive(Debug)]
+pub struct WheelContents {
+    /// the roots a wheel of the project ships packages from
+    roots: Vec<PathBuf>,
+    /// the directories a wheel ships, by the name each is installed as
+    shipped: BTreeMap<String, Vec<PathBuf>>,
+}
+
+impl WheelContents {
+    /// what a tree laid out as a wheel's holds of the project `db` holds, rooted at `root`
+    fn of(db: &ProjectDatabase, root: &Path) -> Self {
+        let Some(system_root) = SystemPath::from_std_path(root) else {
+            // a project root that is no UTF-8 path has no packaging root `by check` can name
+            return Self {
+                roots: Vec::new(),
+                shipped: BTreeMap::new(),
+            };
+        };
+        Self {
+            roots: wheel_packaging_roots(db, system_root)
+                .into_iter()
+                .map(SystemPathBuf::into_std_path_buf)
+                .collect(),
+            shipped: shipped_directories(db, root)
+                .into_iter()
+                .map(|(name, shipped)| {
+                    let directories = shipped
+                        .into_iter()
+                        .map(|shipped| shipped.path.into_std_path_buf())
+                        .collect();
+                    (name, directories)
+                })
+                .collect(),
+        }
+    }
+
+    /// whether the tree lays `source`, a project file, out at `relative`
+    pub(crate) fn lays_out(&self, relative: &Path, source: &Path) -> bool {
+        if !self.roots.iter().any(|root| source.starts_with(root)) {
+            return false;
+        }
+        let mut components = relative.components();
+        let Some(top) = components.next().and_then(|top| top.as_os_str().to_str()) else {
+            return false;
+        };
+        if components.next().is_none() {
+            return is_module_file(top);
+        }
+        self.shipped.get(top).is_some_and(|directories| {
+            directories
+                .iter()
+                .any(|directory| source.starts_with(directory))
+        })
+    }
 }
 
 /// the directories of the project `db` holds, rooted at `root`, that a wheel of it ships, by the
@@ -847,7 +933,7 @@ pub fn lay_out_modules(
         db,
         root,
         roots,
-        Staging::unwritten(Some(start), TreeLayout::Mirror),
+        Staging::unwritten(Some(start), Placement::Mirror),
     )?;
     let search_path = SystemPath::from_std_path(root).map(|system_root| {
         ty_module_resolver::mirror_search_path(
@@ -953,17 +1039,17 @@ fn left_out(directories: &BTreeSet<PathBuf>, laid_out: &[(PathBuf, PathBuf)]) ->
         .collect()
 }
 
-/// refuse what a build of the project rooted at `root`, with the module roots `roots`, laid out as
-/// `layout`, would refuse, writing nothing: a tree a build wrote, into which a file of the project
-/// is staged again, is refused where the build would now refuse the project, any of its scripts
-/// starting the program
+/// refuse what a build of the project rooted at `root`, with the module roots `roots`, placed as
+/// `placement` says, would refuse, writing nothing: a tree a build wrote, into which a file of the
+/// project is staged again, is refused where the build would now refuse the project, any of its
+/// scripts starting the program
 pub(crate) fn refuse_as_a_build_would(
     db: &ProjectDatabase,
     root: &Path,
     roots: &[PathBuf],
-    layout: TreeLayout,
+    placement: &Placement,
 ) -> anyhow::Result<()> {
-    lay_out_unwritten(db, root, roots, Staging::unwritten(None, layout)).map(|_| ())
+    lay_out_unwritten(db, root, roots, Staging::unwritten(None, placement.clone())).map(|_| ())
 }
 
 /// lay the project out in `layout`, a tree that is never written, as a build lays it out, and
@@ -975,10 +1061,12 @@ fn lay_out_unwritten(
     mut layout: Staging,
 ) -> anyhow::Result<(Staging, RuntimeLayout)> {
     // where a build puts the runtime's copies, which it records for each module it transpiles
-    let mut runtime = RuntimeLayout::shipped_in(layout.layout, root);
+    let mut runtime = RuntimeLayout::of_tree(layout.placement(), root);
     for (source, _) in project_sources(db, BY_SOURCES, root, None) {
-        let relative = laid_out_transpile(layout.layout, roots, root, &source);
-        layout.claim(&relative, Some(&source))?;
+        let relative = laid_out_transpile(layout.layout(), roots, root, &source);
+        if !layout.place(&relative, Some(&source))? {
+            continue;
+        }
         let module = transpiled_module_path(roots, root, &source);
         if let Some(package) = runtime.package_of(&module, &source, db) {
             runtime.record(&package);
@@ -993,7 +1081,7 @@ fn lay_out_unwritten(
     for directory in marked_directories(&layout, &packages) {
         layout.write(&directory.join(ty_module_resolver::BY_TYPED), None, "")?;
     }
-    if layout.layout == TreeLayout::Mirror {
+    if layout.layout() == TreeLayout::Mirror {
         layout.write(Path::new(crate::launch::BY_LAUNCH_FILENAME), None, "")?;
     }
     layout.write(Path::new(BY_SOURCEMAP_FILENAME), None, "")?;
@@ -1440,7 +1528,7 @@ mod tests {
                 .expect("a project db");
         let out = tempfile::tempdir().expect("tempdir");
         Staging {
-            layout: TreeLayout::Wheel,
+            placement: Placement::of(TreeLayout::Wheel, &db, &root),
             ..Staging::new(out.path())
         }
         .finish(&db, &root)
@@ -1533,6 +1621,67 @@ mod tests {
             message.contains("python finds no `config` to import"),
             "{message}"
         );
+    }
+
+    /// what a wheel tree lays out of a src-layout project whose `src/` holds the package `pkg`
+    fn src_wheel() -> WheelContents {
+        WheelContents {
+            roots: roots(&["/p/src"]),
+            shipped: BTreeMap::from([("pkg".to_owned(), roots(&["/p/src/pkg"]))]),
+        }
+    }
+
+    /// a file at the top of a packaging root is laid out where it is a module python can import
+    /// from an installed wheel, a source, stub, bytecode or extension module, and nowhere otherwise
+    #[test]
+    fn a_wheel_tree_lays_out_a_module_at_the_top_of_a_root_and_nothing_else_there() {
+        let wheel = src_wheel();
+        for (file, laid_out) in [
+            ("m.py", true),
+            ("m.by", true),
+            ("m.pyi", true),
+            ("m.byi", true),
+            ("m.pyc", true),
+            ("m.pyd", true),
+            ("m.cp313-win_amd64.pyd", true),
+            ("m.abi3.so", true),
+            ("m.cpython-313-darwin.so", true),
+            ("m.so", true),
+            ("a.b.so", false),
+            ("notes.txt", false),
+            (".gitignore", false),
+            ("my-module.py", false),
+        ] {
+            assert_eq!(
+                wheel.lays_out(Path::new(file), &Path::new("/p/src").join(file)),
+                laid_out,
+                "{file}"
+            );
+        }
+    }
+
+    /// a directory at the top of a root is laid out only where the wheel ships it, whatever its
+    /// name: a directory named `x.py` is no module
+    #[test]
+    fn a_wheel_tree_lays_out_a_directory_only_where_the_wheel_ships_it() {
+        let wheel = src_wheel();
+        for (relative, source, laid_out) in [
+            ("pkg/data.json", "/p/src/pkg/data.json", true),
+            ("pkg/sub/.gitignore", "/p/src/pkg/sub/.gitignore", true),
+            ("x.py/a.py", "/p/src/x.py/a.py", false),
+            ("data/a.json", "/p/src/data/a.json", false),
+            // a directory of a shipped one's name below another root
+            ("pkg/a.py", "/p/lib/pkg/a.py", false),
+            // below no packaging root
+            ("m.py", "/p/m.py", false),
+            ("README.md", "/p/README.md", false),
+        ] {
+            assert_eq!(
+                wheel.lays_out(Path::new(relative), Path::new(source)),
+                laid_out,
+                "{source}"
+            );
+        }
     }
 
     #[test]

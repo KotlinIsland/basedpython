@@ -31,9 +31,10 @@ use seahash::SeaHasher;
 use by_transforms::SoundnessPositions;
 use by_transforms::config::FloatLiteralLowering;
 use by_transforms::config::{Config, PythonVersion};
+use ty_project::ProjectDatabase;
 
 use crate::runtime::RuntimeLayout;
-use crate::staging::{Staging, TreeLayout};
+use crate::staging::{Placement, Staging, TreeLayout};
 
 /// The name of the record, at the root of the output tree.
 pub(crate) const BY_BUILD_FILENAME: &str = ty_module_resolver::BUILD_RECORD;
@@ -298,12 +299,18 @@ impl BuildRecord {
         })
     }
 
-    /// The runtime layout this build wrote, with nothing recorded in it yet.
-    pub(crate) fn runtime_layout(&self) -> RuntimeLayout {
+    /// how the tree this build wrote places the project `db` holds ([`Placement`])
+    pub(crate) fn placement(&self, db: &ProjectDatabase) -> Placement {
+        Placement::of(self.layout, db, &self.project_root)
+    }
+
+    /// The runtime layout this build wrote, placed as `placement` says, with nothing recorded in
+    /// it yet.
+    pub(crate) fn runtime_layout(&self, placement: &Placement) -> RuntimeLayout {
         if self.runtime_at_root {
             RuntimeLayout::unshipped()
         } else {
-            RuntimeLayout::shipped_in(self.layout, &self.project_root)
+            RuntimeLayout::of_tree(placement, &self.project_root)
         }
     }
 
@@ -648,7 +655,8 @@ mod tests {
             let read: BuildRecord =
                 serde_json::from_str(&record.render()).expect("the record reads back");
             assert_eq!(
-                read.runtime_layout().is_unshipped(),
+                read.runtime_layout(&crate::staging::Placement::Mirror)
+                    .is_unshipped(),
                 layout.is_unshipped(),
                 "{}",
                 record.render()
@@ -675,7 +683,11 @@ mod tests {
             .expect("the record is an object")
             .remove("runtimeAtRoot");
         let read: BuildRecord = serde_json::from_value(json).expect("the record reads back");
-        assert!(!read.runtime_layout().is_unshipped());
+        assert!(
+            !read
+                .runtime_layout(&crate::staging::Placement::Mirror)
+                .is_unshipped()
+        );
     }
 
     #[test]

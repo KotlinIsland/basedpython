@@ -46,7 +46,7 @@ fn found_by(db: &dyn ruff_db::Db, file: File) -> Option<(PathBuf, String)> {
             .map(|(name, file_type)| (name.to_owned(), file_type));
         match db.files().listing_prefixes(file) {
             Some(prefixes) => {
-                let prefixes: Vec<&str> = prefixes.iter().map(|prefix| prefix.as_str()).collect();
+                let prefixes: Vec<&str> = prefixes.iter().map(AsRef::as_ref).collect();
                 entries_digest(entries, &prefixes)
             }
             None => listing_digest(entries),

@@ -100,6 +100,12 @@ fn module_file(file: &str) -> Option<(&str, Form)> {
     is_identifier(name).then_some((name, form))
 }
 
+/// whether `file`, a file name, is a module file `by check` finds a module as: a `.py`, `.by`, `.pyi`, `.byi`
+/// or `.pyc` source, or an extension module, whose name is an identifier
+pub fn is_module_file(file: &str) -> bool {
+    module_file(file).is_some()
+}
+
 /// the name python imports the file `file` as, and what reads it, `None` for a file python never
 /// imports: a stub, a basedpython source, or no module at all
 fn imported_file(file: &str) -> Option<(&str, Form)> {

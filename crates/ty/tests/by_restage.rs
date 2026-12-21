@@ -710,3 +710,48 @@ fn a_file_the_build_would_refuse_the_project_for_is_refused() {
         "`by build` refuses the project too"
     );
 }
+
+/// A tree laid out as a wheel's holds only the packages and top-level modules of the roots a wheel
+/// ships packages from. A re-stage into one agrees with the build on what it holds: a file of a
+/// package re-stages, though a `.by` below no packaging root would build to the same path as a
+/// module of a package of `src/`, and a file the build reads but lays out nowhere, a module or
+/// anything else, is refused as one the tree has no place for.
+#[test]
+fn a_wheel_tree_restages_only_what_it_lays_out() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, contents) in [
+        (
+            "pyproject.toml",
+            "[project]\nname = \"p\"\nversion = \"0.1.0\"\nrequires-python = \">=3.13\"\n",
+        ),
+        ("src/pkg/__init__.py", ""),
+        ("src/tests/__init__.py", ""),
+        ("src/tests/helper.py", "h = 1\n"),
+        ("tests/helper.by", "H: int = 1\n"),
+        ("notes.txt", "\n"),
+    ] {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let status = by_command()
+        .args(["build", "--out", "build", "--layout", "wheel"])
+        .current_dir(dir.path())
+        .status()
+        .expect("`by build` should run");
+    assert!(status.success(), "`by build` failed");
+
+    let (ok, answer) = restage(dir.path(), "src/pkg/__init__.py");
+    assert!(ok, "a file of a package re-stages: {answer}");
+
+    for file in ["tests/helper.by", "notes.txt"] {
+        let (ok, answer) = restage(dir.path(), file);
+        assert!(!ok, "{file}: {answer}");
+        assert!(
+            answer
+                .refused()
+                .contains("is laid out as a wheel's, which has no place for it"),
+            "{file}: {answer}"
+        );
+    }
+}

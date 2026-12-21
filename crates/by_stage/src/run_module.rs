@@ -33,8 +33,8 @@ use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::Db as _;
 
 use crate::project::{BY_SOURCES, module_roots, project_sources, resolved_directory};
-use crate::staging::TreeLayout;
-use crate::verbatim::verbatim_destination;
+use crate::staging::Placement;
+use crate::verbatim::{VerbatimDestination, verbatim_destination};
 
 /// The module `by run` executes when none is named: the project's `run.main`.
 pub fn configured_main(db: &ProjectDatabase) -> Option<String> {
@@ -295,7 +295,10 @@ fn is_staged_file(
         .and_then(OsStr::to_str)
         .is_some_and(|extension| BY_SOURCES.contains(&extension));
     if !is_source {
-        return verbatim_destination(db, TreeLayout::default(), root, roots, out, file).is_some();
+        return matches!(
+            verbatim_destination(db, &Placement::Mirror, root, roots, out, file),
+            Some(VerbatimDestination::At(_))
+        );
     }
     project_sources(db, BY_SOURCES, root, None)
         .iter()

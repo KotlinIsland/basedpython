@@ -22,7 +22,7 @@ use ty_project::build_output::leaves_out;
 use ty_project::{Db, ProjectDatabase};
 use walkdir::WalkDir;
 
-use crate::staging::{Staging, TreeLayout, laid_out_destination};
+use crate::staging::{Placement, Staging, TreeLayout, laid_out_destination};
 
 /// One file carried into the output unchanged.
 struct Verbatim {
@@ -110,26 +110,40 @@ pub fn stage_verbatim(
     Ok(())
 }
 
-/// Where `path` lands in the output, if the build carries it over unchanged.
+/// where a file the build carries over unchanged lands in a tree
+pub(crate) enum VerbatimDestination {
+    /// at this path, relative to the tree
+    At(PathBuf),
+    /// nowhere: the build reads it, but the tree has no place for it ([`Placement`])
+    NoPlace,
+}
+
+/// Where `path` lands in a tree placed as `placement` says, if the build carries it
+/// over unchanged.
 ///
-/// `None` when the build does not stage this file at all — it is excluded, it is
+/// `None` when the build does not read this file at all — it is excluded, it is
 /// a `.by` in a build that does not ship sources, it is outside the project. A
-/// caller asking about a file it means to re-stage has to treat that as a
-/// refusal: a path the build never wrote is not a slot in the tree.
+/// caller asking about a file it means to re-stage has to treat that, and a file
+/// the tree has no place for, as a refusal: a path the build never wrote is not a
+/// slot in the tree.
 pub(crate) fn verbatim_destination(
     db: &ProjectDatabase,
-    layout: TreeLayout,
+    placement: &Placement,
     root: &Path,
     roots: &[PathBuf],
     out: &Path,
     path: &Path,
-) -> Option<PathBuf> {
+) -> Option<VerbatimDestination> {
     let wanted = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    verbatim_files(db, layout, root, roots, out)
+    let file = verbatim_files(db, placement.layout(), root, roots, out)
         .into_iter()
         .find(|file| {
             file.source == wanted
                 || dunce::canonicalize(&file.source).is_ok_and(|source| source == wanted)
-        })
-        .map(|file| file.relative)
+        })?;
+    Some(if placement.lays_out(&file.relative, &file.source) {
+        VerbatimDestination::At(file.relative)
+    } else {
+        VerbatimDestination::NoPlace
+    })
 }

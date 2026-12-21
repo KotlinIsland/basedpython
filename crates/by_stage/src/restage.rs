@@ -51,8 +51,10 @@ use crate::sourcemap::{
     BY_SOURCEMAP_FILENAME, RewriteRefusal, TracebackEntry, content_digest, describe_module,
     rewrite_sourcemap_entry, sourcemap_build, sourcemap_key_for,
 };
-use crate::staging::{laid_out_transpile, refuse_as_a_build_would, transpiled_module_path};
-use crate::verbatim::verbatim_destination;
+use crate::staging::{
+    Placement, laid_out_transpile, refuse_as_a_build_would, transpiled_module_path,
+};
+use crate::verbatim::{VerbatimDestination, verbatim_destination};
 
 /// What one file's slot in the tree should now contain.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -156,6 +158,8 @@ struct Tree<'a> {
     /// its links resolved — worked out once, because every file of the set is looked up against
     /// all of them and resolving a path costs a syscall
     sources: Vec<(PathBuf, ruff_db::files::File, PathBuf)>,
+    /// what of the project the tree has a place for, worked out once for the set
+    placement: Placement,
 }
 
 /// Produce what each of `files`' slots in `build_directory` should now contain,
@@ -282,6 +286,7 @@ pub fn restage(
             })
             .collect(),
         rebuilder: Rebuilder::for_project(db),
+        placement: record.placement(db),
         record,
         config,
     };
@@ -316,7 +321,7 @@ pub fn restage(
         db,
         &tree.record.project_root,
         &tree.record.module_roots,
-        tree.record.layout,
+        &tree.placement,
     ) {
         return Ok(Restage::refuse(format!("{error:#}")));
     }
@@ -379,6 +384,9 @@ fn restage_transpiled(
         &tree.record.project_root,
         source,
     );
+    if !tree.placement.lays_out(&relative, source) {
+        return Ok(Err(refuse_unplaced(tree, file)));
+    }
 
     let Some(key) = sourcemap_key_for(map, &relative) else {
         return Ok(Err(refuse_file(
@@ -396,7 +404,7 @@ fn restage_transpiled(
     // which copy of the runtime a module imports depends on whether its directory is a package,
     // and a module added beside it since the build can make it one. the module would import a
     // copy, and a package, the tree does not have
-    if let Some(package) = tree.record.runtime_layout().package_of(
+    if let Some(package) = tree.record.runtime_layout(&tree.placement).package_of(
         &transpiled_module_path(&tree.record.module_roots, &tree.record.project_root, source),
         source,
         db,
@@ -419,7 +427,7 @@ fn restage_transpiled(
     // this edit: what it doesn't hold, the module says itself
     let copies: Vec<String> = tree
         .record
-        .runtime_layout()
+        .runtime_layout(&tree.placement)
         .files()
         .filter_map(|copy| std::fs::read_to_string(tree.directory.join(copy)).ok())
         .collect();
@@ -427,6 +435,7 @@ fn restage_transpiled(
         db,
         &(source.clone(), *source_file),
         &tree.record,
+        &tree.placement,
         &tree.config,
         &tree.rebuilder,
         &copies,
@@ -489,6 +498,7 @@ pub(crate) fn transpile_for_running(
     db: &ProjectDatabase,
     source: &(PathBuf, ruff_db::files::File),
     record: &BuildRecord,
+    placement: &Placement,
     config: &by_transforms::config::Config,
     rebuilder: &Rebuilder,
     copies: &[String],
@@ -511,7 +521,7 @@ pub(crate) fn transpile_for_running(
                 // a module goes into a program whose modules are laid out already, so what this
                 // records is thrown away: whatever copy of the runtime a module imports is
                 // already where the build put it
-                runtime: Some(&mut record.runtime_layout()),
+                runtime: Some(&mut record.runtime_layout(placement)),
                 roots: &record.module_roots,
                 root: &record.project_root,
             },
@@ -546,23 +556,27 @@ pub(crate) fn transpile_for_running(
 /// A hand-written `.py`, or anything else the build copies: its own bytes, at the
 /// place the build copied them to.
 fn restage_verbatim(tree: &Tree<'_>, file: &Path) -> anyhow::Result<Result<Restaged, Refusal>> {
-    let Some(relative) = verbatim_destination(
+    let relative = match verbatim_destination(
         tree.db,
-        tree.record.layout,
+        &tree.placement,
         &tree.record.project_root,
         &tree.record.module_roots,
         tree.directory,
         file,
-    ) else {
-        return Ok(Err(refuse_file(
-            file,
-            format!(
-                "`{}` is not one of the files `{}` was built from",
-                file.display(),
-                tree.directory.display(),
-            ),
-            Vec::new(),
-        )));
+    ) {
+        Some(VerbatimDestination::At(relative)) => relative,
+        Some(VerbatimDestination::NoPlace) => return Ok(Err(refuse_unplaced(tree, file))),
+        None => {
+            return Ok(Err(refuse_file(
+                file,
+                format!(
+                    "`{}` is not one of the files `{}` was built from",
+                    file.display(),
+                    tree.directory.display(),
+                ),
+                Vec::new(),
+            )));
+        }
     };
 
     let bytes = std::fs::read(file)
@@ -594,6 +608,21 @@ fn restage_verbatim(tree: &Tree<'_>, file: &Path) -> anyhow::Result<Result<Resta
         py_digest: digest,
         generated,
     }))
+}
+
+/// the refusal of `file`, which the build of `tree` read, but which the tree has no place for
+fn refuse_unplaced(tree: &Tree<'_>, file: &Path) -> Refusal {
+    refuse_file(
+        file,
+        format!(
+            "`{}` is read by the build, but `{}` is laid out as a wheel's, which has no place for \
+             it: a wheel tree holds only the packages and top-level modules of the roots a wheel \
+             ships packages from",
+            file.display(),
+            tree.directory.display(),
+        ),
+        Vec::new(),
+    )
 }
 
 /// Whether writing bytes of this digest to `path` would change what is there.

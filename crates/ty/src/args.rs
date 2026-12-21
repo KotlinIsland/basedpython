@@ -281,14 +281,16 @@ pub(crate) enum Command {
         ///
         /// `input <path>` for every file the project is made of — what a source
         /// distribution has to carry to rebuild into the same thing —
-        /// `package <name>` for every top-level package that came out, and
+        /// `laid-out {"destination": <path>, "source": <path>}` for every file of
+        /// the tree laid out from one of them, `package <name>` for every
+        /// top-level package that came out, and
         /// `namespace-package <name>` for every namespace package the project
         /// declares at the top of a packaging root that came out.
         #[arg(long)]
         print_manifest: bool,
-        /// How the tree lays the project out: `wheel` lays every module root out in one
-        /// directory, as a wheel installs the project's packages, and `mirror` keeps every file
-        /// at its path in the project.
+        /// How the tree lays the project out: `wheel` lays the packages and top-level modules of
+        /// the roots a wheel ships packages from out in one directory, as a wheel installs them,
+        /// and `mirror` keeps every file at its path in the project.
         #[arg(long, value_name = "LAYOUT", hide = true)]
         layout: Option<BuildLayout>,
         /// The format to print the build's diagnostics in, as `by check` takes it.
@@ -1012,7 +1014,8 @@ impl clap::Args for RulesArg {
 /// how `by build` lays the project out in its tree
 #[derive(Copy, Clone, Hash, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub(crate) enum BuildLayout {
-    /// every module root in one directory, as a wheel installs the project's packages
+    /// the packages and top-level modules of the roots a wheel ships packages from, in one
+    /// directory, as a wheel installs them
     Wheel,
     /// every file at its path in the project
     Mirror,
