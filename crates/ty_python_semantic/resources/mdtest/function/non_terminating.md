@@ -171,6 +171,28 @@ def h() -> int:  # error: [non-terminating-function]
         return 1
 ```
 
+## a store that converts
+
+in a `.by` file a store to a declared name may convert the value first, which may raise, so a loop
+that assigns one can leave the `try`
+
+```by
+from typing import Self
+
+class Meters:
+    @classmethod
+    def __of__(cls, value: int) -> Self:
+        raise ValueError("negative")
+
+def measure() -> int:  # ok
+    d: Meters
+    try:
+        while True:
+            d = 5
+    finally:
+        return 1
+```
+
 ## a loop that raises
 
 a loop that may raise still goes round forever when nothing raises

@@ -856,6 +856,22 @@ reveal_type(both)  # revealed: tuple[Sequence[str], Sequence[int | str]]
 rows.append("s")
 ```
 
+a typevar a parameter another fluid argument is passed to mentions is solved by that argument's type
+where the call is, its creation type, which is not the type it ends up. so it stays unsolved, unless
+a covariant use of that argument solves it from the type it ends up
+
+```py
+def pick[L, T](lookup: L, rows: Sequence[T]) -> tuple[L, Sequence[T]]:
+    return (lookup, rows)
+
+items = []
+same = pick(items, items)
+reveal_type(same)  # revealed: tuple[Unknown, Sequence[int]]
+
+items.append(1)
+same[0].append(2)
+```
+
 but only when the result is actually captured — a discarded result is an observer that does not
 survive the call:
 
@@ -1299,6 +1315,24 @@ class Worker:
         reveal_type(self.done)  # revealed: Cell[int]
         self.done.get()
         1 + ""  # error: [unsupported-operator]
+```
+
+passing the attribute to a parameter of a concrete type locks it there, as passing a name does
+
+```py
+def takes(xs: list[int]) -> None: ...
+
+class Tally:
+    def __init__(self) -> None:
+        self.xs = []
+
+    def record(self) -> None:
+        takes(self.xs)
+
+    def first(self) -> None:
+        reveal_type(self.xs)  # revealed: list[int]
+        # error: [invalid-argument-type] "Argument to bound method `list.append` is incorrect: Expected `int`, found `Literal["s"]`"
+        self.xs.append("s")
 ```
 
 an attribute assigned in more than one place isn't fluid, so it is gradual

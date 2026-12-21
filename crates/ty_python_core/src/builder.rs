@@ -5855,6 +5855,14 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                             CheckpointCause::Anything
                         });
                     }
+                    // basedpython: in a `.by` file a store to a name converts the value to the
+                    // name's declared type first where the declared type takes it by conversion,
+                    // so `d = 5` with `d: Meters` runs `Meters.__of__(5)`, which may raise before
+                    // `d` is bound. whether a store converts depends on the declared type, which
+                    // the index doesn't know, so each store is a point the `try` may leave from
+                    if *ctx == ast::ExprContext::Store && self.is_basedpython() {
+                        self.record_exception_checkpoint();
+                    }
                     let (symbol, added) = self.current_place_table_mut().add_name(&name.id);
                     let place_id = ScopedPlaceId::from(symbol);
                     if added {

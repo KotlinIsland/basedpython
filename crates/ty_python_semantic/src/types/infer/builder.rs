@@ -9623,9 +9623,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // basedpython: a name and a subscript are inferred with their expected type, which locks
         // a fluid specialization (`xs = []` then `takes_list_int(xs)`) and picks the narrowed
         // members a place is read with, and in a `.by` file so is an attribute, see
-        // `with_narrowed_members_the_context_needs`
+        // `with_narrowed_members_the_context_needs`. elsewhere an attribute is too where it reads
+        // a fluid specialization, `self.xs = []` then `takes_list_int(self.xs)`, which it locks
         match expression {
-            ast::Expr::Attribute(_) if !self.is_basedpython_file() => {
+            ast::Expr::Attribute(_)
+                if !self.is_basedpython_file()
+                    && (!self.fluid_specializations_enabled()
+                        || self.index.fluid_candidate_binding(expression).is_none()) =>
+            {
                 ExpectedTypeUse::InterpretValue
             }
             ast::Expr::NumberLiteral(_)

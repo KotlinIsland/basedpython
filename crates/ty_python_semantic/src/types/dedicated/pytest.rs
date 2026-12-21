@@ -1716,8 +1716,10 @@ impl FixtureSource {
 /// pytest calls the fixture's function and passes on what it returns, or for a generator function,
 /// what it first yields. a coroutine function or an asynchronous generator function provides what
 /// pytest-asyncio or anyio awaits from it, when that is all a test may be passed (see
-/// [`awaited_by_plugin`]). a decorator below the fixture's changes what pytest calls, and what it
-/// asks whether it is a generator or coroutine function (see [`decorated_fixture_call`])
+/// [`awaited_by_plugin`]). a decorator below the fixture's changes what pytest calls (see
+/// [`decorated_fixture_signature`]), and the fixture provides what calling that gives, unless it
+/// may be a generator, a coroutine or an asynchronous generator, which pytest would have driven or
+/// left to a plugin had what it calls been a generator or coroutine function
 ///
 /// a `pytest_fixture_setup` hook of a `conftest.py` or a plugin, a wrapper or not, leaves this as
 /// it is: pytest passes the test the value its own implementation of the hook caches on the
@@ -1742,7 +1744,10 @@ fn fixture_value_type<'db>(
             CalledFixture::Function(function),
             function.signature(db).iter().last()?,
         ),
-        None => decorated_fixture_call(db, env, definition, source)?,
+        None => (
+            CalledFixture::Decorated,
+            decorated_fixture_signature(db, env, definition, source)?,
+        ),
     };
     // an `async def` that does not yield returns a coroutine of what its annotation says
     let returned = signature.return_ty;
@@ -1790,10 +1795,14 @@ fn fixture_value_type<'db>(
             }?;
             (provided, node.returns.is_none().then_some(function))
         }
-        CalledFixture::Instance => (returned, None),
-        CalledFixture::Unknown => {
-            // what such a callable returns may be the coroutine or generator of the function it
-            // is, which pytest would have unwrapped. whatever it is, it is an `object`
+        CalledFixture::Decorated => {
+            // what a decorator's result is at runtime is not what its type says: a decorator
+            // typed `(F) -> F` returns a wrapper `def` typed as the function it was given, and a
+            // `functools.wraps` wrapper or a `functools.partial` is typed as an instance but is,
+            // or unwraps to, a function. so whether pytest finds a generator or coroutine function
+            // behind it is not known, and a result that may be the generator or coroutine pytest
+            // would have driven or awaited leaves the fixture untyped. whatever it is, an `object`
+            // is what it gives
             let may_unwrap = !returned.is_object()
                 && [
                     KnownClass::CoroutineType,
@@ -1840,18 +1849,17 @@ fn fixture_value_type<'db>(
 
 /// what pytest calls to set a fixture up, as far as what it passes the test depends on it
 enum CalledFixture<'db> {
-    /// a function, which pytest asks whether it is a generator or coroutine function
+    /// the fixture's own function, which pytest asks whether it is a generator or coroutine
+    /// function
     Function(FunctionType<'db>),
-    /// an instance of a class with a `__call__`, which pytest asks nothing, passing on its result
-    Instance,
-    /// a callable whose function is not known
-    Unknown,
+    /// what decorators below the fixture's give, whose function is not known from its type
+    Decorated,
 }
 
-/// what pytest calls for the fixture `definition` declares where decorators below the fixture's
-/// stand between it and its function, with the signature it is called through: what applying the
-/// decorators to the function gives (see [`fixtures::decorated_fixture_callable`]), which is what
-/// pytest asks whether it is a generator or coroutine function
+/// the signature pytest calls the fixture `definition` declares through where decorators below the
+/// fixture's stand between it and its function: that of what applying the decorators to the
+/// function gives (see [`fixtures::decorated_fixture_callable`]), or `None` where it has more than
+/// one
 ///
 /// ```py
 /// @pytest.fixture
@@ -1859,19 +1867,16 @@ enum CalledFixture<'db> {
 /// def connection() -> Iterator[str]:  # provides a `_GeneratorContextManager[str]`
 ///     yield "connected"
 /// ```
-fn decorated_fixture_call<'db>(
+fn decorated_fixture_signature<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     definition: Definition<'db>,
     source: FixtureSource,
-) -> Option<(CalledFixture<'db>, &'db Signature<'db>)> {
+) -> Option<&'db Signature<'db>> {
     let callable =
         fixtures::decorated_fixture_callable(db, env, definition, source)?.resolve_type_alias(db);
     if let Type::FunctionLiteral(function) = callable {
-        return Some((
-            CalledFixture::Function(function),
-            function.signature(db).iter().last()?,
-        ));
+        return function.signature(db).iter().last();
     }
     let callables = callable.try_upcast_to_callable(db, env)?;
     let mut signatures = callables.signatures(db);
@@ -1879,20 +1884,7 @@ fn decorated_fixture_call<'db>(
     if signatures.next().is_some() {
         return None;
     }
-    let called = match callable {
-        Type::BoundMethod(method) => method
-            .function(db)
-            .map_or(CalledFixture::Unknown, CalledFixture::Function),
-        Type::NominalInstance(_) => CalledFixture::Instance,
-        // a decorator's return type may read the wrapper it returns as a callable type, whose
-        // signature still names the wrapper's definition
-        Type::Callable(wrapper) if wrapper.is_function_like(db) => signature
-            .definition()
-            .and_then(|definition| infer_definition_types(db, definition).function_type(definition))
-            .map_or(CalledFixture::Unknown, CalledFixture::Function),
-        _ => CalledFixture::Unknown,
-    };
-    Some((called, signature))
+    Some(signature)
 }
 
 /// the first type argument of `ty` as an instance of one of `classes`: what a generator annotated

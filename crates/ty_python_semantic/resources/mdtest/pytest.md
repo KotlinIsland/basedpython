@@ -13354,6 +13354,67 @@ class TestMethods:
         reveal_type(decorated_method)  # revealed: _GeneratorContextManager[int, None, None, Unknown, Unknown, Unknown]
 ```
 
+The type of what the decorators give doesn't say whether pytest finds a generator or coroutine
+function behind it. A decorator typed `(F) -> F` returns a wrapper typed as the function it was
+given, and a `functools.wraps` wrapper or a `functools.partial` is typed as an instance while pytest
+unwraps it to a function. So where calling the result may give a generator or a coroutine, which
+pytest would have iterated or a plugin awaited, the parameter stays untyped. So does a
+`staticmethod` below the fixture's decorator at module level, which pytest calls without unwrapping:
+
+`test_wrapped.py`:
+
+```py
+import functools
+from typing import Callable, Iterator, TypeVar, cast
+import pytest
+
+F = TypeVar("F", bound=Callable[..., object])
+
+def logged(fn: F) -> F:
+    @functools.wraps(fn)
+    def wrapper(*args: object, **kwargs: object) -> object:
+        return fn(*args, **kwargs)
+
+    return cast(F, wrapper)
+
+R = TypeVar("R")
+
+def deferred(fn: Callable[[], R]) -> functools.partial[R]:
+    return functools.partial(fn)
+
+@pytest.fixture
+@logged
+def logged_number() -> Iterator[int]:
+    yield 1
+
+@pytest.fixture
+@logged
+async def logged_coroutine() -> int:
+    return 1
+
+@pytest.fixture
+@deferred
+def deferred_number() -> Iterator[int]:
+    yield 1
+
+@pytest.fixture
+@staticmethod
+def static_number() -> Iterator[int]:
+    yield 1
+
+@pytest.fixture
+@logged
+def logged_text() -> str:
+    return "text"
+
+def test_it(logged_number, logged_coroutine, deferred_number, static_number, logged_text) -> None:
+    reveal_type(logged_number)  # revealed: logged_number@test_it
+    reveal_type(logged_coroutine)  # revealed: logged_coroutine@test_it
+    reveal_type(deferred_number)  # revealed: deferred_number@test_it
+    reveal_type(static_number)  # revealed: static_number@test_it
+    reveal_type(logged_text)  # revealed: str
+```
+
 A fixture without a return annotation provides the type an undeclared attribute would declare if the
 fixture's value were assigned to it. The value may come from elsewhere where the test runs: an
 override of the fixture closer to the test, or a mark parametrizing its name. So a literal widens to

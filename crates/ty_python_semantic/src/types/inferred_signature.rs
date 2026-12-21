@@ -67,7 +67,7 @@ use ty_python_core::ProgramFile;
     cycle_initial = |_, id, _, _| Type::divergent(id),
     cycle_fn = |db, cycle, previous: &Type<'db>, value: Type<'db>, overload: OverloadLiteral<'db>| {
         let env = &ProgramEnvironment::from_file(overload.program_file(db));
-        return_type_cycle_normalized(db, env, divergence_bounded(db, env, value, cycle), *previous, cycle)
+        divergence_bounded(db, env, value, cycle).cycle_normalized(db, env, *previous, cycle)
     },
     heap_size = ruff_memory_usage::heap_size,
 )]
@@ -128,66 +128,6 @@ fn divergence_bounded<'db>(
         return value;
     }
     cycle.head_ids().next().map_or(value, Type::divergent)
-}
-
-/// `value`, one iteration's return type of a cycle, normalized against `previous`, the one
-/// before it.
-///
-/// A generator's type arguments are normalized each against its own, as each is a type the body
-/// determines on its own account: a `yield from` of the function's own call yields what the
-/// cycle's previous iteration yields, `Divergent` at first, and the recovery union drops that
-/// marker from a yield type, `int | Divergent`, where it can't reach into a whole
-/// `GeneratorType[int | Divergent, ...]`. The cycle starts from a lone `Divergent`, which stands
-/// for each of them.
-fn return_type_cycle_normalized<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    value: Type<'db>,
-    previous: Type<'db>,
-    cycle: &salsa::Cycle,
-) -> Type<'db> {
-    // the generator's class is read off the value itself rather than looked up: a recovery
-    // function may not run a query it was not already inside
-    let generator_arguments = |ty: Type<'db>| {
-        let class = ty.as_nominal_instance()?.class_without_lookup(db)?;
-        if !(class.is_known(db, KnownClass::GeneratorType)
-            || class.is_known(db, KnownClass::AsyncGeneratorType))
-        {
-            return None;
-        }
-        let (literal, specialization) = class.static_class_literal_and_specialization(db)?;
-        Some((literal, specialization?))
-    };
-    let Some((literal, current)) = generator_arguments(value) else {
-        return value.cycle_normalized(db, env, previous, cycle);
-    };
-    let previous_arguments = if previous.is_divergent() {
-        None
-    } else {
-        match generator_arguments(previous) {
-            Some((previous_literal, previous)) if previous_literal == literal => {
-                Some(previous.types(db))
-            }
-            _ => return value.cycle_normalized(db, env, previous, cycle),
-        }
-    };
-    let arguments: Box<[Type<'db>]> = current
-        .types(db)
-        .iter()
-        .enumerate()
-        .map(|(index, argument)| {
-            let previous_argument = previous_arguments
-                .and_then(|arguments| arguments.get(index).copied())
-                .unwrap_or(previous);
-            argument.cycle_normalized(db, env, previous_argument, cycle)
-        })
-        .collect();
-    let specialization = current.with_types(db, arguments);
-    Type::instance(
-        db,
-        env,
-        literal.apply_specialization(db, |_| specialization),
-    )
 }
 
 /// The return type `node`'s body determines, given what its expressions were inferred as.

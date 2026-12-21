@@ -495,6 +495,12 @@ reveal_type(gen())  # revealed: GeneratorType[Literal[1], Unknown, Never]
 
 ### Recursive generators
 
+basedpython infers a generator's yield, send and return types as one type, so a generator that
+yields from its own call is a cycle that type takes part in as a whole, and its arguments stay
+gradual. Each argument can't be settled on its own: the marker the cycle leaves in one argument
+doesn't say which argument it stands for, and `yield r` with `r` what the generator's own call
+returns yields what the return argument stands for.
+
 ```py
 def countdown(n: int):
     yield n
@@ -502,11 +508,26 @@ def countdown(n: int):
         return 0
     return (yield from countdown(n - 1))
 
-reveal_type(countdown(3))  # revealed: GeneratorType[int, Unknown, Literal[0]]
+reveal_type(countdown(3))  # revealed: GeneratorType[Divergent, Unknown, Divergent]
 
 def _():
     for value in countdown(3):
-        reveal_type(value)  # revealed: int
+        reveal_type(value)  # revealed: Divergent
+```
+
+A value the generator's own call returns may be yielded, and then the yield type isn't narrowed to
+the other values it yields:
+
+```py
+def nested(n: int):
+    yield 0
+    if n:
+        r = yield from nested(n - 1)
+        yield r
+        return [r]
+    return "base"
+
+reveal_type(nested(1))  # revealed: GeneratorType[Divergent, Unknown, Divergent]
 ```
 
 ### Generator methods

@@ -744,6 +744,11 @@ def resource() -> int:
 We respect pytest's special handling of generators: we infer the yielded value of a generator but do
 not alter an iterator that is returned directly.
 
+basedpython leaves a decorated fixture untyped where calling what the decorators give may give a
+generator: the type of a decorator's result doesn't say whether pytest finds a generator function
+behind it, as a wrapper passed through a decorator typed `(F) -> F` is typed as the function it was
+given.
+
 `test_numbers.py`:
 
 ```py
@@ -783,7 +788,9 @@ def test_numbers(number, numbers, label, connection, text):
     reveal_type(number)  # revealed: int
     reveal_type(numbers)  # revealed: Iterator[int]
     reveal_type(label)  # revealed: str
-    reveal_type(text)  # revealed: str
+    # basedpython: whether what `as_text` gives is a generator function isn't known from its
+    # type, and pytest would iterate a generator function's result
+    reveal_type(text)  # revealed: text@test_numbers
     with connection as value:
         reveal_type(value)  # revealed: str
 ```
@@ -839,7 +846,9 @@ async def test_values(status, resource, pending, nested, bound):
     reveal_type(resource)  # revealed: resource@test_values
     reveal_type(pending)  # revealed: Awaitable[int]
     reveal_type(nested)  # revealed: nested@test_values
-    reveal_type(bound)  # revealed: Awaitable[int]
+    # basedpython: whether what `use_fetch` gives is a coroutine function isn't known from its
+    # type, and a plugin would await a coroutine function's result
+    reveal_type(bound)  # revealed: bound@test_values
 ```
 
 ### When a decorator makes the fixture value type ambiguous

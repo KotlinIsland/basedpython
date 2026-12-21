@@ -62,8 +62,8 @@ use crate::types::infer::{
 };
 use crate::types::member::inherited_class_body_declaration;
 use crate::types::{
-    BoundTypeVarInstance, ClassLiteral, KnownFunction, RestrictedType, Specialization, Type,
-    TypeContext, TypeVarVariance,
+    BoundTypeVarIdentity, BoundTypeVarInstance, ClassLiteral, KnownFunction, RestrictedType,
+    Specialization, Type, TypeContext, TypeVarVariance,
 };
 use crate::{Db, FxIndexSet};
 
@@ -1002,6 +1002,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         // specialization in for the type variables it solves
         let mut observed_specializations: FxHashMap<(usize, usize), Specialization<'db>> =
             FxHashMap::default();
+        // the type variables a parameter a fluid argument is matched to mentions, by binding and
+        // overload index. the call solves them from the argument's type where the call is, which
+        // is its creation type, as `list[Never]` for an `xs = []`, and not the type it ends up
+        let fluid_typevars = self.fluid_argument_typevars(arguments, bindings);
+        // those of them a covariant fluid argument has since solved from its eventual type
+        let mut settled_typevars: FxHashMap<(usize, usize), FxHashSet<BoundTypeVarIdentity<'db>>> =
+            FxHashMap::default();
 
         for (argument_index, argument) in arguments.iter_source_order().enumerate() {
             let argument_value = match argument {
@@ -1113,13 +1120,29 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                                     // the solution the return type has so far, so with a fluid
                                     // `xs`, `p("a", xs)` with `p(lookup: L, rows: list[T] | None)
                                     // -> tuple[L, T]` keeps `L` as `Literal["a"]`, where it was
-                                    // left unsolved
+                                    // left unsolved. one another fluid argument's parameter
+                                    // mentions has a solution only once that argument's eventual
+                                    // type gave it one: `p(xs, xs)` passes `lookup` the list
+                                    // the call sees as `list[Never]`, which `L` is not
+                                    let key = (binding_index, overload_index);
                                     let solved_with = *observed_specializations
-                                        .entry((binding_index, overload_index))
+                                        .entry(key)
                                         .or_insert(specialization);
+                                    let unsettled = fluid_typevars.get(&key);
+                                    let settled = settled_typevars.entry(key).or_default();
                                     let eventual_specialization =
                                         builder.build_merged_with(|typevar, bounds| match bounds {
-                                            Some(bounds) => bounds.inference_lower(),
+                                            Some(bounds) => {
+                                                settled.insert(typevar.identity(db));
+                                                bounds.inference_lower()
+                                            }
+                                            None if unsettled.is_some_and(|typevars| {
+                                                typevars.contains(&typevar.identity(db))
+                                            }) && !settled
+                                                .contains(&typevar.identity(db)) =>
+                                            {
+                                                None
+                                            }
                                             None => solved_with.get(db, typevar),
                                         });
                                     observed_specializations.insert(
@@ -1169,6 +1192,57 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 }
             }
         }
+    }
+
+    /// the type variables each matching overload of `bindings` has a parameter mention that one of
+    /// `arguments` that uses a fluid candidate is matched to, by binding and overload index
+    fn fluid_argument_typevars(
+        &self,
+        arguments: &ast::Arguments,
+        bindings: &crate::types::Bindings<'db>,
+    ) -> FxHashMap<(usize, usize), FxHashSet<BoundTypeVarIdentity<'db>>> {
+        let db = self.db();
+        let env = self.program_environment();
+        let mut typevars: FxHashMap<(usize, usize), FxHashSet<BoundTypeVarIdentity<'db>>> =
+            FxHashMap::default();
+        for (argument_index, argument) in arguments.iter_source_order().enumerate() {
+            let argument_value = match argument {
+                ast::ArgOrKeyword::Arg(expr) => expr,
+                ast::ArgOrKeyword::Keyword(keyword) => &keyword.value,
+            };
+            if self.index.fluid_use(argument_value).is_none() {
+                continue;
+            }
+            for (binding_index, callable_binding) in bindings.iter_flat().enumerate() {
+                let receiver_offset = usize::from(callable_binding.bound_type.is_some());
+                for (overload_index, overload) in callable_binding.matching_overloads() {
+                    let Some(matched) = overload
+                        .argument_matches()
+                        .get(argument_index + receiver_offset)
+                    else {
+                        continue;
+                    };
+                    let parameters = overload.signature.parameters();
+                    for matched_parameter in &matched.parameters {
+                        let Some(parameter) = parameters.get(matched_parameter.index) else {
+                            continue;
+                        };
+                        let mentioned = std::cell::RefCell::new(FxHashSet::default());
+                        any_over_type(db, env, parameter.annotated_type(), false, |ty| {
+                            if let Some(typevar) = ty.as_typevar() {
+                                mentioned.borrow_mut().insert(typevar.identity(db));
+                            }
+                            false
+                        });
+                        typevars
+                            .entry((binding_index, overload_index))
+                            .or_default()
+                            .extend(mentioned.into_inner());
+                    }
+                }
+            }
+        }
+        typevars
     }
 
     /// records that `expression`, a use of the fluid candidate `candidate_def` whose type is `ty`,
