@@ -6,6 +6,9 @@
 # lists on the github release, so every target in `dist-workspace.toml` needs a job here.
 # upstream ruff's install tests and docker image are dropped
 #
+# basedpython: the wheels are deflated at level 9 rather than maturin's 6, about 1 MiB less a
+# wheel. deflate is the one method every installer reads
+#
 # Assumed to run as a subworkflow of .github/workflows/release.yml; specifically, as a local
 # artifacts job within `cargo-dist`.
 name: "Build binaries"
@@ -108,7 +111,7 @@ jobs:
           sccache: false
           maturin-version: v1.16.0
           target: x86_64
-          args: --release --locked --out dist --compatibility pypi
+          args: --release --locked --out dist --compatibility pypi --compression-level 9
         env:
           # Use Rust's bundled Mach-O LLD, which supports ICF.
           # ICF reduces the macOS x86_64 ruff binary size by ~1.5%.
@@ -177,7 +180,7 @@ jobs:
           sccache: false
           maturin-version: v1.16.0
           target: aarch64
-          args: --release --locked --out dist --compatibility pypi
+          args: --release --locked --out dist --compatibility pypi --compression-level 9
         env:
           RUSTFLAGS: "${{ env.RUSTFLAGS }} -Cprofile-use=${{ github.workspace }}/target/ruff-pgo/ruff.profdata"
           # Apple Clang cannot consume profile data from rustc's LLVM version.
@@ -249,7 +252,7 @@ jobs:
           sccache: false
           maturin-version: v1.16.0
           target: ${{ matrix.platform.target }}
-          args: --release --locked --out dist --compatibility pypi
+          args: --release --locked --out dist --compatibility pypi --compression-level 9
         env:
           # aarch64 build fails, see https://github.com/PyO3/maturin/issues/2110
           XWIN_VERSION: 16
@@ -345,7 +348,7 @@ jobs:
           # manylinux2014_i686 image runs a 32-bit rustc, which runs out of address space compiling
           # `ty_python_semantic`
           container: ${{ matrix.target == 'i686-unknown-linux-gnu' && 'ghcr.io/rust-cross/manylinux2014-cross:i686@sha256:bee08d2bde123234e4ecb05848a45cfe23cdae13779a994d6e7341b52bd94d44' || '' }}
-          args: --release --locked --out dist --compatibility pypi
+          args: --release --locked --out dist --compatibility pypi --compression-level 9
       - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -404,7 +407,7 @@ jobs:
           target: aarch64-unknown-linux-gnu
           manylinux: 2_17
           docker-options: -e JEMALLOC_SYS_WITH_LG_PAGE=16
-          args: --release --locked --out dist --compatibility pypi
+          args: --release --locked --out dist --compatibility pypi --compression-level 9
       - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -475,7 +478,7 @@ jobs:
           target: ${{ matrix.platform.target }}
           manylinux: ${{ matrix.platform.manylinux }}
           docker-options: ${{ matrix.platform.maturin_docker_options }}
-          args: --release --locked --out dist --compatibility pypi
+          args: --release --locked --out dist --compatibility pypi --compression-level 9
       - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -524,7 +527,7 @@ jobs:
           maturin-version: v1.16.0
           target: ${{ matrix.target }}
           manylinux: musllinux_1_2
-          args: --release --locked --out dist --compatibility pypi
+          args: --release --locked --out dist --compatibility pypi --compression-level 9
       - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -576,7 +579,7 @@ jobs:
           maturin-version: v1.16.0
           target: ${{ matrix.platform.target }}
           manylinux: musllinux_1_2
-          args: --release --locked --out dist --compatibility pypi
+          args: --release --locked --out dist --compatibility pypi --compression-level 9
           docker-options: ${{ matrix.platform.maturin_docker_options }}
       - name: "Upload wheels"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

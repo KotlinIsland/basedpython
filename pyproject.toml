@@ -67,6 +67,14 @@ manifest-path = "crates/basedpython/Cargo.toml"
 python-source = "python"
 module-name = "basedpython"
 strip = true
+# the sdist builds `by` and `buff`, and nothing it builds reads the tests, their fixtures or
+# their snapshots, which are about a third of it
+exclude = [
+    { path = "crates/*/tests/**", format = "sdist" },
+    { path = "crates/*/resources/test/**", format = "sdist" },
+    { path = "crates/*/resources/mdtest/**", format = "sdist" },
+    { path = "crates/**/snapshots/**", format = "sdist" },
+]
 
 [dependency-groups]
 dev = [
