@@ -544,7 +544,7 @@ fn bind_pattern(pattern: &ast::Pattern, names: &mut Bindings) {
                     }
                 }
                 ast::Pattern::MatchMapping(node) => {
-                    if let Some(rest) = &node.rest {
+                    if let Some(rest) = node.find_rest() {
                         record(self.0, rest.as_str(), rest.range());
                     }
                 }

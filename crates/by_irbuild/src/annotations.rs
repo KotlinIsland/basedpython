@@ -434,7 +434,7 @@ fn bound_in(def: &ast::StmtFunctionDef) -> HashSet<&str> {
                     }
                 }
                 ast::Pattern::MatchMapping(node) => {
-                    if let Some(name) = &node.rest {
+                    if let Some(name) = node.find_rest() {
                         self.names.insert(name.as_str());
                     }
                 }

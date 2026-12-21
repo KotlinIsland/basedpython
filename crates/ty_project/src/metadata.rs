@@ -2755,13 +2755,13 @@ unclosed table, expected `]`
             .context("a utf-8 temporary directory")?
             .to_path_buf();
         let root = base.join("app");
-        std::fs::create_dir_all(root.join("lib").as_std_path())?;
-        std::fs::create_dir_all(root.join("gen").as_std_path())?;
-        std::fs::create_dir_all(root.join("src").as_std_path())?;
-        std::fs::write(root.join("pyproject.toml").as_std_path(), "[tool.ty]\n")?;
+        let system = OsSystem::new(&root);
+        system.create_directory_all(&root.join("lib"))?;
+        system.create_directory_all(&root.join("gen"))?;
+        system.create_directory_all(&root.join("src"))?;
+        system.write_file(&root.join("pyproject.toml"), "[tool.ty]\n")?;
         std::os::unix::fs::symlink(root.as_std_path(), base.join("alias").as_std_path())?;
         std::os::unix::fs::symlink("gen", root.join("generated").as_std_path())?;
-        let system = OsSystem::new(&root);
 
         let mut project = ProjectMetadata::discover(&root, &system)?;
         project.set_source_roots(

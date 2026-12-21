@@ -156,6 +156,9 @@ impl ProjectDatabase {
         // A non-file delete may be a deleted directory or an ambiguous LSP delete for a path
         // that no longer exists. Handle it recursively to keep Salsa's file state in sync.
         let mut removed_paths = BTreeSet::default();
+        // Created or opened files to add once `removed_paths` are removed. A path can be deleted
+        // and created in the same batch, for example when a directory is replaced by a file.
+        let mut added_files = Vec::new();
         let mut reload_project = false;
         let mut reload_project_files = false;
         // the files the check paths leave out are never walked again here, so the project's
@@ -378,9 +381,11 @@ impl ProjectDatabase {
 
                                 if exclude_script {
                                     result.database_changed |= project.remove_file(self, file);
-                                } else {
+                                } else if change.is_changed() {
                                     result.database_changed |=
                                         project.add_file(self, file, is_script);
+                                } else {
+                                    added_files.push((file, is_script));
                                 }
 
                                 if let ChangedFiles::Known(changed_files) =
@@ -506,6 +511,7 @@ impl ProjectDatabase {
             // A full project-file reload supersedes incremental project-file updates.
             added_paths.clear();
             removed_paths.clear();
+            added_files.clear();
         }
 
         if refresh_program_settings {
@@ -543,6 +549,10 @@ impl ProjectDatabase {
         }
 
         result.database_changed |= project.remove_files_under(self, removed_paths);
+
+        for (file, is_script) in added_files {
+            result.database_changed |= project.add_file(self, file, is_script);
+        }
 
         let diagnostics = if !project.file_set(self).is_lazy() {
             // Use directory walking to discover newly added files.

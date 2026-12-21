@@ -22,7 +22,7 @@ use ty_python_core::ProgramFile;
 use ty_python_core::definition::DefinitionKind;
 use ty_python_semantic::types::ide_support::{
     DjangoWrittenOption, decorated_function, django_field_options, django_field_string_at,
-    resolved_call_signature, typed_dict_key_hover,
+    resolved_call_definition, resolved_call_signature, typed_dict_key_hover,
 };
 use ty_python_semantic::types::{
     BoundTypeVarInstance, KnownInstanceType, SpecialFormType, Type, TypeVarVariance,
@@ -224,8 +224,8 @@ fn hover_inner<'db>(
     } else if keyword_argument.is_some() || typed_dict_key.is_some() {
         None
     } else if let GotoTarget::Call { call, .. } = goto_target {
-        resolved_call_signature(&model, call)
-            .and_then(|details| docstring_for_call_definition(db, details.definition?))
+        resolved_call_definition(&model, call)
+            .and_then(|definition| docstring_for_call_definition(db, definition))
             .or_else(|| {
                 // Fall back to the goto-definition targets. This is what
                 // surfaces the class docstring for a constructor call like
@@ -1056,7 +1056,7 @@ impl fmt::Display for DisplayHoverContent<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::tests::{CursorTest, cursor_test};
+    use crate::tests::{CursorTest, cursor_test, pytest_cursor_test_builder};
     use crate::{MarkupKind, hover};
     use std::fmt::Write as _;
 
@@ -1666,7 +1666,7 @@ def q():
     /// function documents
     #[test]
     fn hover_fixture_named_by_a_string() {
-        let test = crate::goto_definition::test::pytest_cursor_test_builder()
+        let test = pytest_cursor_test_builder()
             .source(
                 "conftest.py",
                 r#"
@@ -1721,7 +1721,7 @@ def q():
     /// one's docs
     #[test]
     fn hover_fixture_named_by_a_string_under_several_nodes() {
-        let test = crate::goto_definition::test::pytest_cursor_test_builder()
+        let test = pytest_cursor_test_builder()
             .source(
                 "test_example.py",
                 r#"
@@ -1778,7 +1778,7 @@ def q():
     /// `getfixturevalue` gives too, though no fixture is looked up for it
     #[test]
     fn hover_getfixturevalue_string_of_a_parametrized_name() {
-        let test = crate::goto_definition::test::pytest_cursor_test_builder()
+        let test = pytest_cursor_test_builder()
             .source(
                 "test_example.py",
                 r#"
@@ -4447,6 +4447,36 @@ def q():
            |         | Cursor offset
            |         source
         ");
+    }
+
+    #[test]
+    fn hover_shows_injected_pytest_fixture_type() {
+        let test = pytest_cursor_test_builder()
+            .source(
+                "test_user.py",
+                r#"
+                import pytest
+
+                @pytest.fixture
+                def username() -> str:
+                    return "Ada"
+
+                def test_username(user<CURSOR>name):
+                    assert username
+                "#,
+            )
+            .build();
+
+        let hover = hover(
+            &test.db,
+            test.program_file(test.cursor.file),
+            test.cursor.offset,
+        )
+        .expect("expected hover for fixture parameter");
+        assert_eq!(
+            hover.display(&test.db, MarkupKind::PlainText).to_string(),
+            "parameter username\n---------------------------------------------\nstr"
+        );
     }
 
     #[test]

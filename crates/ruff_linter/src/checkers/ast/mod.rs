@@ -3105,6 +3105,10 @@ impl<'a> Checker<'a> {
                 self.visit_pattern_binder(PatternBinder::Match, pattern);
             } else {
                 self.visit_boolean_test(test);
+                if typing::is_type_checking_expr(test, &self.semantic) {
+                    self.visit_type_checking_block(&clause.body);
+                    return;
+                }
             }
         }
         self.visit_body(&clause.body);

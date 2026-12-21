@@ -796,13 +796,13 @@ class Frame(Widget):
         borderwidth: FloatInt | str = ...,
         class_: str = "",
         cursor: tkinter._Cursor = "",
-        height: FloatInt | str = 0,
+        height: float | int | str = 0,
         name: str = ...,
         padding: Padding = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         style: str = "",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
-        width: FloatInt | str = 0,
+        width: float | int | str = 0,
     ):
         """Construct a Ttk Frame with parent master.
 
@@ -943,7 +943,7 @@ class Labelframe(Widget):
         borderwidth: FloatInt | str = ...,  # undocumented
         class_: str = "",
         cursor: tkinter._Cursor = "",
-        height: FloatInt | str = 0,
+        height: float | int | str = 0,
         labelanchor: "nw" | "n" | "ne" | "en" | "e" | "es" | "se" | "s" | "sw" | "ws" | "w" | "wn" = ...,
         labelwidget: tkinter.Misc = ...,
         name: str = ...,
@@ -953,7 +953,7 @@ class Labelframe(Widget):
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
         text: FloatInt | str = "",
         underline: int = -1,
-        width: FloatInt | str = 0,
+        width: float | int | str = 0,
     ):
         """Construct a Ttk Labelframe with parent master.
 
@@ -1381,8 +1381,8 @@ class Progressbar(Widget):
         font: _FontDescription = ...,  # new in Tcl/Tk 9.0
         foreground: str = ...,  # new in Tcl/Tk 9.0
         justify: "left" | "center" | "right" = ...,  # new in Tcl/Tk 9.0
-        length: FloatInt | str = 100,
-        maximum: FloatInt = 100,
+        length: float | int | str = 100,
+        maximum: float | int = 100,
         mode: "determinate" | "indeterminate" = "determinate",
         name: str = ...,
         orient: "horizontal" | "vertical" = "horizontal",
@@ -1554,15 +1554,15 @@ class Scale(Widget, tkinter.Scale):
         class_: str = "",
         command: str | ((str) -> object) = "",
         cursor: tkinter._Cursor = "",
-        from_: FloatInt = 0,
-        length: FloatInt | str = 100,
+        from_: float | int = 0,
+        length: float | int | str = 100,
         name: str = ...,
         orient: "horizontal" | "vertical" = "horizontal",
         state: str = ...,  # undocumented
         style: str = "",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
         to: FloatInt = 1.0,
-        value: FloatInt = 0,
+        value: float | int = 0,
         variable: tkinter.IntVar | tkinter.DoubleVar = ...,
     ):
         """Construct a Ttk Scale with parent master.
@@ -1831,8 +1831,8 @@ class Spinbox(Entry):
         font: _FontDescription = ...,  # undocumented
         foreground: str = ...,  # undocumented
         format: str = "",
-        from_: FloatInt = 0,
-        increment: FloatInt = 1,
+        from_: float | int = 0,
+        increment: float | int = 1,
         invalidcommand: str | list[str] | (*: str) | (() -> object) = ...,  # undocumented
         justify: "left" | "center" | "right" = ...,  # undocumented
         name: str = ...,
@@ -1841,7 +1841,7 @@ class Spinbox(Entry):
         style: str = "",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = ...,
         textvariable: tkinter.Variable = ...,  # undocumented
-        to: FloatInt = 0,
+        to: float | int = 0,
         validate: "none" | "focus" | "focusin" | "focusout" | "key" | "all" = "none",
         validatecommand: str | list[str] | (*: str) | (() -> bool) = "",
         values: list[str] | (*: str) = ...,
@@ -2347,21 +2347,21 @@ class LabeledScale(Frame):
         self,
         master: tkinter.Misc? = None,
         variable: tkinter.IntVar | tkinter.DoubleVar | None = None,
-        from_: FloatInt = 0,
-        to: FloatInt = 10,
+        from_: float | int = 0,
+        to: float | int = 10,
         *,
         border: FloatInt | str = ...,
         borderwidth: FloatInt | str = ...,
         class_: str = "",
         compound: "top" | "bottom" = "top",
         cursor: tkinter._Cursor = "",
-        height: FloatInt | str = 0,
+        height: float | int | str = 0,
         name: str = ...,
         padding: Padding = ...,
         relief: "raised" | "sunken" | "flat" | "ridge" | "solid" | "groove" = ...,
         style: str = "",
         takefocus: bool | 0 | 1 | "" | ((str) -> bool?) = "",
-        width: FloatInt | str = 0,
+        width: float | int | str = 0,
     ):
         """Construct a horizontal LabeledScale with parent master, a
         variable to be associated with the Ttk Scale widget and its range.

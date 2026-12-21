@@ -925,7 +925,7 @@ impl<'a> Visitor<'a> for Bindings<'a, '_> {
         let captured = match pattern {
             ast::Pattern::MatchAs(node) => node.name.as_ref(),
             ast::Pattern::MatchStar(node) => node.name.as_ref(),
-            ast::Pattern::MatchMapping(node) => node.rest.as_ref(),
+            ast::Pattern::MatchMapping(node) => node.find_rest(),
             _ => None,
         };
         if captured.is_some_and(|name| name.as_str() == self.name) {

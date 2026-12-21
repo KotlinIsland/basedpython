@@ -1136,8 +1136,6 @@ def f(check: (first: object, second: object) -> (second is int)):
 
 ## a callable narrowing another parameter is not such a callable
 
-<!-- snapshot-diagnostics -->
-
 A caller narrows the argument the expected callable type names, so a function that tests a different
 one would have it narrow an argument nothing was checked about. The two have to name the same
 parameter, not just the same type.
@@ -1152,8 +1150,22 @@ def is_int_second(first: object, second: object) -> second is int:
     return isinstance(second, int)
 
 want_second(is_int_second)
-# error: [invalid-argument-type]
+# snapshot: invalid-argument-type
 want_second(is_int_first)
+```
+
+```snapshot
+error[invalid-argument-type]: Argument to function `want_second` is incorrect
+  --> src/mdtest_snippet.by:11:13
+   |
+11 | want_second(is_int_first)
+   |             ^^^^^^^^^^^^ Expected `(first: object, second: object) -> (second is int)`, found `def is_int_first(first: object, second: object) -> first is int`
+info: the return type narrows `first`, where `second` is expected
+info: Function defined here
+ --> src/mdtest_snippet.by:1:5
+  |
+1 | def want_second(check: (first: object, second: object) -> (second is int)): ...
+  |     ^^^^^^^^^^^ --------------------------------------------------------- Parameter declared here
 ```
 
 A callable type is held to the same rule, in both directions.
@@ -1163,8 +1175,22 @@ def want_first(check: (first: object, second: object) -> (first is int)): ...
 
 def f(second_checker: (first: object, second: object) -> (second is int)):
     want_second(second_checker)
-    # error: [invalid-argument-type]
+    # snapshot: invalid-argument-type
     want_first(second_checker)
+```
+
+```snapshot
+error[invalid-argument-type]: Argument to function `want_first` is incorrect
+  --> src/mdtest_snippet.by:17:16
+   |
+17 |     want_first(second_checker)
+   |                ^^^^^^^^^^^^^^ Expected `(first: object, second: object) -> (first is int)`, found `(first: object, second: object) -> (second is int)`
+info: the return type narrows `second`, where `first` is expected
+info: Function defined here
+  --> src/mdtest_snippet.by:12:5
+   |
+12 | def want_first(check: (first: object, second: object) -> (first is int)): ...
+   |     ^^^^^^^^^^ -------------------------------------------------------- Parameter declared here
 ```
 
 ## a parameter a caller passes by keyword is matched by name
@@ -1304,8 +1330,6 @@ class Sub(Base):
 
 ## an implementation asserts what the protocol asserts
 
-<!-- snapshot-diagnostics -->
-
 A call through a protocol narrows what the protocol's member asserts, once the call returns, so a
 class standing in for it has to assert the same thing about the same argument. Asserting it about
 another argument leaves the one the caller relies on unchecked.
@@ -1327,10 +1351,40 @@ class Silent:
 
 def use(checker: Checker): ...
 
-# error: [invalid-argument-type]
+# snapshot: invalid-argument-type
 use(SecondChecker())
-# error: [invalid-argument-type]
+# snapshot: invalid-argument-type
 use(Silent())
+```
+
+```snapshot
+error[invalid-argument-type]: Argument to function `use` is incorrect
+  --> src/mdtest_snippet.by:18:5
+   |
+18 | use(SecondChecker())
+   |     ^^^^^^^^^^^^^^^ Expected `Checker`, found `final SecondChecker`
+info: type `SecondChecker` is not assignable to protocol `Checker`
+info: └── protocol member `check` is incompatible
+info:     └── the function asserts nothing about `first`, where `int` is expected
+info: Function defined here
+  --> src/mdtest_snippet.by:15:5
+   |
+15 | def use(checker: Checker): ...
+   |     ^^^ ---------------- Parameter declared here
+
+error[invalid-argument-type]: Argument to function `use` is incorrect
+  --> src/mdtest_snippet.by:20:5
+   |
+20 | use(Silent())
+   |     ^^^^^^^^ Expected `Checker`, found `final Silent`
+info: type `Silent` is not assignable to protocol `Checker`
+info: └── protocol member `check` is incompatible
+info:     └── the function asserts nothing about `first`, where `int` is expected
+info: Function defined here
+  --> src/mdtest_snippet.by:15:5
+   |
+15 | def use(checker: Checker): ...
+   |     ^^^ ---------------- Parameter declared here
 ```
 
 An assertion at least as narrow is enough, and so is asserting more than the protocol does.
@@ -1346,8 +1400,24 @@ class TruthyChecker:
         assert first
 
 use(FirstChecker())
-# error: [invalid-argument-type]
+# snapshot: invalid-argument-type
 use(TruthyChecker())
+```
+
+```snapshot
+error[invalid-argument-type]: Argument to function `use` is incorrect
+  --> src/mdtest_snippet.by:32:5
+   |
+32 | use(TruthyChecker())
+   |     ^^^^^^^^^^^^^^^ Expected `Checker`, found `final TruthyChecker`
+info: type `TruthyChecker` is not assignable to protocol `Checker`
+info: └── protocol member `check` is incompatible
+info:     └── the function asserts `first` is truthy, where `int` is expected
+info: Function defined here
+  --> src/mdtest_snippet.by:15:5
+   |
+15 | def use(checker: Checker): ...
+   |     ^^^ ---------------- Parameter declared here
 ```
 
 ## a function assigned over a method asserts what the method asserts

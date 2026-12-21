@@ -444,10 +444,10 @@ class CallSite:
 # that suppresses more keeps it, and `MaySuppress` is a limit, so one that may
 # swallow less stays within it. the names are the keywords, so they carry no
 # private prefix and no variance suffix
-Suppresses = TypeVar(  # ruff: ignore[unprefixed-type-param, type-name-incorrect-variance]
+Suppresses = TypeVar(  # ruff: ignore[public-type-var-in-stub, type-name-incorrect-variance]
     "Suppresses", bound=BaseException, default=Never, contravariant=True
 )
-MaySuppress = TypeVar(  # ruff: ignore[unprefixed-type-param, type-name-incorrect-variance]
+MaySuppress = TypeVar(  # ruff: ignore[public-type-var-in-stub, type-name-incorrect-variance]
     "MaySuppress", bound=BaseException, default=Suppresses, covariant=True
 )
 

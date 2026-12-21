@@ -76,7 +76,7 @@ pub fn format_range(
     let parsed = parse(source, ParseOptions::from(options.source_type()))?;
     let source_code = SourceCode::new(source);
     let trivia = TriviaRanges::from(parsed.tokens());
-    let comments = Comments::from_ast(parsed.syntax(), source_code, &trivia);
+    let comments = Comments::from_ast(parsed.syntax(), source_code, &trivia, parsed.tokens());
 
     // The alignment of an assignment depends on the other assignments in its run,
     // which may well fall outside `range`. It's computed for the whole document, and

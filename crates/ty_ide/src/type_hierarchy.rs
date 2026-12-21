@@ -406,7 +406,7 @@ mod tests {
 
         let subtypes = test.subtypes();
         insta::assert_snapshot!(snapshot(&test.db, &subtypes), @"
-        vendored://stdlib/email/headerregistry.byi:731:741 BaseHeader :: email.headerregistry
+        vendored://stdlib/email/headerregistry.byi:747:757 BaseHeader :: email.headerregistry
         vendored://stdlib/enum.byi:17919:17926 StrEnum :: enum
         vendored://stdlib/pdb.byi:37900:37905 _rstr :: pdb
         vendored://stdlib/ty_extensions/__init__.pyi:13819:13828 Character :: ty_extensions
@@ -439,7 +439,7 @@ mod tests {
 
         let subtypes = test.subtypes();
         insta::assert_snapshot!(snapshot(&test.db, &subtypes), @"
-        vendored://stdlib/email/headerregistry.byi:731:741 BaseHeader :: email.headerregistry
+        vendored://stdlib/email/headerregistry.byi:747:757 BaseHeader :: email.headerregistry
         vendored://stdlib/enum.byi:17919:17926 StrEnum :: enum
         /main.py:77:89 MyEventTypeA :: main
         vendored://stdlib/pdb.byi:37900:37905 _rstr :: pdb

@@ -1341,7 +1341,7 @@ impl<'a> ast::visitor::Visitor<'a> for ModuleBindings<'a> {
         let capture = match pattern {
             ast::Pattern::MatchAs(node) => node.name.as_ref(),
             ast::Pattern::MatchStar(node) => node.name.as_ref(),
-            ast::Pattern::MatchMapping(node) => node.rest.as_ref(),
+            ast::Pattern::MatchMapping(node) => node.find_rest(),
             _ => None,
         };
         if let Some(name) = capture {
@@ -5636,17 +5636,14 @@ struct PatternNames<'a> {
 
 impl<'a> ast::visitor::Visitor<'a> for PatternNames<'a> {
     fn visit_pattern(&mut self, pattern: &'a ast::Pattern) {
-        match pattern {
-            ast::Pattern::MatchAs(ast::PatternMatchAs {
-                name: Some(name), ..
-            })
-            | ast::Pattern::MatchStar(ast::PatternMatchStar {
-                name: Some(name), ..
-            })
-            | ast::Pattern::MatchMapping(ast::PatternMatchMapping {
-                rest: Some(name), ..
-            }) => self.names.push(name.as_str()),
-            _ => {}
+        let captured = match pattern {
+            ast::Pattern::MatchAs(ast::PatternMatchAs { name, .. })
+            | ast::Pattern::MatchStar(ast::PatternMatchStar { name, .. }) => name.as_ref(),
+            ast::Pattern::MatchMapping(mapping) => mapping.find_rest(),
+            _ => None,
+        };
+        if let Some(name) = captured {
+            self.names.push(name.as_str());
         }
         ast::visitor::walk_pattern(self, pattern);
     }
@@ -10609,11 +10606,10 @@ fn class_pattern_reads(
     let env = &model.program_environment();
     let positional = node
         .arguments
-        .patterns
-        .iter()
+        .iter_positionals()
         .filter(|pattern| !pattern.is_match_star())
         .count();
-    let total = positional + node.arguments.keywords.len();
+    let total = positional + node.arguments.iter_keywords().count();
     let unresolved = || vec![None; total];
 
     let Some(instance) = model.class_pattern_instance_type(&node.cls) else {
@@ -10653,12 +10649,12 @@ fn class_pattern_reads(
     // `__match_args__`, which is the count the checker resolves them against
     let star = node
         .arguments
-        .patterns
-        .iter()
+        .iter_positionals()
         .position(ast::Pattern::is_match_star);
     let from_end = star.map_or(0, |at| {
-        node.arguments.patterns[at + 1..]
-            .iter()
+        node.arguments
+            .iter_positionals()
+            .skip(at + 1)
             .filter(|pattern| !pattern.is_match_star())
             .count()
     });
@@ -10669,8 +10665,7 @@ fn class_pattern_reads(
         .map(|attribute| attribute.as_ref().and_then(|name| read(name.as_str())))
         .chain(
             node.arguments
-                .keywords
-                .iter()
+                .iter_keywords()
                 .map(|keyword| read(keyword.attr.as_str())),
         )
         .collect()
@@ -10712,13 +10707,11 @@ fn pattern_bindings<'a>(
             let reads = class_pattern_reads(db, model, layouts, sealed, node);
             let subpatterns = node
                 .arguments
-                .patterns
-                .iter()
+                .iter_positionals()
                 .filter(|pattern| !pattern.is_match_star())
                 .chain(
                     node.arguments
-                        .keywords
-                        .iter()
+                        .iter_keywords()
                         .map(|keyword| &keyword.pattern),
                 );
             for (subpattern, read) in subpatterns.zip(reads) {
@@ -10740,10 +10733,10 @@ fn pattern_bindings<'a>(
             }
         }
         ast::Pattern::MatchMapping(node) => {
-            for value in &node.patterns {
+            for (_, value) in node.key_pattern_pairs() {
                 recurse(value, &RType::OBJECT, out);
             }
-            if let Some(rest) = &node.rest {
+            if let Some(rest) = node.find_rest() {
                 out.push((rest.as_str(), RType::OBJECT));
             }
         }
@@ -12594,8 +12587,9 @@ impl Lowering<'_, '_> {
                 // a key is a value, so two of them are only known to be equal once
                 // evaluated — which is why python's duplicate check is a runtime
                 // `ValueError`. declining hands that to the definition that raises it
-                let mut literals = Vec::with_capacity(node.keys.len());
-                for key in &node.keys {
+                let pairs: Vec<_> = node.key_pattern_pairs().collect();
+                let mut literals = Vec::with_capacity(pairs.len());
+                for (key, _) in &pairs {
                     let literal = literal_value(key).ok_or_else(|| {
                         Decline::new("only a literal mapping-pattern key is lowered yet")
                     })?;
@@ -12621,9 +12615,9 @@ impl Lowering<'_, '_> {
                 });
                 self.builder.switch_to(keyed);
 
-                let mut keys = Vec::with_capacity(node.keys.len());
-                let steps = node.keys.len() + usize::from(node.rest.is_some());
-                for (index, (key, value)) in node.keys.iter().zip(&node.patterns).enumerate() {
+                let mut keys = Vec::with_capacity(pairs.len());
+                let steps = pairs.len() + usize::from(node.rest().is_some());
+                for (index, &(key, value)) in pairs.iter().enumerate() {
                     let (key, key_ty) = self.expression(key)?;
                     let key = self.widen_to_object(key, &key_ty);
                     keys.push(key.clone());
@@ -12663,7 +12657,7 @@ impl Lowering<'_, '_> {
                     }
                 }
                 // `**rest` is everything the pattern did not name, as a plain dict
-                if let Some(rest) = &node.rest {
+                if let Some(rest) = node.rest() {
                     let named = self.builder.temp(RType::OBJECT);
                     self.builder.push(Op::BuildTuple {
                         dest: named,
@@ -12678,7 +12672,7 @@ impl Lowering<'_, '_> {
                     });
                     self.bind_pattern_name(Some(rest), &Value::Register(read), &RType::OBJECT)?;
                     self.builder.terminate(Terminator::Goto(matched));
-                } else if node.keys.is_empty() {
+                } else if pairs.is_empty() {
                     self.builder.terminate(Terminator::Goto(matched));
                 }
                 Ok(())
@@ -12826,16 +12820,14 @@ impl Lowering<'_, '_> {
         // the negative index `By_MatchPositional` resolves
         let star = node
             .arguments
-            .patterns
-            .iter()
+            .iter_positionals()
             .position(ast::Pattern::is_match_star);
         let positional: Vec<&ast::Pattern> = node
             .arguments
-            .patterns
-            .iter()
+            .iter_positionals()
             .filter(|pattern| !pattern.is_match_star())
             .collect();
-        let keywords = &node.arguments.keywords;
+        let keywords: Vec<_> = node.arguments.iter_keywords().collect();
         let count = i64::try_from(positional.len())
             .map_err(|_| Decline::new("a class pattern with too many sub-patterns"))?;
         let before_star = star.unwrap_or(positional.len());

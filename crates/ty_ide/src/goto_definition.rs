@@ -101,7 +101,10 @@ pub fn goto_definition(
 #[cfg(test)]
 pub(super) mod test {
 
-    use crate::tests::{CursorTest, IntoDiagnostic, SitePackagesCursorTestBuilder, cursor_test};
+    use crate::tests::{
+        CursorTest, IntoDiagnostic, SitePackagesCursorTestBuilder, cursor_test,
+        pytest_cursor_test_builder,
+    };
     use crate::{NavigationTargets, RangedValue, goto_definition};
     use insta::assert_snapshot;
     use ruff_db::diagnostic::{
@@ -110,6 +113,18 @@ pub(super) mod test {
     };
     use ruff_python_ast::PythonVersion;
     use ruff_text_size::Ranged;
+
+    #[test]
+    fn mapping_capture_recovered_as_expression_has_no_definition() {
+        let test = cursor_test(
+            "
+            last = 1
+            match subject:
+                case 1 + {**first, **la<CURSOR>st}: pass
+            ",
+        );
+        assert_eq!(test.goto_definition(), "No goto target found");
+    }
 
     #[test]
     fn goto_definition_does_not_mix_global_and_nonlocal_comprehension_walruses() {
@@ -199,72 +214,6 @@ def f(items):
         3 |     [[(last := item) for item in items] for _ in [1]]
           |        ----
         ");
-    }
-
-    pub(crate) fn pytest_cursor_test_builder() -> SitePackagesCursorTestBuilder {
-        let mut builder = CursorTest::builder().with_site_packages();
-        builder
-            .site_packages(
-                "_pytest/__init__.pyi",
-                r#"
-                "#,
-            )
-            // basedpython: a plugin name is resolved through the plugins pytest's configuration
-            // module declares, `builtin_plugins` saying which are imported from `_pytest`
-            .site_packages(
-                "_pytest/config/__init__.py",
-                r#"
-                default_plugins = ()
-                builtin_plugins = {*default_plugins}
-                "#,
-            )
-            .site_packages(
-                "_pytest/fixtures.pyi",
-                r#"
-                from typing import Any, Callable
-
-                def fixture(
-                    function: Callable[..., Any] | None = ...,
-                    *,
-                    name: str | None = ...,
-                ) -> Any: ...
-
-                class FixtureRequest:
-                    def getfixturevalue(self, argname: str) -> Any: ...
-                "#,
-            )
-            .site_packages(
-                "_pytest/mark/__init__.pyi",
-                r#"
-                "#,
-            )
-            .site_packages(
-                "_pytest/mark/structures.pyi",
-                r#"
-                from typing import Any, TypeVar, overload
-
-                Markable = TypeVar("Markable")
-
-                class MarkDecorator:
-                    @overload
-                    def __call__(self, arg: Markable) -> Markable: ...
-                    @overload
-                    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
-
-                class MarkGenerator:
-                    def __getattr__(self, name: str) -> MarkDecorator: ...
-                "#,
-            )
-            .site_packages(
-                "pytest/__init__.pyi",
-                r#"
-                from _pytest.fixtures import fixture as fixture
-                from _pytest.mark.structures import MarkGenerator
-
-                mark: MarkGenerator
-                "#,
-            );
-        builder
     }
 
     /// a mark's name goes to the line of the configuration that registers its marker

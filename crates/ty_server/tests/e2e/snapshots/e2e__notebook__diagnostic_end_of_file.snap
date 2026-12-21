@@ -161,7 +161,7 @@ expression: diagnostics
       "severity": 1,
       "code": "invalid-syntax",
       "source": "ty",
-      "message": "t-string: unterminated string"
+      "message": "t-string: missing closing quote"
     },
     {
       "range": {
@@ -177,7 +177,7 @@ expression: diagnostics
       "severity": 1,
       "code": "invalid-syntax",
       "source": "ty",
-      "message": "Expected TStringEnd, found newline"
+      "message": "Expected `,`, found newline"
     },
     {
       "range": {

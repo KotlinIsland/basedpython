@@ -77,6 +77,7 @@ use crate::lexical_name_path::lexical_name_path_for_definition;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::place::known_module_symbol;
 use crate::reachability::{is_range_reachable, literal_condition_truthiness};
+use crate::types::call::CallArguments;
 use crate::types::function::{FunctionType, KnownFunction};
 use crate::types::generics::Specialization;
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
@@ -3661,10 +3662,32 @@ pub(super) fn fixture_declaration<'db>(
         }
         _ => return None,
     };
+
+    // Use the indexed flag to avoid reparsing the file if its AST was cleared after checking.
+    if !function_ref.has_decorators() {
+        return None;
+    }
+
+    let inference = function_known_decorators(db, definition);
+    let is_fixture_decorator = |ty: Type<'db>| {
+        ty.as_function_literal()
+            .and_then(|function| function.known(db))
+            .is_some_and(KnownFunction::declares_pytest_fixture)
+    };
+
+    // Reject declarations for which cached data from inference can rule out the required fixture
+    // decorator. This allows us to avoid unnecessary reparsing when the previously checked AST has
+    // been discarded.
+    if !inference
+        .expression_types()
+        .any(|(_, ty)| is_fixture_decorator(ty))
+    {
+        return None;
+    }
+
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let function = function_ref.node(&module);
     let first_decorator = &function.decorator_list.first()?.expression;
-    let inference = function_known_decorators(db, definition);
     let expression = if is_static_method_of_class(db, definition, function) {
         // Pytest discovers fixtures on plugin classes through class attribute access. For
         // example:
@@ -3913,33 +3936,91 @@ pub(super) fn fixture_function<'db>(
         return None;
     };
     let node = function_ref.node(&module);
-    let known_decorators = function_known_decorators(db, function);
-    let basedpython = function
-        .program_file(db)
-        .file(db)
-        .source_type(db)
-        .is_basedpython();
-    // `abc.abstractmethod` marks the function it is given abstract and gives it back, as does
-    // `.by`'s `abstract` modifier, so pytest still calls the function they decorate
-    let passes_function = |decorator: &ast::Decorator| match &decorator.expression {
-        ast::Expr::Name(name) if basedpython && name.ctx == ast::ExprContext::Invalid => {
-            name.id == "abstract"
-        }
-        expression => matches!(
-            known_decorators.expression_type(expression),
-            Some(Type::FunctionLiteral(decorator))
-                if decorator.known(db) == Some(KnownFunction::AbstractMethod)
-        ),
-    };
     let written = node
         .decorator_list
         .iter()
-        .filter(|decorator| !passes_function(decorator))
+        .filter(|decorator| !passes_function(db, function, decorator))
         .count();
     if written != decorators {
         return None;
     }
     infer_definition_types(db, function).function_type(function)
+}
+
+/// returns whether `decorator` of the function `definition` defines gives back the function it is
+/// given. `abc.abstractmethod` marks the function it is given abstract and gives it back, as does
+/// `.by`'s `abstract` modifier, so pytest still calls the function they decorate
+fn passes_function<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    decorator: &ast::Decorator,
+) -> bool {
+    match &decorator.expression {
+        ast::Expr::Name(name)
+            if name.ctx == ast::ExprContext::Invalid
+                && definition
+                    .program_file(db)
+                    .file(db)
+                    .source_type(db)
+                    .is_basedpython() =>
+        {
+            name.id == "abstract"
+        }
+        expression => matches!(
+            function_known_decorators(db, definition).expression_type(expression),
+            Some(Type::FunctionLiteral(decorator))
+                if decorator.known(db) == Some(KnownFunction::AbstractMethod)
+        ),
+    }
+}
+
+/// the callable pytest calls for the fixture the function `definition` defines declares where
+/// decorators below the fixture's stand between it and the function: what applying them to the
+/// function gives, innermost first, as the module does. `None` where no decorator is below the
+/// fixture's, where a `staticmethod` or `classmethod` is, which makes what pytest reads the
+/// fixture's function through a descriptor, or where a decorator cannot be called with what it is
+/// given
+///
+/// an installed plugin's function without a return type gives nothing, as no fixture's body is
+/// read in third-party code
+pub(super) fn decorated_fixture_callable<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    source: super::FixtureSource,
+) -> Option<Type<'db>> {
+    let DefinitionKind::Function(function_ref) = definition.kind(db) else {
+        return None;
+    };
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let node = function_ref.node(&module);
+    if matches!(source, super::FixtureSource::InstalledPlugin) && node.returns.is_none() {
+        return None;
+    }
+    // a `staticmethod` above the fixture's decorator gives back what it holds
+    let fixture_position = usize::from(is_static_method_of_class(db, definition, node));
+    let below = node.decorator_list.get(fixture_position + 1..)?;
+    if below.is_empty()
+        || (definition.scope(db).node(db).scope_kind() == ScopeKind::Class
+            && below
+                .iter()
+                .any(|decorator| is_method_descriptor(db, definition, decorator)))
+    {
+        return None;
+    }
+    let inference = infer_definition_types(db, definition);
+    let mut callable = Type::FunctionLiteral(inference.function_type(definition)?);
+    for decorator in below.iter().rev() {
+        if passes_function(db, definition, decorator) {
+            continue;
+        }
+        callable = inference
+            .expression_type(&decorator.expression)
+            .try_call(db, env, &CallArguments::positional([callable]))
+            .ok()?
+            .return_type(db, env);
+    }
+    Some(callable)
 }
 
 /// the names of every parameter of the function the fixture `definition` declares calls, read off
@@ -4513,7 +4594,7 @@ mod tests {
     };
     use crate::Db as _;
     use crate::db::tests::{TestDb, TestDbBuilder};
-    use crate::types::infer_definition_types;
+    use crate::types::{ProgramEnvironment, binding_type, infer_definition_types};
 
     #[test]
     fn resolves_same_file_fixture_declarations_and_dependencies() {
@@ -6135,6 +6216,39 @@ def pytest_generate_tests(metafunc):
             test.function("test_use").fixture_resolution("value"),
             @"No fixture resolved for parameter `value`"
         );
+    }
+
+    #[test]
+    fn editing_fixture_decorators_updates_the_inferred_parameter_type() {
+        let mut test = PytestTestCase::new("/src/test_example.py", "def test_use(resource): ...");
+
+        for (name, decorator, expected) in [
+            ("resource", "", "str"),
+            ("resource", "@wrap", "bytes"),
+            // no fixture binds the parameter, which keeps its own anonymous type
+            ("other", "@wrap", "resource@test_use"),
+        ] {
+            test.write_file(
+                "/src/conftest.py",
+                &format!(
+                    r#"
+                    from typing import Callable
+                    import pytest
+
+                    def wrap(fn: Callable[[], str]) -> Callable[[], bytes]: ...
+
+                    @pytest.fixture(name="{name}")
+                    {decorator}
+                    def provide() -> str: ...
+                    "#
+                ),
+            );
+            assert_eq!(
+                test.function("test_use").parameter_type("resource"),
+                expected,
+                "fixture name {name:?}, decorator {decorator:?}",
+            );
+        }
     }
 
     #[test]
@@ -8226,7 +8340,7 @@ resource = None
             }
         }
 
-        fn write_file(&mut self, path: &'static str, source: &'static str) {
+        fn write_file(&mut self, path: &'static str, source: &str) {
             self.db
                 .write_file(path, dedent(source))
                 .expect("valid pytest test file update");
@@ -8343,6 +8457,13 @@ resource = None
             .display(&[diagnostic])
             .to_string()
             .replace('\\', "/")
+        }
+
+        fn parameter_type(&self, name: &str) -> String {
+            let db = &self.test.db;
+            let parameter = self.parameter_definition(name);
+            let env = ProgramEnvironment::from_definition(parameter);
+            binding_type(db, parameter).display(db, &env).to_string()
         }
 
         fn parameter_definition<'db>(&'db self, parameter_name: &str) -> Definition<'db> {

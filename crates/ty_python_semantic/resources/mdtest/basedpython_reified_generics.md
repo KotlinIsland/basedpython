@@ -657,7 +657,6 @@ info: `Buffer` has no `__class_getitem__` on some python version the program sup
 info: test with `isinstance(value, Buffer)`, which asks only about the class
 info: `chk` tests a value against its type parameter `T`
 
-
 error[erased-type-check]: `is Buffer` cannot be checked at runtime: the target class cannot be subscripted
  --> src/main.by:9:12
   |
@@ -665,7 +664,6 @@ error[erased-type-check]: `is Buffer` cannot be checked at runtime: the target c
   |            ^^^^^^^^^^^
 info: `Buffer` has no `__class_getitem__` on some python version the program supports, and a type parameter with a default makes it ask for a specialization even written bare
 info: test with `isinstance(value, Buffer)`, which asks only about the class
-
 
 error[erased-type-check]: `is Buffer[bytes]` cannot be checked at runtime: the target class cannot be subscripted
   --> src/main.by:12:12

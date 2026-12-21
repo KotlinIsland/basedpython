@@ -2756,7 +2756,6 @@ error[missing-argument]: No argument provided for required parameter `y` of clas
 13 | C(3, "")
    | ^^^^^^^^
 
-
 error[too-many-positional-arguments]: Too many positional arguments to class `C`: expected 1, got 2
   --> src/mdtest_snippet.py:13:6
    |

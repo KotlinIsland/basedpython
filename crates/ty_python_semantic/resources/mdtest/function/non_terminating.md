@@ -140,8 +140,8 @@ def f() -> int:  # error: [non-terminating-function]
 
 ## a way out through an exception handler
 
-a `return` in an `except` clause around a loop that can raise, or in a `finally` suite around any
-loop, is a way out of the function
+a `return` in an `except` clause or a `finally` suite around a loop that can raise is a way out of
+the function
 
 ```py
 def f() -> int:  # ok
@@ -152,6 +152,18 @@ def f() -> int:  # ok
         return 1
 
 def g() -> int:  # ok
+    try:
+        while True:
+            print("waiting")
+    finally:
+        return 1
+```
+
+a loop that can't raise never reaches either, as an interruption such as a signal is not taken for
+an exception that could leave the `try`
+
+```py
+def h() -> int:  # error: [non-terminating-function]
     try:
         while True:
             pass

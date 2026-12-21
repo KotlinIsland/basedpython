@@ -244,8 +244,7 @@ def h(flag: int):
 ```
 
 A `break` in the `finally` suite swallows the exception too, and the function goes on after the
-loop. The flow after a `finally` suite is only followed from the state the `try` suite finished in,
-so that way out is not seen yet:
+loop:
 
 ```py
 def breaks_in_finally():
@@ -261,8 +260,7 @@ def k(flag: bool):
         breaks_in_finally()
     else:
         x = "test"
-    # TODO: `breaks_in_finally()` returns, so this should be `Literal["call", "test"]`
-    reveal_type(x)  # revealed: Literal["test"]
+    reveal_type(x)  # revealed: Literal["call", "test"]
 ```
 
 ## recursion

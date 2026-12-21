@@ -13276,7 +13276,9 @@ def test_not_given(missing) -> None:  # no diagnostic
 
 pytest passes on what a fixture's function returns, or for a generator function, what it first
 yields. So a fixture that returns an iterator provides the iterator. A decorator below the fixture's
-decides what the fixture calls, so the function's annotation no longer says.
+decides what the fixture calls, so it is applied, as pytest applies it, and the fixture provides
+what calling the result gives: a `@contextmanager` gives a context manager, which pytest does not
+enter.
 
 ```toml
 [environment]
@@ -13340,7 +13342,7 @@ def decorated() -> Generator[int]:
 def test_it(yielded, returned, decorated) -> None:
     reveal_type(yielded)  # revealed: int
     reveal_type(returned)  # revealed: Iterator[int]
-    reveal_type(decorated)  # revealed: decorated@test_it
+    reveal_type(decorated)  # revealed: _GeneratorContextManager[int, None, None, Unknown, Unknown, Unknown]
 
 class TestMethods:
     @pytest.fixture
@@ -13349,7 +13351,7 @@ class TestMethods:
         yield 1
 
     def test_it(self, decorated_method) -> None:
-        reveal_type(decorated_method)  # revealed: decorated_method@test_it
+        reveal_type(decorated_method)  # revealed: _GeneratorContextManager[int, None, None, Unknown, Unknown, Unknown]
 ```
 
 A fixture without a return annotation provides the type an undeclared attribute would declare if the
@@ -30218,8 +30220,8 @@ def test_cycle(first, second) -> None:  # no diagnostic
 ### What a plugin's fixture provides
 
 A fixture that yields provides what it yields, and one that returns an iterator provides the
-iterator. A decorator below the fixture's decides what the fixture returns, so the annotation no
-longer says.
+iterator. A decorator below the fixture's is applied, as pytest applies it, and the fixture provides
+what calling the result gives.
 
 ```toml
 [environment]
@@ -30294,7 +30296,7 @@ providing = pytest_providing
 def test_it(yielded, returned, decorated) -> None:
     reveal_type(yielded)  # revealed: int
     reveal_type(returned)  # revealed: Iterator[int]
-    reveal_type(decorated)  # revealed: decorated@test_it
+    reveal_type(decorated)  # revealed: _GeneratorContextManager[int, None, None, Unknown, Unknown, Unknown]
 ```
 
 ### A plugin's fixture is not used where something nearer may supply the argument

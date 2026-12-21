@@ -29,37 +29,40 @@ Module(
                             arguments: PatternArguments {
                                 range: 9..15,
                                 node_index: NodeIndex(None),
-                                patterns: [
-                                    MatchAs(
-                                        PatternMatchAs {
-                                            node_index: NodeIndex(None),
-                                            range: 10..11,
-                                            pattern: None,
-                                            name: Some(
-                                                Identifier {
-                                                    id: Name("x"),
-                                                    range: 10..11,
-                                                    node_index: NodeIndex(None),
-                                                },
-                                            ),
-                                        },
+                                items: [
+                                    Pattern(
+                                        MatchAs(
+                                            PatternMatchAs {
+                                                node_index: NodeIndex(None),
+                                                range: 10..11,
+                                                pattern: None,
+                                                name: Some(
+                                                    Identifier {
+                                                        id: Name("x"),
+                                                        range: 10..11,
+                                                        node_index: NodeIndex(None),
+                                                    },
+                                                ),
+                                            },
+                                        ),
                                     ),
-                                    MatchAs(
-                                        PatternMatchAs {
-                                            node_index: NodeIndex(None),
-                                            range: 13..14,
-                                            pattern: None,
-                                            name: Some(
-                                                Identifier {
-                                                    id: Name("y"),
-                                                    range: 13..14,
-                                                    node_index: NodeIndex(None),
-                                                },
-                                            ),
-                                        },
+                                    Pattern(
+                                        MatchAs(
+                                            PatternMatchAs {
+                                                node_index: NodeIndex(None),
+                                                range: 13..14,
+                                                pattern: None,
+                                                name: Some(
+                                                    Identifier {
+                                                        id: Name("y"),
+                                                        range: 13..14,
+                                                        node_index: NodeIndex(None),
+                                                    },
+                                                ),
+                                            },
+                                        ),
                                     ),
                                 ],
-                                keywords: [],
                             },
                         },
                     ),

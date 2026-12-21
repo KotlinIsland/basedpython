@@ -997,6 +997,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         let db = self.db();
 
+        // the specialization each matching overload's return type is solved with, by binding and
+        // overload index: the call's own, until a covariant fluid argument puts its eventual
+        // specialization in for the type variables it solves
+        let mut observed_specializations: FxHashMap<(usize, usize), Specialization<'db>> =
+            FxHashMap::default();
+
         for (argument_index, argument) in arguments.iter_source_order().enumerate() {
             let argument_value = match argument {
                 ast::ArgOrKeyword::Arg(expr) => expr,
@@ -1013,10 +1019,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 continue;
             }
 
-            for callable_binding in bindings.iter_flat_mut() {
+            for (binding_index, callable_binding) in bindings.iter_flat_mut().enumerate() {
                 let receiver_offset = usize::from(callable_binding.bound_type.is_some());
 
-                for (_, overload) in callable_binding.matching_overloads_mut() {
+                for (overload_index, overload) in callable_binding.matching_overloads_mut() {
                     // Checker intrinsics observe without becoming observers.
                     if overload
                         .callable_type
@@ -1102,11 +1108,24 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                                     signature_context,
                                 );
                                 if builder.infer(parameter_ty, eventual).is_ok() {
+                                    // basedpython: the eventual specialization solves only the
+                                    // type variables this parameter mentions. the others keep
+                                    // the solution the return type has so far, so with a fluid
+                                    // `xs`, `p("a", xs)` with `p(lookup: L, rows: list[T] | None)
+                                    // -> tuple[L, T]` keeps `L` as `Literal["a"]`, where it was
+                                    // left unsolved
+                                    let solved_with = *observed_specializations
+                                        .entry((binding_index, overload_index))
+                                        .or_insert(specialization);
                                     let eventual_specialization =
-                                        builder.build_merged_with(|_, bounds| {
-                                            let lower = bounds?.inference_lower()?;
-                                            Some(lower)
+                                        builder.build_merged_with(|typevar, bounds| match bounds {
+                                            Some(bounds) => bounds.inference_lower(),
+                                            None => solved_with.get(db, typevar),
                                         });
+                                    observed_specializations.insert(
+                                        (binding_index, overload_index),
+                                        eventual_specialization,
+                                    );
                                     overload.return_ty =
                                         return_ty.apply_specialization(db, eventual_specialization);
                                 }

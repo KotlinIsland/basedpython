@@ -934,8 +934,7 @@ fn predicate_contains_special_cased_condition<'db>(
         PredicateNode::IsNonTerminalCall(_)
         | PredicateNode::AssertsCall(_)
         | PredicateNode::ContextManagerSuppresses { .. }
-        | PredicateNode::FinallyNormalPathImpossible { .. }
-        | PredicateNode::OrPatternAlternative(_)
+        | PredicateNode::FlowAlternative(_)
         | PredicateNode::StarImportPlaceholder(_)
         | PredicateNode::ReadAsType { .. } => return false,
     };

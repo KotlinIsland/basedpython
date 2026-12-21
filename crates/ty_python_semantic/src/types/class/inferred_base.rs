@@ -492,7 +492,7 @@ fn method_overrides<'db>(
             } else {
                 None
             };
-            if parameter.inferred_annotation {
+            if parameter.has_inferred_annotation() {
                 continue;
             }
             if let Some(corresponding) = corresponding {

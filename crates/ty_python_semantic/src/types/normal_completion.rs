@@ -12,7 +12,8 @@
 //!
 //! so the question is first answered here from the body's control flow: the reachability decision
 //! diagram the semantic index already builds for the body
-//! ([`UseDefMap::normal_exit_reachability`]), decided without inferring any expression:
+//! ([`ty_python_core::UseDefMap::normal_exit_reachability`]), decided without inferring any
+//! expression:
 //!
 //! - `raise`, `return`, `break` and `continue` are already part of the diagram's shape
 //! - a condition is known only when it is a literal the type of which would be known too
@@ -63,17 +64,14 @@ use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use std::cell::Cell;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use ty_module_resolver::{
     ImportingFile, Module, ModuleName, resolve_module, resolve_module_for_import_from,
 };
 use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
 use ty_python_core::predicate::CallableAndCallExpr;
-use ty_python_core::reachability_constraints::ScopedReachabilityConstraintId;
 use ty_python_core::scope::{NodeWithScopeRef, ScopeId};
-use ty_python_core::{
-    ProgramFile, Truthiness, UseDefMap, global_scope, semantic_index, use_def_map,
-};
+use ty_python_core::{ProgramFile, Truthiness, global_scope, semantic_index, use_def_map};
 
 use crate::place::implicit_builtins_symbol_scope;
 use crate::reachability::{PredicateReading, evaluate_with_reading, is_non_terminal_call};
@@ -273,8 +271,6 @@ pub(crate) fn function_body_completion<'db>(
         db,
         env: ProgramEnvironment::from_scope(body_scope),
         scope: body_scope,
-        use_def,
-        continuations: FxHashMap::default(),
     };
     evaluate_with_reading(
         db,
@@ -286,17 +282,13 @@ pub(crate) fn function_body_completion<'db>(
 }
 
 /// decides a scope's reachability predicates from control flow alone
-struct ControlFlowReading<'a, 'db> {
+struct ControlFlowReading<'db> {
     db: &'db dyn Db,
     env: ProgramEnvironment<'db>,
     scope: ScopeId<'db>,
-    use_def: &'a UseDefMap<'db>,
-    /// a sequence of `finally` suites nests each one's continuation in the next, so each is
-    /// evaluated once
-    continuations: FxHashMap<ScopedReachabilityConstraintId, Truthiness>,
 }
 
-impl<'db> PredicateReading<'db> for ControlFlowReading<'_, 'db> {
+impl<'db> PredicateReading<'db> for ControlFlowReading<'db> {
     fn types(&self) -> Option<&ProgramEnvironment<'db>> {
         None
     }
@@ -328,29 +320,6 @@ impl<'db> PredicateReading<'db> for ControlFlowReading<'_, 'db> {
             )
             | None => Truthiness::Ambiguous,
         }
-    }
-
-    fn continuation(
-        &mut self,
-        scope: ScopeId<'db>,
-        continuation: ScopedReachabilityConstraintId,
-    ) -> Truthiness {
-        if scope != self.scope {
-            return Truthiness::Ambiguous;
-        }
-        if let Some(reachability) = self.continuations.get(&continuation) {
-            return *reachability;
-        }
-        let use_def = self.use_def;
-        let reachability = evaluate_with_reading(
-            self.db,
-            use_def.reachability_constraints(),
-            use_def.predicates(),
-            continuation,
-            self,
-        );
-        self.continuations.insert(continuation, reachability);
-        reachability
     }
 }
 

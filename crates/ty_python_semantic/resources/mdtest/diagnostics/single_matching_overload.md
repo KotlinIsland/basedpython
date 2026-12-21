@@ -1,7 +1,5 @@
 # Single matching overload
 
-<!-- snapshot-diagnostics -->
-
 ## Limited number of overloads
 
 `overloaded.pyi`:
@@ -20,7 +18,23 @@ def f(x: int, y: int) -> int: ...
 ```py
 from overloaded import f
 
-f("a")  # error: [invalid-argument-type]
+f("a")  # snapshot: invalid-argument-type
+```
+
+```snapshot
+error[invalid-argument-type]: Argument to function `f` is incorrect
+ --> src/mdtest_snippet.py:3:3
+  |
+3 | f("a")  # snapshot: invalid-argument-type
+  |   ^^^ Expected `int`, found `Literal["a"]`
+info: Matching overload defined here
+ --> src/overloaded.pyi:6:5
+  |
+6 | def f(x: int) -> int: ...
+  |     ^ ------ Parameter declared here
+info: Non-matching overloads for function `f`:
+info:   () -> None
+info:   (x: int, y: int) -> int
 ```
 
 ## Bound method overloads preserve original positions
@@ -37,7 +51,7 @@ class Other:
 
 class Base:
     @overload
-    def f(self: Other, x: bytes) -> bytes: ...  # error: [inconsistent-overload-implementation]
+    def f(self: Other, x: bytes) -> bytes: ...  # snapshot: inconsistent-overload-implementation
     @overload
     def f(self, x: int) -> int: ...
     @overload
@@ -49,7 +63,37 @@ class Base:
     ) -> bytes | int | str:
         return x
 
-Base().f("ok", "bad")  # error: [invalid-argument-type]
+Base().f("ok", "bad")  # snapshot: invalid-argument-type
+```
+
+```snapshot
+error[inconsistent-overload-implementation]: Implementation does not accept all arguments of this overload
+  --> src/mdtest_snippet.py:8:9
+   |
+ 8 |     def f(self: Other, x: bytes) -> bytes: ...  # snapshot: inconsistent-overload-implementation
+   |         ^
+ 9 |     @overload
+10 |     def f(self, x: int) -> int: ...
+11 |     @overload
+12 |     def f(self, x: str, y: int) -> str: ...
+13 |     def f(
+   |         - Implementation defined here
+info: Implementation signature `(self, x: bytes | int | str, y: int = 0) -> bytes | int | str` is not assignable to overload signature `(self: Other, x: bytes) -> bytes`
+info: parameter `self` has an incompatible type: `Other` is not assignable to `Base`
+
+error[invalid-argument-type]: Argument to bound method `Base.f` is incorrect
+  --> src/mdtest_snippet.py:20:16
+   |
+20 | Base().f("ok", "bad")  # snapshot: invalid-argument-type
+   |                ^^^^^ Expected `int`, found `Literal["bad"]`
+info: Matching overload defined here
+  --> src/mdtest_snippet.py:12:9
+   |
+12 |     def f(self, x: str, y: int) -> str: ...
+   |         ^               ------ Parameter declared here
+info: Non-matching overloads for bound method `f`:
+info:   (self: Other, x: bytes) -> bytes
+info:   (self, x: int) -> int
 ```
 
 ## Call to function with too many unmatched overloads
@@ -193,5 +237,69 @@ from typing import overload
 
 from overloaded import foo
 
-foo("foo")  # error: [invalid-argument-type]
+foo("foo")  # snapshot: invalid-argument-type
+```
+
+```snapshot
+error[invalid-argument-type]: Argument to function `foo` is incorrect
+ --> src/mdtest_snippet.py:5:5
+  |
+5 | foo("foo")  # snapshot: invalid-argument-type
+  |     ^^^^^ Expected `int`, found `Literal["foo"]`
+info: Matching overload defined here
+ --> src/overloaded.pyi:4:5
+  |
+4 | def foo(a: int): ...
+  |     ^^^ ------ Parameter declared here
+info: Non-matching overloads for function `foo`:
+info:   (a: int, b: int, c: int) -> None
+info:   (a: str, b: int, c: int) -> None
+info:   (a: int, b: str, c: int) -> None
+info:   (a: int, b: int, c: str) -> None
+info:   (a: str, b: str, c: int) -> None
+info:   (a: int, b: str, c: str) -> None
+info:   (a: str, b: str, c: str) -> None
+info:   (a: int, b: int, c: int) -> None
+info:   (a: int | float, b: int, c: int) -> None
+info:   (a: int, b: int | float, c: int) -> None
+info:   (a: int, b: int, c: int | float) -> None
+info:   (a: int | float, b: int | float, c: int) -> None
+info:   (a: int, b: int | float, c: int | float) -> None
+info:   (a: int | float, b: int | float, c: int | float) -> None
+info:   (a: str, b: str, c: str) -> None
+info:   (a: int | float, b: str, c: str) -> None
+info:   (a: str, b: int | float, c: str) -> None
+info:   (a: str, b: str, c: int | float) -> None
+info:   (a: int | float, b: int | float, c: str) -> None
+info:   (a: str, b: int | float, c: int | float) -> None
+info:   (a: int | float, b: int | float, c: int | float) -> None
+info:   (a: list[int], b: list[int], c: list[int]) -> None
+info:   (a: list[str], b: list[int], c: list[int]) -> None
+info:   (a: list[int], b: list[str], c: list[int]) -> None
+info:   (a: list[int], b: list[int], c: list[str]) -> None
+info:   (a: list[str], b: list[str], c: list[int]) -> None
+info:   (a: list[int], b: list[str], c: list[str]) -> None
+info:   (a: list[str], b: list[str], c: list[str]) -> None
+info:   (a: list[int], b: list[int], c: list[int]) -> None
+info:   (a: list[int | float], b: list[int], c: list[int]) -> None
+info:   (a: list[int], b: list[int | float], c: list[int]) -> None
+info:   (a: list[int], b: list[int], c: list[int | float]) -> None
+info:   (a: list[int | float], b: list[int | float], c: list[int]) -> None
+info:   (a: list[int], b: list[int | float], c: list[int | float]) -> None
+info:   (a: list[int | float], b: list[int | float], c: list[int | float]) -> None
+info:   (a: list[str], b: list[str], c: list[str]) -> None
+info:   (a: list[int | float], b: list[str], c: list[str]) -> None
+info:   (a: list[str], b: list[int | float], c: list[str]) -> None
+info:   (a: list[str], b: list[str], c: list[int | float]) -> None
+info:   (a: list[int | float], b: list[int | float], c: list[str]) -> None
+info:   (a: list[str], b: list[int | float], c: list[int | float]) -> None
+info:   (a: list[int | float], b: list[int | float], c: list[int | float]) -> None
+info:   (a: bool, b: bool, c: bool) -> None
+info:   (a: str, b: bool, c: bool) -> None
+info:   (a: bool, b: str, c: bool) -> None
+info:   (a: bool, b: bool, c: str) -> None
+info:   (a: str, b: str, c: bool) -> None
+info:   (a: bool, b: str, c: str) -> None
+info:   (a: str, b: str, c: str) -> None
+info: ... omitted 12 overloads
 ```

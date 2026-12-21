@@ -1090,6 +1090,73 @@ mod tests {
         }
     }
 
+    /// Creates a cursor test with a stub for the pytest fixture decorator.
+    pub(super) fn pytest_cursor_test_builder() -> SitePackagesCursorTestBuilder {
+        let mut builder = CursorTest::builder().with_site_packages();
+        builder
+            .site_packages(
+                "_pytest/__init__.pyi",
+                r#"
+                "#,
+            )
+            // basedpython: a plugin name is resolved through the plugins pytest's configuration
+            // module declares, `builtin_plugins` saying which are imported from `_pytest`
+            .site_packages(
+                "_pytest/config/__init__.py",
+                r#"
+                default_plugins = ()
+                builtin_plugins = {*default_plugins}
+                "#,
+            )
+            .site_packages(
+                "_pytest/fixtures.pyi",
+                r#"
+                from typing import Any, Callable
+
+                def fixture(
+                    function: Callable[..., Any] | None = ...,
+                    *,
+                    name: str | None = ...,
+                ) -> Any: ...
+
+                class FixtureRequest:
+                    def getfixturevalue(self, argname: str) -> Any: ...
+                "#,
+            )
+            .site_packages(
+                "_pytest/mark/__init__.pyi",
+                r#"
+                "#,
+            )
+            .site_packages(
+                "_pytest/mark/structures.pyi",
+                r#"
+                from typing import Any, TypeVar, overload
+
+                Markable = TypeVar("Markable")
+
+                class MarkDecorator:
+                    @overload
+                    def __call__(self, arg: Markable) -> Markable: ...
+                    @overload
+                    def __call__(self, *args: Any, **kwargs: Any) -> MarkDecorator: ...
+
+                class MarkGenerator:
+                    def __getattr__(self, name: str) -> MarkDecorator: ...
+                "#,
+            )
+            .site_packages(
+                "pytest/__init__.pyi",
+                r#"
+                from _pytest.fixtures import fixture as fixture
+                from _pytest.mark.structures import MarkGenerator
+
+                mark: MarkGenerator
+                "#,
+            );
+        builder
+    }
+
     fn add_source(
         sources: &mut Vec<Source>,
         path: impl Into<SystemPathBuf>,

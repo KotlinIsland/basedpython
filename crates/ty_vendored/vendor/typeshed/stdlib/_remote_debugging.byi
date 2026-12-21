@@ -59,6 +59,8 @@ final class TaskInfo(structseq[object], tuple[int, str, list[CoroInfo], list[Cor
 
     let awaited_by: list[CoroInfo]
 
+    let is_future: bool
+
 final class ThreadInfo(structseq[object], tuple[int, int, list[_Frame]]):
     """Information about a thread"""
 

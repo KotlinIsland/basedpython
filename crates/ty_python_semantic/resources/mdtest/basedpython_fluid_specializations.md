@@ -834,6 +834,28 @@ x.append("s")
 reveal_type(x)  # revealed: list[int | str]
 ```
 
+the eventual specialization solves only the typevars the observing parameter mentions, so the rest
+of the call's solution stays as it is:
+
+```py
+from typing import Sequence
+
+def tag[L: str, T](label: L, rows: Sequence[T] | None) -> tuple[L, Sequence[T]]:
+    return (label, rows or [])
+
+def zipped[A, B](first: Sequence[A], second: Sequence[B]) -> tuple[Sequence[A], Sequence[B]]:
+    return (first, second)
+
+rows = [1]
+names = ["n"]
+tagged = tag("a", rows)
+both = zipped(names, rows)
+reveal_type(tagged)  # revealed: tuple[Literal["a"], Sequence[int | str]]
+reveal_type(both)  # revealed: tuple[Sequence[str], Sequence[int | str]]
+
+rows.append("s")
+```
+
 but only when the result is actually captured — a discarded result is an observer that does not
 survive the call:
 

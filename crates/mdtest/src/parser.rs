@@ -5,18 +5,17 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use indexmap::{IndexMap, map::Entry};
 use ruff_db::system::{SystemPath, SystemPathBuf};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxHashMap;
 
 use ruff_index::{IndexVec, newtype_index};
 use ruff_python_trivia::Cursor;
-use ruff_source_file::{LineIndex, LineRanges, OneIndexed};
+use ruff_source_file::{LineIndex, LineRanges, OneIndexed, UniversalNewlines};
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 use rustc_stable_hash::{FromStableHash, SipHasher128Hash, StableSipHasher128};
 use serde::Deserialize;
 
-/// Parse the Markdown `source` as a test suite with given `title`.
+/// Parses a Markdown test suite, concatenating snippets for the same file in each section.
 ///
 /// `validate_config` is invoked once for every literally-declared `toml` config block
 /// (after deserialization, before it replaces the section's inherited config) so callers
@@ -29,8 +28,26 @@ pub fn parse<'s, C>(
 where
     C: Clone + Default + for<'de> Deserialize<'de>,
 {
-    let parser = Parser::new(title, source, validate_config);
-    parser.parse()
+    Parser::new(
+        title,
+        source,
+        FileGrouping::ByPath(FxHashMap::default()),
+        validate_config,
+    )
+    .parse()
+}
+
+/// Parses each example as a separate file in Markdown order, even when several
+/// examples in a section use the same language or path. Section configuration
+/// and inline snapshots work as in [`parse`].
+pub fn parse_standalone<'s, C>(
+    title: &'s str,
+    source: &'s str,
+) -> anyhow::Result<MarkdownTestSuite<'s, C>>
+where
+    C: Clone + Default + for<'de> Deserialize<'de>,
+{
+    Parser::new(title, source, FileGrouping::Standalone, |_| Ok(())).parse()
 }
 
 /// A parsed markdown file containing tests.
@@ -38,6 +55,8 @@ where
 /// Borrows from the source string and filepath it was created from.
 #[derive(Debug)]
 pub struct MarkdownTestSuite<'s, C> {
+    pub(crate) source: &'s str,
+
     /// Header sections.
     sections: IndexVec<SectionId, Section<'s, C>>,
 
@@ -151,28 +170,25 @@ impl<'m, 's, C> MarkdownTest<'m, 's, C> {
         &self.section.config
     }
 
-    /// Start of the `<!-- snapshot-diagnostics -->` directive applying to this section.
-    pub fn snapshot_diagnostics_offset(&self) -> Option<TextSize> {
-        self.section
-            .directives
-            .offset(MdtestDirective::SnapshotDiagnostics)
-    }
-
     #[expect(clippy::result_unit_err)]
     pub fn should_expect_panic(&self) -> Result<Option<&str>, ()> {
-        self.section.directives.get(MdtestDirective::ExpectPanic)
+        self.section
+            .directives
+            .get(&MdtestDirective::ExpectPanic)
+            .map(Option::as_deref)
+            .ok_or(())
     }
 
     pub fn should_skip_pulling_types(&self) -> bool {
         self.section
             .directives
-            .has_directive_set(MdtestDirective::PullTypesSkip)
+            .contains_key(&MdtestDirective::PullTypesSkip)
     }
 }
 
 /// Iterator yielding all [`MarkdownTest`]s in a [`MarkdownTestSuite`].
 #[derive(Debug)]
-pub struct MarkdownTestIterator<'m, 's, C> {
+pub(crate) struct MarkdownTestIterator<'m, 's, C> {
     suite: &'m MarkdownTestSuite<'s, C>,
     current_file_index: usize,
 }
@@ -212,12 +228,12 @@ struct SectionId;
 /// [`MarkdownTest`]), or it may contain nested sections (headers with more `#` characters), but
 /// not both.
 #[derive(Debug)]
-pub struct Section<'s, C> {
+struct Section<'s, C> {
     title: &'s str,
     level: u8,
     parent_id: Option<SectionId>,
     config: C,
-    directives: MdtestDirectives,
+    directives: FxHashMap<MdtestDirective, Option<String>>,
 }
 
 #[newtype_index]
@@ -225,10 +241,10 @@ struct EmbeddedFileId;
 
 /// Holds information about the start and the end of a code block in a Markdown file.
 ///
-/// The start is the offset of the first triple-backtick in the code block, and the end is the
-/// offset immediately after the closing triple-backtick.
+/// The range starts at the first opening backtick and ends after the closing
+/// fence, excluding its newline.
 #[derive(Debug, Copy, Clone)]
-pub struct BacktickOffsets(TextRange);
+pub(crate) struct BacktickOffsets(TextRange);
 
 impl Ranged for BacktickOffsets {
     fn range(&self) -> TextRange {
@@ -242,7 +258,7 @@ pub(crate) struct InlineSnapshotBlock<'s> {
     pub(crate) expected: &'s str,
 
     /// The range of the inline snapshot block, including both fences.
-    pub(crate) range: BacktickOffsets,
+    range: BacktickOffsets,
 }
 
 impl Ranged for InlineSnapshotBlock<'_> {
@@ -251,96 +267,8 @@ impl Ranged for InlineSnapshotBlock<'_> {
     }
 }
 
-/// Holds information about the position and length of all code blocks that are part of
-/// a single embedded file in a Markdown file. This is used to reconstruct absolute line
-/// numbers (in the Markdown file) from relative line numbers (in the embedded file).
-///
-/// If we have a Markdown section with multiple code blocks like this:
-///
-///    01   # Test
-///    02
-///    03   Part 1:
-///    04
-///    05   ```py
-///    06   a = 1    # Relative line number: 1
-///    07   b = 2    # Relative line number: 2
-///    08   ```
-///    09
-///    10   Part 2:
-///    11
-///    12   ```py
-///    13   c = 3    # Relative line number: 3
-///    14   ```
-///
-/// We want to reconstruct the absolute line number (left) from relative
-/// line numbers. The information we have is the start line and the line
-/// count of each code block:
-///
-///    - Block 1: (start =  5, count = 2)
-///    - Block 2: (start = 12, count = 1)
-///
-/// For example, if we see a relative line number of 3, we see that it is
-/// larger than the line count of the first block, so we subtract the line
-/// count of the first block, and then add the new relative line number (1)
-/// to the absolute start line of the second block (12), resulting in an
-/// absolute line number of 13.
-pub(crate) struct EmbeddedFileSourceMap {
-    start_line_and_line_count: Vec<(usize, usize)>,
-}
-
-impl EmbeddedFileSourceMap {
-    pub(crate) fn new(
-        md_index: &LineIndex,
-        dimensions: impl IntoIterator<Item = BacktickOffsets>,
-    ) -> EmbeddedFileSourceMap {
-        EmbeddedFileSourceMap {
-            start_line_and_line_count: dimensions
-                .into_iter()
-                .map(|d| {
-                    let start_line = md_index.line_index(d.start()).get();
-                    let end_line = md_index.line_index(d.end()).get();
-                    let code_line_count = (end_line - start_line) - 1;
-                    (start_line, code_line_count)
-                })
-                .collect(),
-        }
-    }
-
-    /// Returns the absolute line number in the markdown file for a given line number
-    /// relative to the concatenated code blocks.
-    ///
-    /// Returns an `Err` if the relative line number is out of bounds where
-    /// the returned value is the absolute line number of the last code block.
-    ///
-    /// # Panics
-    ///  If called when the markdown file has no code blocks.
-    pub(crate) fn to_absolute_line_number(
-        &self,
-        relative_line_number: OneIndexed,
-    ) -> std::result::Result<OneIndexed, OneIndexed> {
-        let mut relative_line_number = relative_line_number.get();
-
-        for (start_line, line_count) in &self.start_line_and_line_count {
-            if relative_line_number > *line_count {
-                relative_line_number -= *line_count;
-            } else {
-                let absolute_line_number = start_line + relative_line_number;
-                return Ok(OneIndexed::new(absolute_line_number)
-                    .expect("absolute line number must be >= 1"));
-            }
-        }
-
-        let last_line_number = self
-            .start_line_and_line_count
-            .last()
-            .and_then(|(start_line, line_count)| OneIndexed::new(start_line + line_count));
-
-        Err(last_line_number.expect("markdown file to have at least one code block"))
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum AutogenKind {
+enum AutogenKind {
     Py,
     Pyi,
     Ipynb,
@@ -361,7 +289,7 @@ impl AutogenKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum EmbeddedFilePath<'s> {
+enum EmbeddedFilePath<'s> {
     Autogenerated(AutogenKind),
     Explicit(&'s str),
 }
@@ -391,7 +319,7 @@ impl EmbeddedFilePath<'_> {
     }
 }
 
-/// A single file embedded in a [`Section`] as a fenced code block.
+/// A file embedded in a Markdown section as one or more fenced code blocks.
 ///
 /// Currently must be a Python file (`py` language), a type stub (`pyi`), a Jupyter notebook
 /// (`ipynb`), an explicitly named TOML file, or a [typeshed `VERSIONS`] file.
@@ -399,7 +327,7 @@ impl EmbeddedFilePath<'_> {
 /// Unnamed TOML blocks configure the test and are not stored as `EmbeddedFile`s. In the future we
 /// plan to support `pth` files as well.
 ///
-/// A checkable embedded file makes its containing [`Section`] into a [`MarkdownTest`] and is
+/// A checkable embedded file makes its containing section into a [`MarkdownTest`] and is
 /// searched for inline-comment assertions to match against diagnostics.
 ///
 /// [typeshed `VERSIONS`]: https://github.com/python/typeshed/blob/c546278aae47de0b2b664973da4edb613400f6ce/stdlib/VERSIONS#L1-L18
@@ -410,17 +338,47 @@ pub struct EmbeddedFile<'s> {
     pub lang: &'s str,
     pub code: Cow<'s, str>,
     /// The checkable code blocks
-    pub code_blocks: Vec<CodeBlock<'s>>,
+    pub(crate) code_blocks: Vec<CodeBlock<'s>>,
 }
 
 impl EmbeddedFile<'_> {
-    fn append_code(&mut self, backtick_offsets: BacktickOffsets, new_code: &str) {
-        // Treat empty code blocks as non-existent, instead of creating
-        // an additional empty line:
-        if new_code.is_empty() {
-            return;
-        }
+    /// Returns each code block with its original contents, without the newline
+    /// that separates adjacent blocks in the concatenated file.
+    pub fn blocks(&self) -> impl Iterator<Item = (&CodeBlock<'_>, &str)> {
+        self.code_blocks.iter().enumerate().map(|(index, block)| {
+            let start = block.embedded_start_offset().to_usize();
+            let end = self
+                .code_blocks
+                .get(index + 1)
+                .map_or(self.code.len(), |next| {
+                    next.embedded_start_offset().to_usize() - 1
+                });
+            (block, &self.code[start..end])
+        })
+    }
 
+    /// Maps a line in the concatenated file to its line in the Markdown source.
+    /// Lines past the end of the file map to the line before the final closing fence.
+    ///
+    /// For example, if the first block contains two lines of code, line 3 is the
+    /// first line of the second block. If its opening fence is on Markdown line 12,
+    /// the code is on line 13 (`12 + (3 - 2)`).
+    pub(crate) fn markdown_line(&self, index: &LineIndex, line: OneIndexed) -> OneIndexed {
+        let mut remaining = line.get();
+        let mut last_line = OneIndexed::MIN;
+        for block in &self.code_blocks {
+            let opening = index.line_index(block.backticks.start());
+            last_line = index.line_index(block.backticks.end()).saturating_sub(1);
+            let code_lines = last_line.get() - opening.get();
+            if remaining <= code_lines {
+                return opening.saturating_add(remaining);
+            }
+            remaining -= code_lines;
+        }
+        last_line
+    }
+
+    fn append_code(&mut self, backtick_offsets: BacktickOffsets, new_code: &str) {
         let existing_code = self.code.to_mut();
         existing_code.push('\n');
         let start_offset = existing_code.text_len();
@@ -433,7 +391,7 @@ impl EmbeddedFile<'_> {
         });
     }
 
-    pub(crate) fn relative_path(&self) -> &str {
+    fn relative_path(&self) -> &str {
         self.path.as_str()
     }
 
@@ -463,7 +421,7 @@ pub struct CodeBlock<'s> {
     backticks: BacktickOffsets,
     /// The offset in the concatenated file source at which this code block starts.
     embedded_start_offset: TextSize,
-    /// The code block's associated inline snapshot block (capture the expected rendered diagnostics output).
+    /// The expected output associated with this code block, if any.
     inline_snapshot_block: Option<InlineSnapshotBlock<'s>>,
 }
 
@@ -503,12 +461,18 @@ impl SectionStack {
         popped
     }
 
-    fn top(&mut self) -> SectionId {
+    fn top(&self) -> SectionId {
         *self
             .0
             .last()
             .expect("Should never pop the implicit root section")
     }
+}
+
+/// How code blocks in the current section map to embedded files.
+enum FileGrouping<'s> {
+    ByPath(FxHashMap<EmbeddedFilePath<'s>, EmbeddedFileId>),
+    Standalone,
 }
 
 /// Parse the source of a Markdown file into a [`MarkdownTestSuite`].
@@ -533,8 +497,11 @@ struct Parser<'s, C, F> {
     /// Stack of ancestor sections.
     stack: SectionStack,
 
-    /// Names of embedded files in current active section.
-    current_section_files: IndexMap<EmbeddedFilePath<'s>, EmbeddedFileId, FxBuildHasher>,
+    grouping: FileGrouping<'s>,
+
+    /// The file containing the preceding snippet in this section. An ignored
+    /// block or a configuration block breaks the link to that snippet.
+    snapshot_target: Option<EmbeddedFileId>,
 
     /// Whether or not the current section has a config block.
     current_section_has_config: bool,
@@ -548,14 +515,19 @@ where
     C: Clone + Default + for<'de> Deserialize<'de>,
     F: FnMut(&C) -> anyhow::Result<()>,
 {
-    fn new(title: &'s str, source: &'s str, validate_config: F) -> Self {
+    fn new(
+        title: &'s str,
+        source: &'s str,
+        grouping: FileGrouping<'s>,
+        validate_config: F,
+    ) -> Self {
         let mut sections = IndexVec::default();
         let root_section_id = sections.push(Section {
             title,
             level: 0,
             parent_id: None,
             config: C::default(),
-            directives: MdtestDirectives::default(),
+            directives: FxHashMap::default(),
         });
         Self {
             sections,
@@ -565,7 +537,8 @@ where
             preceding_blank_lines: 0,
             explicit_path: None,
             stack: SectionStack::new(root_section_id),
-            current_section_files: IndexMap::default(),
+            grouping,
+            snapshot_target: None,
             current_section_has_config: false,
             validate_config,
         }
@@ -581,6 +554,7 @@ where
         self.files.shrink_to_fit();
 
         MarkdownTestSuite {
+            source: self.source,
             sections: self.sections,
             files: self.files,
         }
@@ -613,11 +587,9 @@ where
     }
 
     fn parse_impl(&mut self) -> anyhow::Result<()> {
-        const SECTION_CONFIG_SNAPSHOT: &str = "snapshot-diagnostics";
         const SECTION_CONFIG_PULLTYPES: &str = "pull-types:skip";
         const SECTION_CONFIG_EXPECT_PANIC: &str = "expect-panic";
         const HTML_COMMENT_ALLOWLIST: &[&str] = &["fmt:on", "fmt:off"];
-        const CODE_BLOCK_END: &[u8] = b"```";
         const HTML_COMMENT_END: &[u8] = b"-->";
 
         while let Some(first) = self.cursor.bump() {
@@ -635,17 +607,6 @@ where
                         };
 
                         match directive {
-                            SECTION_CONFIG_SNAPSHOT => {
-                                anyhow::ensure!(
-                                    value.is_none(),
-                                    "The `{SECTION_CONFIG_SNAPSHOT}` directive \
-                                    does not take a value."
-                                );
-                                self.process_mdtest_directive(
-                                    MdtestDirective::SnapshotDiagnostics,
-                                    None,
-                                )?;
-                            }
                             SECTION_CONFIG_PULLTYPES => {
                                 anyhow::ensure!(
                                     value.is_none(),
@@ -704,9 +665,9 @@ where
                 }
                 '`' => {
                     if self.cursor.eat_char2('`', '`') {
-                        // We saw the triple-backtick beginning of a code block.
-
                         let backtick_offset_start = self.cursor.offset() - "```".text_len();
+                        self.cursor.eat_while(|c| c == '`');
+                        let fence_len = (self.cursor.offset() - backtick_offset_start).to_usize();
 
                         if self.preceding_blank_lines < 1 && self.explicit_path.is_none() {
                             bail!(
@@ -746,32 +707,19 @@ where
                             );
                         };
 
-                        if let Some(position) =
-                            memchr::memmem::find(self.cursor.as_bytes(), CODE_BLOCK_END)
-                        {
-                            let mut code = &self.cursor.as_str()[..position];
-                            self.cursor.skip_bytes(position + CODE_BLOCK_END.len());
-
-                            if code.ends_with('\n') {
-                                code = &code[..code.len() - '\n'.len_utf8()];
-                            }
-
-                            let backtick_offset_end = self.cursor.offset();
-
-                            self.process_code_block(
-                                lang,
-                                code,
-                                ignore,
-                                BacktickOffsets(TextRange::new(
-                                    backtick_offset_start,
-                                    backtick_offset_end,
-                                )),
-                            )?;
-                        } else {
-                            let code_block_start = self.cursor.token_len();
-                            let line = self.source.count_lines(TextRange::up_to(code_block_start));
+                        let Some(code) = self.consume_code_block(fence_len) else {
+                            let line = self.line_number(backtick_offset_start);
                             bail!("Unterminated code block on line {line}.");
-                        }
+                        };
+                        self.process_code_block(
+                            lang,
+                            code,
+                            ignore,
+                            BacktickOffsets(TextRange::new(
+                                backtick_offset_start,
+                                self.cursor.offset(),
+                            )),
+                        )?;
 
                         self.explicit_path = None;
                     } else if self.preceding_blank_lines > 0 {
@@ -818,6 +766,33 @@ where
         Ok(())
     }
 
+    /// Returns the block contents and advances past the closing fence.
+    fn consume_code_block(&mut self, fence_len: usize) -> Option<&'s str> {
+        const CODE_BLOCK_END: &[u8] = b"```";
+
+        let source = self.cursor.as_str();
+        let position = memchr::memmem::find(self.cursor.as_bytes(), CODE_BLOCK_END)?;
+        let end = position + CODE_BLOCK_END.len();
+
+        // Most blocks end with exactly three backticks on their own line.
+        // Only scan line by line for embedded backticks or nonstandard fences.
+        let (start, end) = if fence_len == CODE_BLOCK_END.len()
+            && (position == 0 || source[..position].ends_with('\n'))
+            && matches!(source.as_bytes().get(end), None | Some(b'\n' | b'\r'))
+        {
+            (position, end)
+        } else {
+            let closing = source
+                .universal_newlines()
+                .find(|line| closing_fence_len(line) >= fence_len)?;
+            (closing.start().to_usize(), closing.end().to_usize())
+        };
+
+        self.cursor.skip_bytes(end);
+        let code = &source[..start];
+        Some(code.strip_suffix('\n').unwrap_or(code))
+    }
+
     fn process_header(&mut self, header_level: usize, title: &'s str) -> anyhow::Result<()> {
         self.pop_sections_to_level(header_level);
 
@@ -831,7 +806,7 @@ where
             directives: self.sections[parent].directives.clone(),
         };
 
-        if !self.current_section_files.is_empty() {
+        if self.current_section_has_files() {
             bail!(
                 "Header '{}' not valid inside a test case; parent '{}' has code files.",
                 section.title,
@@ -842,7 +817,7 @@ where
         let section_id = self.sections.push(section);
         self.stack.push(section_id);
 
-        self.current_section_files.clear();
+        self.snapshot_target = None;
         self.current_section_has_config = false;
 
         Ok(())
@@ -859,16 +834,14 @@ where
         let section = self.stack.top();
         let test_name = self.sections[section].title;
 
-        if ignore {
+        if ignore || matches!(lang, "ignore" | "pycon") {
+            self.snapshot_target = None;
             return Ok(());
         }
 
         if lang == "toml" && self.explicit_path.is_none() {
+            self.snapshot_target = None;
             return self.process_config_block(code);
-        }
-
-        if matches!(lang, "ignore" | "pycon") {
-            return Ok(());
         }
 
         if lang == "snapshot" {
@@ -928,33 +901,8 @@ where
             },
         };
 
-        let has_merged_snippets = self.current_section_has_merged_snippets();
-        let has_explicit_file_paths = self.current_section_has_explicit_file_paths();
-
-        match self.current_section_files.entry(path.clone()) {
-            Entry::Vacant(entry) => {
-                if has_merged_snippets {
-                    bail!(
-                        "Merged snippets in test `{test_name}` are not allowed \
-                        in the presence of other files."
-                    );
-                }
-
-                let index = self.files.push(EmbeddedFile {
-                    path: path.clone(),
-                    section,
-                    lang,
-                    code: Cow::Borrowed(code),
-                    code_blocks: vec![CodeBlock {
-                        backticks: backtick_offsets,
-                        embedded_start_offset: TextSize::new(0),
-                        inline_snapshot_block: None,
-                    }],
-                });
-
-                entry.insert(index);
-            }
-            Entry::Occupied(entry) => {
+        if let FileGrouping::ByPath(files) = &mut self.grouping {
+            if let Some(&index) = files.get(&path) {
                 if path.is_explicit() {
                     bail!(
                         "Test `{test_name}` has duplicate files named `{}`.",
@@ -962,31 +910,48 @@ where
                     );
                 }
 
-                if has_explicit_file_paths {
+                if files.len() > 1 {
                     bail!(
                         "Merged snippets in test `{test_name}` are not allowed \
                         in the presence of other files."
                     );
                 }
 
-                let index = *entry.get();
-                self.files[index].append_code(backtick_offsets, code);
+                // Skip empty snippets so they don't add a blank line to the file.
+                if code.is_empty() {
+                    self.snapshot_target = None;
+                } else {
+                    self.files[index].append_code(backtick_offsets, code);
+                    self.snapshot_target = Some(index);
+                }
+                return Ok(());
             }
+
+            if files
+                .values()
+                .any(|id| self.files[*id].code_blocks.len() > 1)
+            {
+                bail!(
+                    "Merged snippets in test `{test_name}` are not allowed \
+                    in the presence of other files."
+                );
+            }
+            files.insert(path.clone(), self.files.next_index());
         }
 
+        let index = self.files.push(EmbeddedFile {
+            path,
+            section,
+            lang,
+            code: Cow::Borrowed(code),
+            code_blocks: vec![CodeBlock {
+                backticks: backtick_offsets,
+                embedded_start_offset: TextSize::ZERO,
+                inline_snapshot_block: None,
+            }],
+        });
+        self.snapshot_target = Some(index);
         Ok(())
-    }
-
-    fn current_section_has_explicit_file_paths(&self) -> bool {
-        self.current_section_files
-            .iter()
-            .any(|(path, _)| path.is_explicit())
-    }
-
-    fn current_section_has_merged_snippets(&self) -> bool {
-        self.current_section_files
-            .values()
-            .any(|id| self.files[*id].code_blocks.len() > 1)
     }
 
     fn process_config_block(&mut self, code: &str) -> anyhow::Result<()> {
@@ -1011,17 +976,16 @@ where
         code: &'s str,
         offsets: BacktickOffsets,
     ) -> anyhow::Result<()> {
-        let Some((_, current_file)) = self.current_section_files.last() else {
+        let Some(index) = self.snapshot_target else {
             let backtick_start = line_number(offsets.start(), self.source);
 
             bail!(
                 "`snapshot` code block on line {backtick_start} \
-                must follow a checkable code block, but section has no files."
+                must follow a checkable code block in the same section."
             );
         };
 
-        let file = &mut self.files[*current_file];
-
+        let file = &mut self.files[index];
         if !file.is_checkable() {
             let backtick_start = line_number(offsets.start(), self.source);
 
@@ -1033,10 +997,10 @@ where
             );
         }
 
-        let code_block = file.code_blocks.last_mut().unwrap();
+        let code_block = file.code_blocks.last_mut().context("Missing code block")?;
 
         if let Some(existing_block) = &code_block.inline_snapshot_block {
-            let code_block_start = line_number(code_block.embedded_start_offset(), self.source);
+            let code_block_start = line_number(code_block.backtick_offsets().start(), self.source);
             let backtick_start = line_number(offsets.start(), self.source);
             let existing_start = line_number(existing_block.range.start(), self.source);
 
@@ -1066,26 +1030,28 @@ where
                  everything else (including TOML configuration blocks).",
             );
         }
-        if !self.current_section_files.is_empty() {
+        if self.current_section_has_files() {
             bail!(
                 "Section config to enable {directive} must come before \
                  everything else (including embedded files).",
             );
         }
 
-        let current_section = &mut self.sections[self.stack.top()];
-        if current_section.directives.has_directive_set(directive) {
+        let directives = &mut self.sections[self.stack.top()].directives;
+        if directives.insert(directive, value).is_some() {
             bail!(
                 "Section config to enable {directive} should appear \
                  at most once.",
             );
         }
-        let offset = self.cursor.offset() - "<!--".text_len();
-        current_section
-            .directives
-            .add_directive(directive, offset, value);
 
         Ok(())
+    }
+
+    fn current_section_has_files(&self) -> bool {
+        self.files
+            .last()
+            .is_some_and(|file| file.section == self.stack.top())
     }
 
     fn pop_sections_to_level(&mut self, level: usize) {
@@ -1093,7 +1059,9 @@ where
             self.stack.pop();
             // We would have errored before pushing a child section if there were files, so we know
             // no parent section can have files.
-            self.current_section_files.clear();
+            if let FileGrouping::ByPath(files) = &mut self.grouping {
+                files.clear();
+            }
         }
     }
 
@@ -1106,10 +1074,24 @@ fn line_number(char_index: TextSize, source: &str) -> u32 {
     source.count_lines(TextRange::up_to(char_index)) + 1
 }
 
+/// Returns the number of backticks on a potential closing fence line, or zero
+/// for ordinary content. Markdown allows up to three spaces before the fence
+/// and only spaces or tabs after it.
+pub(super) fn closing_fence_len(line: &str) -> usize {
+    let unindented = line.trim_start_matches(' ');
+    if line.len() - unindented.len() > 3 || !unindented.starts_with("```") {
+        return 0;
+    }
+    let fence = unindented.trim_end_matches([' ', '\t']);
+    if fence.bytes().all(|byte| byte == b'`') {
+        fence.len()
+    } else {
+        0
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 enum MdtestDirective {
-    /// A directive to enable snapshotting diagnostics.
-    SnapshotDiagnostics,
     /// A directive to skip pull types.
     PullTypesSkip,
 
@@ -1119,49 +1101,17 @@ enum MdtestDirective {
 impl std::fmt::Display for MdtestDirective {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            MdtestDirective::SnapshotDiagnostics => f.write_str("snapshotting diagnostics"),
             MdtestDirective::PullTypesSkip => f.write_str("skipping the pull-types visitor"),
-            MdtestDirective::ExpectPanic => f.write_str("expect test to panic"),
+            MdtestDirective::ExpectPanic => f.write_str("expected panics"),
         }
-    }
-}
-
-/// The directives applied to a Markdown test section.
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MdtestDirectives {
-    directives: FxHashMap<MdtestDirective, (TextSize, Option<String>)>,
-}
-
-impl MdtestDirectives {
-    fn has_directive_set(&self, directive: MdtestDirective) -> bool {
-        self.directives.contains_key(&directive)
-    }
-
-    fn get(&self, directive: MdtestDirective) -> Result<Option<&str>, ()> {
-        self.directives
-            .get(&directive)
-            .map(|(_, s)| s.as_deref())
-            .ok_or(())
-    }
-
-    fn offset(&self, directive: MdtestDirective) -> Option<TextSize> {
-        self.directives.get(&directive).map(|(offset, _)| *offset)
-    }
-
-    fn add_directive(
-        &mut self,
-        directive: MdtestDirective,
-        offset: TextSize,
-        value: Option<String>,
-    ) {
-        self.directives.insert(directive, (offset, value));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
     use ruff_python_trivia::textwrap::dedent;
-    use ruff_source_file::OneIndexed;
+    use ruff_source_file::{LineIndex, OneIndexed};
 
     use insta::assert_snapshot;
     use serde::Deserialize;
@@ -1218,28 +1168,37 @@ mod tests {
     }
 
     #[test]
-    fn source_map_to_absolute_line_number() {
-        let map = super::EmbeddedFileSourceMap {
-            start_line_and_line_count: vec![(10, 5), (25, 3)],
-        };
+    fn markdown_lines_for_merged_snippets() -> anyhow::Result<()> {
+        let source = dedent(
+            "
+            # Test
 
-        let absolute = map
-            .to_absolute_line_number(OneIndexed::new(6).unwrap())
-            .unwrap();
-        assert_eq!(absolute.get(), 26);
-    }
+            Part 1
 
-    #[test]
-    fn source_map_reports_invalid_relative_line() {
-        let map = super::EmbeddedFileSourceMap {
-            start_line_and_line_count: vec![(9, 2)],
-        };
+            ```py
+            a = 1
+            b = 2
+            ```
 
-        let error = map
-            .to_absolute_line_number(OneIndexed::new(3).unwrap())
-            .unwrap_err();
+            Part 2
 
-        assert_eq!(error.get(), 11);
+            ```py
+            c = 3
+            ```
+            ",
+        );
+        let source = source.trim_start();
+        let suite = parse("file.md", source)?;
+        let file = suite.files.first().context("missing file")?;
+        let index = LineIndex::from_source_text(source);
+
+        // Line 3 skips the intervening prose. Line 4 is past the end of the file.
+        let lines = [0, 1, 2, 3].map(|row| {
+            file.markdown_line(&index, OneIndexed::from_zero_indexed(row))
+                .get()
+        });
+        assert_eq!(lines, [6, 7, 13, 13]);
+        Ok(())
     }
 
     #[test]
@@ -1512,6 +1471,45 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_follow_the_preceding_block_when_languages_alternate() -> anyhow::Result<()> {
+        let source = dedent(
+            "
+            # Mixed
+
+            ```py
+            x = 1
+            ```
+
+            ```pyi
+            y:int
+            ```
+
+            ```py
+            y: int
+            ```
+
+            ```snapshot
+            y: int
+            ```
+            ",
+        );
+
+        let standalone = super::parse_standalone::<TestConfig>("file.md", &source)?;
+        let blocks: Vec<_> = standalone
+            .files
+            .iter()
+            .flat_map(super::EmbeddedFile::blocks)
+            .map(|(block, input)| (input, block.inline_snapshot_block().map(|s| s.expected)))
+            .collect();
+        assert_eq!(standalone.files.len(), 3);
+        assert_eq!(
+            blocks,
+            [("x = 1", None), ("y:int", None), ("y: int", Some("y: int"))]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn no_merged_snippets_for_explicit_paths() {
         let source = dedent(
             "
@@ -1601,6 +1599,32 @@ mod tests {
 
             ```pyi
             x: int
+            ```
+            ",
+        );
+        let err = parse("file.md", &source).expect_err("Should fail to parse");
+        assert_eq!(
+            err.to_string(),
+            "Merged snippets in test `One` are not allowed in the presence of other files."
+        );
+    }
+
+    #[test]
+    fn disallow_merging_python_snippets_across_a_stub() {
+        let source = dedent(
+            "
+            # One
+
+            ```py
+            x = 1
+            ```
+
+            ```pyi
+            x: int
+            ```
+
+            ```py
+            y = 2
             ```
             ",
         );
@@ -1715,6 +1739,30 @@ mod tests {
             err.to_string(),
             "Cannot auto-generate file name for code block with language `json` \
             in test `JSON test?`"
+        );
+    }
+
+    #[test]
+    fn snapshot_after_ignored_example() {
+        let source = dedent(
+            r#"
+            ```py
+            x=1
+            ```
+
+            ```py {data-mdtest="ignore"}
+            y=2
+            ```
+
+            ```snapshot
+            ```
+            "#,
+        );
+        let error = super::parse_standalone::<TestConfig>("file.md", &source)
+            .expect_err("A snapshot cannot skip an ignored example");
+        assert_eq!(
+            error.to_string(),
+            "`snapshot` code block on line 10 must follow a checkable code block in the same section."
         );
     }
 
@@ -2280,8 +2328,8 @@ mod tests {
             "
             # Some header
 
-            <!-- snapshot-diagnostics -->
-            <!-- snapshot-diagnostics -->
+            <!-- expect-panic -->
+            <!--expect-panic-->
 
             ```py
             x = 1
@@ -2291,33 +2339,26 @@ mod tests {
         let err = parse("file.md", &source).expect_err("Should fail to parse");
         assert_eq!(
             err.to_string(),
-            "Section config to enable snapshotting diagnostics should appear at most once.",
+            "Section config to enable expected panics should appear at most once.",
         );
     }
 
     #[test]
-    fn snapshot_diagnostic_directive_detection_ignores_whitespace() {
-        // A bit weird, but the fact that the parser rejects this indicates that
-        // we have correctly recognised both of these HTML comments as a directive to have
-        // snapshotting enabled for the file, which is what we want (even though they both
-        // contain different amounts of whitespace to the "standard" snapshot directive).
+    fn section_directive_ignores_whitespace() {
         let source = dedent(
             "
             # Some header
 
-            <!--       snapshot-diagnostics   -->
-            <!--snapshot-diagnostics-->
+            <!--       expect-panic   :   some message   -->
 
             ```py
             x = 1
             ```
             ",
         );
-        let err = parse("file.md", &source).expect_err("Should fail to parse");
-        assert_eq!(
-            err.to_string(),
-            "Section config to enable snapshotting diagnostics should appear at most once.",
-        );
+        let suite = parse("file.md", &source).unwrap();
+        let test = suite.tests().next().unwrap();
+        assert_eq!(test.should_expect_panic(), Ok(Some("some message")));
     }
 
     #[test]
@@ -2331,7 +2372,7 @@ mod tests {
             typeshed = \"/typeshed\"
             ```
 
-            <!-- snapshot-diagnostics -->
+            <!-- expect-panic -->
 
             ```py
             x = 1
@@ -2341,7 +2382,7 @@ mod tests {
         let err = parse("file.md", &source).expect_err("Should fail to parse");
         assert_eq!(
             err.to_string(),
-            "Section config to enable snapshotting diagnostics must \
+            "Section config to enable expected panics must \
              come before everything else \
              (including TOML configuration blocks).",
         );
@@ -2357,13 +2398,13 @@ mod tests {
             x = 1
             ```
 
-            <!-- snapshot-diagnostics -->
+            <!-- expect-panic -->
             ",
         );
         let err = parse("file.md", &source).expect_err("Should fail to parse");
         assert_eq!(
             err.to_string(),
-            "Section config to enable snapshotting diagnostics must \
+            "Section config to enable expected panics must \
              come before everything else \
              (including embedded files).",
         );
@@ -2374,7 +2415,7 @@ mod tests {
         let source = dedent(
             "
             # Some header
-            <!-- snpshotttt-digggggnosstic -->
+            <!-- expect-painc -->
             ```py
             x = 1
             ```
@@ -2383,7 +2424,7 @@ mod tests {
         let err = parse("file.md", &source).expect_err("Should fail to parse");
         assert_eq!(
             err.to_string(),
-            "Unknown HTML comment `snpshotttt-digggggnosstic` -- possibly a typo? \
+            "Unknown HTML comment `expect-painc` -- possibly a typo? \
             (Add to `HTML_COMMENT_ALLOWLIST` if this is a false positive)",
         );
     }

@@ -1774,12 +1774,6 @@ impl<'db> BoundTypeVarInstance<'db> {
         self.identity(db).paramspec_attr
     }
 
-    pub(super) fn is_fresh(self, db: &'db dyn Db) -> bool {
-        let identity = self.identity(db);
-        identity.freshness != TypeVarNonce::NONE
-            || matches!(identity.origin, BindingOrigin::Captured(_))
-    }
-
     pub(super) fn with_typevar(self, db: &'db dyn Db, typevar: TypeVarInstance<'db>) -> Self {
         let identity = BoundTypeVarIdentity {
             identity: typevar.identity(db),

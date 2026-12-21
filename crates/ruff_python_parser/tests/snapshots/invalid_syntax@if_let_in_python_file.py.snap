@@ -30,23 +30,24 @@ Module(
                                 arguments: PatternArguments {
                                     range: 11..14,
                                     node_index: NodeIndex(None),
-                                    patterns: [
-                                        MatchAs(
-                                            PatternMatchAs {
-                                                node_index: NodeIndex(None),
-                                                range: 12..13,
-                                                pattern: None,
-                                                name: Some(
-                                                    Identifier {
-                                                        id: Name("x"),
-                                                        range: 12..13,
-                                                        node_index: NodeIndex(None),
-                                                    },
-                                                ),
-                                            },
+                                    items: [
+                                        Pattern(
+                                            MatchAs(
+                                                PatternMatchAs {
+                                                    node_index: NodeIndex(None),
+                                                    range: 12..13,
+                                                    pattern: None,
+                                                    name: Some(
+                                                        Identifier {
+                                                            id: Name("x"),
+                                                            range: 12..13,
+                                                            node_index: NodeIndex(None),
+                                                        },
+                                                    ),
+                                                },
+                                            ),
                                         ),
                                     ],
-                                    keywords: [],
                                 },
                             },
                         ),

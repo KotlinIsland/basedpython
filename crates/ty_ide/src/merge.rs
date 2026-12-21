@@ -954,7 +954,7 @@ impl<'a> Visitor<'a> for Names<'a> {
         let name = match pattern {
             ast::Pattern::MatchAs(pattern) => pattern.name.as_ref(),
             ast::Pattern::MatchStar(pattern) => pattern.name.as_ref(),
-            ast::Pattern::MatchMapping(pattern) => pattern.rest.as_ref(),
+            ast::Pattern::MatchMapping(pattern) => pattern.find_rest(),
             _ => None,
         };
         if let Some(name) = name {

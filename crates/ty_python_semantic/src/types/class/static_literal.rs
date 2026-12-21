@@ -45,7 +45,7 @@ use crate::{
             typed_dict::{TypedDictFields, synthesize_typed_dict_method, typed_dict_class_member},
         },
         context::InferContext,
-        dedicated::{attrs, django, pydantic, sqlalchemy},
+        dedicated::{attrs, django, pydantic, pytest, sqlalchemy},
         definition_expression_type, determine_self_class,
         diagnostic::INVALID_DATACLASS_OVERRIDE,
         enums::{enum_metadata, is_enum_class_by_inheritance, try_unwrap_nonmember_value},
@@ -2125,6 +2125,12 @@ impl<'db> StaticClassLiteral<'db> {
                 ) => Type::FunctionLiteral(
                     function.with_inherited_generic_context(db, generic_context),
                 ),
+                (_, Type::FunctionLiteral(function), _, _)
+                    if self.is_known(db, KnownClass::PytestLocalPath)
+                        && function.name(db) == "join" =>
+                {
+                    Type::FunctionLiteral(pytest::patch_local_path_join(db, self, function))
+                }
                 _ => ty,
             }
         });
@@ -2295,6 +2301,12 @@ impl<'db> StaticClassLiteral<'db> {
     ) -> Option<PlaceAndQualifiers<'db>> {
         if name != "__hash__" {
             return None;
+        }
+        // Pydantic defines `BaseModel.__eq__` under `if not TYPE_CHECKING`, so Python
+        // sets `__hash__ = None` even though we can't see the equality method.
+        // TODO: remove this when Pydantic makes `__eq__` visible to type checkers
+        if self.is_known(db, KnownClass::PydanticBaseModel) {
+            return Some(Place::declared(Type::none(db, env)).into());
         }
         let scope = self.body_scope(db);
         let eq = place_table(db, scope).symbol_id("__eq__")?;

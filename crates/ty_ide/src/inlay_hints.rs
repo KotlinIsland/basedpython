@@ -18,7 +18,7 @@ use ruff_python_ast::token::{Tokens, parenthesized_range};
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor, TraversalSignal};
 use ruff_python_ast::{
     self as ast, AnyNodeRef, ArgOrKeyword, Arguments, Expr, ExprAttribute, ExprName, ExprUnaryOp,
-    PySourceType, Stmt, StmtAssign, UnaryOp,
+    PySourceType, PythonVersion, Stmt, StmtAssign, UnaryOp,
 };
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_source_file::LineRanges;
@@ -2054,6 +2054,15 @@ fn spell_type_with<'db>(
                     // Don't try to import symbols in scope
                     let definition_file = definition.file(db);
                     if definition_file == file.file(db) {
+                        return None;
+                    }
+
+                    // `types.GeneratorType` is only subscriptable at runtime on Python 3.13+.
+                    if file.python_version(db) < PythonVersion::PY313
+                        && module.is_known(db, ty_module_resolver::KnownModule::Types)
+                        && matches!(definition_name, "GeneratorType" | "CoroutineType")
+                    {
+                        editable = false;
                         return None;
                     }
 
@@ -4867,6 +4876,145 @@ mod tests {
         3 |     return f"{x}"
           |
         "#);
+
+        let mut test = return_type_hint_test(
+            r#"
+        def generator():
+            yield 1
+            return "done"
+        "#,
+        );
+        test.db.set_python_version(PythonVersion::PY313);
+        assert_snapshot!(test.inlay_hints(), @r#"
+
+        def generator()[ -> GeneratorType[Literal[1], Unknown, Literal["done"]]]:
+            yield 1
+            return "done"
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/types.byi:LL:13
+           |
+        LL | final class GeneratorType[out Yield, in Send = None, out Return = None](Generator[Yield, Send, Return]):
+           |             ^^^^^^^^^^^^^
+        info: Source
+          --> main2.py:LL:21
+           |
+        LL | def generator()[ -> GeneratorType[Literal[1], Unknown, Literal["done"]]]:
+           |                     ^^^^^^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/typing.byi:LL:1
+           |
+        LL | Literal: _SpecialForm
+           | ^^^^^^^
+        info: Source
+          --> main2.py:LL:35
+           |
+        LL | def generator()[ -> GeneratorType[Literal[1], Unknown, Literal["done"]]]:
+           |                                   ^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class int:
+           |       ^^^
+        info: Source
+          --> main2.py:LL:43
+           |
+        LL | def generator()[ -> GeneratorType[Literal[1], Unknown, Literal["done"]]]:
+           |                                           ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/ty_extensions/_internal.pyi:LL:1
+           |
+        LL | Unknown: _SpecialForm
+           | ^^^^^^^
+        info: Source
+          --> main2.py:LL:47
+           |
+        LL | def generator()[ -> GeneratorType[Literal[1], Unknown, Literal["done"]]]:
+           |                                               ^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/typing.byi:LL:1
+           |
+        LL | Literal: _SpecialForm
+           | ^^^^^^^
+        info: Source
+          --> main2.py:LL:56
+           |
+        LL | def generator()[ -> GeneratorType[Literal[1], Unknown, Literal["done"]]]:
+           |                                                        ^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:64
+           |
+        LL | def generator()[ -> GeneratorType[Literal[1], Unknown, Literal["done"]]]:
+           |                                                                ^^^^^^
+        "#);
+
+        let mut test = return_type_hint_test(
+            r#"
+        async def async_generator():
+            yield 1
+        "#,
+        );
+        assert_snapshot!(test.inlay_hints(), @"
+
+        async def async_generator()[ -> AsyncGeneratorType[Literal[1], Unknown]]:
+            yield 1
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/types.byi:LL:13
+           |
+        LL | final class AsyncGeneratorType[out Yield, in Send = None](AsyncGenerator[Yield, Send]):
+           |             ^^^^^^^^^^^^^^^^^^
+        info: Source
+          --> main2.py:LL:33
+           |
+        LL | async def async_generator()[ -> AsyncGeneratorType[Literal[1], Unknown]]:
+           |                                 ^^^^^^^^^^^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/typing.byi:LL:1
+           |
+        LL | Literal: _SpecialForm
+           | ^^^^^^^
+        info: Source
+          --> main2.py:LL:52
+           |
+        LL | async def async_generator()[ -> AsyncGeneratorType[Literal[1], Unknown]]:
+           |                                                    ^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class int:
+           |       ^^^
+        info: Source
+          --> main2.py:LL:60
+           |
+        LL | async def async_generator()[ -> AsyncGeneratorType[Literal[1], Unknown]]:
+           |                                                            ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/ty_extensions/_internal.pyi:LL:1
+           |
+        LL | Unknown: _SpecialForm
+           | ^^^^^^^
+        info: Source
+          --> main2.py:LL:64
+           |
+        LL | async def async_generator()[ -> AsyncGeneratorType[Literal[1], Unknown]]:
+           |                                                                ^^^^^^^
+        ");
     }
 
     #[test]

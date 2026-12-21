@@ -264,18 +264,19 @@ use thin_vec::ThinVec;
 use crate::ast_ids::ScopedUseId;
 use crate::definition::{Definition, DefinitionCategory, DefinitionState};
 use crate::frozen::{FrozenMap, PackedIds};
+use crate::interned_nodes::ConstraintRestriction;
 use crate::member::ScopedMemberId;
 use crate::narrowing_constraints::{
     ConstraintKey, NarrowingConstraints, NarrowingConstraintsBuilder, ScopedNarrowingConstraint,
 };
 use crate::place::{PlaceExprRef, ScopedPlaceId};
 use crate::predicate::{
-    Predicate, PredicateNode, PredicateOrLiteral, Predicates, PredicatesBuilder, ScopedPredicateId,
+    PredicateNode, PredicateOrLiteral, Predicates, PredicatesBuilder, ScopedPredicateId,
 };
 use crate::reachability_constraints::{
     ReachabilityConstraints, ReachabilityConstraintsBuilder, ScopedReachabilityConstraintId,
 };
-use crate::scope::{FileScopeId, ScopeId, ScopeKind, ScopeLaziness};
+use crate::scope::{FileScopeId, ScopeKind, ScopeLaziness};
 use crate::symbol::ScopedSymbolId;
 use crate::use_def::place_state::{
     Bindings, Declarations, EnclosingSnapshot, LiveBindingsIterator, LiveDeclaration,
@@ -1109,12 +1110,6 @@ pub(super) struct StubParameter<'db> {
     pub(super) annotated: bool,
 }
 
-#[derive(Debug)]
-pub(super) enum StubParameters<'db> {
-    Eager(Vec<StubParameter<'db>>),
-    Deferred,
-}
-
 impl StubParameterLayout {
     /// Returns the annotation pattern in definition order. A repeated symbol shadows an
     /// earlier parameter, so the annotation pattern alone cannot describe that scope.
@@ -1157,7 +1152,7 @@ impl StubParameterLayout {
 }
 
 /// Sibling leaf scopes share one inline builder slot. A scope moves to the heap
-/// when we enter its first child or need its builder after leaving the scope.
+/// when we add its first child or need its builder after leaving the scope.
 #[derive(Default)]
 pub(super) struct UseDefMaps<'db> {
     scopes: IndexVec<FileScopeId, ScopeMap<'db>>,
@@ -1168,16 +1163,28 @@ pub(super) struct UseDefMaps<'db> {
 enum ScopeMap<'db> {
     Leaf,
     Building(Box<UseDefMapBuilder<'db>>),
-    Finished(Option<Arc<UseDefMap<'db>>>),
+    Finished(Arc<UseDefMap<'db>>),
+    /// A stub function whose map will be built from its parameters on first use.
+    Deferred,
 }
 
 impl<'db> UseDefMaps<'db> {
-    pub(super) fn push(&mut self, kind: ScopeKind) {
+    // The inline builder must belong to the last scope, even when adding a deferred child.
+    fn promote_parent(&mut self) {
         if let Some(parent) = self.leaf.take() {
             let scope = self.scopes.last_mut().expect("expected a parent scope");
             debug_assert!(matches!(scope, ScopeMap::Leaf));
             *scope = ScopeMap::Building(Box::new(parent));
         }
+    }
+
+    pub(super) fn push_deferred(&mut self) {
+        self.promote_parent();
+        self.scopes.push(ScopeMap::Deferred);
+    }
+
+    pub(super) fn push(&mut self, kind: ScopeKind) {
+        self.promote_parent();
         self.scopes.push(ScopeMap::Leaf);
         self.leaf = Some(UseDefMapBuilder::new(kind));
     }
@@ -1200,7 +1207,9 @@ impl<'db> UseDefMaps<'db> {
                 ScopeMap::Building(builder)
             }
             ScopeMap::Building(builder) => ScopeMap::Finished(self.interner.finish(*builder)),
-            ScopeMap::Finished(_) => unreachable!("scope has already been finalized"),
+            ScopeMap::Finished(_) | ScopeMap::Deferred => {
+                unreachable!("scope has already been finalized")
+            }
         };
     }
 
@@ -1209,8 +1218,9 @@ impl<'db> UseDefMaps<'db> {
             .into_iter()
             .map(|scope| match scope {
                 ScopeMap::Leaf => unreachable!("all scopes have been popped"),
-                ScopeMap::Building(builder) => self.interner.finish(*builder),
-                ScopeMap::Finished(map) => map,
+                ScopeMap::Building(builder) => Some(self.interner.finish(*builder)),
+                ScopeMap::Finished(map) => Some(map),
+                ScopeMap::Deferred => None,
             })
             .collect()
     }
@@ -1223,7 +1233,9 @@ impl<'db> std::ops::Index<FileScopeId> for UseDefMaps<'db> {
         match &self.scopes[scope] {
             ScopeMap::Leaf => self.leaf.as_ref().expect("expected a leaf scope"),
             ScopeMap::Building(builder) => builder,
-            ScopeMap::Finished(_) => unreachable!("scope has already been finalized"),
+            ScopeMap::Finished(_) | ScopeMap::Deferred => {
+                unreachable!("scope has already been finalized")
+            }
         }
     }
 }
@@ -1233,7 +1245,9 @@ impl std::ops::IndexMut<FileScopeId> for UseDefMaps<'_> {
         match &mut self.scopes[scope] {
             ScopeMap::Leaf => self.leaf.as_mut().expect("expected a leaf scope"),
             ScopeMap::Building(builder) => builder,
-            ScopeMap::Finished(_) => unreachable!("scope has already been finalized"),
+            ScopeMap::Finished(_) | ScopeMap::Deferred => {
+                unreachable!("scope has already been finalized")
+            }
         }
     }
 }
@@ -1242,11 +1256,9 @@ impl UseDefMapInterner {
     /// Reuses the layout of an earlier stub in this file when the same parameter positions
     /// have annotations. The first occurrence and signatures with duplicate names build
     /// their binding and declaration tables from the individual parameters.
-    fn finish<'db>(&mut self, mut builder: UseDefMapBuilder<'db>) -> Option<Arc<UseDefMap<'db>>> {
-        let parameters = match builder.stub_parameters.take() {
-            None => return Some(Arc::new(builder.finish(self))),
-            Some(StubParameters::Deferred) => return None,
-            Some(StubParameters::Eager(parameters)) => parameters,
+    fn finish<'db>(&mut self, mut builder: UseDefMapBuilder<'db>) -> Arc<UseDefMap<'db>> {
+        let Some(parameters) = builder.stub_parameters.take() else {
+            return Arc::new(builder.finish(self));
         };
         let shape = StubParameterLayout::key(&parameters);
         if let Some(layout) = shape
@@ -1260,11 +1272,11 @@ impl UseDefMapInterner {
                 .add_or_constraint(builder.return_reachability, builder.reachability);
             let reachability =
                 ScopeReachability::new(builder.range_reachability, builder.reachability);
-            return Some(Arc::new(layout.instantiate(
+            return Arc::new(layout.instantiate(
                 parameters,
                 reachability,
                 normal_exit_reachability,
-            )));
+            ));
         }
 
         builder.record_stub_parameters(parameters);
@@ -1279,7 +1291,7 @@ impl UseDefMapInterner {
                 },
             );
         }
-        Some(map)
+        map
     }
 
     /// Freeze the table only when it cannot share storage with an earlier scope.
@@ -1545,8 +1557,9 @@ impl<'db> UseDefMap<'db> {
 
     /// basedpython: whether this scope is a function body whose assertion is recovered from it.
     ///
-    /// The index records the merged state only for a body that returns nothing and cannot return
-    /// through a `finally` suite — the bodies an assertion is read from.
+    /// The index records the merged state only for a body that returns nothing — the bodies an
+    /// assertion is read from. A `return` contributes the state it leaves the body in, after every
+    /// `finally` suite it runs.
     pub fn records_normal_exit(&self) -> bool {
         self.extra
             .as_deref()
@@ -1594,8 +1607,8 @@ impl<'db> UseDefMap<'db> {
 
     /// basedpython: whether the `return` statement at `range` can be reached
     ///
-    /// a `return` in a `finally` suite is reached through an exception entering the suite as well
-    /// as through the flow it is visited in; see `UseDefMapBuilder::record_return_reachability`
+    /// a `return` in a `finally` suite is reached through every way into the suite, an exception
+    /// entering it included; see `UseDefMapBuilder::record_return_statement_reachability`
     pub fn return_reachability(&self, range: TextRange) -> ScopedReachabilityConstraintId {
         let returns = self
             .extra
@@ -2826,6 +2839,8 @@ fn pending_place_state_mut<'a>(
 #[derive(Clone, Copy)]
 struct PendingBranch {
     reachability: ScopedReachabilityConstraintId,
+    /// A fresh predicate that selects the incoming branch, if the join can be undone.
+    alternative: Option<ScopedPredicateId>,
     tip: PendingReachabilityId,
     joined: PendingReachabilityId,
     last_fork: PendingReachabilityId,
@@ -2836,6 +2851,7 @@ impl PendingReachability {
     fn branch_to_merge(
         &mut self,
         snapshot: &FlowSnapshot,
+        alternative: Option<ScopedPredicateId>,
         scope_reachability: ScopedReachabilityConstraintId,
         narrowing: &mut NarrowingConstraintsBuilder,
     ) -> PendingBranch {
@@ -2902,6 +2918,7 @@ impl PendingReachability {
         };
         PendingBranch {
             reachability: snapshot.reachability,
+            alternative,
             tip,
             joined,
             last_fork,
@@ -3033,6 +3050,7 @@ impl PendingReachability {
                 );
                 state.merge(
                     &PlaceState::undefined(branch.reachability),
+                    branch.alternative,
                     narrowing_constraints,
                     reachability_constraints,
                 );
@@ -3087,6 +3105,7 @@ impl PendingReachability {
             } else {
                 state.merge(
                     branch_state,
+                    branch.alternative,
                     narrowing_constraints,
                     reachability_constraints,
                 );
@@ -3105,7 +3124,7 @@ pub(super) struct SingleSymbolSnapshot {
 
 #[derive(Debug)]
 pub(super) struct UseDefMapBuilder<'db> {
-    pub(super) stub_parameters: Option<StubParameters<'db>>,
+    pub(super) stub_parameters: Option<Vec<StubParameter<'db>>>,
     /// Append-only history of declarations and bindings, including their usage state.
     all_definitions: IndexVec<ScopedDefinitionId, DefinitionEntry<'db>>,
 
@@ -3154,14 +3173,6 @@ pub(super) struct UseDefMapBuilder<'db> {
 
     /// basedpython: each `while` loop of a function that declares a return type, recorded so far
     while_loops: Vec<WhileLoopReachability>,
-
-    /// basedpython: for each `finally` suite being visited, the reachability of its `try` statement
-    ///
-    /// the suite is visited once, in the state that finishing the `try` statement leaves (or, when
-    /// it cannot finish, the states its `return`s and `raise`s leave). an exception can enter the
-    /// suite from anywhere in the statement, and a `return` in the suite swallows that exception,
-    /// so it is a way out of the scope wherever the statement is reached
-    try_entries_of_finally_suites: Vec<ScopedReachabilityConstraintId>,
 
     /// Tracks the reachability constraint for statements and certain sub-expressions,
     /// keyed by their text range.
@@ -3213,9 +3224,6 @@ pub(super) struct UseDefMapBuilder<'db> {
     /// the loop header each loop header definition stands for
     loop_header_definitions: FxHashMap<ScopedDefinitionId, LoopHeaderId>,
 
-    /// Whether this scope has a predicate distinguishing normal and terminal paths through `finally`.
-    has_finally_terminal_predicate: bool,
-
     /// Is this a class scope?
     is_class_scope: bool,
 
@@ -3241,7 +3249,6 @@ impl<'db> UseDefMapBuilder<'db> {
             return_reachability: ScopedReachabilityConstraintId::ALWAYS_FALSE,
             return_reachability_by_range: Vec::new(),
             while_loops: Vec::new(),
-            try_entries_of_finally_suites: Vec::new(),
             range_reachability: Vec::new(),
             boolean_test_roots: Vec::new(),
             checkpoint_flow: ScopedReachabilityConstraintId::ALWAYS_TRUE,
@@ -3257,7 +3264,6 @@ impl<'db> UseDefMapBuilder<'db> {
             enclosing_snapshots: EnclosingSnapshots::default(),
             loop_headers: IndexVec::new(),
             loop_header_definitions: FxHashMap::default(),
-            has_finally_terminal_predicate: false,
             is_class_scope: scope_kind.is_class(),
             reachability_narrowing_enabled: matches!(
                 scope_kind,
@@ -3382,8 +3388,7 @@ impl<'db> UseDefMapBuilder<'db> {
         place_state.record_binding(
             def_id,
             self.reachability,
-            self.is_class_scope,
-            place.is_symbol(),
+            (self.is_class_scope && place.is_symbol()).then_some(&mut self.narrowing_constraints),
             previous_definitions,
             can_be_shadowed,
         );
@@ -3402,8 +3407,6 @@ impl<'db> UseDefMapBuilder<'db> {
         definitions.bindings.record_binding(
             def_id,
             self.reachability,
-            self.is_class_scope,
-            place.is_symbol(),
             PreviousDefinitions::AreKept,
             can_be_shadowed,
         );
@@ -3471,36 +3474,50 @@ impl<'db> UseDefMapBuilder<'db> {
             .close_reader_atom(read_as_type, next);
     }
 
-    /// Adds a predicate that holds when no normal path reaches the `finally` suite.
-    pub(super) fn add_finally_terminal_predicate(
-        &mut self,
-        scope: ScopeId<'db>,
-    ) -> ScopedPredicateId {
-        // A deferred terminal path can reach `finally` even when the normal path cannot.
-        // Once we introduce this predicate, keep both paths' narrowing constraints
-        // when merging exception checkpoints in this scope.
-        self.has_finally_terminal_predicate = true;
-        let continuation = self.reachability;
-        self.reachability_constraints.mark_used(continuation);
-        self.predicates.add_predicate(Predicate {
-            node: PredicateNode::FinallyNormalPathImpossible {
-                scope,
-                continuation,
-            },
-            is_positive: true,
-        })
-    }
+    /// Restricts the current flow state to the alternative where `predicate` has the given `value`.
+    ///
+    /// Substitutes `value` for `predicate` in the reachability and narrowing constraints
+    /// rather than adding another condition. For example, restricting `(P && A) || (!P && B)`
+    /// to `P = true` leaves `A`, not `P && A`.
+    pub(super) fn restrict(&mut self, predicate: ScopedPredicateId, value: bool) {
+        let mut restrict_reachability = ConstraintRestriction::new(predicate, value);
+        let mut restrict_narrowing = ConstraintRestriction::new(predicate, value);
+        let reachability =
+            restrict_reachability.apply(&mut self.reachability_constraints, self.reachability);
+        if reachability == ScopedReachabilityConstraintId::ALWAYS_FALSE {
+            self.mark_unreachable();
+            return;
+        }
+        self.reachability = reachability;
+        self.checkpoint_flow =
+            restrict_reachability.apply(&mut self.reachability_constraints, self.checkpoint_flow);
+        self.checkpoint_state.record_binding_change();
 
-    /// Splits the exit from `finally`, returning the terminal path and resuming the normal path.
-    pub(super) fn split_finally_paths(&mut self, predicate: ScopedPredicateId) -> FlowSnapshot {
-        let exit = self.snapshot();
-        let terminal = self.record_call_gate(predicate);
-        let terminal_exit = self.restore(exit);
-
-        let reachability = self.reachability_constraints.add_not_constraint(terminal);
-        let narrowing = self.narrowing_constraints.add_negated_atom(predicate);
-        self.record_call_constraints(reachability, narrowing);
-        terminal_exit
+        // Start a new pending path with the specialized scope reachability. Saved
+        // snapshots can still refer to the unrestricted state.
+        let pending = self.pending_reachability.current;
+        self.pending_reachability.push(
+            ScopedReachabilityConstraintId::ALWAYS_TRUE,
+            ScopedNarrowingConstraint::ALWAYS_TRUE,
+            reachability,
+        );
+        for state in self
+            .symbol_states
+            .iter_mut()
+            .chain(self.member_states.iter_mut())
+        {
+            let place = self.pending_reachability.materialize(
+                state,
+                pending,
+                &mut self.narrowing_constraints,
+                &mut self.reachability_constraints,
+            );
+            place.restrict(
+                |root| restrict_reachability.apply(&mut self.reachability_constraints, root),
+                |root| restrict_narrowing.apply(&mut self.narrowing_constraints, root),
+            );
+            state.resume_at(self.pending_reachability.current);
+        }
     }
 
     /// Records a narrowing constraint for only the specified places.
@@ -3754,6 +3771,7 @@ impl<'db> UseDefMapBuilder<'db> {
 
         symbol_state.merge(
             &post_definition_state,
+            None,
             &mut self.narrowing_constraints,
             &mut self.reachability_constraints,
         );
@@ -3785,6 +3803,7 @@ impl<'db> UseDefMapBuilder<'db> {
 
             member_state.merge(
                 &post_definition_state,
+                None,
                 &mut self.narrowing_constraints,
                 &mut self.reachability_constraints,
             );
@@ -3807,31 +3826,18 @@ impl<'db> UseDefMapBuilder<'db> {
         self.record_reachability_constraint_impl(reachability_constraint, narrowing_constraint);
     }
 
-    /// Restricts this path to the given call outcome and returns its reachability constraint.
-    /// This also handles exception suppression and the resulting paths through `finally`.
+    /// Restricts this path to the given call outcome, including exception suppression.
     ///
     /// Track calls separately from `checkpoint_flow` so successive calls with unchanged
     /// bindings can share an exception checkpoint.
     ///
     /// Reachability is materialized when a place is used, while the narrowing gate remains pending
     /// until that place is changed or merged.
-    pub(super) fn record_call_gate(
-        &mut self,
-        predicate: ScopedPredicateId,
-    ) -> ScopedReachabilityConstraintId {
+    pub(super) fn record_call_gate(&mut self, predicate: ScopedPredicateId) {
         let reachability = self.reachability_constraints.add_atom(predicate);
         let narrowing = self.narrowing_constraints.add_atom(predicate);
-        self.record_call_constraints(reachability, narrowing);
-        reachability
-    }
-
-    fn record_call_constraints(
-        &mut self,
-        reachability_constraint: ScopedReachabilityConstraintId,
-        narrowing_constraint: ScopedNarrowingConstraint,
-    ) {
         self.checkpoint_state.record_call_gate();
-        self.record_reachability_constraint_impl(reachability_constraint, narrowing_constraint);
+        self.record_reachability_constraint_impl(reachability, narrowing);
     }
 
     fn record_reachability_constraint_impl(
@@ -3936,16 +3942,14 @@ impl<'db> UseDefMapBuilder<'db> {
             place_state.record_binding(
                 def_id,
                 self.reachability,
-                self.is_class_scope,
-                place.is_symbol(),
+                (self.is_class_scope && place.is_symbol())
+                    .then_some(&mut self.narrowing_constraints),
                 PreviousDefinitions::AreShadowed,
                 FutureDefinitions::ShadowThisOne,
             );
             reachable_definitions.bindings.record_binding(
                 def_id,
                 self.reachability,
-                self.is_class_scope,
-                place.is_symbol(),
                 PreviousDefinitions::AreKept,
                 FutureDefinitions::ShadowThisOne,
             );
@@ -3967,8 +3971,7 @@ impl<'db> UseDefMapBuilder<'db> {
         place_state.record_binding(
             def_id,
             self.reachability,
-            self.is_class_scope,
-            place.is_symbol(),
+            (self.is_class_scope && place.is_symbol()).then_some(&mut self.narrowing_constraints),
             PreviousDefinitions::AreShadowed,
             FutureDefinitions::ShadowThisOne,
         );
@@ -4063,23 +4066,22 @@ impl<'db> UseDefMapBuilder<'db> {
 
     /// Record that control can leave the scope through a `return` at the current point.
     ///
-    /// basedpython: a `return` in a `finally` suite is also reached through an exception entering
-    /// the suite. what the suite does before the `return` is not tracked on that path, so the
-    /// `return` counts as reached wherever the `try` statement is
-    pub(super) fn record_return_reachability(&mut self, range: TextRange) {
-        let reachability = self.try_entries_of_finally_suites.iter().fold(
-            self.reachability,
-            |reachability, &entry| {
-                self.reachability_constraints
-                    .add_or_constraint(reachability, entry)
-            },
-        );
+    /// basedpython: this is where the `return` leaves, once every `finally` suite it runs has run,
+    /// so a suite that never completes keeps it from leaving
+    pub(super) fn record_scope_return(&mut self) {
         self.return_reachability = self
             .reachability_constraints
-            .add_or_constraint(self.return_reachability, reachability);
-        if reachability != ScopedReachabilityConstraintId::ALWAYS_TRUE {
+            .add_or_constraint(self.return_reachability, self.reachability);
+    }
+
+    /// basedpython: record whether the `return` statement at `range` can be reached
+    ///
+    /// a `return` in a `finally` suite is reached through every way into the suite, an exception
+    /// entering it included
+    pub(super) fn record_return_statement_reachability(&mut self, range: TextRange) {
+        if self.reachability != ScopedReachabilityConstraintId::ALWAYS_TRUE {
             self.return_reachability_by_range
-                .push((range, reachability));
+                .push((range, self.reachability));
         }
     }
 
@@ -4102,17 +4104,6 @@ impl<'db> UseDefMapBuilder<'db> {
     /// can keep it from returning
     pub(super) fn clear_while_loops(&mut self) {
         self.while_loops = Vec::new();
-    }
-
-    /// basedpython: start visiting the `finally` suite of a `try` statement reached with
-    /// `try_entry`; see [`Self::try_entries_of_finally_suites`]
-    pub(super) fn enter_finally_suite(&mut self, try_entry: ScopedReachabilityConstraintId) {
-        self.try_entries_of_finally_suites.push(try_entry);
-    }
-
-    /// basedpython: finish visiting the `finally` suite [`Self::enter_finally_suite`] started
-    pub(super) fn exit_finally_suite(&mut self) {
-        self.try_entries_of_finally_suites.pop();
     }
 
     /// basedpython: record the state of `places` where the `return` at `range` leaves the body.
@@ -4343,7 +4334,7 @@ impl<'db> UseDefMapBuilder<'db> {
             || (is_forwarding_symbol && !has_live_binding)
         {
             self.enclosing_snapshots.push(EnclosingSnapshot::Constraint(
-                bindings.unbound_narrowing_constraint(),
+                bindings.unbound_narrowing_constraint(&mut self.narrowing_constraints),
             ))
         } else {
             self.enclosing_snapshots
@@ -4370,6 +4361,7 @@ impl<'db> UseDefMapBuilder<'db> {
             Some(EnclosingSnapshot::Bindings(bindings)) => {
                 bindings.merge(
                     new_bindings,
+                    None,
                     &mut self.narrowing_constraints,
                     &mut self.reachability_constraints,
                 );
@@ -4484,13 +4476,26 @@ impl<'db> UseDefMapBuilder<'db> {
     /// path to get here. The new state for each place should include definitions from both the
     /// prior state and the snapshot.
     pub(super) fn merge(&mut self, snapshot: FlowSnapshot) {
-        self.merge_with_coverage(Cow::Owned(snapshot), None);
+        self.merge_paths(Cow::Owned(snapshot), None, None);
     }
 
-    fn merge_with_coverage(
+    /// Merges the current state with `other` so that [`Self::restrict`] can select either path.
+    ///
+    /// The fresh `predicate` is true on the current path and false on `other`.
+    pub(super) fn merge_alternative(&mut self, other: FlowSnapshot, predicate: ScopedPredicateId) {
+        let selected = self.reachability_constraints.add_atom(predicate);
+        self.record_reachability_constraint(selected);
+        let selected_path = self.restore(other);
+        let remaining = self.reachability_constraints.add_not_constraint(selected);
+        self.record_reachability_constraint(remaining);
+        self.merge_paths(Cow::Owned(selected_path), None, Some(predicate));
+    }
+
+    fn merge_paths(
         &mut self,
         snapshot: Cow<'_, FlowSnapshot>,
         covered: Option<&CheckpointCoverage>,
+        alternative: Option<ScopedPredicateId>,
     ) {
         // As an optimization, if we know statically that either of the snapshots is always
         // unreachable, we can leave it out of the merged result entirely. Note that we cannot
@@ -4520,6 +4525,7 @@ impl<'db> UseDefMapBuilder<'db> {
             .add_or_constraint(self.reachability, snapshot.reachability);
         let branch = self.pending_reachability.branch_to_merge(
             &snapshot,
+            alternative,
             self.reachability,
             &mut self.narrowing_constraints,
         );

@@ -29,6 +29,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, Pattern, PySourceType, Stmt};
@@ -468,10 +469,11 @@ pub(crate) fn durable_key(path: &str, index: usize, places: (KeyPlace, KeyPlace)
         input.push('\0');
         input.push_str(&index.to_string());
     }
-    input.push_str(&format!(
+    let _ = write!(
+        input,
         "\0{}:{}\0{}:{}",
         start.line, start.column, end.line, end.column
-    ));
+    );
     fnv1a_64(input.as_bytes())
 }
 
@@ -747,7 +749,7 @@ impl SiteCollector {
 
     /// walk `body`, the body of a definition named `name` that starts at `start` and whose body
     /// starts at `body_start`, as the definition the calls in it are keyed in
-    fn enter<'a>(&mut self, name: &str, start: TextSize, body_start: TextSize, body: &'a [Stmt]) {
+    fn enter(&mut self, name: &str, start: TextSize, body_start: TextSize, body: &[Stmt]) {
         let path = match self.scopes.last() {
             Some(outer) => format!("{}.{name}", outer.path),
             None => name.to_owned(),
@@ -767,7 +769,7 @@ impl SiteCollector {
 
     /// walk the signature of `function`, which belongs to the definition around it, and enter
     /// its body as a definition named `name`
-    fn function<'a>(&mut self, function: &'a ast::StmtFunctionDef, name: &str) {
+    fn function(&mut self, function: &ast::StmtFunctionDef, name: &str) {
         for decorator in &function.decorator_list {
             self.visit_decorator(decorator);
         }

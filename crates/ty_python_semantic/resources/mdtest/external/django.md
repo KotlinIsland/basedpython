@@ -3265,6 +3265,45 @@ def _(author: Author):
     author.review_set  # error: [missing-attribute]
 ```
 
+### Inherited foreign key ID annotation
+
+Django installs the foreign key ID's descriptor on the model itself, ahead of the bases it inherits
+in the MRO, so an annotation on a base class is shadowed: the ID reads the column's value and
+accepts what the column does.
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+
+class Author(models.Model):
+    pass
+
+class BookAnnotations:
+    author_id: int
+
+class Book(BookAnnotations, models.Model):
+    author = models.ForeignKey("Author", on_delete=models.CASCADE)
+
+def _(book: Book):
+    reveal_type(book.author_id)  # revealed: int
+    book.author_id = "1"  # ok
+```
+
 ### Custom primary key
 
 The type of `<field>_id` follows the related model's primary key, which need not be an integer:
@@ -7006,8 +7045,9 @@ class Shelf(models.Model):
 OPTIONS: dict[str, Any] = {"related_name": "items"}
 
 class Item(models.Model):
-    # the options may hold a `null=` that isn't a literal, which these stubs deprecate
-    shelf = models.ForeignKey(Shelf, models.CASCADE, **OPTIONS)  # error: [deprecated]
+    # the options may hold a literal `null=` as well as one these stubs deprecate, so the
+    # overloads they leave possible are not all deprecated
+    shelf = models.ForeignKey(Shelf, models.CASCADE, **OPTIONS)  # no diagnostic
 
 Shelf.objects.filter(items__id=1)  # no diagnostic
 Shelf.objects.filter(entries__id=1)  # no diagnostic

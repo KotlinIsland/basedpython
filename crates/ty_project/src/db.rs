@@ -122,7 +122,7 @@ pub struct ProjectDatabase {
     project: Option<Project>,
     /// Shared across snapshots and full walks because the database can reuse cached checks.
     has_completed_full_check: Arc<AtomicBool>,
-    files: Files,
+    files: Arc<Files>,
     uv_environments: UvEnvironments,
 
     // IMPORTANT: Never return clones of `system` outside `ProjectDatabase` (only return references)
@@ -194,7 +194,7 @@ impl ProjectDatabase {
         let mut db = Self {
             project: None,
             storage: salsa::Storage::new(None),
-            files: Files::default(),
+            files: Arc::default(),
             uv_environments: UvEnvironments::default(),
             system: Arc::new(system),
             checker: self.checker.clone(),
@@ -268,7 +268,7 @@ impl ProjectDatabase {
             } else {
                 None
             }),
-            files: Files::default(),
+            files: Arc::default(),
             uv_environments: UvEnvironments::default(),
             system: Arc::new(system),
             checker: None,
@@ -958,7 +958,7 @@ pub(crate) mod testing {
         /// `None` for a database built by [`Self::new`], which records nothing
         #[cfg(any(test, feature = "testing"))]
         events: Option<Events>,
-        files: Files,
+        files: Arc<Files>,
         uv_environments: UvEnvironments,
         system: TestSystem,
         vendored: VendoredFileSystem,
@@ -1003,7 +1003,7 @@ pub(crate) mod testing {
                 })),
                 system: TestSystem::default(),
                 vendored: ty_vendored::file_system().clone(),
-                files: Files::default(),
+                files: Arc::default(),
                 uv_environments: UvEnvironments::default(),
                 #[cfg(any(test, feature = "testing"))]
                 events,

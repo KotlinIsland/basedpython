@@ -22,7 +22,6 @@ use crate::ast_ids::ExpressionNodeKey;
 use crate::db::Db;
 use crate::definition::Definition;
 use crate::expression::Expression;
-use crate::reachability_constraints::ScopedReachabilityConstraintId;
 use crate::scope::{FileScopeId, ScopeId};
 use crate::symbol::ScopedSymbolId;
 
@@ -273,15 +272,6 @@ pub enum PredicateNode<'db> {
         /// swallows some exceptions but not others
         raised: CheckpointCause<'db>,
     },
-    /// Whether semantic evaluation rules out every normal entry into a `finally` suite.
-    ///
-    /// The continuation is captured before constructing this predicate, so its constraint cannot
-    /// depend on the predicate itself. Deferring evaluation preserves terminal cleanup paths when
-    /// a context manager's suppression behavior is unavailable during semantic indexing.
-    FinallyNormalPathImpossible {
-        scope: ScopeId<'db>,
-        continuation: ScopedReachabilityConstraintId,
-    },
     /// These predicates are recorded for statements with call expressions. As part of
     /// reachability constraints, they are used to determine whether control flow can
     /// continue past this statement or not.
@@ -315,10 +305,10 @@ pub enum PredicateNode<'db> {
     /// semantically during type checking, so calls to a shadowed `range` remain ambiguous.
     IsNonEmptyIterable(Expression<'db>),
     Pattern(PatternPredicate<'db>),
-    /// Whether control flow takes one branch of an OR pattern instead of its remaining
-    /// alternatives. The selected branch is unknown, but recording a predicate and its negation
-    /// preserves the fact that exactly one branch is taken.
-    OrPatternAlternative(ScopeId<'db>),
+    /// An unknown choice between mutually exclusive paths, such as alternatives of an OR
+    /// pattern or different entries into a `finally` suite. A fresh predicate and its negation
+    /// distinguish the paths without requiring a Python expression to test.
+    FlowAlternative(ScopeId<'db>),
     SubjectElementPattern(SubjectElementPatternPredicate<'db>),
     StarImportPlaceholder(StarImportPlaceholderPredicate<'db>),
     /// basedpython: whether a bare `case A:` binds `A` at all.

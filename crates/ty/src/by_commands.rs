@@ -1294,6 +1294,7 @@ fn compiled_module_name(
 /// from `cwd`, is no directory, and so is skipped: a command other than `by check` sets up no log
 /// that the checker's own warning would reach, and a mistyped root would otherwise resolve nothing
 /// without a word
+#[expect(clippy::print_stderr)]
 fn warn_of_missing_source_roots(roots: &[SystemPathBuf], cwd: &SystemPath) {
     for root in roots {
         let path = SystemPath::absolute(root, cwd);

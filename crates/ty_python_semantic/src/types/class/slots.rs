@@ -186,6 +186,7 @@ impl InstanceDictionary {
             | KnownClass::DjangoDateField
             | KnownClass::DjangoForeignKey
             | KnownClass::DjangoModelForm
+            | KnownClass::DjangoModelSerializer
             | KnownClass::FactoryMetaClass
             | KnownClass::PydanticBaseModel
             | KnownClass::PydanticBaseSettings
@@ -193,6 +194,7 @@ impl InstanceDictionary {
             | KnownClass::PydanticSettingsConfigDict
             | KnownClass::PydanticRootModel
             | KnownClass::PydanticStrict
+            | KnownClass::PytestLocalPath
             | KnownClass::PytestParametrizeMarkDecorator
             | KnownClass::AssertionError
             | KnownClass::RuntimeError

@@ -16,7 +16,7 @@ use crate::place_load::{
     PlaceLoadSource, PlaceLoadSourceKind,
 };
 use crate::reachability::{
-    NarrowingProjector, ProjectionSharing, ReachabilityConstraintsExtension,
+    NarrowingProjector, PredicateEvaluator, ProjectionSharing, ReachabilityConstraintsExtension,
     ReachabilityEvaluationCache, evaluate_reachability_with_cache, reachability_by_readings,
 };
 use crate::types::check_order::InferredInCheckOrder;
@@ -36,6 +36,7 @@ use ty_python_core::place::{PlaceExpr, ScopedPlaceId};
 use ty_python_core::predicate::{Predicate, ScopedPredicateId};
 use ty_python_core::reachability_constraints::ReachabilityConstraints;
 use ty_python_core::scope::{FileScopeId, ScopeId};
+use ty_python_core::static_dunder_all::{ModuleGetAttr, static_dunder_all};
 use ty_python_core::{
     BindingKind, BindingWithConstraints, BindingWithConstraintsIterator, BoundnessAnalysis,
     DeclarationSources, DeclarationWithConstraint, DeclarationsIterator,
@@ -1262,6 +1263,11 @@ pub(crate) fn module_may_define_getattr<'db>(
         return false;
     };
     let file = ProgramFile::new(db, file, env.program(db));
+    // We already looked for __all__ to expand the wildcard import. If that scan
+    // ruled out the hook, we can skip building the imported module's semantic index.
+    if static_dunder_all(db, file).is_some_and(|exports| exports.getattr == ModuleGetAttr::Absent) {
+        return false;
+    }
     place_table(db, global_scope(db, file))
         .symbol_id("__getattr__")
         .is_some()
@@ -1316,7 +1322,7 @@ pub(crate) fn imported_symbol<'db>(
             None,
             name,
             requires_explicit_reexport,
-            ConsideredDefinitions::EndOfScope,
+            ConsideredDefinitions::Imported,
         )
     })
     .or_fall_back_to(db, env, || {
@@ -2190,8 +2196,15 @@ pub(crate) fn place_by_id<'db>(
     // If the place is declared, the public type is based on declarations; otherwise, it's based
     // on inference from bindings.
 
+    let cache = match considered_definitions {
+        ConsideredDefinitions::Imported => {
+            ReachabilityEvaluationCache::for_import(db, scope, use_def)
+        }
+        ConsideredDefinitions::EndOfScope | ConsideredDefinitions::AllReachable => None,
+    };
+    let cache = cache.as_ref();
     let (declarations, imported_final) = match considered_definitions {
-        ConsideredDefinitions::EndOfScope => (
+        ConsideredDefinitions::EndOfScope | ConsideredDefinitions::Imported => (
             use_def.end_of_scope_declarations(place_id),
             use_def.end_of_scope_imported_final_candidates(place_id),
         ),
@@ -2202,18 +2215,20 @@ pub(crate) fn place_by_id<'db>(
     };
 
     let declared =
-        place_from_declarations_impl(db, &env, declarations, requires_explicit_reexport, None)
+        place_from_declarations_impl(db, &env, declarations, requires_explicit_reexport, cache)
             .with_imported_final_impl(
                 db,
                 &env,
                 imported_final,
                 requires_explicit_reexport,
-                None,
+                cache,
                 false,
             );
 
     let all_considered_bindings = || match considered_definitions {
-        ConsideredDefinitions::EndOfScope => use_def.end_of_scope_bindings(place_id),
+        ConsideredDefinitions::EndOfScope | ConsideredDefinitions::Imported => {
+            use_def.end_of_scope_bindings(place_id)
+        }
         ConsideredDefinitions::AllReachable => use_def.reachable_bindings(place_id),
     };
 
@@ -2237,7 +2252,7 @@ pub(crate) fn place_by_id<'db>(
             let bindings = all_considered_bindings();
             let boundness_analysis = bindings.boundness_analysis();
             let inferred =
-                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, None);
+                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, cache);
 
             let place = match inferred.place {
                 // Place is possibly undeclared and definitely unbound
@@ -2280,7 +2295,7 @@ pub(crate) fn place_by_id<'db>(
             let bindings = all_considered_bindings();
             let boundness_analysis = bindings.boundness_analysis();
             let mut inferred =
-                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, None)
+                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, cache)
                     .place;
 
             // basedpython: a module variable or class attribute the module's stub declares is
@@ -3449,12 +3464,15 @@ fn place_from_bindings_impl<'db>(
                             db,
                             env,
                             narrowing_constraint.narrowing_constraints(),
-                            predicates,
+                            PredicateEvaluator::for_graph(
+                                predicates,
+                                reachability_constraints,
+                                reachability_cache,
+                            ),
                             narrowing_constraint.predicate_narrowing_targets(),
                             binding.place(db),
                             binding_ty,
                         )
-                        .with_reachability_cache(reachability_cache, reachability_constraints)
                     })
                     .narrow(constraint, binding_ty, sharing),
             };
@@ -4213,6 +4231,8 @@ pub(crate) enum ConsideredDefinitions {
     /// Consider only the definitions that are "live" at the end of the scope, i.e. those
     /// that have not been shadowed or deleted.
     EndOfScope,
+    /// Consider the definitions live at module exit, assuming initialization succeeded.
+    Imported,
     /// Consider all definitions that are reachable from the start of the scope.
     AllReachable,
 }

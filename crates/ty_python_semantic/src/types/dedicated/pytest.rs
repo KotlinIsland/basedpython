@@ -43,7 +43,7 @@ use crate::types::diagnostic::{
 use crate::types::generics::Specialization;
 use crate::types::infer::{function_known_decorators, infer_definition_types, original_class_type};
 use crate::types::{
-    ClassBase, FunctionType, KnownClass, KnownFunction, Type, definition_expression_type,
+    ClassBase, FunctionType, KnownClass, KnownFunction, Signature, Type, definition_expression_type,
 };
 use crate::types::{ProgramEnvironment, UnionType};
 use crate::{Db, FxIndexMap};
@@ -1707,15 +1707,17 @@ impl FixtureSource {
 
 /// the type a parameter bound to the fixture `definition` declares receives, or `None` when it
 /// cannot be derived: an installed plugin's fixture without a return type, a gradual return, a
-/// decorator between the fixture and its function, an asynchronous fixture no plugin is known to
-/// await, or a fixture that provides `Never`. `request_file` holds the function requesting it,
-/// whose session decides that. `class_specialization` solves the type variables of the class the
-/// fixture is a method of, as a subclass inheriting `Base[int]` does; without one they are unsolved
+/// `staticmethod` or `classmethod` below the fixture's decorator and another decorator, an
+/// asynchronous fixture no plugin is known to await, or a fixture that provides `Never`.
+/// `request_file` holds the function requesting it, whose session decides that.
+/// `class_specialization` solves the type variables of the class the fixture is a method of, as a
+/// subclass inheriting `Base[int]` does; without one they are unsolved
 ///
 /// pytest calls the fixture's function and passes on what it returns, or for a generator function,
 /// what it first yields. a coroutine function or an asynchronous generator function provides what
 /// pytest-asyncio or anyio awaits from it, when that is all a test may be passed (see
-/// [`awaited_by_plugin`])
+/// [`awaited_by_plugin`]). a decorator below the fixture's changes what pytest calls, and what it
+/// asks whether it is a generator or coroutine function (see [`decorated_fixture_call`])
 ///
 /// a `pytest_fixture_setup` hook of a `conftest.py` or a plugin, a wrapper or not, leaves this as
 /// it is: pytest passes the test the value its own implementation of the hook caches on the
@@ -1735,51 +1737,81 @@ fn fixture_value_type<'db>(
     source: FixtureSource,
     class_specialization: Option<Specialization<'db>>,
 ) -> Option<Type<'db>> {
-    let function = fixtures::fixture_function(db, definition)?;
-    let module = parsed_module(db, function.python_file(db)).load(db);
-    let node = function.node(db, function.file(db), &module);
-    if matches!(source, FixtureSource::InstalledPlugin) && node.returns.is_none() {
-        return None;
-    }
+    let (called, signature) = match fixtures::fixture_function(db, definition) {
+        Some(function) => (
+            CalledFixture::Function(function),
+            function.signature(db).iter().last()?,
+        ),
+        None => decorated_fixture_call(db, env, definition, source)?,
+    };
     // an `async def` that does not yield returns a coroutine of what its annotation says
-    let signature = function.signature(db).iter().last()?;
     let returned = signature.return_ty;
-
-    let index = semantic_index(db, function.definition(db).program_file(db));
-    let is_generator = index
-        .node_scope(NodeWithScopeRef::Function(node))
-        .is_generator_function(index);
-    if node.is_async && !awaited_by_plugin(db, request_file, definition) {
-        return None;
-    }
-    let provided = match (node.is_async, is_generator) {
-        (false, false) => Some(returned),
-        (false, true) => first_type_argument(
-            db,
-            env,
-            returned,
-            // `GeneratorType` is what a generator function without an annotation returns
-            &[
-                KnownClass::GeneratorType,
-                KnownClass::Generator,
-                KnownClass::Iterator,
-                KnownClass::Iterable,
-            ],
-        ),
-        (true, false) => returned
-            .known_specialization(db, env, KnownClass::CoroutineType)
-            .and_then(|coroutine| coroutine.types(db).get(2).copied()),
-        (true, true) => first_type_argument(
-            db,
-            env,
-            returned,
-            &[
-                KnownClass::AsyncGeneratorType,
-                KnownClass::AsyncGenerator,
-                KnownClass::AsyncIterator,
-            ],
-        ),
-    }?;
+    let (provided, unannotated) = match called {
+        CalledFixture::Function(function) => {
+            let module = parsed_module(db, function.python_file(db)).load(db);
+            let node = function.node(db, function.file(db), &module);
+            if matches!(source, FixtureSource::InstalledPlugin) && node.returns.is_none() {
+                return None;
+            }
+            let index = semantic_index(db, function.definition(db).program_file(db));
+            let is_generator = index
+                .node_scope(NodeWithScopeRef::Function(node))
+                .is_generator_function(index);
+            if node.is_async && !awaited_by_plugin(db, request_file, definition) {
+                return None;
+            }
+            let provided = match (node.is_async, is_generator) {
+                (false, false) => Some(returned),
+                (false, true) => first_type_argument(
+                    db,
+                    env,
+                    returned,
+                    // `GeneratorType` is what a generator function without an annotation returns
+                    &[
+                        KnownClass::GeneratorType,
+                        KnownClass::Generator,
+                        KnownClass::Iterator,
+                        KnownClass::Iterable,
+                    ],
+                ),
+                (true, false) => returned
+                    .known_specialization(db, env, KnownClass::CoroutineType)
+                    .and_then(|coroutine| coroutine.types(db).get(2).copied()),
+                (true, true) => first_type_argument(
+                    db,
+                    env,
+                    returned,
+                    &[
+                        KnownClass::AsyncGeneratorType,
+                        KnownClass::AsyncGenerator,
+                        KnownClass::AsyncIterator,
+                    ],
+                ),
+            }?;
+            (provided, node.returns.is_none().then_some(function))
+        }
+        CalledFixture::Instance => (returned, None),
+        CalledFixture::Unknown => {
+            // what such a callable returns may be the coroutine or generator of the function it
+            // is, which pytest would have unwrapped. whatever it is, it is an `object`
+            let may_unwrap = !returned.is_object()
+                && [
+                    KnownClass::CoroutineType,
+                    KnownClass::GeneratorType,
+                    KnownClass::AsyncGeneratorType,
+                ]
+                .into_iter()
+                .any(|class| {
+                    class
+                        .to_instance_unknown(db, env)
+                        .is_assignable_to(db, env, returned)
+                });
+            if may_unwrap {
+                return None;
+            }
+            (returned, None)
+        }
+    };
     let provided = provided.apply_optional_specialization(db, class_specialization);
     // nothing solves the fixture's own type variables when pytest calls it, nor those of a class
     // it is a method of that `class_specialization` leaves
@@ -1793,7 +1825,7 @@ fn fixture_value_type<'db>(
     // read as a test reads an attribute whose class may hold another: `return "eu"` provides
     // `str`, as an override of the fixture or a mark parametrizing its name may pass the test
     // another string. a written return type is what it says
-    let provided = if node.returns.is_none() {
+    let provided = if let Some(function) = unannotated {
         implicit_attribute_type(db, env, function.file(db), provided)
             .promote_class_literals(db, env)
     } else {
@@ -1804,6 +1836,63 @@ fn fixture_value_type<'db>(
     // parameter of it comes from the overrides
     (!provided.is_dynamic() && !provided.is_never() && !provided.has_typevar(db, env))
         .then_some(provided)
+}
+
+/// what pytest calls to set a fixture up, as far as what it passes the test depends on it
+enum CalledFixture<'db> {
+    /// a function, which pytest asks whether it is a generator or coroutine function
+    Function(FunctionType<'db>),
+    /// an instance of a class with a `__call__`, which pytest asks nothing, passing on its result
+    Instance,
+    /// a callable whose function is not known
+    Unknown,
+}
+
+/// what pytest calls for the fixture `definition` declares where decorators below the fixture's
+/// stand between it and its function, with the signature it is called through: what applying the
+/// decorators to the function gives (see [`fixtures::decorated_fixture_callable`]), which is what
+/// pytest asks whether it is a generator or coroutine function
+///
+/// ```py
+/// @pytest.fixture
+/// @contextmanager
+/// def connection() -> Iterator[str]:  # provides a `_GeneratorContextManager[str]`
+///     yield "connected"
+/// ```
+fn decorated_fixture_call<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    source: FixtureSource,
+) -> Option<(CalledFixture<'db>, &'db Signature<'db>)> {
+    let callable =
+        fixtures::decorated_fixture_callable(db, env, definition, source)?.resolve_type_alias(db);
+    if let Type::FunctionLiteral(function) = callable {
+        return Some((
+            CalledFixture::Function(function),
+            function.signature(db).iter().last()?,
+        ));
+    }
+    let callables = callable.try_upcast_to_callable(db, env)?;
+    let mut signatures = callables.signatures(db);
+    let signature = signatures.next()?;
+    if signatures.next().is_some() {
+        return None;
+    }
+    let called = match callable {
+        Type::BoundMethod(method) => method
+            .function(db)
+            .map_or(CalledFixture::Unknown, CalledFixture::Function),
+        Type::NominalInstance(_) => CalledFixture::Instance,
+        // a decorator's return type may read the wrapper it returns as a callable type, whose
+        // signature still names the wrapper's definition
+        Type::Callable(wrapper) if wrapper.is_function_like(db) => signature
+            .definition()
+            .and_then(|definition| infer_definition_types(db, definition).function_type(definition))
+            .map_or(CalledFixture::Unknown, CalledFixture::Function),
+        _ => CalledFixture::Unknown,
+    };
+    Some((called, signature))
 }
 
 /// the first type argument of `ty` as an instance of one of `classes`: what a generator annotated
@@ -3896,7 +3985,7 @@ impl RoleReading {
 use ty_python_core::use_def_map;
 
 use crate::place::definitions::DefinitionResolution;
-use crate::types::may_exist_at_runtime;
+use crate::types::{StaticClassLiteral, may_exist_at_runtime};
 
 mod abstractness;
 mod applied;
@@ -4656,6 +4745,61 @@ pub fn is_collected_by_pytest<'db>(db: &'db dyn Db, definition: Definition<'db>)
         DefinitionKind::Class(_) => nodes::collects_class(db, definition),
         _ => false,
     }
+}
+
+/// Widens `*args` to accept strings for the affected versions of pytest's `LocalPath.join`.
+///
+/// TODO: Remove this workaround once all supported pytest versions include
+/// `str` in the `LocalPath.join` annotation. See <https://github.com/pytest-dev/pytest/pull/15618>.
+pub(crate) fn patch_local_path_join<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+    function: FunctionType<'db>,
+) -> FunctionType<'db> {
+    // Widening one overload could shadow another that already accepts strings, so only
+    // patch methods with a single signature.
+    let [signature] = function.signature(db).overloads.as_slice() else {
+        return function;
+    };
+
+    // Restrict the patch to a `join` defined in the class itself.
+    if signature
+        .definition()
+        .is_none_or(|definition| definition.scope(db) != class.body_scope(db))
+    {
+        return function;
+    }
+
+    let env = ProgramEnvironment::from_file(function.program_file(db));
+
+    function.map_signatures(db, |signature| {
+        signature.map_variadic_types(|ty| local_path_join_args_type(db, &env, ty))
+    })
+}
+
+fn local_path_join_args_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    annotated_type: Type<'db>,
+) -> Option<Type<'db>> {
+    let protocol = annotated_type.as_protocol_instance()?.class_origin(db)?;
+    let path_like = known_module_symbol(db, env, KnownModule::Os, "PathLike")
+        .ignore_possibly_undefined()?
+        .as_class_literal()?;
+    let str_ty = KnownClass::Str.to_instance(db, env);
+
+    // Only widen the annotation if it is exactly `os.PathLike[str]`.
+    if protocol.class_literal(db) != path_like || protocol.specialization(db)?.types(db) != [str_ty]
+    {
+        return None;
+    }
+
+    Some(UnionType::from_two_elements(
+        db,
+        env,
+        str_ty,
+        annotated_type,
+    ))
 }
 
 /// Returns whether `definition` remains bound in its defining scope and may exist at runtime.

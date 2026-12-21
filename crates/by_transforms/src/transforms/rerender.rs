@@ -52,7 +52,8 @@ use ruff_python_ast::visitor::transformer::{self, Transformer};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     Alias, AnyNodeRef, AtomicNodeIndex, ExceptHandler, Expr, ExprContext, ExprName, Identifier,
-    Keyword, NodeKind, Parameter, Pattern, PatternKeyword, Stmt, StmtExpr, Suite, TypeParam,
+    Keyword, MappingPatternItem, NodeKind, Parameter, Pattern, PatternKeyword, Stmt, StmtExpr,
+    Suite, TypeParam,
 };
 use ruff_python_codegen::{Generator, Indentation, Mode};
 use ruff_python_parser::lexer;
@@ -976,7 +977,14 @@ trait NameTransformer {
         let name = match pattern {
             Pattern::MatchAs(pattern) => pattern.name.as_mut(),
             Pattern::MatchStar(pattern) => pattern.name.as_mut(),
-            Pattern::MatchMapping(pattern) => pattern.rest.as_mut(),
+            Pattern::MatchMapping(pattern) => {
+                for item in &mut pattern.items {
+                    if let MappingPatternItem::Rest(name) = item {
+                        self.name(name);
+                    }
+                }
+                None
+            }
             _ => None,
         };
         if let Some(name) = name {
@@ -1004,7 +1012,14 @@ fn own_names(node: AnyNodeRef<'_>) -> Vec<&Identifier> {
         AnyNodeRef::ExceptHandlerExceptHandler(handler) => handler.name.iter().collect(),
         AnyNodeRef::PatternMatchAs(pattern) => pattern.name.iter().collect(),
         AnyNodeRef::PatternMatchStar(pattern) => pattern.name.iter().collect(),
-        AnyNodeRef::PatternMatchMapping(pattern) => pattern.rest.iter().collect(),
+        AnyNodeRef::PatternMatchMapping(pattern) => pattern
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MappingPatternItem::Rest(name) => Some(name),
+                MappingPatternItem::KeyPatternPair { .. } => None,
+            })
+            .collect(),
         AnyNodeRef::PatternKeyword(keyword) => vec![&keyword.attr],
         _ => Vec::new(),
     }

@@ -521,7 +521,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, annotation) else {
                     continue;
                 };
-                let reason = invalid.reason(db, env, self.inference_flags());
+                let flags = self.inference_flags();
+                let reason = invalid.reason(db, env, flags);
                 let diagnostic = if let Some(causes) = causes {
                     let mut diagnostic = builder
                         .with_message_override(
@@ -534,7 +535,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 } else {
                     builder.into_diagnostic(reason)
                 };
-                invalid.add_subdiagnostics(db, env, diagnostic, annotation);
+                invalid.add_subdiagnostics(db, env, flags, diagnostic, annotation);
             }
             error.fallback_type
         });
@@ -1378,7 +1379,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         tuple.range(),
                         /* specialization = */ false,
                     );
-                    return Type::tuple(TupleType::new(self.db(), env, &spec));
+                    return Type::tuple(TupleType::new(self.db(), env.program(self.db()), spec));
                 }
 
                 if tuple.parenthesized {
@@ -3817,7 +3818,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     /* specialization = */ true,
                 );
 
-                let ty = TupleType::new(self.db(), env, &element_types);
+                let ty = TupleType::new(self.db(), env.program(self.db()), element_types);
 
                 // Here, we store the type for the inner `int, str` tuple-expression,
                 // while the type for the outer `tuple[int, str]` slice-expression is
@@ -3868,7 +3869,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     if let Some(inner_tuple) =
                         single_element_ty.exact_tuple_instance_spec(self.db())
                     {
-                        return TupleType::new(db, env, &inner_tuple);
+                        return TupleType::new(db, env.program(db), inner_tuple);
                     } else if let Type::TypeVar(typevar) = single_element_ty
                         && typevar.is_typevartuple(self.db())
                     {

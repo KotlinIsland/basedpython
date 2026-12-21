@@ -1275,6 +1275,9 @@ one that takes precedence over it.
 
 Defaults to `"always"`, and to `"never"` under the `ty-compatible` type checking preset.
 
+Functions in stubs and `if TYPE_CHECKING` blocks are never considered for return type
+inference.
+
 **Default value**: `"always"`
 
 **Type**: `"never" | "always"`
@@ -3842,6 +3845,9 @@ functions are not affected by this setting and their return type will always be 
 one that takes precedence over it.
 
 Defaults to `"always"`, and to `"never"` under the `ty-compatible` type checking preset.
+
+Functions in stubs and `if TYPE_CHECKING` blocks are never considered for return type
+inference.
 
 **Default value**: `"always"`
 

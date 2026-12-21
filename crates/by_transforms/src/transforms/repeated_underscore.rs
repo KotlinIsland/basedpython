@@ -512,7 +512,7 @@ impl CodeNames {
                 let name = match pattern {
                     Pattern::MatchAs(pattern) => pattern.name.as_ref(),
                     Pattern::MatchStar(pattern) => pattern.name.as_ref(),
-                    Pattern::MatchMapping(pattern) => pattern.rest.as_ref(),
+                    Pattern::MatchMapping(pattern) => pattern.find_rest(),
                     _ => None,
                 };
                 if let Some(name) = name {

@@ -264,6 +264,24 @@ impl<'db> CallableSignature<'db> {
         }
     }
 
+    /// Replaces each overload's `*args` annotation when `map` returns a type.
+    pub(super) fn map_variadic_types(
+        &self,
+        mut map: impl FnMut(Type<'db>) -> Option<Type<'db>>,
+    ) -> Self {
+        let mut signature = self.clone();
+
+        for overload in &mut signature.overloads {
+            if let Some((index, args)) = overload.parameters.variadic()
+                && let Some(ty) = map(args.annotated_type())
+            {
+                Arc::make_mut(&mut overload.parameters.data).value[index].annotated_type = ty;
+            }
+        }
+
+        signature
+    }
+
     pub(crate) fn with_inherited_generic_context(
         &self,
         db: &'db dyn Db,
@@ -2350,13 +2368,9 @@ impl<'db> Signature<'db> {
         origin: ClassLiteral<'db>,
         self_type: Type<'db>,
     ) -> Option<Self> {
-        if !self.has_explicit_positional_receiver_annotation() {
-            return None;
-        }
         let receiver = self
             .parameters
-            .get(0)?
-            .annotated_type()
+            .explicit_positional_receiver_annotation()?
             .resolve_type_alias(db);
         let protocol = receiver.as_protocol_instance()?;
         if protocol.materialization_kind(db).is_some()
@@ -2936,15 +2950,17 @@ impl<'db> Signature<'db> {
         } else {
             self.parameters.clone()
         };
-        let removed_receiver = binding_parameters
-            .get(0)
-            .is_some_and(Parameter::is_positional);
         let first_parameter = binding_parameters.get(0);
-        let explicit_receiver = first_parameter.filter(|parameter| {
-            (parameter.is_positional()
-                || (parameter.is_variadic() && !parameter.has_starred_annotation()))
-                && !parameter.inferred_annotation
-        });
+        let removed_receiver = first_parameter.is_some_and(Parameter::is_positional);
+        let explicit_receiver = binding_parameters
+            .explicit_positional_receiver_annotation()
+            .or_else(|| {
+                let parameter = first_parameter?;
+                (parameter.is_variadic()
+                    && !parameter.has_starred_annotation()
+                    && !parameter.inferred_annotation)
+                    .then_some(parameter.annotated_type())
+            });
         // If no parameter can receive the implicit positional argument, keep the signature
         // for bound-method diagnostics but make it incompatible with callable contracts.
         let impossible_receiver = binding_parameters.is_standard()
@@ -2980,7 +2996,7 @@ impl<'db> Signature<'db> {
         };
         let receiver_constraint = ReceiverConstraints::new(
             impossible_receiver,
-            explicit_receiver.map(|parameter| {
+            explicit_receiver.map(|annotation| {
                 let receiver = receiver_type.unwrap_or_else(|| {
                     Type::TypeVar(BoundTypeVarInstance::synthetic_self(
                         db,
@@ -2991,14 +3007,9 @@ impl<'db> Signature<'db> {
                 });
                 let annotation = if let Some(typing_self_type) = typing_self_type {
                     let mapping = self_mapping(typing_self_type);
-                    parameter.annotated_type().apply_type_mapping(
-                        db,
-                        env,
-                        &mapping,
-                        TypeContext::default(),
-                    )
+                    annotation.apply_type_mapping(db, env, &mapping, TypeContext::default())
                 } else {
-                    parameter.annotated_type()
+                    annotation
                 };
                 (receiver, annotation)
             }),
@@ -3206,23 +3217,13 @@ impl<'db> Signature<'db> {
             return true;
         }
 
-        // Without a first parameter, there is no receiver annotation to check.
-        let Some(first_parameter) = self.parameters.get(0) else {
+        // Inferred receiver annotations describe the method owner, rather than constraining which
+        // overload is exposed for a bound receiver. Only explicit receiver annotations can prune.
+        let Some(mut expected_self_ty) = self.parameters.explicit_positional_receiver_annotation()
+        else {
             return true;
         };
 
-        // If there is no positional receiver, this signature cannot be pruned based on `self`.
-        if !first_parameter.is_positional() {
-            return true;
-        }
-
-        // Inferred receiver annotations describe the method owner, rather than constraining which
-        // overload is exposed for a bound receiver. Only explicit receiver annotations can prune.
-        if first_parameter.inferred_annotation {
-            return true;
-        }
-
-        let mut expected_self_ty = first_parameter.annotated_type();
         let accepts_any_or_exact_self =
             |ty: Type<'db>| ty.is_dynamic() || ty.is_object() || ty == self_type;
 
@@ -3265,8 +3266,8 @@ impl<'db> Signature<'db> {
 
     pub(crate) fn has_explicit_positional_receiver_annotation(&self) -> bool {
         self.parameters
-            .get(0)
-            .is_some_and(|parameter| parameter.is_positional() && !parameter.inferred_annotation)
+            .explicit_positional_receiver_annotation()
+            .is_some()
     }
 
     /// Returns whether the receiver can determine a method type variable used elsewhere.
@@ -3278,11 +3279,7 @@ impl<'db> Signature<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> bool {
-        let Some(receiver) = self
-            .parameters
-            .get(0)
-            .filter(|parameter| parameter.is_positional() && !parameter.inferred_annotation)
-        else {
+        let Some(annotation) = self.parameters.explicit_positional_receiver_annotation() else {
             return false;
         };
         let Some(generic_context) = self.generic_context else {
@@ -3291,7 +3288,6 @@ impl<'db> Signature<'db> {
         let Some(definition) = self.definition else {
             return false;
         };
-        let annotation = receiver.annotated_type();
 
         let mut typevars = match annotation {
             Type::TypeVar(typevar) => Either::Left(std::iter::once(typevar)),
@@ -4375,22 +4371,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let capture = self.paramspec_capture(db, overloads, other);
         let mut contexts = SmallVec::<[GenericContext<'db>; 1]>::new();
         let freshen = |signature: &Signature<'db>| {
-            let Some(mut context) = local_context(signature) else {
+            let Some(context) = local_context(signature) else {
                 return signature.clone();
             };
-            if self.typevar_evaluation == TypeVarEvaluation::LazyForSolver {
-                // Substituting P in Callable[P, R] merges P's binders with the signature's
-                // own binders. The fresh binders already in scope belong to the surrounding
-                // inference and keep their identities through subsequent comparisons.
-                let locals = context.variables(db).filter(|binder| {
-                    !binder.is_fresh(db) || !binder.is_inferable(db, self.inferable)
-                });
-                let Some(locals) = GenericContext::try_from_typevar_instances(db, self.env, locals)
-                else {
-                    return signature.clone();
-                };
-                context = locals;
-            }
             let freshening = capture.or_else(|| {
                 // Check for collisions with earlier overloads before interning the combined scope.
                 let preceding = contexts.iter().flat_map(|context| context.variables(db));
@@ -7436,6 +7419,7 @@ impl<'db> Parameters<'db> {
 
     /// Create a parameter list, normalizing it and inferring its kind from annotations.
     ///
+    /// Unpacking a bottom tuple produces [top parameters](Self::top), since no call is valid.
     /// The kind of the parameter list is determined based on the provided parameters. Specifically,
     /// if the parameter list contains `*args` and `**kwargs`, then it checks their annotated types
     /// and the presence of other parameter kinds to determine if they represent a gradual form, a
@@ -7568,18 +7552,25 @@ impl<'db> Parameters<'db> {
     fn from_normalized(db: &'db dyn Db, value: Vec<Parameter<'db>>) -> Self {
         let mut kind = ParametersKind::Standard;
 
-        let variadic_param = value
-            .iter()
-            .find_position(|param| param.is_variadic())
-            .map(|(index, param)| (index, param.annotated_type));
+        let variadic_param = value.iter().find_position(|param| param.is_variadic());
+        // An unpacked bottom tuple admits no argument list, including the empty one.
+        if let Some((_, variadic)) = variadic_param
+            && variadic.has_starred_annotation()
+            && variadic
+                .annotated_type()
+                .exact_tuple_instance_spec(db)
+                .is_some_and(|tuple| tuple.has_bottom_segment())
+        {
+            return Self::top();
+        }
+
         let keyword_variadic_param = value
             .iter()
-            .find_position(|param| param.is_keyword_variadic())
-            .map(|(index, param)| (index, param.annotated_type));
+            .find_position(|param| param.is_keyword_variadic());
 
         if let (
-            Some((variadic_index, variadic_type)),
-            Some((keyword_variadic_index, keyword_variadic_type)),
+            Some((variadic_index, variadic)),
+            Some((keyword_variadic_index, keyword_variadic)),
         ) = (variadic_param, keyword_variadic_param)
         {
             let prefix_params = value.get(..variadic_index).unwrap_or(&[]);
@@ -7587,7 +7578,7 @@ impl<'db> Parameters<'db> {
                 .get(variadic_index + 1..keyword_variadic_index)
                 .unwrap_or(&[]);
 
-            match (variadic_type, keyword_variadic_type) {
+            match (variadic.annotated_type(), keyword_variadic.annotated_type()) {
                 // > If the input signature in a function definition includes both a `*args` and
                 // > `**kwargs` parameter and both are typed as Any (explicitly or implicitly
                 // > because it has no annotation), a type checker should treat this as the
@@ -8720,6 +8711,13 @@ impl<'db> Parameters<'db> {
             .and_then(|parameter| parameter.is_positional().then_some(parameter))
     }
 
+    /// Returns the explicit annotation on a positional `self` or `cls` parameter, excluding `*args`.
+    pub(super) fn explicit_positional_receiver_annotation(&self) -> Option<Type<'db>> {
+        self.get_positional(0)
+            .filter(|parameter| !parameter.inferred_annotation)
+            .map(Parameter::annotated_type)
+    }
+
     /// Return a positional-only parameter (with index) with the given name.
     pub(crate) fn positional_only_by_name(&self, name: &str) -> Option<(usize, &Parameter<'db>)> {
         self.iter().enumerate().find(|(_, parameter)| {
@@ -8912,6 +8910,9 @@ impl<'db> Parameters<'db> {
                             .unwrap_or_else(|| Name::new_static("args"));
                         let variadic = Parameter::variadic(name);
                         let variadic = match variable.variable() {
+                            // Materializing `*Ts` can introduce a bottom tuple after the signature
+                            // was created. Even a call supplying every fixed argument is unsafe.
+                            VariableSegment::Bottom => return Self::top(),
                             VariableSegment::Homogeneous(element) => {
                                 variadic.with_annotated_type(element)
                             }
@@ -9082,7 +9083,7 @@ pub(crate) struct Parameter<'db> {
     /// Does the type of this parameter come from an explicit annotation, or was it inferred from
     /// the context, like `Unknown` for any normal un-annotated parameter, `Self` for the `self`
     /// parameter of instance method, or `type[Self]` for `cls` parameter of classmethods.
-    pub(crate) inferred_annotation: bool,
+    inferred_annotation: bool,
 
     /// Syntax-level annotation kind for cases where the annotation has special parameter semantics.
     annotation_kind: ParameterAnnotationKind,
@@ -9738,6 +9739,11 @@ impl<'db> Parameter<'db> {
     /// Whether or not the type of this parameter should be displayed.
     pub(crate) fn should_annotation_be_displayed(&self) -> bool {
         !self.inferred_annotation
+    }
+
+    /// Whether the type of this parameter was inferred rather than written as an annotation.
+    pub(crate) fn has_inferred_annotation(&self) -> bool {
+        self.inferred_annotation
     }
 
     /// Name of the parameter (if it has one).

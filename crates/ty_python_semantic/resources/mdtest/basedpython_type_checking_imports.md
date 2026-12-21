@@ -403,8 +403,6 @@ def whole(value: int | Decimal) -> int:
 where a call's specialization cannot be written for a reason of its own, as for a lambda's type,
 that reason is the one reported, even when another argument names a class the program does not bind
 
-<!-- snapshot-diagnostics -->
-
 ```by
 from typing import TYPE_CHECKING
 
@@ -415,8 +413,17 @@ def pair[reified A, reified B](a: A, b: B) -> str:
     return str(A) + str(B)
 
 def describe(value: Decimal) -> str:
-    # error: [unspecialized-reified-generic]
+    # snapshot: unspecialized-reified-generic
     return pair(value, lambda: 1)
+```
+
+```snapshot
+error[unspecialized-reified-generic]: Cannot call reified generic function `pair` without explicit specialization
+  --> src/mdtest_snippet.by:11:12
+   |
+11 |     return pair(value, lambda: 1)
+   |            ^^^^^^^^^^^^^^^^^^^^^^
+info: inferred type `() -> 1` for type parameter `B` has no runtime spelling — specialize with `pair[...]`
 ```
 
 ## A type test at the module's own level

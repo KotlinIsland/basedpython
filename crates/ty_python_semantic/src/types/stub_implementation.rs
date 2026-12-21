@@ -486,7 +486,7 @@ pub(crate) fn stub_names_self<'db>(
             .iter()
             .skip(usize::from(stub_signature.binds_receiver))
             .any(|parameter| {
-                !parameter.inferred_annotation && names_self(parameter.annotated_type())
+                !parameter.has_inferred_annotation() && names_self(parameter.annotated_type())
             })
             || stub_signature.returns.is_some_and(names_self)
     })

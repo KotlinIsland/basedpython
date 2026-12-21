@@ -1317,35 +1317,46 @@ impl Reading<'_> {
             }
             (Pattern::MatchMapping(source), Pattern::MatchMapping(python)) => {
                 self.same(
-                    source.rest.as_deref() == python.rest.as_deref(),
+                    source.find_rest().map(ast::Identifier::as_str)
+                        == python.find_rest().map(ast::Identifier::as_str),
                     source,
                     python,
                 )?;
-                self.exprs(&source.keys, &python.keys, source.range)?;
-                self.patterns(&source.patterns, &python.patterns, source.range)
+                let (source_keys, source_patterns): (Vec<_>, Vec<_>) =
+                    source.key_pattern_pairs().unzip();
+                let (python_keys, python_patterns): (Vec<_>, Vec<_>) =
+                    python.key_pattern_pairs().unzip();
+                if source_keys.len() != python_keys.len() {
+                    return Err(self.differs(source.range, None));
+                }
+                for (source_key, python_key) in source_keys.into_iter().zip(python_keys) {
+                    self.expr(source_key, python_key)?;
+                }
+                self.pattern_refs(&source_patterns, &python_patterns, source.range)
             }
             (Pattern::MatchClass(source), Pattern::MatchClass(python)) => {
                 self.expr(&source.cls, &python.cls)?;
-                let written =
-                    without_wildcards(&source.arguments.patterns, &python.arguments.patterns);
+                let source_positionals: Vec<_> = source.arguments.iter_positionals().collect();
+                let python_positionals: Vec<_> = python.arguments.iter_positionals().collect();
+                let written = without_wildcards(&source_positionals, &python_positionals);
                 self.pattern_refs(
                     &source
                         .arguments
-                        .patterns
-                        .iter()
+                        .iter_positionals()
                         .filter(|pattern| !pattern.is_match_star())
                         .collect::<Vec<_>>(),
                     &written,
                     source.range,
                 )?;
-                if source.arguments.keywords.len() != python.arguments.keywords.len() {
+                if source.arguments.iter_keywords().count()
+                    != python.arguments.iter_keywords().count()
+                {
                     return Err(differs());
                 }
                 for (keyword, other) in source
                     .arguments
-                    .keywords
-                    .iter()
-                    .zip(&python.arguments.keywords)
+                    .iter_keywords()
+                    .zip(python.arguments.iter_keywords())
                 {
                     self.same(keyword.attr.id == other.attr.id, keyword, other)?;
                     self.pattern(&keyword.pattern, &other.pattern)?;
@@ -2059,9 +2070,9 @@ fn conjuncts(pattern: &Pattern) -> Vec<&Pattern> {
 
 /// `python`, the positions of a class pattern, without the wildcards standing where the star of
 /// `source` does
-fn without_wildcards<'p>(source: &[Pattern], python: &'p [Pattern]) -> Vec<&'p Pattern> {
-    let Some(star) = source.iter().position(Pattern::is_match_star) else {
-        return python.iter().collect();
+fn without_wildcards<'p>(source: &[&Pattern], python: &[&'p Pattern]) -> Vec<&'p Pattern> {
+    let Some(star) = source.iter().position(|pattern| pattern.is_match_star()) else {
+        return python.to_vec();
     };
     let wildcards = (python.len() + 1).saturating_sub(source.len());
     let is_wildcard = |pattern: &Pattern| matches!(pattern, Pattern::MatchAs(node) if node.name.is_none() && node.pattern.is_none());
@@ -2069,7 +2080,7 @@ fn without_wildcards<'p>(source: &[Pattern], python: &'p [Pattern]) -> Vec<&'p P
         .iter()
         .enumerate()
         .filter(|(at, pattern)| !((star..star + wildcards).contains(at) && is_wildcard(pattern)))
-        .map(|(_, pattern)| pattern)
+        .map(|(_, pattern)| *pattern)
         .collect()
 }
 
@@ -2125,7 +2136,7 @@ fn is_data_class(expr: &Expr, frozen: bool, slots: bool) -> bool {
     expected.sort_unstable();
     is_name(&call.func, "dataclass")
         && call.arguments.args.is_empty()
-        && call.arguments.keywords.len() == written.len()
+        && call.arguments.keywords.iter().count() == written.len()
         && written == expected
 }
 

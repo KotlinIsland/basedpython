@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dashmap::mapref::entry::Entry;
@@ -22,7 +21,8 @@ use crate::files::file_root::FileRoots;
 use crate::files::private::FileStatus;
 use crate::source::SourceText;
 use crate::system::{
-    SystemPath, SystemPathBuf, SystemVirtualPath, SystemVirtualPathBuf, deduplicate_nested_paths,
+    Metadata, SystemPath, SystemPathBuf, SystemVirtualPath, SystemVirtualPathBuf,
+    deduplicate_nested_paths,
 };
 use crate::vendored::{VendoredPath, VendoredPathBuf};
 use crate::{Db, FxDashMap, vendored};
@@ -59,13 +59,12 @@ pub fn vendored_path_to_file(
 }
 
 /// Lookup table that maps [file paths](`FilePath`) to salsa interned [`File`] instances.
-#[derive(Default, Clone)]
-pub struct Files {
-    inner: Arc<FilesInner>,
-}
-
+///
+/// Databases share this table through an `Arc<Files>` and expose only `&Files`.
+/// Keep the maps here so their guards borrow the database. A Salsa write needs
+/// `&mut Db` and can wait for a reader that needs one of those locks.
 #[derive(Default)]
-struct FilesInner {
+pub struct Files {
     /// Whether inputs on newly created files should be frozen.
     frozen: AtomicBool,
 
@@ -103,11 +102,11 @@ impl Files {
     /// Existing files retain their current durability. Callers should therefore call this before
     /// discovering any files if they need the freeze to apply to the entire project.
     pub fn freeze(&self) {
-        self.inner.frozen.store(true, Ordering::Relaxed);
+        self.frozen.store(true, Ordering::Relaxed);
     }
 
     fn input_durability(&self, default: Durability) -> Durability {
-        if self.inner.frozen.load(Ordering::Relaxed) {
+        if self.frozen.load(Ordering::Relaxed) {
             Durability::NEVER_CHANGE
         } else {
             default
@@ -129,7 +128,7 @@ impl Files {
         // this fast path only returns an existing entry and never inserts one, it cannot create
         // separate `File` identities for different spellings of the same path.
         if path.is_absolute()
-            && let Some(file) = self.inner.system_by_path.get(path)
+            && let Some(file) = self.system_by_path.get(path)
         {
             return *file;
         }
@@ -137,12 +136,11 @@ impl Files {
         let absolute = SystemPath::absolute(path, db.system().current_directory());
 
         // DashMap's entry API requires an owned key. Avoid cloning it for cached paths.
-        if let Some(file) = self.inner.system_by_path.get(absolute.as_path()) {
+        if let Some(file) = self.system_by_path.get(absolute.as_path()) {
             return *file;
         }
 
         *self
-            .inner
             .system_by_path
             .entry(absolute.clone())
             .or_insert_with(|| {
@@ -179,20 +177,18 @@ impl Files {
 
     /// records that every entry of the directory `directory` was read
     fn record_whole_listing(&self, directory: File) {
-        if let Some(read) = self.inner.listing_reads.get(&directory)
+        if let Some(read) = self.listing_reads.get(&directory)
             && matches!(*read, ListingRead::Whole)
         {
             return;
         }
-        self.inner
-            .listing_reads
-            .insert(directory, ListingRead::Whole);
+        self.listing_reads.insert(directory, ListingRead::Whole);
     }
 
     /// records that the entries of the directory `directory` whose names start with `prefix` were
     /// read
     fn record_listing_prefix(&self, directory: File, prefix: &str) {
-        match self.inner.listing_reads.entry(directory) {
+        match self.listing_reads.entry(directory) {
             Entry::Occupied(mut read) => {
                 if let ListingRead::Prefixes(prefixes) = read.get_mut()
                     && let Err(at) = prefixes.binary_search_by(|known| known.as_str().cmp(prefix))
@@ -212,7 +208,7 @@ impl Files {
     /// [`directory_listing`] reach one, whose every entry what reached it may depend on, or not
     /// read through any of them
     pub fn listing_prefixes(&self, directory: File) -> Option<Box<[compact_str::CompactString]>> {
-        match &*self.inner.listing_reads.get(&directory)? {
+        match &*self.listing_reads.get(&directory)? {
             ListingRead::Whole => None,
             ListingRead::Prefixes(prefixes) => Some(prefixes.clone().into_boxed_slice()),
         }
@@ -221,8 +217,7 @@ impl Files {
     /// Every file looked up by a system path so far: one the file system had, a directory, or a
     /// path it had nothing at, which a query that asked whether it exists depends on all the same.
     pub fn system_files(&self) -> Vec<File> {
-        self.inner
-            .system_by_path
+        self.system_by_path
             .iter()
             .map(|entry| *entry.value())
             .collect()
@@ -232,14 +227,13 @@ impl Files {
     pub fn try_system(&self, db: &dyn Db, path: &SystemPath) -> Option<File> {
         // As in `system`, path equality normalizes redundant separators and `.`, but not `..`.
         if path.is_absolute()
-            && let Some(file) = self.inner.system_by_path.get(path)
+            && let Some(file) = self.system_by_path.get(path)
         {
             return Some(*file);
         }
 
         let absolute = SystemPath::absolute(path, db.system().current_directory());
-        self.inner
-            .system_by_path
+        self.system_by_path
             .get(&absolute)
             .map(|entry| *entry.value())
     }
@@ -247,11 +241,11 @@ impl Files {
     /// Looks up a vendored file by its path. Returns `Some` if a vendored file for the given path
     /// exists and `None` otherwise.
     fn vendored(&self, db: &dyn Db, path: &VendoredPath) -> Result<File, FileError> {
-        if let Some(file) = self.inner.vendored_by_path.get(path) {
+        if let Some(file) = self.vendored_by_path.get(path) {
             return Ok(*file);
         }
 
-        let file = match self.inner.vendored_by_path.entry(path.to_path_buf()) {
+        let file = match self.vendored_by_path.entry(path.to_path_buf()) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
                 let metadata = match db.vendored().metadata(path) {
@@ -294,16 +288,14 @@ impl Files {
                 .permissions_durability(Durability::NEVER_CHANGE)
                 .new(db),
         );
-        self.inner
-            .system_virtual_by_path
+        self.system_virtual_by_path
             .insert(path.to_path_buf(), virtual_file);
         virtual_file
     }
 
     /// Tries to look up a virtual file by its path. Returns `None` if no such file exists yet.
     pub fn try_virtual_file(&self, path: &SystemVirtualPath) -> Option<VirtualFile> {
-        self.inner
-            .system_virtual_by_path
+        self.system_virtual_by_path
             .get(path)
             .map(|entry| *entry.value())
     }
@@ -312,7 +304,7 @@ impl Files {
     ///
     /// Roots can be nested, in which case the closest root is returned.
     pub fn root(&self, db: &dyn Db, path: &SystemPath) -> Option<FileRoot> {
-        let roots = self.inner.roots.read().unwrap();
+        let roots = self.roots.read().unwrap();
 
         let absolute = SystemPath::absolute(path, db.system().current_directory());
         roots.at(&absolute)
@@ -322,7 +314,7 @@ impl Files {
     ///
     /// The root isn't added nor is the file root's kind updated if a root for `path` already exists.
     pub fn try_add_root(&self, db: &dyn Db, path: &SystemPath, kind: FileRootKind) -> FileRoot {
-        let mut roots = self.inner.roots.write().unwrap();
+        let mut roots = self.roots.write().unwrap();
 
         let absolute = SystemPath::absolute(path, db.system().current_directory());
         roots.try_add(db, absolute, kind)
@@ -355,18 +347,12 @@ impl Files {
             return false;
         }
 
-        let mut wrote = false;
-        let inner = Arc::clone(&db.files().inner);
-        for entry in inner.system_by_path.iter_mut() {
-            let path = entry.key();
-            if paths
+        let mut wrote = Self::sync_matching(db, |path| {
+            paths
                 .range(..=path.to_path_buf())
                 .next_back()
                 .is_some_and(|candidate| path.starts_with(candidate.as_path()))
-            {
-                wrote |= File::sync_system_path(db, path, Some(*entry.value())).wrote;
-            }
-        }
+        });
 
         // each of `paths` appeared or went away, which changed its parent's entries the way a
         // file's appearing does
@@ -396,10 +382,28 @@ impl Files {
     /// Returns whether it changed anything in the database.
     pub fn sync_all(db: &mut dyn Db) -> bool {
         tracing::debug!("Syncing all files");
+        Self::sync_matching(db, |_| true)
+    }
+
+    /// Syncs every known file whose path `matches`, returning whether it changed anything in the
+    /// database.
+    fn sync_matching(db: &mut dyn Db, matches: impl Fn(&SystemPath) -> bool) -> bool {
+        // A Salsa write waits for snapshots that may need to look up or insert a file
+        // in the same shard. Drop the iterator and its shard locks before any writes.
+        let files: Vec<File> = db
+            .files()
+            .system_by_path
+            .iter()
+            .filter(|entry| matches(entry.key()))
+            .map(|entry| *entry.value())
+            .collect();
+
         let mut wrote = false;
-        let inner = Arc::clone(&db.files().inner);
-        for entry in inner.system_by_path.iter_mut() {
-            wrote |= File::sync_system_path(db, entry.key(), Some(*entry.value())).wrote;
+        for file in files {
+            if let Some(path) = file.path(db).as_system_path() {
+                let metadata = db.system().path_metadata(path);
+                wrote |= File::sync_system_metadata(db, file, metadata).wrote;
+            }
         }
         wrote
     }
@@ -410,18 +414,15 @@ impl fmt::Debug for Files {
         if f.alternate() {
             let mut map = f.debug_map();
 
-            for entry in self.inner.system_by_path.iter() {
+            for entry in self.system_by_path.iter() {
                 map.entry(entry.key(), entry.value());
             }
             map.finish()
         } else {
             f.debug_struct("Files")
-                .field("system_by_path", &self.inner.system_by_path.len())
-                .field(
-                    "system_virtual_by_path",
-                    &self.inner.system_virtual_by_path.len(),
-                )
-                .field("vendored_by_path", &self.inner.vendored_by_path.len())
+                .field("system_by_path", &self.system_by_path.len())
+                .field("system_virtual_by_path", &self.system_virtual_by_path.len())
+                .field("vendored_by_path", &self.vendored_by_path.len())
                 .finish()
         }
     }
@@ -594,7 +595,16 @@ impl File {
             };
         };
 
-        let (status, revision, permission) = match db.system().path_metadata(path) {
+        let metadata = db.system().path_metadata(path);
+        Self::sync_system_metadata(db, file, metadata)
+    }
+
+    fn sync_system_metadata(
+        db: &mut dyn Db,
+        file: File,
+        metadata: crate::system::Result<Metadata>,
+    ) -> SyncPathResult {
+        let (status, revision, permission) = match metadata {
             Ok(metadata) if metadata.file_type().is_file() => (
                 FileStatus::Exists,
                 metadata.revision(),

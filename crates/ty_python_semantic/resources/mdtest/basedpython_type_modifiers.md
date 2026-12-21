@@ -467,20 +467,32 @@ def f(a: literal) -> None:
 
 ## the modifiers are basedpython-only
 
-<!-- snapshot-diagnostics -->
-
 ```py
-# error: [invalid-syntax]
+# snapshot: invalid-syntax
 a: literal str = "x"
+```
+
+```snapshot
+error[invalid-syntax]: the `literal` type modifier is not valid in .py files
+ --> src/mdtest_snippet.py:2:4
+  |
+2 | a: literal str = "x"
+  |    ^^^^^^^
 ```
 
 ## a `Callable` parameter list is still python in a `.py` file
 
-<!-- snapshot-diagnostics -->
-
 ```py
 from typing import Callable
 
-# error: [invalid-syntax]
+# snapshot: invalid-syntax
 a: Callable[[literal str], None]
+```
+
+```snapshot
+error[invalid-syntax]: the `literal` type modifier is not valid in .py files
+ --> src/mdtest_snippet.py:4:14
+  |
+4 | a: Callable[[literal str], None]
+  |              ^^^^^^^
 ```

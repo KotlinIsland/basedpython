@@ -1983,7 +1983,11 @@ fn build_include_filter(
     use crate::glob::{IncludeFilterBuilder, PortableGlobPattern};
 
     let system = db.system();
-    let mut includes = IncludeFilterBuilder::new();
+    let mut includes = match context {
+        // basedpython: the build walk descends into a directory its include may match
+        GlobFilterContext::SrcRoot | GlobFilterContext::Build => IncludeFilterBuilder::new(),
+        GlobFilterContext::Overrides => IncludeFilterBuilder::files_only(),
+    };
 
     if let Some(include_patterns) = include_patterns {
         if include_patterns.is_empty() {
@@ -2903,6 +2907,9 @@ pub struct AnalysisOptions {
     /// one that takes precedence over it.
     ///
     /// Defaults to `"always"`, and to `"never"` under the `ty-compatible` type checking preset.
+    ///
+    /// Functions in stubs and `if TYPE_CHECKING` blocks are never considered for return type
+    /// inference.
     #[option(
         default = r#""always""#,
         value_type = r#""never" | "always""#,

@@ -18,7 +18,7 @@ use files::{Index, Indexed, IndexedFiles};
 
 use metadata::settings::Settings;
 pub use metadata::{ProjectMetadata, ProjectMetadataError};
-use rayon::prelude::*;
+use rayon::iter::IntoParallelIterator;
 use ruff_db::diagnostic::{
     Annotation, Diagnostic, DiagnosticId, Severity, Span, SubDiagnostic, SubDiagnosticSeverity,
 };
@@ -35,6 +35,7 @@ use std::iter::FusedIterator;
 use std::panic::{AssertUnwindSafe, UnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
+use ty_module_resolver::KnownModule;
 use ty_python_core::ProgramFile;
 use ty_python_core::program::{FallibleStrategy, Program, ProgramSettings, PythonEnvironmentError};
 pub use ty_python_semantic::Db as SemanticDb;
@@ -215,7 +216,7 @@ pub enum ProjectIndexing {
     #[default]
     ProjectRoot,
     /// Discover files from explicit paths, applying the project's file filters.
-    Paths(Box<[SystemPathBuf]>),
+    Paths(ExplicitCheckPaths),
     /// Keep indexed membership empty, including when files are opened or created.
     Disabled,
 }
@@ -691,53 +692,50 @@ impl Project {
         let initial_full_check =
             matches!(files, ProjectFiles::Indexed(_)) && !db.has_completed_full_check();
 
-        files
-            .parallel_checks(db, initial_full_check)
-            .for_each_with_project_db(db, |db, file| {
-                db.unwind_if_revision_cancelled();
+        files.check_in_parallel(db, initial_full_check, |db, file| {
+            db.unwind_if_revision_cancelled();
 
-                if db.uv_environments().is_initialization_pending(db, file) {
-                    tracing::debug!(
-                        "Deferring diagnostics for `{}` until its first uv sync completes",
-                        file.path(db)
-                    );
-                    reporter.report_checked_file(db, file, &[]);
-                    return;
-                }
+            if db.uv_environments().is_initialization_pending(db, file) {
+                tracing::debug!(
+                    "Deferring diagnostics for `{}` until its first uv sync completes",
+                    file.path(db)
+                );
+                reporter.report_checked_file(db, file, &[]);
+                return;
+            }
 
-                let check_file_span =
-                    tracing::debug_span!(parent: &project_span, "check_file", ?file);
-                let _entered = check_file_span.entered();
-                let program_file = db.program_file(file);
+            let check_file_span = tracing::debug_span!(parent: &project_span, "check_file", ?file);
+            let _entered = check_file_span.entered();
+            let program_file = db.program_file(file);
 
-                match check_program_file(db, program_file) {
-                    Ok(diagnostics) => {
-                        reporter.report_checked_file(db, file, diagnostics);
+            match check_program_file(db, program_file) {
+                Ok(diagnostics) => {
+                    reporter.report_checked_file(db, file, diagnostics);
 
-                        // This is outside `check_file_impl` to avoid that opening or closing
-                        // a file invalidates the `check_file_impl` query of every file!
-                        // Scripts with invalid settings are never parsed by `check_file_impl`, so
-                        // they have no AST to clear.
-                        if !open_files.contains(&file)
-                            && Script::for_file(db, file)
-                                .is_none_or(|script| script.has_valid_settings(db))
-                        {
-                            let python_file = program_file.python_file(db);
-                            // The module has already been parsed by `check_file_impl`.
-                            // We only retrieve it here so that we can call `clear` on it.
-                            let parsed = parsed_module(db, python_file);
+                    // This is outside `check_file_impl` to avoid that opening or closing
+                    // a file invalidates the `check_file_impl` query of every file!
+                    // Scripts with invalid settings are never parsed by `check_file_impl`, so
+                    // they have no AST to clear.
+                    if !open_files.contains(&file)
+                        && Script::for_file(db, file)
+                            .is_none_or(|script| script.has_valid_settings(db))
+                    {
+                        let python_file = program_file.python_file(db);
+                        // The module has already been parsed by `check_file_impl`.
+                        // We only retrieve it here so that we can call `clear` on it.
+                        let parsed = parsed_module(db, python_file);
 
-                            // Drop the AST now that we are done checking this file. It is not currently open,
-                            // so it is unlikely to be accessed again soon. If any queries need to access the AST
-                            // from across files, it will be re-parsed.
-                            parsed.clear();
-                        }
-                    }
-                    Err(diagnostic) => {
-                        reporter.report_checked_file(db, file, &[diagnostic]);
+                        // Drop the AST now that we are done checking this file. It is not currently open,
+                        // so it is unlikely to be accessed again soon. If any queries need to access the AST
+                        // from across files, it will be re-parsed.
+                        parsed.clear();
                     }
                 }
-            });
+                Err(diagnostic) => {
+                    reporter.report_checked_file(db, file, &[diagnostic]);
+                }
+            }
+        });
 
         if let Some(checker) = checker {
             other_language
@@ -792,7 +790,7 @@ impl Project {
             if paths.is_empty() {
                 ProjectIndexing::ProjectRoot
             } else {
-                ProjectIndexing::Paths(paths.into_boxed_slice())
+                ProjectIndexing::Paths(ExplicitCheckPaths::new(paths))
             },
         );
     }
@@ -823,7 +821,7 @@ impl Project {
         self.force_exclude_flag(db)
     }
 
-    /// Returns the paths that should be checked.
+    /// Returns the paths that should be checked, sorted by path component.
     ///
     /// The default is to check the entire project in which case this method returns
     /// the project root. However, users can specify to only check specific sub-folders or
@@ -836,7 +834,7 @@ impl Project {
     fn included_paths_or_root(self, db: &dyn Db) -> &[SystemPathBuf] {
         match self.indexing_mode(db) {
             ProjectIndexing::ProjectRoot => std::slice::from_ref(&self.metadata(db).root),
-            ProjectIndexing::Paths(paths) => paths,
+            ProjectIndexing::Paths(paths) => &paths.0,
             ProjectIndexing::Disabled => &[],
         }
     }
@@ -982,8 +980,8 @@ impl Project {
     /// Including a parent directory does not count as explicitly including the file.
     fn is_file_explicitly_included(self, db: &dyn Db, path: &SystemPath) -> bool {
         self.included_paths_or_root(db)
-            .iter()
-            .any(|included| included.as_path() == path)
+            .binary_search_by(|root| root.as_path().cmp(path))
+            .is_ok()
     }
 
     /// Returns the files belonging to this project.
@@ -1126,6 +1124,17 @@ impl Project {
             .chain(uv_diagnostic)
             .chain(baseline::settings_diagnostic(db))
             .collect()
+    }
+}
+
+/// The paths passed to `ty check`, sorted by path component.
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub struct ExplicitCheckPaths(Box<[SystemPathBuf]>);
+
+impl ExplicitCheckPaths {
+    fn new(mut paths: Vec<SystemPathBuf>) -> Self {
+        paths.sort_unstable();
+        Self(paths.into_boxed_slice())
     }
 }
 
@@ -1405,16 +1414,43 @@ impl<'a> ProjectFiles<'a> {
         }
     }
 
-    /// Start larger files first when checking the whole project for the first time.
-    fn parallel_checks(
+    /// Checks the files in parallel, starting larger files first on the initial full check.
+    fn check_in_parallel(
         &self,
-        db: &dyn Db,
+        db: &ProjectDatabase,
         initial_full_check: bool,
-    ) -> impl ParallelIterator<Item = File> + use<> {
-        let mut files: Vec<_> = self.into_iter().collect();
-        if !initial_full_check || rayon::current_num_threads() == 1 {
-            return rayon::iter::Either::Left(files.into_par_iter());
+        check: impl Fn(&ProjectDatabase, File) + Send + Sync,
+    ) {
+        #[derive(Clone, Copy)]
+        enum Job {
+            Index(KnownModule),
+            Check(File),
         }
+
+        if !initial_full_check || self.len() < 2 || rayon::current_num_threads() == 1 {
+            let files: Vec<_> = self.into_iter().collect();
+            files.into_par_iter().for_each_with_project_db(db, check);
+            return;
+        }
+
+        // File discovery and type checking use separate thread pools. Indexing shared
+        // stubs during file discovery could exceed TY_MAX_PARALLELISM, so queue them
+        // first in the pool that checks project files.
+        let files = self.largest_first(db);
+        let jobs = prefetch::SHARED_STUBS
+            .into_iter()
+            .map(Job::Index)
+            .chain(files.into_iter().map(Job::Check))
+            .collect();
+
+        parallel::schedule_in_order(jobs).for_each_with_project_db(db, |db, job| match job {
+            Job::Index(module) => prefetch::prefetch_shared_stub(db, module),
+            Job::Check(file) => check(db, file),
+        });
+    }
+
+    fn largest_first(&self, db: &dyn Db) -> Vec<File> {
+        let mut files: Vec<_> = self.into_iter().collect();
 
         // A large file started late can leave most workers idle. Discovery scans ordinary
         // sources for script tags, so their text is usually cached. Don't load notebooks just to sort.
@@ -1428,7 +1464,7 @@ impl<'a> ProjectFiles<'a> {
             std::cmp::Reverse(bytes)
         });
 
-        rayon::iter::Either::Right(parallel::schedule_in_order(files))
+        files
     }
 
     fn diagnostics(&self) -> &[Diagnostic] {
@@ -1738,11 +1774,13 @@ mod tests {
         db.write_file(&path, "")?;
         let file = system_path_to_file(&db, &path).unwrap();
 
-        project.set_included_paths(&mut db, vec![root, path]);
+        project.set_included_paths(&mut db, vec![path.clone(), root]);
+        assert!(project.is_file_included(&db, &path).is_included());
         assert!(project.files(&db).contains(file));
 
         project.set_force_exclude(&mut db, true);
         project.reload_files(&mut db);
+        assert!(!project.is_file_included(&db, &path).is_included());
         assert!(!project.files(&db).contains(file));
         Ok(())
     }
@@ -1781,11 +1819,13 @@ mod tests {
     fn explicit_nested_included_file_is_a_literal_match() {
         let root = SystemPathBuf::from("/project");
         let explicit_file = root.join("build/keep.txt");
+        let sibling = root.join("other.py");
         let project = ProjectMetadata::new("test", root.clone());
         let mut db = TestDb::new(project);
         let project = db.project();
 
         project.set_included_paths(&mut db, vec![root, explicit_file.clone()]);
+        assert!(project.is_file_included(&db, &sibling).is_included());
 
         assert_eq!(
             project.is_file_included(&db, &explicit_file),

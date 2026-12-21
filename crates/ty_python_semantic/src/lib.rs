@@ -93,12 +93,13 @@ pub use types::unused_imports::UnreadImport;
 pub use types::visibility::private_symbols;
 pub use types::{
     AnonNamedTupleClass, AnonNamedTupleId, AutouseFixture, CollectedTest, CollectedTestClass,
-    DisplaySettings, FixtureBinding, FixtureCompletion, FixtureExposure, FixtureNameSource,
-    FixtureRenameConflict, FixtureStringCompletions, LiteralFixtureRequest,
+    DisplaySettings, FixedLengthTuple, FixtureBinding, FixtureCompletion, FixtureExposure,
+    FixtureNameSource, FixtureRenameConflict, FixtureStringCompletions, LiteralFixtureRequest,
     NearestPytestConfiguration, PYTEST_CONFIG_FILE_NAMES, ParameterRequest, ParameterSlot,
     ParametrizeMark, ParametrizedName, ProgramEnvironment, PytestCollectionError, PytestMarker,
-    PytestTest, TestCase, TypeQualifiers, autouse_fixtures_of_tests, collected_pytest_tests,
-    collected_unittest_tests, fixture_bindings_for_parameter, fixture_exposures_for_definition,
+    PytestTest, Specialization, TestCase, Tuple, TupleSpec, TypeQualifiers, VariableLengthTuple,
+    VariableSegment, autouse_fixtures_of_tests, collected_pytest_tests, collected_unittest_tests,
+    fixture_bindings_for_parameter, fixture_exposures_for_definition,
     fixture_parameter_completions, fixture_rename_conflict, fixture_rename_conflict_in_file,
     fixture_string_completions, indirect_fixture_requests, is_autouse_fixture,
     is_collected_by_pytest, is_pytest_mark_generator, literal_fixture_request_type,
@@ -147,8 +148,6 @@ mod suppression;
 pub mod types;
 
 mod diagnostic;
-#[cfg(feature = "testing")]
-pub mod pull_types;
 
 type FxOrderMap<K, V> = ordermap::map::OrderMap<K, V, BuildHasherDefault<FxHasher>>;
 type FxOrderSet<V> = ordermap::set::OrderSet<V, BuildHasherDefault<FxHasher>>;

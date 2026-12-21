@@ -13,10 +13,12 @@ corresponding to PATTERN.  (It does not compile it.)
 import sys
 from collections.abc import Iterable
 from os import PathLike
+from typing import TypeVar
 
 __all__ = ["filter", "fnmatch", "fnmatchcase", "translate"]
 if sys.version_info >= (3, 14):
     __all__ += ["filterfalse"]
+
 
 def fnmatch(name: AnyStr | PathLike[AnyStr], pat: AnyStr | PathLike[AnyStr]) -> bool:
     """Test whether FILENAME matches PATTERN.
@@ -41,8 +43,14 @@ def fnmatchcase(name: AnyStr, pat: AnyStr) -> bool:
     its arguments.
     """
 
-def filter(names: Iterable[AnyStr | PathLike[AnyStr]], pat: AnyStr | PathLike[AnyStr]) -> list[AnyStr]:
-    """Construct a list from those elements of the iterable NAMES that match PAT."""
+if sys.platform == "win32":
+    def filter[PathT_str: str | PathLike[str]](names: Iterable[PathT_str], pat: str | PathLike[str]) -> list[PathT_str]:
+        """Construct a list from those elements of the iterable NAMES that match PAT."""
+    def filter[PathT_bytes: bytes | PathLike[bytes]](names: Iterable[PathT_bytes], pat: bytes | PathLike[bytes]) -> list[PathT_bytes]
+else:
+    def filter[T_str: str](names: Iterable[T_str], pat: str | PathLike[str]) -> list[T_str]:
+        """Construct a list from those elements of the iterable NAMES that match PAT."""
+    def filter[T_bytes: bytes](names: Iterable[T_bytes], pat: bytes | PathLike[bytes]) -> list[T_bytes]
 
 def translate(pat: str) -> str:
     """Translate a shell PATTERN to a regular expression.
@@ -51,5 +59,11 @@ def translate(pat: str) -> str:
     """
 
 if sys.version_info >= (3, 14):
-    def filterfalse(names: Iterable[AnyStr | PathLike[AnyStr]], pat: AnyStr | PathLike[AnyStr]) -> list[AnyStr]:
-        """Construct a list from those elements of the iterable NAMES that do not match PAT."""
+    if sys.platform == "win32":
+        def filterfalse[PathT_str: str | PathLike[str]](names: Iterable[PathT_str], pat: str | PathLike[str]) -> list[PathT_str]:
+            """Construct a list from those elements of the iterable NAMES that do not match PAT."""
+        def filterfalse[PathT_bytes: bytes | PathLike[bytes]](names: Iterable[PathT_bytes], pat: bytes | PathLike[bytes]) -> list[PathT_bytes]
+    else:
+        def filterfalse[T_str: str](names: Iterable[T_str], pat: str | PathLike[str]) -> list[T_str]:
+            """Construct a list from those elements of the iterable NAMES that do not match PAT."""
+        def filterfalse[T_bytes: bytes](names: Iterable[T_bytes], pat: bytes | PathLike[bytes]) -> list[T_bytes]

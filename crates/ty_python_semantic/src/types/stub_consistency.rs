@@ -425,8 +425,8 @@ pub(crate) fn check_function<'db>(
             // an annotation the runtime function writes has to accept what the stub says the
             // parameter is passed
             let stub_ty = stub_parameter.annotated_type();
-            if !found.inferred_annotation
-                && !stub_parameter.inferred_annotation
+            if !found.has_inferred_annotation()
+                && !stub_parameter.has_inferred_annotation()
                 && !found.is_variadic()
                 && !found.is_keyword_variadic()
                 && !stub_parameter.is_variadic()

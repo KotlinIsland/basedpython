@@ -35,7 +35,7 @@
 //! today. A reader who wrote the positions out asked for the first reading.
 
 use ruff_python_ast::visitor::{Visitor, walk_pattern, walk_stmt};
-use ruff_python_ast::{Pattern, PatternMatchClass, Stmt};
+use ruff_python_ast::{Pattern, PatternMatchClass, PatternOrKeyword, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{PassContext, TypeAwarePass};
@@ -69,13 +69,16 @@ impl ClassPatternStar<'_> {
     }
 
     fn lower(&mut self, class_pattern: &PatternMatchClass) {
-        let patterns = &class_pattern.arguments.patterns;
-        let Some(star) = patterns.iter().position(Pattern::is_match_star) else {
+        let patterns: Vec<&Pattern> = class_pattern.arguments.iter_positionals().collect();
+        let Some(star) = patterns.iter().position(|pattern| pattern.is_match_star()) else {
             return;
         };
         // a second star is a parse error, so this file is not going to be
         // emitted; leaving it alone keeps the reported error the parser's
-        if patterns[star + 1..].iter().any(Pattern::is_match_star) {
+        if patterns[star + 1..]
+            .iter()
+            .any(|pattern| pattern.is_match_star())
+        {
             return;
         }
 
@@ -121,18 +124,29 @@ impl ClassPatternStar<'_> {
     /// Delete a star that stands for no positions, taking the comma that
     /// separated it from whichever neighbour it has with it.
     fn erase(&mut self, class_pattern: &PatternMatchClass, star: usize) {
-        let arguments = &class_pattern.arguments;
-        let range = arguments.patterns[star].range();
-        let following = arguments
-            .patterns
-            .get(star + 1)
-            .map(Ranged::range)
-            .or_else(|| arguments.keywords.first().map(Ranged::range));
-        let deleted = match (following, star.checked_sub(1)) {
+        // the star's neighbours are the items written around it, positional or keyword
+        let item_range = |item: &PatternOrKeyword| match item {
+            PatternOrKeyword::Pattern(pattern) => pattern.range(),
+            PatternOrKeyword::Keyword(keyword) => keyword.range(),
+        };
+        let items = &class_pattern.arguments.items;
+        let Some(index) = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches!(item, PatternOrKeyword::Pattern(_)))
+            .nth(star)
+            .map(|(index, _)| index)
+        else {
+            return;
+        };
+        let range = item_range(&items[index]);
+        let following = items.get(index + 1).map(item_range);
+        let preceding = index
+            .checked_sub(1)
+            .map(|preceding| item_range(&items[preceding]));
+        let deleted = match (following, preceding) {
             (Some(following), _) => TextRange::new(range.start(), following.start()),
-            (None, Some(preceding)) => {
-                TextRange::new(arguments.patterns[preceding].end(), range.end())
-            }
+            (None, Some(preceding)) => TextRange::new(preceding.end(), range.end()),
             (None, None) => range,
         };
         self.edits.push((deleted, String::new()));

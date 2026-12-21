@@ -46,8 +46,7 @@ Module(
                                                 arguments: PatternArguments {
                                                     range: 21..23,
                                                     node_index: NodeIndex(None),
-                                                    patterns: [],
-                                                    keywords: [],
+                                                    items: [],
                                                 },
                                             },
                                         ),
@@ -66,8 +65,7 @@ Module(
                                                 arguments: PatternArguments {
                                                     range: 31..33,
                                                     node_index: NodeIndex(None),
-                                                    patterns: [],
-                                                    keywords: [],
+                                                    items: [],
                                                 },
                                             },
                                         ),

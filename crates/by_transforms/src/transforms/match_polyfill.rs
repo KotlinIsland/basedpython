@@ -428,8 +428,8 @@ impl Lower<'_> {
         let mut parts = vec![format!("_by_match_map({subject})")];
         // each key is read into a temporary so it is evaluated exactly once,
         // however many times the lowering goes on to name it
-        let mut keys = Vec::with_capacity(mapping.keys.len());
-        for (key, value) in mapping.keys.iter().zip(&mapping.patterns) {
+        let mut keys = Vec::new();
+        for (key, value) in mapping.key_pattern_pairs() {
             let name = self.fresh();
             parts.push(format!(
                 "({name} := {}) is not {MISS}",
@@ -438,7 +438,7 @@ impl Lower<'_> {
             parts.push(self.bind(&format!("_by_match_key({subject}, {name})"), value));
             keys.push(name);
         }
-        if let Some(rest) = &mapping.rest {
+        if let Some(rest) = mapping.rest() {
             self.needs.mapping_rest = true;
             let matched = keys.iter().fold(String::new(), |mut matched, key| {
                 matched.push_str(key);
@@ -461,7 +461,7 @@ impl Lower<'_> {
             self.expr_src(class.cls.range())
         )];
 
-        let positional = &class.arguments.patterns;
+        let positional: Vec<_> = class.arguments.iter_positionals().collect();
         if !positional.is_empty() {
             self.needs.class_positional = true;
             let args = self.fresh();
@@ -473,7 +473,7 @@ impl Lower<'_> {
                 parts.push(self.bind(&format!("{args}[{index}]"), element));
             }
         }
-        for keyword in &class.arguments.keywords {
+        for keyword in class.arguments.iter_keywords() {
             self.needs.class_keyword = true;
             parts.push(self.bind(
                 &format!("_by_match_attr({subject}, \"{}\")", keyword.attr.id),

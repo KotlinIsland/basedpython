@@ -424,7 +424,9 @@ impl<'db> Iterator for PlaceLoadResolutionProcedure<'db, '_> {
                     self.next_node = Some(self.decide_resolution_path());
                 }
                 PlaceLoadResolutionNode::DunderClassSource(definition) => {
-                    self.next_node = Some(PlaceLoadResolutionNode::EnclosingScopeSource(None));
+                    self.next_node = Some(PlaceLoadResolutionNode::EnclosingScopeSource {
+                        after: self.context.scope,
+                    });
 
                     return Some(PlaceLoadResolutionStep::Source(
                         ConstraintKeys::unnarrowed_source(
@@ -435,8 +437,8 @@ impl<'db> Iterator for PlaceLoadResolutionProcedure<'db, '_> {
                         ),
                     ));
                 }
-                PlaceLoadResolutionNode::EnclosingScopeSource(outside) => {
-                    let (next_node, source) = self.resolve_enclosing_scopes(outside);
+                PlaceLoadResolutionNode::EnclosingScopeSource { after } => {
+                    let (next_node, source) = self.resolve_enclosing_scopes(after);
                     self.next_node = Some(next_node);
 
                     if let Some(source) = source {
@@ -644,36 +646,30 @@ impl<'db, 'ast> PlaceLoadResolutionProcedure<'db, 'ast> {
         {
             PlaceLoadResolutionNode::DunderClassSource(definition)
         } else {
-            PlaceLoadResolutionNode::EnclosingScopeSource(None)
+            PlaceLoadResolutionNode::EnclosingScopeSource {
+                after: self.context.scope,
+            }
         }
     }
 
-    /// walks the scopes enclosing the load's scope, outside of `outside` when it is given
+    /// Searches the scopes that enclose `after` for the next source of the load.
     fn resolve_enclosing_scopes(
         &mut self,
-        outside: Option<FileScopeId>,
+        after: FileScopeId,
     ) -> (PlaceLoadResolutionNode<'db>, Option<PlaceLoadSource<'db>>) {
         let file_scope = self.context.scope;
-        let mut ancestors = self
-            .context
-            .index
-            .ancestor_scopes(file_scope)
-            .with_lexical_visibility()
-            .skip(1);
-        // `outside` is one of these ancestors, found by an earlier walk from the same scope
-        if let Some(outside) = outside {
-            for ancestor in ancestors.by_ref() {
-                if ancestor.id == outside {
-                    break;
-                }
-            }
-        }
 
         for AncestorScope {
             id: enclosing_file_scope,
             scope: enclosing_scope,
             is_lexically_visible,
-        } in ancestors
+        } in self
+            .context
+            .index
+            .ancestor_scopes(file_scope)
+            .with_lexical_visibility()
+            .skip_while(|ancestor| ancestor.id != after)
+            .skip(1)
         {
             if enclosing_file_scope.is_global() {
                 break;
@@ -735,9 +731,9 @@ impl<'db, 'ast> PlaceLoadResolutionProcedure<'db, 'ast> {
                             );
                         }
 
-                        // a scope that forwards the name with `nonlocal` (or a comprehension's
-                        // `:=`) may not have rebound it yet, and where it hasn't the value is
-                        // the owning scope's:
+                        // A `nonlocal` snapshot may be unbound if an assignment in this scope did
+                        // not run. The load then reads the value from the scope that owns the name.
+                        // a comprehension's `:=` forwards the name the same way
                         //
                         // ```python
                         // def f(c: bool):
@@ -749,9 +745,9 @@ impl<'db, 'ast> PlaceLoadResolutionProcedure<'db, 'ast> {
                         //         [t for _ in [0]]  # `Literal["s", 1]`
                         // ```
                         let next_node = if forwards_to_nonlocal {
-                            PlaceLoadResolutionNode::EnclosingScopeSource(Some(
-                                enclosing_file_scope,
-                            ))
+                            PlaceLoadResolutionNode::EnclosingScopeSource {
+                                after: enclosing_file_scope,
+                            }
                         } else {
                             Self::node_after_enclosing_scope(enclosing_scope.kind())
                         };
@@ -1506,9 +1502,8 @@ enum PlaceLoadResolutionNode<'db> {
     DecideResolutionPath,
     /// The implicit `__class__` source, followed by enclosing scopes.
     DunderClassSource(Definition<'db>),
-    /// a source from the remaining enclosing scopes, if one exists: those outside the given
-    /// scope, when one is given.
-    EnclosingScopeSource(Option<FileScopeId>),
+    /// A source from the scopes that enclose `after`, if one exists.
+    EnclosingScopeSource { after: FileScopeId },
     /// The implicit class-body source, followed by the applicable global source.
     ImplicitClassBodySource(Option<ForwardedGlobalSnapshot<'db>>),
     /// Bindings from an enclosing `global` declaration that were visible when the nested eager

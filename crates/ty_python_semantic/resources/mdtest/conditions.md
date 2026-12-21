@@ -602,7 +602,6 @@ warning[overlapping-condition]: This condition does not distinguish between `lis
 info: `list[int] | Literal[False]` is tested for falsiness
 help: Compare against the specific value instead of testing truthiness
 
-
 warning[redundant-condition]: A 1-element tuple is always truthy
  --> src/mdtest_snippet.py:9:8
   |
@@ -614,7 +613,6 @@ warning[redundant-condition]: A 1-element tuple is always truthy
 8 |     # snapshot: redundant-condition
 9 |     if a: ...
   |        ^ Inferred type `tuple[int]` is always truthy
-
 
 warning[redundant-boolean-comparison]: Comparison of a `bool` with `False` is redundant
   --> src/mdtest_snippet.py:13:8

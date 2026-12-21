@@ -33,7 +33,7 @@ pub(crate) const PROJECT_ROOT: &str = "/src";
 #[derive(Clone)]
 pub(crate) struct Db {
     storage: salsa::Storage<Self>,
-    files: Files,
+    files: Arc<Files>,
     system: MdtestSystem,
     vendored: VendoredFileSystem,
     settings: Option<Settings>,
@@ -51,7 +51,7 @@ impl Db {
                 }
             }))),
             vendored,
-            files: Files::default(),
+            files: Arc::default(),
             settings: None,
         };
 
@@ -722,6 +722,8 @@ fn mdtest_rule_selection(
         // written to annotate its parameters, which the tests of how such a test is collected
         // leave unannotated. `pytest.md` turns it back on for the tests that are about it.
         "untyped-fixture-request",
+        // This opt-in rule would report diagnostics on many unrelated match tests.
+        "non-exhaustive-match",
     ];
 
     let registry = mdtest_lint_registry();

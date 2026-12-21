@@ -1441,7 +1441,9 @@ fn rule_category_selector_cli_preview_enabled() -> Result<()> {
     exit_code: 1
     ----- stdout -----
     test.py:1:1: assert: Use of `assert` detected
-    Found 1 error.
+    test.py:1:1: missing-copyright-notice: Missing copyright notice at top of file
+    test.py:1:1: undocumented-public-module: Missing docstring in public module
+    Found 3 errors.
 
     ----- stderr -----
     ");
@@ -4441,7 +4443,7 @@ fn script_with_tool_ruff_uses_inline_rules() -> Result<()> {
             r"
                 # /// script
                 # [tool.ruff.lint]
-                # ignore = ['F821']
+                # ignore = ['undefined-name']
                 # ///
                 print(missing)
             ",

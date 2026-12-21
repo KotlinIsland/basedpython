@@ -1022,6 +1022,16 @@ impl<'db> Type<'db> {
         Some(self.display_value(db, env)?.to_string())
     }
 
+    /// Display the value of a literal without the surrounding `Literal[...]`.
+    pub(super) fn display_literal_value_with<'env>(
+        self,
+        db: &'db dyn Db,
+        env: &'env ProgramEnvironment<'db>,
+        settings: DisplaySettings<'db>,
+    ) -> impl Display + 'env {
+        self.representation(db, env, settings)
+    }
+
     fn representation<'env>(
         self,
         db: &'db dyn Db,
@@ -2406,22 +2416,8 @@ impl<'db> FmtDetailed<'db> for DisplayRepresentation<'_, 'db> {
 
                 match bound_signatures.overloads.as_slice() {
                     [signature] => {
-                        let hide_unused_self =
-                            signature.should_hide_self_from_display(db, self.env);
-                        let type_parameters = DisplayOptionalGenericContext {
-                            generic_context: signature.generic_context.as_ref(),
-                            db: self.db,
-                            hide_unused_self,
-                        };
                         write_prefix(f)?;
-                        type_parameters.fmt_detailed(f)?;
-                        signature
-                            .display_with(
-                                self.db,
-                                self.env,
-                                settings.disallow_signature_name().name_already_written(),
-                            )
-                            .fmt_detailed(f)
+                        signature.fmt_after_name(db, self.env, &settings, f)
                     }
                     signatures => {
                         // TODO: How to display overloads?
@@ -3129,10 +3125,22 @@ impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
         {
             return self.fmt_repeated(f, tuple, unit);
         }
+        let display_bottom = |f: &mut TypeWriter<'_, '_, 'db>| {
+            f.with_type(Type::SpecialForm(SpecialFormType::Bottom))
+                .write_str("Bottom")?;
+            f.write_char('[')?;
+            TupleSpec::homogeneous(Type::any())
+                .display_with(db, env, self.settings.clone())
+                .fmt_detailed(f)?;
+            f.write_char(']')
+        };
+        if self.tuple.has_bottom_segment() && self.tuple.fixed_elements().len() == 0 {
+            return display_bottom(f);
+        }
         if basedpython_display_enabled() {
             return self.fmt_basedpython(f);
         }
-        f.with_type(KnownClass::Tuple.to_class_literal(self.db, env))
+        f.with_type(KnownClass::Tuple.to_class_literal(db, env))
             .write_str("tuple")?;
         f.write_char('[')?;
         let Some(settings) = self.settings.for_tuple_elements(self.tuple) else {
@@ -3159,6 +3167,10 @@ impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
                     f.write_str(", ")?;
                 }
                 match tuple.variable() {
+                    VariableSegment::Bottom => {
+                        f.write_char('*')?;
+                        display_bottom(f)?;
+                    }
                     VariableSegment::TypeVarTuple(typevar) => {
                         f.write_char('*')?;
                         Type::TypeVar(typevar)
@@ -3292,17 +3304,32 @@ impl<'db> DisplayTuple<'_, 'db> {
                 if !first {
                     f.write_str(", ")?;
                 }
-                f.write_str("*: ")?;
                 match tuple.variable() {
                     segment @ (VariableSegment::Homogeneous(_) | VariableSegment::Repeated(_)) => {
+                        f.write_str("*: ")?;
                         segment
                             .element_type(self.db)
                             .display_with(self.db, env, self.settings.singleline())
                             .fmt_detailed(f)?;
                     }
-                    VariableSegment::TypeVarTuple(typevar) => Type::TypeVar(typevar)
-                        .display_with(self.db, env, self.settings.singleline())
-                        .fmt_detailed(f)?,
+                    VariableSegment::TypeVarTuple(typevar) => {
+                        f.write_str("*: ")?;
+                        Type::TypeVar(typevar)
+                            .display_with(self.db, env, self.settings.singleline())
+                            .fmt_detailed(f)?;
+                    }
+                    // the bottom materialization of an unbounded run has no element type to write
+                    // after `*:`, so it is written as the unpacking of the bottom tuple
+                    VariableSegment::Bottom => {
+                        f.write_char('*')?;
+                        f.with_type(Type::SpecialForm(SpecialFormType::Bottom))
+                            .write_str("Bottom")?;
+                        f.write_char('[')?;
+                        TupleSpec::homogeneous(Type::any())
+                            .display_with(self.db, env, self.settings.singleline())
+                            .fmt_detailed(f)?;
+                        f.write_char(']')?;
+                    }
                 }
                 for suffix in tuple.suffix_elements() {
                     f.write_str(", ")?;
@@ -3357,29 +3384,13 @@ pub(crate) struct DisplayOverloadLiteral<'env, 'db> {
 
 impl<'db> FmtDetailed<'db> for DisplayOverloadLiteral<'_, 'db> {
     fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
-        let env = self.env;
         let db = self.db;
         let signature = self.literal.signature(db);
-        let hide_unused_self = signature.should_hide_self_from_display(db, self.env);
-        let type_parameters = DisplayOptionalGenericContext {
-            generic_context: signature.generic_context.as_ref(),
-            db,
-            hide_unused_self,
-        };
 
         f.set_invalid_type_annotation();
         f.write_str("def ")?;
         write!(f, "{}", self.literal.name(db))?;
-        type_parameters.fmt_detailed(f)?;
-        signature
-            .display_with(
-                self.db,
-                env,
-                self.settings
-                    .disallow_signature_name()
-                    .name_already_written(),
-            )
-            .fmt_detailed(f)
+        signature.fmt_after_name(db, self.env, &self.settings, f)
     }
 }
 
@@ -3414,7 +3425,6 @@ struct DisplayFunctionType<'env, 'db> {
 
 impl<'db> FmtDetailed<'db> for DisplayFunctionType<'_, 'db> {
     fn fmt_detailed(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
-        let env = self.env;
         let db = self.db;
         let Some(settings) = self.settings.enter_function(self.ty) else {
             f.set_invalid_type_annotation();
@@ -3427,24 +3437,10 @@ impl<'db> FmtDetailed<'db> for DisplayFunctionType<'_, 'db> {
 
         match signature.overloads.as_slice() {
             [signature] => {
-                let hide_unused_self = signature.should_hide_self_from_display(db, self.env);
-
-                let type_parameters = DisplayOptionalGenericContext {
-                    generic_context: signature.generic_context.as_ref(),
-                    db,
-                    hide_unused_self,
-                };
                 f.set_invalid_type_annotation();
                 f.write_str("def ")?;
                 write!(f, "{}", self.ty.name(db))?;
-                type_parameters.fmt_detailed(f)?;
-                signature
-                    .display_with(
-                        self.db,
-                        env,
-                        settings.disallow_signature_name().name_already_written(),
-                    )
-                    .fmt_detailed(f)
+                signature.fmt_after_name(db, self.env, &settings, f)
             }
             signatures => {
                 // TODO: How to display overloads?
@@ -4196,6 +4192,34 @@ impl Display for DisplayCallableType<'_, '_> {
 }
 
 impl<'db> Signature<'db> {
+    /// Writes the type parameters and signature after the caller has written the function name.
+    fn fmt_after_name(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        settings: &DisplaySettings<'db>,
+        f: &mut TypeWriter<'_, '_, 'db>,
+    ) -> fmt::Result {
+        DisplayOptionalGenericContext {
+            generic_context: self.generic_context.as_ref(),
+            db,
+            hide_unused_self: self.should_hide_self_from_display(db, env),
+        }
+        .fmt_detailed(f)?;
+        if self.parameters().is_top() {
+            // The signature starts with `Top[` instead of an opening parenthesis.
+            f.write_str(": ")?;
+        }
+        // basedpython: the name was written before the signature, so the signature does not
+        // write it again
+        self.display_with(
+            db,
+            env,
+            settings.disallow_signature_name().name_already_written(),
+        )
+        .fmt_detailed(f)
+    }
+
     /// Displays this signature with qualification inferred across all parameter and return types.
     ///
     /// For example, considering the annotations together keeps the two `float` classes distinct:

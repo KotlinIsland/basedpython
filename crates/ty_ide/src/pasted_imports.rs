@@ -258,19 +258,14 @@ impl<'a> SourceOrderVisitor<'a> for SnippetNames {
     }
 
     fn visit_pattern(&mut self, pattern: &'a ast::Pattern) {
-        match pattern {
-            ast::Pattern::MatchAs(ast::PatternMatchAs {
-                name: Some(name), ..
-            })
-            | ast::Pattern::MatchStar(ast::PatternMatchStar {
-                name: Some(name), ..
-            })
-            | ast::Pattern::MatchMapping(ast::PatternMatchMapping {
-                rest: Some(name), ..
-            }) => {
-                self.bound.insert(name.to_string());
-            }
-            _ => {}
+        let captured = match pattern {
+            ast::Pattern::MatchAs(ast::PatternMatchAs { name, .. })
+            | ast::Pattern::MatchStar(ast::PatternMatchStar { name, .. }) => name.as_ref(),
+            ast::Pattern::MatchMapping(mapping) => mapping.find_rest(),
+            _ => None,
+        };
+        if let Some(name) = captured {
+            self.bound.insert(name.to_string());
         }
         source_order::walk_pattern(self, pattern);
     }

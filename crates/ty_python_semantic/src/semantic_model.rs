@@ -34,7 +34,9 @@ use crate::types::ide_support::{
     ImportAliasResolution, definition_for_name, type_params_named_from, type_params_named_in,
 };
 use crate::types::implicit_names::implicit_name;
-use crate::types::list_members::{MemberNames, all_members, reachable_members};
+use crate::types::list_members::{
+    MemberNames, NameFilter, all_members, members_matching, reachable_members,
+};
 use crate::types::place_stability::{narrows_place, unnarrowed_name_type};
 use crate::types::reified_infer::{
     ArgVariance, BareGenericCall, CallSpecialization, ForwardedTypeParams, WrittenTarget,
@@ -1941,12 +1943,32 @@ impl<'db> SemanticModel<'db> {
         Some(crate::types::visibility::private_symbols(self.db, file))
     }
 
-    /// Returns completions for symbols available in a `object.<CURSOR>` context.
+    /// Returns all attribute completions for `object.<CURSOR>`.
     pub fn attribute_completions(&self, node: &ast::ExprAttribute) -> Vec<Completion<'db>> {
+        self.attribute_completions_with_filter(node, NameFilter::All)
+    }
+
+    /// Returns attribute completions whose names match `predicate`.
+    ///
+    /// Where possible, we check names before resolving members. The predicate
+    /// should give the same answer for every occurrence of a name.
+    pub fn attribute_completions_matching(
+        &self,
+        node: &ast::ExprAttribute,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Vec<Completion<'db>> {
+        self.attribute_completions_with_filter(node, NameFilter::Matching(&predicate))
+    }
+
+    fn attribute_completions_with_filter(
+        &self,
+        node: &ast::ExprAttribute,
+        filter: NameFilter<'_>,
+    ) -> Vec<Completion<'db>> {
         let Some(ty) = self.attribute_receiver_type(node) else {
             return Vec::new();
         };
-        self.member_completions(ty)
+        self.member_completions(ty, filter)
     }
 
     /// Returns the type `node` looks its attribute up on.
@@ -2017,11 +2039,11 @@ impl<'db> SemanticModel<'db> {
     }
 
     /// Returns completions for the members of `ty`.
-    fn member_completions(&self, ty: Type<'db>) -> Vec<Completion<'db>> {
+    fn member_completions(&self, ty: Type<'db>, filter: NameFilter<'_>) -> Vec<Completion<'db>> {
         let db = self.db;
         let private = self.foreign_private_symbols(ty);
 
-        all_members(db, &self.program_environment(), ty)
+        members_matching(db, &self.program_environment(), ty, filter)
             .into_iter()
             .filter(|member| !private.is_some_and(|names| names.contains(&member.name)))
             .map(|member| Completion {
@@ -2086,7 +2108,7 @@ impl<'db> SemanticModel<'db> {
     /// expression the file already wrote, and a file that reaches a module has
     /// already imported whichever submodules it can see.
     pub fn type_completions(&self, ty: Type<'db>) -> Vec<Completion<'db>> {
-        let mut completions = self.member_completions(ty);
+        let mut completions = self.member_completions(ty, NameFilter::All);
         if let Type::ModuleLiteral(module) = ty {
             completions.extend(self.submodule_completions(&module.module(self.db)));
         }

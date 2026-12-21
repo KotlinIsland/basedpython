@@ -611,8 +611,6 @@ reveal_type(f(1))  # revealed: int
 
 ## overloads that disagree on a `context` parameter fill nothing
 
-<!-- snapshot-diagnostics -->
-
 The name means a different thing in each overload, so no one argument is right whichever is
 selected. Nothing is written, and a parameter with no default is the missing argument it is.
 
@@ -632,12 +630,35 @@ def f(a: int | str, *, context b: str | int) -> int | str:
 context t: str = "hello"
 context u: int = 1
 
-f(1)  # error: [no-matching-overload]
+f(1)  # snapshot: no-matching-overload
+```
+
+```snapshot
+error[no-matching-overload]: No overload of function `f` matches arguments
+  --> src/mdtest_snippet.by:13:1
+   |
+13 | f(1)  # snapshot: no-matching-overload
+   | ^^^^
+info: `b` is a `context` parameter, and an overload set is given one implicitly only where every overload would be given the same argument
+info: overload 1 would take `t`; overload 2 would take `u`
+info: Pass `b` explicitly
+info: First overload defined here
+ --> src/mdtest_snippet.by:3:1
+  |
+3 | / @overload
+4 | | def f(a: int, *, context b: str) -> int: ...
+  | |____________________________________________^ First overload defined here
+info: Possible overloads for function `f`:
+info:   (a: int, *, context b: str) -> int
+info:   (a: str, *, context b: int) -> str
+info: Overload implementation defined here
+ --> src/mdtest_snippet.by:7:5
+  |
+7 | def f(a: int | str, *, context b: str | int) -> int | str:
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 ```
 
 ## an overload that leaves the `context` parameter out
-
-<!-- snapshot-diagnostics -->
 
 Declaring the parameter in only some overloads is a disagreement of the same kind: a call that
 selects the overload without it would be given an argument it never asked for.
@@ -654,12 +675,35 @@ def g(a: int, x: int = 0, *, context b: str = "") -> int | str:
 
 context t: str = "hello"
 
-g(1)  # error: [no-matching-overload]
+g(1)  # snapshot: no-matching-overload
+```
+
+```snapshot
+error[no-matching-overload]: No overload of function `g` matches arguments
+  --> src/mdtest_snippet.by:12:1
+   |
+12 | g(1)  # snapshot: no-matching-overload
+   | ^^^^
+info: `b` is a `context` parameter, and an overload set is given one implicitly only where every overload would be given the same argument
+info: overload 1 would take `t`; overload 2 does not declare `b`
+info: Pass `b` explicitly
+info: First overload defined here
+ --> src/mdtest_snippet.by:3:1
+  |
+3 | / @overload
+4 | | def g(a: int, *, context b: str) -> int: ...
+  | |____________________________________________^ First overload defined here
+info: Possible overloads for function `g`:
+info:   (a: int, *, context b: str) -> int
+info:   (a: int, x: int) -> str
+info: Overload implementation defined here
+ --> src/mdtest_snippet.by:7:5
+  |
+7 | def g(a: int, x: int = 0, *, context b: str = "") -> int | str:
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 ```
 
 ## a positional `context` parameter of an overload set is not filled
-
-<!-- snapshot-diagnostics -->
 
 A positional slot can sit at a different index in each overload, so whether the call already fills
 it is not the same question for all of them. Only a keyword-only parameter is read through an
@@ -681,7 +725,31 @@ def f(a: int | str, context b: str) -> int | str:
 
 context t: str = "hello"
 
-f(1)  # error: [no-matching-overload]
+f(1)  # snapshot: no-matching-overload
+```
+
+```snapshot
+error[no-matching-overload]: No overload of function `f` matches arguments
+  --> src/mdtest_snippet.by:12:1
+   |
+12 | f(1)  # snapshot: no-matching-overload
+   | ^^^^
+info: `b` is a `context` parameter, and an overload set is given one implicitly only where it is keyword-only in every overload
+info: Declare `b` after a `*` in every overload, or pass it explicitly
+info: First overload defined here
+ --> src/mdtest_snippet.by:3:1
+  |
+3 | / @overload
+4 | | def f(a: int, context b: str) -> int: ...
+  | |_________________________________________^ First overload defined here
+info: Possible overloads for function `f`:
+info:   (a: int, context b: str) -> int
+info:   (a: str, context b: str) -> str
+info: Overload implementation defined here
+ --> src/mdtest_snippet.by:7:5
+  |
+7 | def f(a: int | str, context b: str) -> int | str:
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 ```
 
 ## a decoration cannot fill a `context` parameter

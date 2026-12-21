@@ -818,9 +818,13 @@ fn pattern_bindings(pattern: &ast::Pattern) -> Vec<&Name> {
                 | ast::Pattern::MatchStar(ast::PatternMatchStar {
                     name: Some(name), ..
                 }) if name.id != "_" => self.names.push(&name.id),
-                ast::Pattern::MatchMapping(ast::PatternMatchMapping {
-                    rest: Some(rest), ..
-                }) => self.names.push(&rest.id),
+                ast::Pattern::MatchMapping(mapping) => {
+                    self.names
+                        .extend(mapping.items.iter().filter_map(|item| match item {
+                            ast::MappingPatternItem::Rest(rest) => Some(&rest.id),
+                            ast::MappingPatternItem::KeyPatternPair { .. } => None,
+                        }));
+                }
                 _ => {}
             }
             walk_pattern(self, pattern);

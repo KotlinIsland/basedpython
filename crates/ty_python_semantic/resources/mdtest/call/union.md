@@ -1077,7 +1077,6 @@ info: Method defined here
 info: Union variant `BytesCaller` is incompatible with this call site
 info: Attempted to call union type `(IntCaller & StrCaller) | BytesCaller`
 
-
 error[invalid-argument-type]: Argument to bound method `IntCaller.__call__` is incorrect
   --> src/mdtest_snippet.py:21:7
    |
@@ -1091,7 +1090,6 @@ info: Method defined here
 info: Intersection element `IntCaller` is incompatible with this call site
 info: Attempted to call intersection type `IntCaller & StrCaller`
 info: Attempted to call union type `(IntCaller & StrCaller) | BytesCaller`
-
 
 error[invalid-argument-type]: Argument to bound method `StrCaller.__call__` is incorrect
   --> src/mdtest_snippet.py:21:7

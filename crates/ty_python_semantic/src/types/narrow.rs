@@ -196,10 +196,9 @@ pub(crate) fn infer_narrowing_constraints<'db>(
             }
         }
         PredicateNode::ContextManagerSuppresses { .. }
-        | PredicateNode::FinallyNormalPathImpossible { .. }
         | PredicateNode::IsNonTerminalCall(_)
         | PredicateNode::IsNonEmptyIterable(_)
-        | PredicateNode::OrPatternAlternative(_)
+        | PredicateNode::FlowAlternative(_)
         | PredicateNode::StarImportPlaceholder(_)
         | PredicateNode::CaseNameCapture(_)
         | PredicateNode::ReadAsType { .. } => (None, None),
@@ -226,10 +225,9 @@ fn narrowing_predicate_scope<'db>(
         }
         PredicateNode::AssertsCall(call) => Some(call.call_expr(db).scope(db)),
         PredicateNode::ContextManagerSuppresses { .. }
-        | PredicateNode::FinallyNormalPathImpossible { .. }
         | PredicateNode::IsNonTerminalCall(_)
         | PredicateNode::IsNonEmptyIterable(_)
-        | PredicateNode::OrPatternAlternative(_)
+        | PredicateNode::FlowAlternative(_)
         | PredicateNode::StarImportPlaceholder(_)
         | PredicateNode::CaseNameCapture(_)
         | PredicateNode::ReadAsType { .. } => None,
@@ -601,6 +599,32 @@ fn expression_narrowing_constraints<'db>(
     }
 }
 
+/// Return the constraint a failed guard places on the saved match subject, if any, as the
+/// reading of `env` reads the guard.
+pub(crate) fn failed_match_guard_constraint_in<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    guard: Expression<'db>,
+) -> Option<NarrowingConstraint<'db>> {
+    let index = semantic_index(db, guard.program_file(db));
+    let subject = index.match_guard_subject(guard.node_ref(db))?;
+    // basedpython: the guard tests the subject's place, so it says something of the saved
+    // subject only where `analysis.narrow-unstable` lets a test of that place narrow it
+    let scope = guard.scope(db);
+    if db.analysis_settings(scope.file(db)).narrow_unstable != NarrowUnstable::All
+        && !narrows_place(db, env, scope, place_table(db, scope).place(subject))
+    {
+        return None;
+    }
+    let constraints = if reads_own_expression(db, env, guard) {
+        creation_all_narrowing_constraints_for_expression(db, guard)
+    } else {
+        all_narrowing_constraints_for_expression(db, guard)
+    };
+    let is_positive = false;
+    constraints.get(subject, is_positive)
+}
+
 #[salsa::tracked(
     returns(as_ref),
     cycle_initial=|_, _, _, _| None,
@@ -918,20 +942,6 @@ struct PatternSuccessAnalyzer<'db, 'pattern> {
     sequence_element_types: FxHashMap<Type<'db>, Type<'db>>,
 }
 
-/// Infer the types of all names bound when `pattern` succeeds.
-///
-/// The subject starts with its inferred type after removing values definitely matched by earlier
-/// cases with no guard or an always-true guard. The analysis then checks the complete pattern
-/// before recording any bindings:
-///
-/// ```python
-/// def f(value: int | str) -> None:
-///     match value:
-///         case int():
-///             pass
-///         case item:
-///             reveal_type(item)  # str
-/// ```
 /// The type of the value a pattern is matched against.
 pub(crate) fn pattern_subject_type<'db>(
     db: &'db dyn Db,
@@ -962,6 +972,21 @@ pub(crate) fn pattern_success_types_in<'db>(
     }
 }
 
+/// Infer the types of all names bound when `pattern` succeeds.
+///
+/// The subject starts with its inferred type after narrowing by earlier patterns and guards.
+/// Here, `case int()` handles all integers, so `item` can only be a string.
+///
+/// ```python
+/// def f(value: int | str) -> None:
+///     match value:
+///         case int():
+///             pass
+///         case item:
+///             reveal_type(item)  # str
+/// ```
+///
+/// Only values that match the entire pattern contribute to the inferred binding types.
 #[salsa::tracked(
     returns(ref),
     cycle_initial=|_, id, _, _| PatternSuccessTypes::cycle_initial(Type::divergent(id)),
@@ -2160,7 +2185,7 @@ fn refine_exact_tuple_for_sequence_pattern<'db>(
         TupleSpecBuilder::from(tuple.as_ref())
             .intersect(db, env, &pattern_tuple)
             .map_or(Type::Never, |refined| {
-                Type::tuple(TupleType::new(db, env, &refined.build()))
+                Type::tuple(TupleType::new(db, env.program(db), refined.build()))
             }),
     )
 }
@@ -2361,10 +2386,9 @@ impl<'db, 'ast> NarrowingConstraintsBuilder<'db, 'ast> {
             }
             PredicateNode::AssertsCall(_)
             | PredicateNode::ContextManagerSuppresses { .. }
-            | PredicateNode::FinallyNormalPathImpossible { .. }
             | PredicateNode::IsNonTerminalCall(_) => return None,
             PredicateNode::IsNonEmptyIterable(_) => return None,
-            PredicateNode::OrPatternAlternative(_) => return None,
+            PredicateNode::FlowAlternative(_) => return None,
             PredicateNode::StarImportPlaceholder(_) => return None,
             PredicateNode::CaseNameCapture(_) => return None,
             PredicateNode::ReadAsType { .. } => return None,
@@ -4294,8 +4318,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
             PredicateNode::Expression(expression)
             | PredicateNode::ContextManagerSuppresses { expression, .. } => expression.scope(db),
             PredicateNode::Pattern(pattern) => pattern.scope(db),
-            PredicateNode::FinallyNormalPathImpossible { scope, .. } => scope,
-            PredicateNode::OrPatternAlternative(scope) => scope,
+            PredicateNode::FlowAlternative(scope) => scope,
             PredicateNode::SubjectElementPattern(subject_element) => {
                 subject_element.pattern.scope(db)
             }
@@ -4491,7 +4514,8 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                 {
                     match tuple.resize(db, env, TupleLength::Fixed(length)) {
                         Ok(resized) => {
-                            let narrowed = Type::tuple(TupleType::new(db, env, &resized));
+                            let narrowed =
+                                Type::tuple(TupleType::new(db, env.program(db), resized));
                             if let TupleSpec::Variable(variable) = tuple.as_ref()
                                 && variable.variable().typevartuple().is_some()
                             {

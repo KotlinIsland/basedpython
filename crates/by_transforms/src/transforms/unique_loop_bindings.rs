@@ -123,7 +123,7 @@ impl<'ast> Visitor<'ast> for PatternCaptures<'ast> {
         let bound = match pattern {
             Pattern::MatchAs(as_pattern) => as_pattern.name.as_ref(),
             Pattern::MatchStar(star) => star.name.as_ref(),
-            Pattern::MatchMapping(mapping) => mapping.rest.as_ref(),
+            Pattern::MatchMapping(mapping) => mapping.find_rest(),
             _ => None,
         };
         self.0.extend(bound.map(|name| name.id.as_str()));

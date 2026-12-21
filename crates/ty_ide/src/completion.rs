@@ -152,7 +152,12 @@ pub fn completion<'db>(
                 CollectionContext::none(),
                 UserQuery::fuzzy(Some(&source[typed]).filter(|typed| !typed.is_empty())),
             );
-            completions.extend(path.candidates);
+            let env = ProgramEnvironment::from_file(program_file);
+            completions.extend(
+                path.candidates.into_iter().map(|candidate| {
+                    CompletionBuilder::from_semantic_completion(db, &env, candidate)
+                }),
+            );
             return replacing(completions.into_completions(), path.range);
         }
 
@@ -238,13 +243,25 @@ pub fn completion<'db>(
                 // marks it makes, in place of the attributes `MarkGenerator` declares for pytest's
                 // own markers
                 let markers = offered_markers(&model, &expr.value).unwrap_or_default();
-                completions.extend(model.attribute_completions(expr).into_iter().filter(
-                    |completion| {
-                        !markers
-                            .iter()
-                            .any(|marker| marker.name.as_str() == completion.name.as_str())
-                    },
-                ));
+                let env = model.program_environment();
+                let candidates = if completions.query.pattern.will_match_everything() {
+                    model.attribute_completions(expr)
+                } else {
+                    model.attribute_completions_matching(expr, |name| {
+                        completions.query.is_match(name)
+                    })
+                };
+                for completion in candidates {
+                    if markers
+                        .iter()
+                        .any(|marker| marker.name.as_str() == completion.name.as_str())
+                    {
+                        continue;
+                    }
+                    completions.add_skip_query(CompletionBuilder::from_semantic_completion(
+                        db, &env, completion,
+                    ));
+                }
                 for marker in markers {
                     let mut builder = Completion::builder(marker.name.as_str())
                         .kind(CompletionKind::Property)
@@ -695,24 +712,6 @@ impl<'db> Completions<'db> {
         )
     }
 
-    /// Attempts to add the given semantic completion to this collection.
-    ///
-    /// When added, `true` is returned.
-    fn add_semantic(
-        &mut self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        completion: SemanticCompletion<'db>,
-    ) -> bool {
-        // Constructing the builder looks up the definition and its docstring.
-        if !self.query.is_match(completion.name.as_str()) {
-            return false;
-        }
-        self.add_skip_query(CompletionBuilder::from_semantic_completion(
-            db, env, completion,
-        ))
-    }
-
     /// Attempts to add the given completion to this collection.
     ///
     /// Unlike `Completion::add`, this will skip matching the query
@@ -739,19 +738,6 @@ impl<'db> Completions<'db> {
         }
         self.items.push(completion);
         true
-    }
-}
-
-impl<'db> Extend<SemanticCompletion<'db>> for Completions<'db> {
-    fn extend<T>(&mut self, it: T)
-    where
-        T: IntoIterator<Item = SemanticCompletion<'db>>,
-    {
-        let db = self.db;
-        let env = ProgramEnvironment::from_file(self.program_file);
-        for c in it {
-            self.add_semantic(db, &env, c);
-        }
     }
 }
 
@@ -6637,6 +6623,11 @@ fn add_import_completions_impl<'db>(
 ) {
     let env = ProgramEnvironment::from_file(completions.program_file);
     for semantic in semantic_completions {
+        // Check the name before looking up module information and documentation.
+        if !completions.query.is_match(semantic.name.as_str()) {
+            continue;
+        }
+
         let Some(module_dependency_kind) = classify(completions, &semantic) else {
             continue;
         };
@@ -6652,7 +6643,7 @@ fn add_import_completions_impl<'db>(
         if let Some(module_dependency_kind) = module_dependency_kind {
             builder = builder.module_dependency_kind(module_dependency_kind);
         }
-        completions.add(builder);
+        completions.add_skip_query(builder);
     }
 }
 
@@ -6849,10 +6840,7 @@ impl Eq for CompletionRanker<'_> {}
 
 impl PartialEq for CompletionRanker<'_> {
     fn eq(&self, rhs: &CompletionRanker<'_>) -> bool {
-        self.0.relevance == rhs.0.relevance
-            && self.0.name == rhs.0.name
-            && self.0.module_dependency_kind == rhs.0.module_dependency_kind
-            && self.0.module_name == rhs.0.module_name
+        self.cmp(rhs).is_eq()
     }
 }
 
@@ -6870,6 +6858,9 @@ impl Ord for CompletionRanker<'_> {
                 rhs.0.module_dependency_kind,
                 &rhs.0.module_name,
             ))
+            // A module and a member it exports can have the same name. Prefer
+            // the module itself if only one fits, regardless of discovery order.
+            .then_with(|| self.0.qualified.cmp(&rhs.0.qualified))
     }
 }
 
@@ -11026,12 +11017,14 @@ import c<CURSOR>
 
     #[test]
     fn import_without_leading_character() {
-        let builder = completion_test_builder(
-            "\
-import <CURSOR>
-",
-        );
-        builder.build().contains("collections");
+        // Omit the `__pycache__` directory from top-level import completions.
+        CursorTest::builder()
+            .source("main.py", "import <CURSOR>")
+            .source("__pycache__/main.cpython-313.pyc", "")
+            .completion_test_builder()
+            .build()
+            .contains("collections")
+            .not_contains("__pycache__");
     }
 
     #[test]
@@ -11199,6 +11192,21 @@ from os.<CURSOR>
     }
 
     #[test]
+    fn import_statement_skips_pycache() {
+        // Import completions should omit `__pycache__` but keep similarly named namespace packages.
+        CursorTest::builder()
+            .with_site_packages()
+            .source("main.py", "import trio.__py<CURSOR>")
+            .site_packages("trio/__init__.py", "")
+            .site_packages("trio/__pycache__/__init__.cpython-313.pyc", "")
+            .site_packages("trio/__pycache__tools/reader.py", "")
+            .completion_test_builder()
+            .build()
+            .contains("__pycache__tools")
+            .not_contains("__pycache__");
+    }
+
+    #[test]
     fn auto_import_with_submodule() {
         CursorTest::builder()
             .source("main.py", "Abra<CURSOR>")
@@ -11206,6 +11214,24 @@ from os.<CURSOR>
             .completion_test_builder()
             .build()
             .contains("AbraKadabra");
+    }
+
+    #[test]
+    fn auto_import_prefers_module_over_member_with_same_name() {
+        // The dotted name in `__all__` gives `import pkg.mod` and
+        // `from pkg.mod import pkg.mod` the same label. Rank the valid import first.
+        let builder = CursorTest::builder()
+            .source("main.py", "pkgmod<CURSOR>")
+            .source("pkg/__init__.py", "")
+            .source("pkg/mod.py", "import pkg.mod\n__all__ = ['pkg.mod']\n")
+            .completion_test_builder();
+        let test = builder.build();
+        let first = test
+            .completions()
+            .iter()
+            .find(|c| c.name == "pkg.mod")
+            .unwrap();
+        assert_eq!(first.qualified.as_deref(), Some("pkg.mod"));
     }
 
     #[test]

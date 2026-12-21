@@ -46,7 +46,6 @@ info: Function signature here
 1 | def f(a, b=42): ...
   |     ^^^^^^^^^^
 
-
 error[too-many-positional-arguments]: Too many positional arguments to function `f`: expected 2, got 3
   --> src/main.py:12:9
    |
@@ -55,7 +54,6 @@ error[too-many-positional-arguments]: Too many positional arguments to function 
 info: Union variant `def f(a, b: some int = 42)` is incompatible with this call site
 info: Attempted to call union type `(def f(a, b: some int = 42)) | (def g(a, b))`
 
-
 error[too-many-positional-arguments]: Too many positional arguments to function `g`: expected 2, got 3
   --> src/main.py:12:9
    |
@@ -63,7 +61,6 @@ error[too-many-positional-arguments]: Too many positional arguments to function 
    |         ^
 info: Union variant `def g(a, b)` is incompatible with this call site
 info: Attempted to call union type `(def f(a, b: some int = 42)) | (def g(a, b))`
-
 
 error[too-many-positional-arguments]: Too many positional arguments to bound method `Foo.method`: expected 1, got 2
   --> src/main.py:14:17

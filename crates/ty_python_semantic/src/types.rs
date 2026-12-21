@@ -82,8 +82,8 @@ pub(crate) use self::operator_domain::{OperandGuard, UntestableOperand, operand_
 pub use self::optional_chain::OptionalWrapperAccess;
 pub(crate) use self::optional_chain::optional_chain_present;
 pub(crate) use self::relation_error::{ErrorContext, ErrorContextTree, ParameterDescription};
+use self::set_theoretic::IntersectionElements;
 use self::set_theoretic::KnownUnion;
-use self::set_theoretic::NegativeIntersectionElements;
 pub(crate) use self::set_theoretic::builder::{
     IntersectionBuilder, UnionAccumulator, UnionBuilder,
 };
@@ -127,7 +127,8 @@ use crate::types::function::{
     FunctionType, KnownFunction, OverloadLiteral,
 };
 pub(crate) use crate::types::generics::GenericContext;
-use crate::types::generics::{ApplySpecialization, Specialization, bind_typevar};
+pub use crate::types::generics::Specialization;
+use crate::types::generics::{ApplySpecialization, bind_typevar};
 use crate::types::infer::{InferenceFlags, MethodCall};
 use crate::types::known_instance::{InternedConstraintSet, InternedType, SentinelInstance};
 use crate::types::match_type::type_alias_application;
@@ -141,7 +142,9 @@ pub use crate::types::restricted::RestrictedType;
 use crate::types::signatures::{CallableSignature, ConcatenateTail, walk_signature};
 pub(crate) use crate::types::signatures::{Parameter, Parameters};
 pub use crate::types::special_form::TypeQualifier;
-use crate::types::tuple::TupleSpec;
+pub use crate::types::tuple::{
+    FixedLengthTuple, Tuple, TupleSpec, VariableLengthTuple, VariableSegment,
+};
 pub use crate::types::type_alias::TypeAliasType;
 pub use crate::types::type_form::TypeFormType;
 pub(crate) use crate::types::typed_dict::TypedDictType;
@@ -1074,9 +1077,19 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
         left: Type<'db>,
         right: Type<'db>,
     ) -> bool {
+        // Equivalence is reflexive even for gradual types. An unchanged type
+        // needs neither a recursion guard nor a pair of redundancy checks.
+        if left == right {
+            left.assert_not_recursive_var();
+            return true;
+        }
+
         self.materialization_equivalence()
             .visit(db, (left, right), || {
-                left.is_equivalent_to_with_materialization_visitor(db, right, self)
+                // Equivalence is symmetric, but empirically it's faster to check the top
+                // materialization (`right`) against the original type (`left`) first, since we
+                // can short-circuit the reverse check, which may walk deeply nested type arguments.
+                right.is_equivalent_to_with_materialization_visitor(db, left, self)
             })
     }
 
@@ -4025,7 +4038,7 @@ impl<'db> Type<'db> {
     }
 
     /// If the type is a specialized instance of the given `KnownClass`, returns the specialization.
-    fn known_specialization(
+    pub fn known_specialization(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -4176,7 +4189,7 @@ impl<'db> Type<'db> {
     ///
     /// I.e., for the type `tuple[int, str]`, this will return the tuple spec `[int, str]`.
     /// For a subclass of `tuple[int, str]`, it will return the same tuple spec.
-    fn tuple_instance_spec(
+    pub fn tuple_instance_spec(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -4627,11 +4640,15 @@ impl<'db> Type<'db> {
         }
     }
 
-    pub(crate) fn as_enum_literal(self) -> Option<EnumLiteralType<'db>> {
+    pub(crate) const fn as_enum_literal(self) -> Option<EnumLiteralType<'db>> {
         match self {
             Type::LiteralValue(literal) => literal.as_enum(),
             _ => None,
         }
+    }
+
+    const fn is_enum_literal(&self) -> bool {
+        self.as_enum_literal().is_some()
     }
 
     #[cfg(test)]
@@ -4793,8 +4810,8 @@ impl<'db> Type<'db> {
             | Type::WrapperDescriptor(_)
             | Type::BoundMethod(_) => Type::Intersection(IntersectionType::new(
                 db,
-                FxOrderSet::default(),
-                NegativeIntersectionElements::Single(*self),
+                IntersectionElements::default(),
+                IntersectionElements::from_iter([*self]),
             )),
 
             Type::TypeAlias(_)
@@ -9005,31 +9022,43 @@ impl<'db> Type<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Option<(Type<'db>, Type<'db>)> {
-        let key_ty = match self
-            .member_lookup_with_policy(db, env, "keys", MemberLookupPolicy::NO_INSTANCE_FALLBACK)
-            .place
-        {
-            Place::Defined(DefinedPlace {
-                ty: keys_method,
-                definedness: Definedness::AlwaysDefined,
-                ..
-            }) => keys_method
-                .try_call(db, env, &CallArguments::none())
-                .ok()
-                .and_then(|bindings| {
-                    Some(
-                        bindings
-                            .return_type(db, env)
-                            .try_iterate(db, env)
-                            .ok()?
-                            .homogeneous_element_type(db, env),
-                    )
-                })?,
+        match self.expand_top_level_aliases(db, env) {
+            // An unknown key can make the `TypedDict.__getitem__` overloads ambiguous,
+            // even when we know all possible value types.
+            Type::TypedDict(td) => Some((td.key_type(db, env), td.value_type(db, env))),
+            Type::Union(union) => {
+                let mut keys = UnionBuilder::new(db, env);
+                let mut values = UnionBuilder::new(db, env);
+                for element in union.elements(db) {
+                    let (key, value) = element.unpack_keys_and_items(db, env)?;
+                    keys.add_in_place(key);
+                    values.add_in_place(value);
+                }
+                Some((keys.build(), values.build()))
+            }
+            _ => {
+                let policy = MemberLookupPolicy::NO_INSTANCE_FALLBACK;
+                let Place::Defined(DefinedPlace {
+                    ty: keys_method,
+                    definedness: Definedness::AlwaysDefined,
+                    ..
+                }) = self
+                    .member_lookup_with_policy(db, env, "keys", policy)
+                    .place
+                else {
+                    return None;
+                };
 
-            _ => return None,
-        };
-
-        Some((key_ty, self.unpacked_value_type(db, env, None)))
+                let key_ty = keys_method
+                    .try_call(db, env, &CallArguments::none())
+                    .ok()?
+                    .return_type(db, env)
+                    .try_iterate(db, env)
+                    .ok()?
+                    .homogeneous_element_type(db, env);
+                Some((key_ty, self.unpacked_value_type(db, env, None)))
+            }
+        }
     }
 
     /// Returns a [`Bindings`] that can be used to analyze a call to this type. You must call
@@ -15595,6 +15624,7 @@ impl<'db> InvalidTypeExpression<'db> {
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        flags: InferenceFlags,
         mut diagnostic: LintDiagnosticGuard,
         node: &impl Ranged,
     ) {
@@ -15637,20 +15667,29 @@ impl<'db> InvalidTypeExpression<'db> {
                 "You might have meant to use a concrete TypedDict \
                 or `collections.abc.Mapping[str, object]`",
             );
-        // It would be nice if we could register `builtins.callable` as a known function,
-        // but currently doing this would require reimplementing the signature "manually"
-        // in `Type::bindings()`, which isn't worth it given that we have no other special
-        // casing for this function.
         } else if let InvalidTypeExpression::InvalidType(Type::FunctionLiteral(function), _) = self
-            && function.name(db) == "callable"
-            && let function_body_scope = function.literal(db).last_definition.body_scope(db)
-            && function_body_scope
-                .scope(db)
-                .parent()
-                .map(|parent| parent.to_scope_id(db, function_body_scope.program_file(db)))
-                == builtins_module_scope(db, env)
         {
-            diagnostic.set_primary_annotation_message("Did you mean `collections.abc.Callable`?");
+            // It would be nice if we could register `builtins.callable` as a known function,
+            // but currently doing this would require reimplementing the signature "manually"
+            // in `Type::bindings()`, which isn't worth it given that we have no other special
+            // casing for this function.
+            if function.name(db) == "callable"
+                && let function_body_scope = function.literal(db).last_definition.body_scope(db)
+                && function_body_scope
+                    .scope(db)
+                    .parent()
+                    .map(|parent| parent.to_scope_id(db, function_body_scope.program_file(db)))
+                    == builtins_module_scope(db, env)
+            {
+                diagnostic
+                    .set_primary_annotation_message("Did you mean `collections.abc.Callable`?");
+            } else {
+                diagnostic.set_concise_message(self.reason(db, env, flags));
+                diagnostic.set_primary_annotation_message("Not valid as a type");
+                diagnostic.annotate(
+                    Annotation::secondary(function.spans(db).name).message("Function defined here"),
+                );
+            }
         } else if matches!(self, InvalidTypeExpression::InvalidBareParamSpec(_)) {
             diagnostic.info("A bare ParamSpec is only valid:");
             diagnostic.info(" - as the first argument to `Callable`");

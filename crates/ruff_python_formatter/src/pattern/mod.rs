@@ -1,5 +1,5 @@
 use ruff_formatter::{FormatOwnedWithRule, FormatRefWithRule, FormatRule, FormatRuleWithOptions};
-use ruff_python_ast::{AnyNodeRef, Expr, Pattern, PatternMatchAs};
+use ruff_python_ast::{AnyNodeRef, Expr, MappingPatternItem, Pattern, PatternMatchAs};
 use ruff_python_trivia::TriviaRanges;
 use ruff_text_size::Ranged;
 use std::cmp::Ordering;
@@ -223,9 +223,13 @@ fn can_pattern_omit_optional_parentheses(pattern: &Pattern, context: &PyFormatCo
                     !sequence.patterns.is_empty() || context.comments().has_dangling(pattern)
                 }
                 Pattern::MatchMapping(mapping) => {
-                    !mapping.patterns.is_empty() || context.comments().has_dangling(pattern)
+                    // A lone `**name` only counts as a place to break if it has comments.
+                    mapping.items.iter().any(|item| match item {
+                        MappingPatternItem::KeyPatternPair { .. } => true,
+                        MappingPatternItem::Rest(name) => context.comments().has(name),
+                    }) || context.comments().has_dangling(pattern)
                 }
-                Pattern::MatchClass(class) => !class.arguments.patterns.is_empty(),
+                Pattern::MatchClass(class) => class.arguments.iter_positionals().next().is_some(),
             };
 
             if has_own_non_empty {

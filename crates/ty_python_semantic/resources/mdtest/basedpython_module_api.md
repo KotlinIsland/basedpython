@@ -79,8 +79,6 @@ implements Backend
 
 ## a member whose shape is wrong
 
-<!-- snapshot-diagnostics -->
-
 `api.by`:
 
 ```by
@@ -93,19 +91,26 @@ protocol Backend:
 ```by
 from api import Backend
 
-# error: [unmet-module-api] "`postgres` does not answer `Backend`"
+# snapshot: unmet-module-api
 implements Backend
 
 def connect(url: int) -> str:
     return str(url)
 ```
 
+```snapshot
+error[unmet-module-api]: `postgres` does not answer `Backend`
+ --> src/postgres.by:4:1
+  |
+4 | implements Backend
+  | ^^^^^^^^^^
+info: `connect` is `def connect(url: int) -> str`, but `Backend` declares it as `def connect(url: str) -> str`
+```
+
 ## a package imposes an interface on its submodules
 
 a `for` clause in a package's `__init__` obliges the modules its patterns name. the patterns are
 relative to that package, spelled with a leading `.` as a relative import is.
-
-<!-- snapshot-diagnostics -->
 
 `api.by`:
 
@@ -132,7 +137,21 @@ def connect(url: str) -> str:
 `backends/bad.by`:
 
 ```by
-x = 1  # error: [unmet-module-api] "`backends.bad` does not answer `Backend`"
+x = 1  # snapshot: unmet-module-api
+```
+
+```snapshot
+error[unmet-module-api]: `backends.bad` does not answer `Backend`
+ --> src/backends/bad.by:1:1
+  |
+1 | x = 1  # snapshot: unmet-module-api
+  | ^
+  |
+ ::: src/backends/__init__.by:3:1
+  |
+3 | implements Backend for ".*"
+  | ---------- required by this declaration
+info: `connect` is missing
 ```
 
 ## a package that imports its own submodules

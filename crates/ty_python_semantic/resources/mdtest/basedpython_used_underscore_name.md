@@ -82,8 +82,6 @@ helpers._parse("1")  # error: [used-underscore-name]
 
 ## the report points at the declaration it resolved to
 
-<!-- snapshot-diagnostics -->
-
 a name declared in another file is the case where where it was spelled is most of the answer
 
 `shared.by`:
@@ -96,9 +94,35 @@ def _parse(text: str) -> int:
 `main.by`:
 
 ```by
-from shared import _parse  # error: [used-underscore-name]
+from shared import _parse  # snapshot: used-underscore-name
 
-_parse("1")  # error: [used-underscore-name]
+_parse("1")  # snapshot: used-underscore-name
+```
+
+```snapshot
+warning[used-underscore-name]: `_parse` is used, but its leading underscore marks it unused
+ --> src/main.by:1:20
+  |
+1 | from shared import _parse  # snapshot: used-underscore-name
+  |                    ^^^^^^
+  |
+ ::: src/shared.by:1:5
+  |
+1 | def _parse(text: str) -> int:
+  |     ------ `_parse` is declared here
+info: drop the underscore, or declare it `private` if it is meant to be private
+
+warning[used-underscore-name]: `_parse` is used, but its leading underscore marks it unused
+ --> src/main.by:3:1
+  |
+3 | _parse("1")  # snapshot: used-underscore-name
+  | ^^^^^^
+  |
+ ::: src/shared.by:1:5
+  |
+1 | def _parse(text: str) -> int:
+  |     ------ `_parse` is declared here
+info: drop the underscore, or declare it `private` if it is meant to be private
 ```
 
 ## an alias spells a name of its own

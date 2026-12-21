@@ -423,14 +423,18 @@ impl<'ast> Visitor<'ast> for Renamer<'_> {
             })
             | ast::Pattern::MatchStar(ast::PatternMatchStar {
                 name: Some(name), ..
-            })
-            | ast::Pattern::MatchMapping(ast::PatternMatchMapping {
-                rest: Some(name), ..
             }) => self.rename_binding(name),
+            ast::Pattern::MatchMapping(mapping) => {
+                for item in &mapping.items {
+                    if let ast::MappingPatternItem::Rest(name) = item {
+                        self.rename_binding(name);
+                    }
+                }
+            }
             // `case A(x=...)` reads `x` off the subject, so it names the attribute
             // an access would
             ast::Pattern::MatchClass(class_pattern) => {
-                for keyword in &class_pattern.arguments.keywords {
+                for keyword in class_pattern.arguments.iter_keywords() {
                     if let Some(renamed) = self
                         .types
                         .class_pattern_keyword_name(class_pattern, keyword.attr.as_str())

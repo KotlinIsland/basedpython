@@ -36,8 +36,8 @@ use crate::{
         },
         extensions,
         function::{
-            FunctionBodyKind, FunctionDecorators, FunctionLiteral, FunctionType, KnownFunction,
-            OverloadLiteral, function_body_kind, infers_return_types,
+            FunctionBodyKind, FunctionDecorators, FunctionExecutionKind, FunctionLiteral,
+            FunctionType, KnownFunction, OverloadLiteral, function_body_kind, infers_return_types,
             infers_unannotated_signatures, is_implicit_classmethod, report_revealed_type,
             revealed_declared_type, same_module_uncached_raw_signature,
         },
@@ -66,7 +66,7 @@ use crate::{
             BlockCallee, UnbindableParameters, block_callee, trailing_lambda_it_borrow,
             trailing_lambda_it_type,
         },
-        tuple::{TupleSpec, TupleSpecBuilder, TupleType},
+        tuple::{TupleSpec, TupleType},
         typed_dict::unpacked_typed_dict_from_kwargs_annotation,
         typevar::TypeVarSet,
         visitor::non_any_dynamic_content,
@@ -177,9 +177,22 @@ impl MethodReceiverKind {
             return None;
         }
 
+        // basedpython: a `static let` getter is called with the owning class, so its first
+        // parameter is typed like a classmethod's
+        let is_static_property_getter = !function.decorator_list.is_empty() && {
+            let inference = function_known_decorators(db, definition);
+            function.decorator_list.iter().any(|decorator| {
+                inference
+                    .expression_type(&decorator.expression)
+                    .and_then(Type::as_class_literal)
+                    .is_some_and(|class| class.is_known(db, KnownClass::ByStaticProperty))
+            })
+        };
+
         if decorators.contains(FunctionDecorators::CLASSMETHOD)
             || is_implicit_classmethod(&function.name)
             || function.name.id == "__new__"
+            || is_static_property_getter
         {
             Some(Self::Class)
         } else {
@@ -1426,19 +1439,25 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             function_decorators |= FunctionDecorators::TYPE_CHECK_ONLY;
         }
 
-        let body_scope = self
-            .index
-            .scope_id(self.index.node_scope(NodeWithScopeRef::Function(function)));
+        let body_scope = self.index.node_scope(NodeWithScopeRef::Function(function));
+        let is_generator = body_scope.is_generator_function(self.index);
+        let kind = match (function.is_async, is_generator) {
+            (false, false) => FunctionExecutionKind::Regular,
+            (true, false) => FunctionExecutionKind::Coroutine,
+            (false, true) => FunctionExecutionKind::Generator,
+            (true, true) => FunctionExecutionKind::AsyncGenerator,
+        };
 
         let overload_literal = OverloadLiteral::new(
             db,
             &name.id,
             known_function,
-            body_scope,
+            self.index.scope_id(body_scope),
             function_decorators,
             None,
             dataclass_transformer_params,
             function.returns.is_some(),
+            kind,
         );
         let function_literal =
             FunctionLiteral::new(db, overload_literal, self.index, function, definition);
@@ -1611,6 +1630,25 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     .with_last_definition_metadata(db, function.literal(db).last_definition),
                 None,
             ));
+        } else if is_decorated_overload {
+            let has_unknown_signature = match inferred_ty {
+                Type::Union(union) => {
+                    // TODO: We might want to infer a union of two overload sets here instead of
+                    // treating the entire signature as unknown.
+                    let elements = union.elements(db);
+                    elements.iter().any(Type::is_unknown)
+                        && elements.iter().all(|ty| match ty {
+                            Type::FunctionLiteral(function) => {
+                                function.literal(db) == function_literal.without_overloads()
+                            }
+                            _ => ty.is_unknown(),
+                        })
+                }
+                _ => inferred_ty.is_unknown(),
+            };
+            if has_unknown_signature {
+                inferred_ty = Type::Callable(CallableType::unknown(db));
+            }
         }
 
         // basedpython: the promise is read off the function the class ends up holding, so a
@@ -2309,7 +2347,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 } else {
                     UnionType::from_two_elements(db, env, Type::unknown(), default_ty)
                 }
-            } else if let Some(ty) = self.special_first_method_parameter_type(parameter) {
+            } else if let Some(ty) = self.special_first_method_parameter_type(*function, parameter)
+            {
                 ty
             } else if let Some(ty) = inherited {
                 ty
@@ -2464,6 +2503,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         definition: Definition<'db>,
     ) {
         let db = self.db();
+        let env = self.program_environment();
 
         if let Some(annotation) = parameter.annotation() {
             let annotated_type =
@@ -2475,17 +2515,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 Type::TypeVar(typevar)
                     if has_unpacked_annotation && typevar.is_typevartuple(db) =>
                 {
-                    Type::tuple(TupleType::new(
-                        db,
-                        self.program_environment(),
-                        &TupleSpecBuilder::with_capacity(0)
-                            .concat_variadic_typevar(db, self.program_environment(), typevar)
-                            .build(),
-                    ))
+                    Type::tuple(TupleType::unpacked_typevartuple(db, env, typevar))
                 }
                 _ if has_unpacked_annotation => annotated_type,
                 Type::TypeVar(typevar) if typevar.is_paramspec(db) => annotated_type,
-                _ => Type::homogeneous_tuple(db, self.program_environment(), annotated_type),
+                _ => Type::homogeneous_tuple(db, env, annotated_type),
             };
 
             self.add_parameter(parameter.into(), definition, ty);
@@ -2675,16 +2709,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     /// Special case for unannotated `cls` and `self` arguments to class methods and instance methods.
     fn special_first_method_parameter_type(
-        &mut self,
+        &self,
+        function: &ast::StmtFunctionDef,
         parameter: &ast::Parameter,
     ) -> Option<Type<'db>> {
         let env = self.program_environment();
         let db = self.db();
         let scope = self.scope().file_scope_id(db);
-        let function = self.index.scope(scope).node().as_function()?;
-        let function_node = function.node(self.module());
 
-        if function_node
+        if function
             .parameters
             .iter_non_variadic_params()
             .next()
@@ -2695,30 +2728,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let class_definition = self.index.class_definition_of_method(db, scope)?;
         let method_definition = self.index.expect_single_definition(db, function);
-        let function_name = &function_node.name;
-
-        let mut is_classmethod = is_implicit_classmethod(function_name);
-        let inference = self.definition_inference(method_definition);
-        for decorator in &function_node.decorator_list {
-            let decorator_ty = inference.expression_type(&decorator.expression);
-            if let Some(known_class) = decorator_ty
-                .as_class_literal()
-                .and_then(|class| class.known(db))
-            {
-                // `__new__` is implicitly a static method, so spelling the decorator out
-                // changes nothing: its first parameter is still the class being constructed
-                if known_class == KnownClass::Staticmethod && function_name != "__new__" {
-                    return None;
-                }
-
-                // basedpython: a `static let` getter is called with the owning
-                // class, so its first parameter is typed like a classmethod's
-                is_classmethod |= matches!(
-                    known_class,
-                    KnownClass::Classmethod | KnownClass::ByStaticProperty
-                );
-            }
-        }
+        let receiver_kind = MethodReceiverKind::from_function(db, method_definition, function)?;
         let class_literal = original_class_type(db, class_definition)?;
 
         // basedpython: an extension of something that is not a class extends nothing, and
@@ -2730,11 +2740,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         let typing_self = typing_self(db, self.scope(), Some(method_definition), class_literal);
-        let receiver_kind = if is_classmethod || function_name == "__new__" {
-            MethodReceiverKind::Class
-        } else {
-            MethodReceiverKind::Instance
-        };
+
         match receiver_kind {
             MethodReceiverKind::Class => typing_self.map(|typing_self| {
                 SubclassOfType::from(db, env, SubclassOfInner::TypeVar(typing_self))
