@@ -3540,6 +3540,13 @@ pub struct Parameter {
     /// bound; the parser synthesizes a matching type parameter marked `is_some_hole`, and this
     /// flag is what lets the formatter print the surface form back
     pub is_some: bool,
+    /// basedpython: the `local` / `once` modifier the parameter was written with,
+    /// `def f(once cb: () -> None)`. the keywords themselves stay in the source
+    /// between the parameter's start and its name, which is where the lowering
+    /// strips them from ([`parameter_modifiers`])
+    ///
+    /// [`parameter_modifiers`]: crate::helpers::parameter_modifiers
+    pub borrow: ParameterBorrow,
 }
 
 impl Parameter {
@@ -3567,10 +3574,10 @@ pub struct CallableParameterShape {
     pub slash: Option<u32>,
     /// index in `args` of the bare `*` keyword-only marker
     pub star: Option<u32>,
-    /// the `local` / `once` modifier each parameter was written with. Only as
-    /// long as the last modified parameter, so it is empty when none carries one
-    /// and never longer than `args`
-    pub borrows: Box<[ParameterBorrow]>,
+    /// the modifiers each parameter was written with, its `local` / `once` and its
+    /// `context`. Only as long as the last modified parameter, so it is empty when
+    /// none carries one and never longer than `args`
+    pub modifiers: Box<[CallableParameterModifiers]>,
     /// the type parameters a generic callable type binds, the `[T]` of
     /// `[T](x: T) -> T`, which each call of a value of the type picks anew. only a
     /// callable type carries one; a tuple read as a parameter list never does
@@ -3589,7 +3596,7 @@ impl CallableParameterShape {
     pub fn is_empty(&self) -> bool {
         self.slash.is_none()
             && self.star.is_none()
-            && self.borrows.is_empty()
+            && self.modifiers.is_empty()
             && self.type_params.is_none()
             && self.raises.is_none()
     }
@@ -3616,15 +3623,20 @@ macro_rules! callable_shape_accessors {
                 self.callable_shape.as_ref().and_then(|shape| shape.star)
             }
 
-            /// basedpython: the `local` / `once` modifier the parameter at
-            /// `index` was written with. `index` counts from the start of the
-            /// parameter list, so an implicit receiver's offset must already be
-            /// applied by the caller
-            pub fn parameter_borrow(&self, index: usize) -> ParameterBorrow {
+            /// basedpython: the modifiers the parameter at `index` was written
+            /// with. `index` counts from the start of the parameter list, so an
+            /// implicit receiver's offset must already be applied by the caller
+            pub fn parameter_modifiers(&self, index: usize) -> CallableParameterModifiers {
                 self.callable_shape
                     .as_ref()
-                    .and_then(|shape| shape.borrows.get(index).copied())
+                    .and_then(|shape| shape.modifiers.get(index).copied())
                     .unwrap_or_default()
+            }
+
+            /// basedpython: the `local` / `once` modifier the parameter at
+            /// `index` was written with, as [`Self::parameter_modifiers`] counts it
+            pub fn parameter_borrow(&self, index: usize) -> ParameterBorrow {
+                self.parameter_modifiers(index).borrow
             }
         }
     };
@@ -3684,21 +3696,17 @@ impl crate::ExprCallableType {
     }
 }
 
-/// basedpython: the `local` / `once` modifier a *callable type*'s parameter was
-/// written with — the `local` of `(local int) -> None`.
+/// basedpython: the `local` / `once` modifier a parameter was written with — the
+/// `local` of `(local int) -> None` or of `def f(local x: int)`
 ///
-/// On a `def`, the same two keywords are recovered from the source span the
-/// parameter's range covers ([`parameter_modifiers`]); a callable type has no
-/// such anchor for a bare type, so the parser records the modifier here instead.
-/// A borrow declared this way constrains the *callback*: the value the caller
-/// passes in does not outlive the call, so the callback body may not let it
-/// escape.
+/// a `def`'s parameter records it on [`Parameter::borrow`]; a callable type's,
+/// which has no node of its own, in [`CallableParameterModifiers`]. a borrow
+/// constrains whatever implements the callable: the value the caller passes in
+/// does not outlive the call, so the body may not let it escape
 ///
 /// `Once` implies `Local` — a callback you can only guarantee to run exactly
 /// once is one you have not let escape your control — so the two are ordered
-/// rather than independent, and [`ParameterBorrow::is_borrow`] covers both.
-///
-/// [`parameter_modifiers`]: crate::helpers::parameter_modifiers
+/// rather than independent, and [`ParameterBorrow::is_borrow`] covers both
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, is_macro::Is)]
 #[cfg_attr(feature = "get-size", derive(get_size2::GetSize))]
 pub enum ParameterBorrow {
@@ -3725,6 +3733,35 @@ impl ParameterBorrow {
             Self::Local => "local",
             Self::Once => "once",
         }
+    }
+}
+
+/// basedpython: the modifiers a *callable type*'s parameter was written with — the
+/// `local` of `(local int) -> None` and the `context` of `(context level: str) -> None`
+///
+/// a callable type's parameter list is parsed as a tuple of types, whose elements
+/// have no node of their own to carry a modifier, so the parser records them
+/// positionally on the list instead
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "get-size", derive(get_size2::GetSize))]
+pub struct CallableParameterModifiers {
+    pub borrow: ParameterBorrow,
+    /// `context`: a call through a value of the type fills the parameter from the
+    /// `context` declarations in scope, as a call of a function does. only a named
+    /// parameter can carry it, since the value is passed by keyword
+    pub is_context: bool,
+}
+
+impl CallableParameterModifiers {
+    /// no modifier at all
+    pub const NONE: Self = Self {
+        borrow: ParameterBorrow::None,
+        is_context: false,
+    };
+
+    /// whether nothing was written
+    pub const fn is_empty(self) -> bool {
+        self.borrow.is_none() && !self.is_context
     }
 }
 

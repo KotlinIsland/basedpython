@@ -136,8 +136,11 @@ pub(super) fn validate_paramspec_components<'db>(
                     );
                 }
 
-                // Same ParamSpec - check no keyword-only params between them
-                if !parameters.kwonlyargs.is_empty() {
+                // Same ParamSpec - check no keyword-only params between them. basedpython
+                // allows them: they are added to what the ParamSpec holds, `(**P, k: K) -> R`
+                if !parameters.kwonlyargs.is_empty()
+                    && !context.file().source_type(db).is_basedpython()
+                {
                     let name = args_tv.name(db);
                     let vararg = vararg_name.unwrap_or("args");
                     let kwarg = kwarg_name.unwrap_or("kwargs");

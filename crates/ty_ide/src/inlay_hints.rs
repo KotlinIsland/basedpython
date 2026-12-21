@@ -15234,6 +15234,22 @@ def each(fn: (int) -> None) -> None:
         }));
     }
 
+    #[test]
+    fn basedpython_implicit_context_arguments_of_a_callable_type() {
+        let mut test = basedpython_inlay_hint_test(
+            "
+            def serve(handler: (int, context level: str) -> None) -> None:
+                context name = 'info'
+                handler(1)
+            ",
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            implicit_arguments: true,
+            ..InlayHintSettings::none()
+        }));
+    }
+
     /// a trailing lambda block's implicit names fill `context` parameters too.
     /// nothing is written for them, so unlike a `context` declaration they have
     /// no definition for the hint to navigate to.

@@ -534,9 +534,9 @@ fn script_metadata_tokens(tag: &ScriptTag, range: Option<TextRange>) -> Vec<Sema
     semantic_tokens
 }
 
-/// basedpython lifetime modifiers, written ahead of the callable-type parameter
-/// they borrow.
-const LIFETIME_MODIFIERS: &[&str] = &["local", "once"];
+/// basedpython's callable-type parameter modifiers, written ahead of the parameter
+/// they modify: `context`, and the lifetime modifiers that borrow it.
+const CALLABLE_PARAMETER_MODIFIERS: &[&str] = &["context", "local", "once"];
 
 /// basedpython's `some`, written after a parameter's colon and ahead of the bound
 /// it makes that parameter's type an anonymous type parameter over.
@@ -1872,7 +1872,7 @@ impl<'db> SemanticTokenVisitor<'db> {
             gap_start = receiver.end();
         }
         for (index, arg) in callable.args.iter().enumerate() {
-            self.add_consumed_keywords(gap_start, arg.start(), LIFETIME_MODIFIERS);
+            self.add_consumed_keywords(gap_start, arg.start(), CALLABLE_PARAMETER_MODIFIERS);
             let label_type = if receiver_first && index == 0 {
                 SemanticTokenType::SelfParameter
             } else {
@@ -2712,6 +2712,24 @@ impl SourceOrderVisitor<'_> for SemanticTokenVisitor<'_> {
                 self.visit_expr(&lambda.body);
             }
 
+            // basedpython: a parameter list given as a type argument or a type parameter's
+            // default, `W[(str, context level: str)]`, keeps its modifiers ahead of the
+            // elements they modify, where no node covers them
+            ast::Expr::Tuple(tuple)
+                if (0..tuple.elts.len())
+                    .any(|index| !tuple.parameter_modifiers(index).is_empty()) =>
+            {
+                let mut gap_start = tuple.start();
+                for element in &tuple.elts {
+                    self.add_consumed_keywords(
+                        gap_start,
+                        element.start(),
+                        CALLABLE_PARAMETER_MODIFIERS,
+                    );
+                    self.visit_expr(element);
+                    gap_start = element.end();
+                }
+            }
             ast::Expr::Named(named) => {
                 let prev_in_target = self.in_target_creating_definition;
                 self.in_target_creating_definition = true;
@@ -7431,6 +7449,68 @@ def f(local type: int, once lazy: int): ...
         "once" @ 74..78: Keyword
         "lazy" @ 79..83: Parameter [definition]
         "int" @ 85..88: Class
+        "#);
+    }
+
+    #[test]
+    fn semantic_tokens_callable_type_context_parameter() {
+        // `context` on a callable type's parameter is a keyword, as on a `def`'s,
+        // while a type named `context` stays a type
+        let test = SemanticTokenTest::new_by(
+            "
+class context: ...
+
+f: (int, context once body: () -> None, context level: str) -> None
+g: (context) -> None
+",
+        );
+
+        let tokens = test.highlight_file();
+
+        assert_snapshot!(test.to_snapshot(&tokens), @r#"
+        "context" @ 7..14: Class [definition]
+        "f" @ 21..22: Variable [definition]
+        "int" @ 25..28: Class
+        "context" @ 30..37: Keyword
+        "once" @ 38..42: Keyword
+        "body" @ 43..47: Parameter [definition]
+        "None" @ 55..59: BuiltinConstant
+        "context" @ 61..68: Keyword
+        "level" @ 69..74: Parameter [definition]
+        "str" @ 76..79: Class
+        "None" @ 84..88: BuiltinConstant
+        "g" @ 89..90: Variable [definition]
+        "context" @ 93..100: Class
+        "None" @ 105..109: BuiltinConstant
+        "#);
+    }
+
+    #[test]
+    fn semantic_tokens_parameter_list_modifiers() {
+        // a parameter list given as a type argument or a type parameter's default keeps
+        // its modifiers, which are keywords as on a callable type's parameters
+        let test = SemanticTokenTest::new_by(
+            "
+class W[P: (*: *, **: *) = (str, context level: str)]: ...
+
+x: W[(local f: int, once g: int)]
+",
+        );
+
+        let tokens = test.highlight_file();
+
+        assert_snapshot!(test.to_snapshot(&tokens), @r#"
+        "W" @ 7..8: Class [definition]
+        "P" @ 9..10: TypeParameter [definition]
+        "str" @ 29..32: Class
+        "context" @ 34..41: Keyword
+        "str" @ 49..52: Class
+        "x" @ 61..62: Variable [definition]
+        "W" @ 64..65: Class
+        "local" @ 67..72: Keyword
+        "int" @ 76..79: Class
+        "once" @ 81..85: Keyword
+        "int" @ 89..92: Class
         "#);
     }
 

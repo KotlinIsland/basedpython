@@ -156,6 +156,19 @@ impl ImplicitReceiverLower<'_> {
             fragments.push(Fragment::Lit(", ".to_owned()));
             fragments.push(arguments);
         }
+        // this template replaces the whole call, so the `context` arguments the
+        // `context` lowering would write ahead of its closing parenthesis are written here
+        match self.types.implicit_context_arguments(call) {
+            Ok(implicit) => {
+                for argument in implicit {
+                    fragments.push(Fragment::Lit(format!(
+                        ", {}",
+                        argument.keyword(self.written)
+                    )));
+                }
+            }
+            Err(error) => self.errors.push(error),
+        }
         fragments.push(Fragment::Lit(")".to_owned()));
         self.edits.push((call.range(), fragments));
     }

@@ -165,7 +165,7 @@ ModModule {
                                                         2,
                                                     ),
                                                     star: None,
-                                                    borrows: [],
+                                                    modifiers: [],
                                                     type_params: None,
                                                     raises: None,
                                                 },

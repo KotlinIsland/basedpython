@@ -1,5 +1,5 @@
 use crate::types::{
-    BindingContext, KnownClass, KnownInstanceType, LintDiagnosticGuard, Type,
+    BindingContext, KnownClass, KnownInstanceType, LintDiagnosticGuard, Parameters, Type,
     TypeVarBoundOrConstraints, TypeVarKind, TypeVarVariance,
     class::{ClassLiteral, StaticClassLiteral},
     diagnostic::{
@@ -218,7 +218,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 let _ = self.infer_type_expression(lower_expr);
             }
             if let Some(default_expr) = default.as_deref() {
-                let _ = self.infer_type_expression(default_expr);
+                self.infer_parameter_list_default(default_expr);
                 let _ = name;
             }
             return;
@@ -979,6 +979,27 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         bound_ty
+    }
+
+    /// basedpython: infers the default of a type variable bounded by the top parameters form,
+    /// `P: (*: *, **: *) = (str, context level: str)`, which is a parameter list as a type
+    /// argument for `P` would be, its names, markers and modifiers included. a parenthesized
+    /// or bracketed list, or `...`, is stored as the parameter list it spells; any other default
+    /// is a type expression, which [`TypeVarInstance::default_type`] reads as a parameter list
+    /// as it reads a `ParamSpec`'s
+    fn infer_parameter_list_default(&mut self, default_expr: &ast::Expr) {
+        if !matches!(
+            default_expr,
+            ast::Expr::Tuple(_) | ast::Expr::List(_) | ast::Expr::EllipsisLiteral(_)
+        ) {
+            let _ = self.infer_type_expression(default_expr);
+            return;
+        }
+        let db = self.db();
+        let parameters = self
+            .infer_paramspec_explicit_specialization_value(default_expr, None, true)
+            .unwrap_or_else(|()| Type::paramspec_value_callable(db, Parameters::unknown()));
+        self.store_expression_type(default_expr, parameters);
     }
 
     /// `kind` is what the parameter the default is for declares: a `ParamSpec`, or a basedpython

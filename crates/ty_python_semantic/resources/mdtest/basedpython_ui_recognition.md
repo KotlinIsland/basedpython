@@ -102,7 +102,7 @@ from basedpython_ui.runtime import composable as declared
 def Counter(label: str, once content: () -> None) -> None:
     content()
 
-reveal_type(Counter)  # revealed: def Counter(label: str, content: () -> None)
+reveal_type(Counter)  # revealed: def Counter(label: str, once content: () -> None)
 
 @composable
 def App():

@@ -268,6 +268,7 @@ fn synth_self_parameter(at: TextSize) -> ast::ParameterWithDefault {
             node_index: AtomicNodeIndex::NONE,
             is_context: false,
             is_some: false,
+            borrow: ast::ParameterBorrow::None,
         },
         default: None,
         node_index: AtomicNodeIndex::NONE,
@@ -444,6 +445,7 @@ fn synth_property_param(
             node_index: AtomicNodeIndex::NONE,
             is_context: false,
             is_some: false,
+            borrow: ast::ParameterBorrow::None,
         },
         default: None,
         node_index: AtomicNodeIndex::NONE,
@@ -6962,6 +6964,7 @@ impl<'src> Parser<'src> {
                 annotation: None,
                 is_context: false,
                 is_some: false,
+                borrow: ast::ParameterBorrow::None,
                 range: synthetic,
                 node_index: AtomicNodeIndex::NONE,
             },
@@ -8341,11 +8344,12 @@ impl<'src> Parser<'src> {
         // basedpython: `local` / `once` lifetime modifiers on a parameter.
         // `local` marks a non-escaping (borrowed) parameter; `once` marks a
         // callback that must be called exactly once. Both may appear, in any
-        // order (`once local fn`). Like `let`, the keywords carry no AST field:
-        // the `Parameter.range` covers them (it starts before this run) and the
-        // strip transform + ty analysis detect them from the source span. The
-        // trailing name guard keeps a parameter literally named `local`/`once`
-        // (`def f(local)`) from being read as a modifier.
+        // order (`once local fn`), and `once` implies the borrow. The
+        // `Parameter.range` covers the keywords (it starts before this run),
+        // which is where the lowering strips them from. The trailing name guard
+        // keeps a parameter literally named `local`/`once` (`def f(local)`) from
+        // being read as a modifier.
+        let mut borrow = ast::ParameterBorrow::None;
         while self.at(TokenKind::Identifier)
             && matches!(self.src_text(self.current_token_range()), "local" | "once")
             && declares_a_name(self.peek())
@@ -8353,6 +8357,11 @@ impl<'src> Parser<'src> {
             self.error_if_not_basedpython(
                 "`local` / `once` parameter modifiers are not valid in .py files".to_string(),
             );
+            if self.src_text(self.current_token_range()) == "once" {
+                borrow = ast::ParameterBorrow::Once;
+            } else if borrow.is_none() {
+                borrow = ast::ParameterBorrow::Local;
+            }
             self.bump(TokenKind::Identifier);
         }
         // basedpython: a parameter may destructure its argument,
@@ -8486,7 +8495,7 @@ impl<'src> Parser<'src> {
                                 ParsedExpr {
                                     expr: self.parse_double_starred_type_expression(),
                                     is_parenthesized: false,
-                                    parameter_borrow: ast::ParameterBorrow::None,
+                                    parameter_modifiers: ast::CallableParameterModifiers::NONE,
                                 }
                             } else {
                                 self.parse_conditional_expression_or_higher_impl(
@@ -8542,6 +8551,7 @@ impl<'src> Parser<'src> {
             node_index: AtomicNodeIndex::NONE,
             is_context,
             is_some,
+            borrow,
         }
     }
 
@@ -8939,16 +8949,7 @@ impl<'src> Parser<'src> {
                 matches!(
                     param.parameter.annotation.as_deref(),
                     Some(ruff_python_ast::Expr::CallableType(_))
-                ) && {
-                    // `local` / `once` on a `def` parameter carry no AST field:
-                    // they live in the span between the parameter's start and
-                    // its name (see `parameter_modifiers`)
-                    let modifiers = ruff_python_ast::helpers::parameter_modifiers(
-                        self.source,
-                        &param.parameter,
-                    );
-                    modifiers.local || modifiers.once
-                }
+                ) && param.parameter.borrow.is_borrow()
             })
             .map(|_| parameters.args.len() - 1);
         let mut seen_context_param = false;
@@ -9038,7 +9039,25 @@ impl<'src> Parser<'src> {
                 }
                 return;
             }
-            type_params.push(parser.parse_type_param());
+            let type_param = parser.parse_type_param();
+            // a type parameter's bound and default take a parameter list where they bound or
+            // default a `ParamSpec`, `[P: (*: *, **: *) = (context level: str,)]`, as a type
+            // argument does
+            if !parser.unclaimed_parameter_modifiers.is_empty() {
+                let (bound, default) = match &type_param {
+                    ast::TypeParam::TypeVar(type_var) => (&type_var.bound, &type_var.default),
+                    ast::TypeParam::ParamSpec(param_spec) => {
+                        (&param_spec.bound, &param_spec.default)
+                    }
+                    ast::TypeParam::TypeVarTuple(type_var_tuple) => {
+                        (&type_var_tuple.bound, &type_var_tuple.default)
+                    }
+                };
+                for argument in [bound, default].into_iter().flatten() {
+                    parser.claim_parameter_list_modifiers(argument);
+                }
+            }
+            type_params.push(type_param);
         });
 
         if type_params.is_empty() {

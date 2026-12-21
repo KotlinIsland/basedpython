@@ -2030,27 +2030,32 @@ pub fn is_immutable_scalar_default(expr: &Expr) -> bool {
 }
 
 /// basedpython: the parameter a trailing-lambda block binds to — the last
-/// declared parameter in signature order (keyword-only included), skipping a
-/// trailing `*args` / `**kwargs` (a block is never bound to a variadic).
+/// declared parameter in signature order (keyword-only included) that isn't
+/// `context`, which the call fills from its scope. `None` when a `*args` /
+/// `**kwargs` comes after it (a block is never bound to a variadic).
 ///
 /// This mirrors the signature-level "last parameter" that the `it` typing and
 /// keyword binding use (`parameters().iter().next_back()`), so `local` / `once`
 /// modifier detection agrees with where the block actually binds. Reading only
 /// `args.last()` would miss a keyword-only callback (`def f(*, once cb)`).
-pub fn last_bound_parameter(parameters: &ast::Parameters) -> Option<&ast::Parameter> {
+pub fn last_bound_parameter<'a>(parameters: &'a ast::Parameters) -> Option<&'a ast::Parameter> {
     if parameters.kwarg.is_some() {
         return None;
     }
-    if let Some(last) = parameters.kwonlyargs.last() {
-        return Some(&last.parameter);
+    let last_bindable = |parameters: &'a [ast::ParameterWithDefault]| {
+        parameters
+            .iter()
+            .rev()
+            .map(|parameter| &parameter.parameter)
+            .find(|parameter| !parameter.is_context)
+    };
+    if let Some(last) = last_bindable(&parameters.kwonlyargs) {
+        return Some(last);
     }
     if parameters.vararg.is_some() {
         return None;
     }
-    if let Some(last) = parameters.args.last() {
-        return Some(&last.parameter);
-    }
-    parameters.posonlyargs.last().map(|param| &param.parameter)
+    last_bindable(&parameters.args).or_else(|| last_bindable(&parameters.posonlyargs))
 }
 
 /// basedpython: whether `stmt` is the declaration `sentinel NAME` parses to, an annotated

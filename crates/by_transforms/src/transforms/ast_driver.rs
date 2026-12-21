@@ -2135,7 +2135,7 @@ pub(crate) fn run_against_source<'a>(
         written,
     };
     let module_api_pass = module_api::ModuleApiPass::new(source_ref);
-    let trailing_lambda_pass = trailing_lambda::TrailingLambdaPass::new(source_ref);
+    let trailing_lambda_pass = trailing_lambda::TrailingLambdaPass::new(source_ref, written);
     let if_let_pass = if_let::IfLetPass::new(source_ref);
     let class_pattern_star_pass = class_pattern_star::ClassPatternStarPass::new(source_ref);
     let destructure_pass = destructure::DestructurePass::new(source_ref);

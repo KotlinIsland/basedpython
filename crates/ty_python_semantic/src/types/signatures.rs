@@ -67,7 +67,7 @@ use crate::types::{
 use crate::{Db, FxOrderSet};
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::helpers::ReturnGuardForm;
-use ruff_python_ast::{self as ast, ParameterBorrow, name::Name};
+use ruff_python_ast::{self as ast, CallableParameterModifiers, ParameterBorrow, name::Name};
 use ruff_text_size::Ranged;
 use std::borrow::Cow;
 use ty_module_resolver::{SearchPath, file_to_module};
@@ -363,28 +363,27 @@ impl<'db> CallableSignature<'db> {
             env: &ProgramEnvironment<'db>,
             self_signature: &Signature<'db>,
             prefix_parameters: &[Parameter<'db>],
+            suffix_parameters: &[Parameter<'db>],
             paramspec_value: ParamSpecValue<'db>,
             type_mapping: &TypeMapping<'_, 'db>,
             tcx: TypeContext<'db>,
             visitor: &ApplyTypeMappingVisitor<'_, 'db>,
         ) -> Option<CallableSignature<'db>> {
+            let map_parameters = |parameters: &[Parameter<'db>]| {
+                parameters
+                    .iter()
+                    .map(|param| param.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor))
+                    .collect::<Vec<_>>()
+            };
             match paramspec_value {
                 ParamSpecValue::ParamSpec(typevar) => {
-                    let prefix_parameters = prefix_parameters
-                        .iter()
-                        .map(|param| {
-                            param.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
-                        })
-                        .collect::<Vec<_>>();
-                    let mut parameters = if prefix_parameters.is_empty() {
-                        Parameters::paramspec(db, typevar)
-                    } else {
-                        Parameters::concatenate(
-                            db,
-                            prefix_parameters,
-                            ConcatenateTail::ParamSpec(typevar),
-                        )
-                    };
+                    let prefix_parameters = map_parameters(prefix_parameters);
+                    let mut parameters = Parameters::paramspec_with_suffix(
+                        db,
+                        prefix_parameters,
+                        typevar,
+                        map_parameters(suffix_parameters),
+                    );
 
                     // The synthesized ParamSpec parameters still correspond to the original
                     // `*args` and `**kwargs` annotations. Keep their positions for diagnostics.
@@ -466,17 +465,15 @@ impl<'db> CallableSignature<'db> {
                                 },
                                 self_signature.is_paramspec_value(),
                             ),
-                            parameters: signature.parameters().with_prefix(
-                                prefix_parameters.iter().map(|param| {
-                                    param.apply_type_mapping_impl(
-                                        db,
-                                        env,
-                                        type_mapping,
-                                        tcx,
-                                        visitor,
-                                    )
-                                }),
-                            ),
+                            // a `ParamSpec` carries how its parameters are called, `context`
+                            // included, and not what the captured function promises to do with
+                            // the arguments: a wrapper typed `(**P) -> R` takes the same
+                            // arguments, and makes no `local` / `once` promise about them
+                            parameters: signature
+                                .parameters()
+                                .without_borrows()
+                                .with_prefix(map_parameters(prefix_parameters))
+                                .with_keyword_suffix(db, map_parameters(suffix_parameters)),
                             return_ty: if self_signature.is_paramspec_value() {
                                 self_signature.return_ty
                             } else {
@@ -512,7 +509,8 @@ impl<'db> CallableSignature<'db> {
             type_mapping
         {
             Self::from_overloads(self.overloads.iter().flat_map(|signature| {
-                if let Some((prefix, paramspec)) = signature.parameters.as_paramspec_with_prefix()
+                if let Some((prefix, paramspec, suffix)) =
+                    signature.parameters.as_paramspec_with_prefix_and_suffix()
                     && let Some(value) = specialization.get_parameter_list(db, paramspec)
                     && let Some(value) = value.as_paramspec_value(db)
                     && let Some(result) = try_apply_type_mapping_for_paramspec(
@@ -520,6 +518,7 @@ impl<'db> CallableSignature<'db> {
                         env,
                         signature,
                         prefix,
+                        suffix,
                         value,
                         type_mapping,
                         tcx,
@@ -1722,6 +1721,13 @@ impl<'db> Signature<'db> {
         self
     }
 
+    /// basedpython: this signature with no `local` / `once` modifier on any parameter, which
+    /// is a promise about what the function's body does with the argument
+    pub(crate) fn without_parameter_borrows(mut self) -> Self {
+        self.parameters = self.parameters.without_borrows();
+        self
+    }
+
     /// basedpython: this signature without what it says about the function's body
     ///
     /// a callable typed `Callable[P, R]` takes the parameters from `P` and the return type from
@@ -1806,6 +1812,13 @@ impl<'db> Signature<'db> {
             lowered,
             &annotation,
         );
+        // basedpython: a `.by` function may add keyword-only parameters to a `ParamSpec`, which
+        // is how a decorator returning `(**P, k: K) -> R` is implemented
+        let parameters = if file.file(db).source_type(db).is_basedpython() {
+            parameters.with_recognised_paramspec_suffix(db)
+        } else {
+            parameters
+        };
         let return_ty = if function_node.is_asserts_return {
             // basedpython: `-> asserts x` names a place, not a type. such a function
             // returns `None` — it raises when the assertion doesn't hold
@@ -4151,8 +4164,8 @@ impl<'db> VarianceInferable<'db> for &Signature<'db> {
                 .build_variance_term(context)
         };
 
-        let parameter_variances = if let Some((prefix_parameters, paramspec)) =
-            self.parameters.as_paramspec_with_prefix()
+        let parameter_variances = if let Some((prefix_parameters, paramspec, suffix_parameters)) =
+            self.parameters.as_paramspec_with_prefix_and_suffix()
         {
             Either::Left(
                 prefix_parameters
@@ -4162,7 +4175,8 @@ impl<'db> VarianceInferable<'db> for &Signature<'db> {
                         Type::TypeVar(paramspec)
                             .with_polarity(TypeVarVariance::Contravariant)
                             .build_variance_term(context),
-                    )),
+                    ))
+                    .chain(suffix_parameters.iter().map(parameter_variance)),
             )
         } else {
             Either::Right(self.parameters.iter().map(parameter_variance))
@@ -4330,12 +4344,13 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         other: &[Signature<'db>],
     ) -> Option<TypeVarFreshening<'db>> {
         let [other] = other else { return None };
-        let (prefix, paramspec) = other.parameters.as_paramspec_with_prefix()?;
+        let (prefix, paramspec, _) = other.parameters.as_paramspec_with_prefix_and_suffix()?;
         if !paramspec.is_inferable(db, self.inferable) {
             return None;
         }
         if let [signature] = signatures
-            && let Some((own_prefix, _)) = signature.parameters.as_paramspec_with_prefix()
+            && let Some((own_prefix, _, _)) =
+                signature.parameters.as_paramspec_with_prefix_and_suffix()
             && own_prefix.len() <= prefix.len()
         {
             return None;
@@ -4437,8 +4452,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 ([source], [target]) => [source, target].iter().any(|signature| {
                     signature
                         .parameters
-                        .as_paramspec_with_prefix()
-                        .is_some_and(|(_, paramspec)| paramspec.is_inferable(db, self.inferable))
+                        .as_paramspec_with_prefix_and_suffix()
+                        .is_some_and(|(_, paramspec, _)| paramspec.is_inferable(db, self.inferable))
                 }),
                 _ => has_bare_paramspec(),
             };
@@ -5369,7 +5384,193 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         result
     }
 
+    /// basedpython: relates `source` to `target` when either adds keyword-only parameters to a
+    /// `ParamSpec`, `(**P, k: K) -> R`, and `None` when neither does
+    ///
+    /// each added parameter is related to the parameter of the other side that takes the same
+    /// keyword, which it then stands for, and the two signatures are related without them, so
+    /// that the `ParamSpec` is solved from, or compared with, what is left: `(x: int, *, k: K)`
+    /// is a `(**P, k: K)` with `P` solved to `(x: int)`
+    fn check_paramspec_suffix_pair(
+        &self,
+        db: &'db dyn Db,
+        source: &Signature<'db>,
+        target: &Signature<'db>,
+    ) -> Option<ConstraintSet<'db, 'c>> {
+        let source_suffix = source.parameters.as_paramspec_with_suffix();
+        let target_suffix = target.parameters.as_paramspec_with_suffix();
+        if source_suffix.is_none() && target_suffix.is_none() {
+            return None;
+        }
+        let source_parameters = &source.parameters;
+        let target_parameters = &target.parameters;
+        let mut result = self.always();
+        let mut source_removed = vec![false; source_parameters.len()];
+        let mut target_removed = vec![false; target_parameters.len()];
+        let missing = |index: usize, name: &Name| {
+            if let Some(context) = self.report_context() {
+                context.push(ErrorContext::MissingParameter {
+                    parameter: ParameterDescription::new(index, Some(name)),
+                });
+            }
+            self.never()
+        };
+        // the `**kwargs` a keyword no named parameter takes reaches, which a `ParamSpec`'s own
+        // `**kwargs: P.kwargs` is not: what `P` takes is not known
+        let open_keyword_variadic = |parameters: &Parameters<'db>| {
+            parameters
+                .keyword_variadic()
+                .map(|(_, parameter)| parameter.annotated_type())
+                .filter(|ty| {
+                    !matches!(ty, Type::TypeVar(typevar) if typevar.paramspec_attr(db).is_some())
+                })
+        };
+
+        // a `ParamSpec` being solved takes an added parameter the other side has no counterpart
+        // for along with the rest, `P` in `(**P) -> R` from a `(**Q, k: K) -> R`
+        let solves_pack = |parameters: &Parameters<'db>| {
+            parameters
+                .as_paramspec_with_prefix_and_suffix()
+                .is_some_and(|(_, paramspec, _)| paramspec.is_inferable(db, self.inferable))
+        };
+
+        // every keyword a call through `target` passes to one of its added parameters reaches
+        // the parameter of `source` that takes it
+        for target_parameter in target_suffix.map_or(&[][..], |(_, _, suffix)| suffix) {
+            let Some(name) = target_parameter.keyword_name() else {
+                continue;
+            };
+            let Some((target_index, _)) = target_parameters.keyword_by_name(name) else {
+                continue;
+            };
+            if let Some((source_index, source_parameter)) = source_parameters.keyword_by_name(name)
+            {
+                // a positional argument for a parameter after it would land on it
+                if !source_parameter.is_keyword_only()
+                    && source_parameters.as_slice()[source_index + 1..]
+                        .iter()
+                        .any(|later| later.is_positional() || later.is_variadic())
+                {
+                    return Some(self.never());
+                }
+                if target_parameter.has_default() && !source_parameter.has_default() {
+                    return Some(self.never());
+                }
+                result.intersect(
+                    db,
+                    self.constraints,
+                    self.check_type_pair(
+                        db,
+                        target_parameter.annotated_type(),
+                        source_parameter.annotated_type(),
+                    ),
+                );
+                source_removed[source_index] = true;
+            } else if let Some(keyword_variadic) = open_keyword_variadic(source_parameters) {
+                result.intersect(
+                    db,
+                    self.constraints,
+                    self.check_type_pair(db, target_parameter.annotated_type(), keyword_variadic),
+                );
+            } else if solves_pack(source_parameters) {
+                continue;
+            } else if !source_parameters.is_gradual() {
+                return Some(missing(target_index, name));
+            }
+            target_removed[target_index] = true;
+        }
+
+        // and a parameter `source` adds is passed by the keyword a parameter of `target` takes,
+        // or is left out of every call through `target`
+        for source_parameter in source_suffix.map_or(&[][..], |(_, _, suffix)| suffix) {
+            let Some(name) = source_parameter.keyword_name() else {
+                continue;
+            };
+            let Some((source_index, _)) = source_parameters.keyword_by_name(name) else {
+                continue;
+            };
+            if source_removed[source_index] {
+                continue;
+            }
+            if let Some((target_index, target_parameter)) = target_parameters.keyword_by_name(name)
+            {
+                // a call through `target` may pass it positionally, which `source` can't take
+                if !target_parameter.is_keyword_only()
+                    || (target_parameter.has_default() && !source_parameter.has_default())
+                {
+                    return Some(self.never());
+                }
+                result.intersect(
+                    db,
+                    self.constraints,
+                    self.check_type_pair(
+                        db,
+                        target_parameter.annotated_type(),
+                        source_parameter.annotated_type(),
+                    ),
+                );
+                target_removed[target_index] = true;
+            } else if solves_pack(target_parameters) {
+                continue;
+            } else if target_parameters.is_gradual() {
+            } else if source_parameter.has_default() {
+                if let Some(keyword_variadic) = open_keyword_variadic(target_parameters) {
+                    result.intersect(
+                        db,
+                        self.constraints,
+                        self.check_type_pair(
+                            db,
+                            keyword_variadic,
+                            source_parameter.annotated_type(),
+                        ),
+                    );
+                }
+            } else {
+                return Some(missing(source_index, name));
+            }
+            source_removed[source_index] = true;
+        }
+        if !source_removed.contains(&true) && !target_removed.contains(&true) {
+            return None;
+        }
+        if try_constraint!(self.try_is_never_satisfied(db, result)) {
+            return Some(result);
+        }
+
+        let without = |parameters: &Parameters<'db>, removed: &[bool]| {
+            parameters.with_transformed_parameters(
+                parameters
+                    .iter()
+                    .zip(removed)
+                    .filter(|(_, removed)| !**removed)
+                    .map(|(parameter, _)| parameter.clone()),
+            )
+        };
+        let source = source
+            .clone()
+            .with_parameters(without(source_parameters, &source_removed));
+        let target = target
+            .clone()
+            .with_parameters(without(target_parameters, &target_removed));
+        Some(result.and(db, self.constraints, || {
+            self.check_signature_pair_inner(db, &source, &target)
+        }))
+    }
+
     fn check_signature_pair_inner(
+        &self,
+        db: &'db dyn Db,
+        source: &Signature<'db>,
+        target: &Signature<'db>,
+    ) -> ConstraintSet<'db, 'c> {
+        if let Some(result) = self.check_paramspec_suffix_pair(db, source, target) {
+            return result;
+        }
+        self.check_parameter_lists_pair(db, source, target)
+    }
+
+    /// relates `source` to `target` by their parameter lists and return types
+    fn check_parameter_lists_pair(
         &self,
         db: &'db dyn Db,
         source: &Signature<'db>,
@@ -7176,6 +7377,14 @@ pub(crate) enum ParametersKind<'db> {
     /// This is used to represent the parameter list of a `Concatenate[T1, T2, Tn, ...]` and
     /// `Concatenate[T1, T2, Tn, P]` form.
     Concatenate(ConcatenateTail<'db>),
+
+    /// basedpython: a `ParamSpec`, after positional parameters if any, with keyword-only
+    /// parameters added to it: `(T1, …, **P, k: K, …) -> R`, or the `def` that implements one,
+    /// `def f(a: T1, *args: P.args, k: K, **kwargs: P.kwargs)`
+    ///
+    /// the list is the positional prefix, `*args: P.args`, the keyword-only suffix, then
+    /// `**kwargs: P.kwargs`. `Concatenate` has no spelling for it
+    ParamSpecWithSuffix(BoundTypeVarInstance<'db>),
 }
 
 /// Represents a list of parameters in a function signature.
@@ -7491,6 +7700,12 @@ impl<'db> Parameters<'db> {
                 ParametersKind::Concatenate(ConcatenateTail::ParamSpec(typevar))
             }
             ParametersKind::Concatenate(tail) => ParametersKind::Concatenate(tail),
+            ParametersKind::ParamSpecWithSuffix(typevar)
+                if prefix_parameters.iter().all(Parameter::is_positional) =>
+            {
+                ParametersKind::ParamSpecWithSuffix(typevar)
+            }
+            ParametersKind::ParamSpecWithSuffix(_) => ParametersKind::Standard,
             ParametersKind::Top => return self.clone(),
         };
 
@@ -7560,6 +7775,28 @@ impl<'db> Parameters<'db> {
                         }
                     }
                     ConcatenateTail::ParamSpec(_) => ParametersKind::Standard,
+                }
+            }
+            ParametersKind::ParamSpecWithSuffix(typevar) => {
+                match (variadic_index, keyword_variadic_index) {
+                    (Some(variadic_index), Some(keyword_variadic_index))
+                        if keyword_variadic_index + 1 == parameters.len()
+                            && parameters[..variadic_index]
+                                .iter()
+                                .all(Parameter::is_positional)
+                            && parameters[variadic_index + 1..keyword_variadic_index]
+                                .iter()
+                                .all(Parameter::is_keyword_only) =>
+                    {
+                        match (variadic_index, keyword_variadic_index - variadic_index) {
+                            (0, 1) => ParametersKind::ParamSpec(typevar),
+                            (_, 1) => {
+                                ParametersKind::Concatenate(ConcatenateTail::ParamSpec(typevar))
+                            }
+                            _ => ParametersKind::ParamSpecWithSuffix(typevar),
+                        }
+                    }
+                    _ => ParametersKind::Standard,
                 }
             }
         };
@@ -7767,6 +8004,181 @@ impl<'db> Parameters<'db> {
         Self::new(prefix_params, ParametersKind::Concatenate(concatenate_tail))
     }
 
+    /// basedpython: the parameters of `(T1, …, **P, k: K, …)`, those `P` stands for after the
+    /// positional `prefix_params`, with the keyword-only `suffix_params` added to them
+    ///
+    /// an empty suffix leaves the pack or `Concatenate` form it adds to
+    pub(crate) fn paramspec_with_suffix(
+        db: &'db dyn Db,
+        prefix_params: Vec<Parameter<'db>>,
+        typevar: BoundTypeVarInstance<'db>,
+        suffix_params: impl IntoIterator<Item = Parameter<'db>>,
+    ) -> Self {
+        let suffix_params: Vec<Parameter<'db>> = suffix_params.into_iter().collect();
+        if suffix_params.is_empty() {
+            return if prefix_params.is_empty() {
+                Self::paramspec(db, typevar)
+            } else {
+                Self::concatenate(db, prefix_params, ConcatenateTail::ParamSpec(typevar))
+            };
+        }
+        let mut parameters = prefix_params;
+        parameters.push(
+            Parameter::variadic(Name::new_static("args"))
+                .with_annotated_type(Self::pack_positional_type(db, typevar)),
+        );
+        parameters.extend(suffix_params);
+        parameters.push(
+            Parameter::keyword_variadic(Name::new_static("kwargs")).with_annotated_type(
+                Type::TypeVar(typevar.with_paramspec_attr(db, ParamSpecAttrKind::Kwargs)),
+            ),
+        );
+        Self::new(parameters, ParametersKind::ParamSpecWithSuffix(typevar))
+    }
+
+    /// basedpython: the prefix, the `ParamSpec` and the keyword-only suffix of a
+    /// [`ParametersKind::ParamSpecWithSuffix`] list
+    pub(crate) fn as_paramspec_with_suffix<'a>(
+        &'a self,
+    ) -> Option<(
+        &'a [Parameter<'db>],
+        BoundTypeVarInstance<'db>,
+        &'a [Parameter<'db>],
+    )> {
+        let ParametersKind::ParamSpecWithSuffix(typevar) = self.data.kind else {
+            return None;
+        };
+        let (variadic_index, _) = self.variadic()?;
+        let (_, rest) = self.as_slice().split_last()?;
+        Some((
+            &rest[..variadic_index],
+            typevar,
+            rest.get(variadic_index + 1..)?,
+        ))
+    }
+
+    /// basedpython: the prefix, the `ParamSpec` and the keyword-only suffix of a parameter list
+    /// that is `P`, `Concatenate[<prefix-params>, P]`, or one of those with keyword-only
+    /// parameters added, `(<prefix-params>, **P, <suffix-params>)`. the suffix is empty for the
+    /// first two
+    pub(crate) fn as_paramspec_with_prefix_and_suffix<'a>(
+        &'a self,
+    ) -> Option<(
+        &'a [Parameter<'db>],
+        BoundTypeVarInstance<'db>,
+        &'a [Parameter<'db>],
+    )> {
+        self.as_paramspec_with_prefix()
+            .map(|(prefix, paramspec)| (prefix, paramspec, &[][..]))
+            .or_else(|| self.as_paramspec_with_suffix())
+    }
+
+    /// basedpython: the `ParamSpec` form of a `def`'s parameter list that writes keyword-only
+    /// parameters between `*args: P.args` and `**kwargs: P.kwargs`, which a `.by` file may:
+    /// `def f(*args: P.args, k: K, **kwargs: P.kwargs)` is `(**P, k: K)`. any other list is
+    /// returned as it is
+    fn with_recognised_paramspec_suffix(self, db: &'db dyn Db) -> Self {
+        if !self.is_standard() {
+            return self;
+        }
+        let Some((variadic_index, variadic)) = self.variadic() else {
+            return self;
+        };
+        let Some((keyword_variadic, rest)) = self.as_slice().split_last() else {
+            return self;
+        };
+        let (Type::TypeVar(args), Type::TypeVar(kwargs)) =
+            (variadic.annotated_type(), keyword_variadic.annotated_type())
+        else {
+            return self;
+        };
+        if args.paramspec_attr(db) != Some(ParamSpecAttrKind::Args)
+            || kwargs.paramspec_attr(db) != Some(ParamSpecAttrKind::Kwargs)
+        {
+            return self;
+        }
+        let typevar = kwargs.without_paramspec_attr(db);
+        let prefix = &rest[..variadic_index];
+        let suffix = &rest[variadic_index + 1..];
+        if keyword_variadic.is_keyword_variadic()
+            && args
+                .without_paramspec_attr(db)
+                .is_same_typevar_as(db, typevar)
+            && prefix.iter().all(Parameter::is_positional)
+            && !suffix.is_empty()
+            && suffix.iter().all(Parameter::is_keyword_only)
+        {
+            Self::new(
+                self.as_slice(),
+                ParametersKind::ParamSpecWithSuffix(typevar),
+            )
+        } else {
+            self
+        }
+    }
+
+    /// basedpython: this parameter list with no `local` / `once` modifier on any parameter
+    fn without_borrows(&self) -> Self {
+        if !self.iter().any(|parameter| parameter.borrow().is_borrow()) {
+            return self.clone();
+        }
+        self.with_transformed_parameters(
+            self.iter()
+                .map(|parameter| parameter.clone().with_borrow(ParameterBorrow::None)),
+        )
+    }
+
+    /// basedpython: this parameter list with the keyword-only `suffix_params` added, ahead of
+    /// a `**kwargs` it ends with: the parameters a `ParamSpec` captured, with those written after
+    /// it in `(**P, k: K)`. a suffix parameter whose name the list already takes is left out:
+    /// the call that solved the `ParamSpec` reports it
+    fn with_keyword_suffix(
+        &self,
+        db: &'db dyn Db,
+        suffix_params: impl IntoIterator<Item = Parameter<'db>>,
+    ) -> Self {
+        let suffix_params: Vec<Parameter<'db>> = suffix_params
+            .into_iter()
+            .filter(|suffix| {
+                suffix
+                    .keyword_name()
+                    .is_none_or(|name| !self.iter().any(|p| p.keyword_name() == Some(name)))
+            })
+            .collect();
+        if suffix_params.is_empty() {
+            return self.clone();
+        }
+        // a `Concatenate` or `ParamSpec` form the pack was solved to stays one, with the suffix
+        // added
+        if let Some((prefix, paramspec, own_suffix)) = self.as_paramspec_with_prefix_and_suffix() {
+            return Self::paramspec_with_suffix(
+                db,
+                prefix.to_vec(),
+                paramspec,
+                own_suffix.iter().cloned().chain(suffix_params),
+            );
+        }
+        let mut parameters = self.as_slice().to_vec();
+        let keyword_variadic = parameters.pop_if(|parameter| parameter.is_keyword_variadic());
+        parameters.extend(suffix_params);
+        parameters.extend(keyword_variadic);
+        self.with_transformed_parameters(parameters)
+    }
+
+    /// basedpython: the names of the keyword-only `suffix_params` that the parameters a
+    /// `ParamSpec` was solved to already take, which the suffix can't add a second time
+    pub(crate) fn keyword_suffix_collisions<'a>(
+        &'a self,
+        suffix_params: &'a [Parameter<'db>],
+    ) -> impl Iterator<Item = &'a Name> + 'a {
+        suffix_params.iter().filter_map(|suffix| {
+            let name = suffix.keyword_name()?;
+            self.iter()
+                .any(|parameter| parameter.keyword_name() == Some(name))
+                .then_some(name)
+        })
+    }
+
     /// Return parameters that represents an unknown list of parameters.
     ///
     /// Internally, this is represented as `(*Unknown, **Unknown)` that accepts parameters of type
@@ -7863,8 +8275,17 @@ impl<'db> Parameters<'db> {
             {
                 Self::paramspec(db, typevar)
             }
+            ParametersKind::ParamSpecWithSuffix(typevar) if typevar.is_keyword_variadic(db) => {
+                let suffix = self
+                    .as_paramspec_with_suffix()
+                    .map(|(_, _, suffix)| suffix.to_vec())
+                    .unwrap_or_default();
+                Self::paramspec_with_suffix(db, Vec::new(), typevar, suffix)
+            }
             // nothing says which keywords a `ParamSpec` accepts
-            ParametersKind::ParamSpec(_) | ParametersKind::Concatenate(_) => Self::empty(),
+            ParametersKind::ParamSpec(_)
+            | ParametersKind::Concatenate(_)
+            | ParametersKind::ParamSpecWithSuffix(_) => Self::empty(),
         }
     }
 
@@ -8081,6 +8502,9 @@ impl<'db> Parameters<'db> {
                 }
                 ParametersKind::Concatenate(ConcatenateTail::ParamSpec(paramspec)) => {
                     ParametersKind::Concatenate(ConcatenateTail::ParamSpec(freshen(paramspec)))
+                }
+                ParametersKind::ParamSpecWithSuffix(paramspec) => {
+                    ParametersKind::ParamSpecWithSuffix(freshen(paramspec))
                 }
                 kind => kind,
             }
@@ -8673,13 +9097,13 @@ pub(crate) struct Parameter<'db> {
     role: ParameterRole,
 
     /// basedpython: the `local` / `once` modifier the parameter was declared
-    /// with in a callable type — the `local` of `(local int) -> None`.
+    /// with — the `local` of `(local int) -> None` or of `def f(local x: int)`
     ///
-    /// This constrains the *implementation* of a callable of this type, not its
+    /// it constrains the *implementation* of a callable of this type, not its
     /// callers: the value bound here does not outlive the call, so the callback
-    /// body may not let it escape. Two callables that differ only here have the
+    /// body may not let it escape. two callables that differ only here have the
     /// same call interface and stay mutually assignable — nothing in the
-    /// relation machinery reads this.
+    /// relation machinery reads this. a `ParamSpec` doesn't carry it
     borrow: ParameterBorrow,
 
     /// Position of the source parameter that owns this logical parameter.
@@ -9105,10 +9529,7 @@ impl<'db> Parameter<'db> {
             annotation_kind,
             is_context: parameter.is_context,
             role: ParameterRole::Plain,
-            // a `def`'s own `local` / `once` prefix is recovered from the source
-            // span, not carried on the signature — only a callable type records
-            // the modifier here
-            borrow: ParameterBorrow::None,
+            borrow: parameter.borrow,
             source_parameter_index: None,
             kind,
         }
@@ -9253,20 +9674,28 @@ impl<'db> Parameter<'db> {
         self.role == ParameterRole::Receiver
     }
 
-    /// basedpython: mark this parameter as the implicit receiver of a
-    /// `T.() -> R` callable
     /// basedpython: the `local` / `once` modifier this parameter was declared
-    /// with in a callable type
+    /// with
     pub(crate) fn borrow(&self) -> ParameterBorrow {
         self.borrow
     }
 
-    /// basedpython: declare this parameter a `local` / `once` borrow
-    pub(crate) fn with_borrow(mut self, borrow: ParameterBorrow) -> Self {
+    /// basedpython: this parameter with the `local` / `once` modifier `borrow`
+    fn with_borrow(mut self, borrow: ParameterBorrow) -> Self {
         self.borrow = borrow;
         self
     }
 
+    /// basedpython: this parameter with the modifiers a callable type's parameter
+    /// list wrote for it
+    pub(crate) fn with_modifiers(mut self, modifiers: CallableParameterModifiers) -> Self {
+        self.borrow = modifiers.borrow;
+        self.is_context = modifiers.is_context;
+        self
+    }
+
+    /// basedpython: mark this parameter as the implicit receiver of a
+    /// `T.() -> R` callable
     pub(crate) fn with_receiver(mut self) -> Self {
         self.role = ParameterRole::Receiver;
         self

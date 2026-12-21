@@ -722,6 +722,87 @@ def find(items: list[int]) -> int:
     return -1
 ```
 
+## a callable type's `once` callback doesn't make a `once` block
+
+a value of a callable type is opaque to the block analysis: nothing checks that what fills the type
+calls a `once` callback exactly once, as a `once` modifier doesn't take part in assignability, so a
+block passed to the value is not a `once` block
+
+```by
+def find(items: list[int], each: (list[int], once fn: (int) -> None) -> None) -> int:
+    each(items):
+        # error: [trailing-lambda-control-flow] "`return` is not allowed in a non-`once` trailing-lambda block"
+        return it
+    return -1
+```
+
+## a decorator typed with a parameter pack drops `once`
+
+`once` promises what the function's body does with its callback. a decorator typed `(**P) -> R`
+returns a wrapper that takes the same arguments and promises nothing about them, so a block passed
+to the function it returns is not a `once` block
+
+```by
+def swallow[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P) -> R:
+    raise NotImplementedError
+
+@swallow
+def first(items: list[int], once fn: (int) -> None):
+    fn(items[0])
+
+def search(items: list[int]) -> int:
+    first(items):
+        # error: [trailing-lambda-control-flow] "`return` is not allowed in a non-`once` trailing-lambda block"
+        return it
+    return -1
+```
+
+## the block binds the last parameter that isn't `context`
+
+a `context` parameter is filled from the call's scope, so a block binds the callback before it, with
+or without the parentheses of an argument list
+
+```by
+def each(fn: (int) -> None, context level: str):
+    fn(len(level))
+
+def run():
+    context level = "info"
+    each():
+        reveal_type(it)  # revealed: int
+    each:
+        reveal_type(it)  # revealed: int
+
+def run_value(go: (fn: (int) -> None, context level: str) -> None):
+    context level = "warn"
+    go():
+        reveal_type(it)  # revealed: int
+    go:
+        reveal_type(it)  # revealed: int
+```
+
+## a block doesn't fill a `context` callback
+
+the block binds the last parameter before a `context` parameter whatever its type, so a block passed
+to a callee whose callback is `context` binds the parameter before it. a function is given to the
+callback by passing it by keyword
+
+```by
+def mixed(x: int = 0, context body: () -> None):
+    body()
+
+def run():
+    # error: [invalid-argument-type] "Argument to function `mixed` is incorrect: Expected `int`, found `(...) -> Unknown`"
+    # error: [missing-context-argument] "no context value found for parameter `body` of function `mixed`"
+    mixed:
+        pass
+
+def given():
+    def block():
+        pass
+    mixed(body=block)  # ok
+```
+
 ## a `once` block that always returns satisfies the enclosing function
 
 Because a `once` block definitely runs, one that always returns makes the enclosing function return

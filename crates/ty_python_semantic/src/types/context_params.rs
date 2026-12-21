@@ -39,7 +39,7 @@ use crate::types::ProgramEnvironment;
 use crate::types::receivers::{ImplicitReceiverName, implicit_receiver_name};
 use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::trailing_lambda::{enclosing_block_callee, trailing_lambda_it_type};
-use crate::types::{Type, binding_type};
+use crate::types::{Type, TypeVarBoundOrConstraints, binding_type};
 use ty_python_core::ProgramFile;
 
 /// the outcome of resolving one unmatched `context` parameter at a call site
@@ -322,25 +322,69 @@ pub fn implicit_context_arguments<'db>(
     callee: Type<'db>,
     call: &ast::ExprCall,
 ) -> ImplicitContextArguments {
-    let has_unpacking = call.arguments.args.iter().any(ast::Expr::is_starred_expr)
-        || call.arguments.keywords.iter().any(|kw| kw.arg.is_none());
-    if has_unpacking {
+    if has_unpacking(&call.arguments) {
         return ImplicitContextArguments::default();
     }
+    implicit_context_arguments_at(
+        db,
+        env,
+        file,
+        callee,
+        ast::ExprRef::from(call),
+        &call.arguments.args,
+        &call.arguments.keywords,
+    )
+}
 
-    let signatures = callee_signatures(db, callee);
+/// the implicit arguments the transpiler must write for a trailing block whose callee
+/// `callee_expr` is written without parentheses, `each:`, which is a call with the block as
+/// its only argument. as [`implicit_context_arguments`]
+pub fn implicit_block_context_arguments<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: File,
+    callee: Type<'db>,
+    callee_expr: &ast::Expr,
+) -> ImplicitContextArguments {
+    implicit_context_arguments_at(
+        db,
+        env,
+        file,
+        callee,
+        ast::ExprRef::from(callee_expr),
+        &[],
+        &[],
+    )
+}
+
+/// [`implicit_context_arguments`] of a call written at `site`, given the positional
+/// arguments `args` and the keyword arguments `keywords`
+fn implicit_context_arguments_at<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: File,
+    callee: Type<'db>,
+    site: ast::ExprRef<'_>,
+    args: &[ast::Expr],
+    keywords: &[ast::Keyword],
+) -> ImplicitContextArguments {
+    let signatures = context_callee_signatures(db, env, callee);
     let Some(first) = signatures.first() else {
         return ImplicitContextArguments::default();
     };
 
     let index = semantic_index(db, ProgramFile::new(db, file, env.program(db)));
-    let Some(file_scope_id) = index.try_expression_scope_id(&ast::ExprRef::from(call)) else {
+    let Some(file_scope_id) = index.try_expression_scope_id(&site) else {
         return ImplicitContextArguments::default();
     };
     let scope = file_scope_id.to_scope_id(db, ProgramFile::new(db, file, env.program(db)));
 
-    let fillable =
-        overload_fillable_context_parameters(db, env, scope, call.range().start(), &signatures);
+    let call = WrittenCall {
+        offset: site.range().start(),
+        positional_count: args.len(),
+        keywords,
+    };
+    let fillable = overload_fillable_context_parameters(db, env, scope, call.offset, &signatures);
     implicit_context_arguments_for(
         db,
         env,
@@ -348,12 +392,39 @@ pub fn implicit_context_arguments<'db>(
         scope,
         first.parameters(),
         fillable.as_ref().map(|agreed| &agreed.fillable),
-        call,
+        &call,
     )
 }
 
-/// the signatures `callee` may be called through, in declaration order
-fn callee_signatures<'db>(db: &'db dyn Db, callee: Type<'db>) -> Box<[Signature<'db>]> {
+/// what a call site writes that decides which `context` parameters it leaves implicit
+struct WrittenCall<'a> {
+    /// where the call is written, which decides the declarations it sees
+    offset: TextSize,
+    positional_count: usize,
+    keywords: &'a [ast::Keyword],
+}
+
+/// whether `arguments` unpack an iterable or a mapping into the call, which leaves its
+/// `context` parameters unfilled: which of them the unpacking covers is not known
+pub(crate) fn has_unpacking(arguments: &ast::Arguments) -> bool {
+    arguments.args.iter().any(ast::Expr::is_starred_expr)
+        || arguments
+            .keywords
+            .iter()
+            .any(|keyword| keyword.arg.is_none())
+}
+
+/// the signatures a call of `callee` has its unmatched `context` parameters filled through, in
+/// declaration order: those of a function, a bound method or a value of a callable type, also
+/// when it is named by a type alias or bounds a type variable. empty for any other callee,
+/// whose calls are not filled. the checker fills a call only where these are found, and the
+/// lowering writes the arguments [`implicit_context_arguments`] finds through them, so the two
+/// agree on every call
+pub(crate) fn context_callee_signatures<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+) -> Box<[Signature<'db>]> {
     match callee {
         Type::FunctionLiteral(function) => {
             function.signature(db).overloads.iter().cloned().collect()
@@ -362,6 +433,14 @@ fn callee_signatures<'db>(db: &'db dyn Db, callee: Type<'db>) -> Box<[Signature<
             .bound_signatures(db)
             .map(|signatures| signatures.overloads.iter().cloned().collect())
             .unwrap_or_default(),
+        Type::Callable(callable) => callable.signatures(db).overloads.iter().cloned().collect(),
+        Type::TypeAlias(alias) => context_callee_signatures(db, env, alias.value_type(db)),
+        Type::TypeVar(typevar) => match typevar.typevar(db).bound_or_constraints(db, env) {
+            Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
+                context_callee_signatures(db, env, bound)
+            }
+            _ => Box::default(),
+        },
         _ => Box::default(),
     }
 }
@@ -494,10 +573,10 @@ fn implicit_context_arguments_for<'db>(
     scope: ScopeId<'db>,
     parameters: &Parameters<'db>,
     fillable: Option<&Vec<Name>>,
-    call: &ast::ExprCall,
+    call: &WrittenCall<'_>,
 ) -> ImplicitContextArguments {
     let mut implicit = ImplicitContextArguments::default();
-    let positional_count = call.arguments.args.len();
+    let positional_count = call.positional_count;
     let mut positional_index = 0;
     for parameter in parameters {
         let fills_positional_slot = parameter.is_positional();
@@ -515,7 +594,6 @@ fn implicit_context_arguments_for<'db>(
             continue;
         }
         let matched_by_keyword = call
-            .arguments
             .keywords
             .iter()
             .any(|kw| kw.arg.as_ref().is_some_and(|arg| arg.id == *name));
@@ -527,7 +605,7 @@ fn implicit_context_arguments_for<'db>(
             continue;
         }
         let resolution =
-            resolve_context_argument(db, env, scope, call.range().start(), parameters, parameter);
+            resolve_context_argument(db, env, scope, call.offset, parameters, parameter);
         if resolution == ContextResolution::RepeatedUnderscore {
             implicit.from_repeated_underscore.push(name.clone());
         } else if resolution == ContextResolution::RepeatedUnderscoreParameter {
@@ -594,6 +672,7 @@ pub(crate) fn unfilled_decoration_context_parameters<'db>(
         Type::BoundMethod(method) if let Some(signatures) = method.bound_signatures(db) => {
             signatures.clone()
         }
+        Type::Callable(callable) => callable.signatures(db).clone(),
         _ => return Vec::new(),
     };
     let mut unfilled: Option<Vec<Name>> = None;

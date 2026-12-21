@@ -98,18 +98,20 @@ def use(c: A[(int, /, b: str)]):
     c.get()(1, b="x")
 ```
 
-## a `/` after a named field does not parse
+## a marker may follow a named field
 
-a parenthesized group opening with `name: type` is taken as an
-[anonymous named tuple](anonymous_named_tuple.md), which has no marker syntax. this predates keyword
-packs and applies to the callable arrow equally
+a `/` or `*` marker, or a variadic, may follow a named field, as it may follow a named parameter of
+a `def`, and makes the list a parameter list rather than an
+[anonymous named tuple](anonymous_named_tuple.md)
 
 ```by
-class A[P: (*: *, **: *)]: ...
+class A[P: (*: *, **: *)]:
+    def get(self) -> (**P) -> None:
+        raise NotImplementedError
 
-# error: [invalid-syntax] "Expected an expression"
-# error: [invalid-syntax] "Expected an expression"
-d = A[(a: int, /, b: str)]()
+def use(c: A[(a: int, /, b: str)], f: (fn: int, *, name: str) -> None):
+    reveal_type(c.get())  # revealed: (a: int, /, b: str) -> None
+    reveal_type(f)  # revealed: (fn: int, *, name: str) -> None
 ```
 
 ## variadic fields
@@ -134,6 +136,190 @@ def g(arrow: (str, int, **P) -> bool, callable: Callable[Concatenate[str, int, P
     reveal_type(arrow)  # revealed: (str, int, /, *args: *P, **kwargs: **P) -> bool
     arrow = callable
     callable = arrow
+```
+
+## parameters after `**P` are added to it
+
+parameters written after the pack are keyword-only, and are added to whatever the pack holds, which
+`Concatenate` has no spelling for
+
+```by
+def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: str) -> R:
+    def inner(*args: *P, context trace: str, **kwargs: **P) -> R:
+        return fn(*args, **kwargs)
+    return inner
+
+def fetch(url: str, retries: int = 0) -> bytes:
+    return b""
+
+reveal_type(traced)  # revealed: def traced[**P, R](fn: (**P) -> R) -> ((**P, context trace: str) -> R)
+reveal_type(traced(fetch))  # revealed: (url: str, retries: int = 0, *, context trace: str) -> bytes
+
+def call():
+    context trace = "request"
+    reveal_type(traced(fetch)("https://example.com"))  # revealed: bytes
+```
+
+a keyword-variadic pack takes the keyword-only part of what it captures, and the suffix is added to
+that
+
+```by
+def keyed[**K, R](fn: (**K) -> R) -> (**K, context trace: str) -> R:
+    # TODO: forward the pack, `return fn(**kwargs)` in a `def inner(*, context trace: str,
+    # **kwargs: **K) -> R`, which is reported: `**kwargs: **K` binds a `dict[str, K]` rather
+    # than the pack's keyword half
+    raise NotImplementedError
+
+def lookup(url: str) -> bytes:
+    return b""
+
+reveal_type(keyed)  # revealed: def keyed[**K, R](fn: (**K) -> R) -> ((**K, context trace: str) -> R)
+
+def use():
+    reveal_type(keyed(lookup))  # revealed: (*, url: str, context trace: str) -> bytes
+```
+
+a positional parameter after the pack would take an argument the pack's own positional parameters
+take, so a parameter after it needs a name, and neither a `/` marker nor a variadic may follow it
+
+```by
+# error: [invalid-type-form] "A parameter after a parameter pack is keyword-only, so it needs a name"
+def unnamed[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, int) -> R:
+    raise NotImplementedError
+
+# error: [invalid-type-form] "A `/` marker cannot follow a parameter pack: the parameters after the pack are keyword-only"
+def slashed[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, k: str, /) -> R:
+    raise NotImplementedError
+
+# error: [invalid-type-form] "A `*args` parameter cannot follow a parameter pack, which takes the positional arguments"
+def starred[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, *args: int) -> R:
+    raise NotImplementedError
+
+# error: [invalid-type-form] "A `**kwargs` parameter cannot follow a parameter pack, which takes the keyword arguments its parameters don't"
+def double_starred[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, **kwargs: int) -> R:
+    raise NotImplementedError
+```
+
+a parameter after the pack that the captured function already takes would be passed twice, so the
+call solving the pack reports it
+
+```by
+def adds_trace[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: str) -> R:
+    raise NotImplementedError
+
+def fetch_traced(url: str, *, trace: int) -> bytes:
+    return b""
+
+# error: [invalid-argument-type] "`(url: str, *, trace: int)` already takes `trace`, which the signature adds to `P`"
+adds_trace(fetch_traced)
+
+@adds_trace
+def twice(x: int) -> int:
+    return x
+
+# error: [invalid-argument-type] "already takes `trace`, which the signature adds to `P`"
+adds_trace(twice)
+```
+
+a function passed where the pack and the parameters after it are expected solves the pack to the
+rest of its parameters, once each parameter after the pack is matched by name and type
+
+```by
+def strip[P: (*: *, **: *), R](fn: (**P, context trace: str) -> R) -> (**P) -> R:
+    raise NotImplementedError
+
+def needs(x: int, *, context trace: str) -> int:
+    return x
+
+def wrong(x: int, *, context trace: int) -> int:
+    return x
+
+def lacks(x: int) -> int:
+    return x
+
+reveal_type(strip(needs))  # revealed: (x: int) -> int
+strip(wrong)  # error: [invalid-argument-type]
+strip(lacks)  # error: [invalid-argument-type]
+```
+
+## a captured parameter keeps its `context` modifier
+
+a `ParamSpec` captures how each parameter is called, its `context` modifier included, so a function
+passed through a decorator is filled where it is called. `local` and `once` promise what the
+function's body does with the argument, which the wrapper the decorator returns doesn't promise, so
+the pack leaves them out
+
+```by
+def deco[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P) -> R:
+    def inner(*args: *P, **kwargs: **P) -> R:
+        return fn(*args, **kwargs)
+    return inner
+
+@deco
+def with_level(x: int, context level: str) -> str:
+    return level
+
+@deco
+def run(local value: int, once body: () -> None) -> None:
+    body()
+
+reveal_type(with_level)  # revealed: (x: int, context level: str) -> str
+reveal_type(run)  # revealed: (value: int, body: () -> None) -> None
+
+def call():
+    context level = "info"
+    reveal_type(with_level(1))  # revealed: str
+```
+
+an explicit specialization keeps the modifiers its parameters are written with, so a call through
+the specialized pack fills the `context` parameter
+
+```by
+class W[P: (*: *, **: *)]:
+    def __init__(self, fn: (**P) -> None) -> None:
+        self.fn = fn
+
+    def call(self) -> (**P) -> None:
+        return self.fn
+
+def log(x: str, context level: str) -> None: ...
+
+def use(w: W[(str, context level: str)]):
+    reveal_type(w.call())  # revealed: (str, /, context level: str) -> None
+    context level = "info"
+    w.call()("x")
+```
+
+a type parameter's default is a parameter list as a type argument is, so it keeps the modifiers its
+parameters are written with too
+
+```by
+class Deferred[P: (*: *, **: *) = (str, context level: str)]:
+    def call(self) -> (**P) -> None:
+        raise NotImplementedError
+
+type Handler[P: (*: *, **: *) = (context level: str,)] = (**P) -> None
+
+def use(d: Deferred, h: Handler):
+    reveal_type(d.call())  # revealed: (str, /, context level: str) -> None
+    reveal_type(h)  # revealed: (context level: str) -> None
+    context level = "info"
+    d.call()("x")
+    h()
+```
+
+a prefix keeps the captured `context` modifier too
+
+```by
+def prefixed[P: (*: *, **: *), R](fn: (**P) -> R) -> (int, **P) -> R:
+    def inner(prefix: int, /, *args: *P, **kwargs: **P) -> R:
+        return fn(*args, **kwargs)
+    return inner
+
+def with_level(x: int, context level: str) -> str:
+    return level
+
+reveal_type(prefixed(with_level))  # revealed: (int, /, x: int, context level: str) -> str
 ```
 
 ## a bare `**kwargs: T` is still a kwargs catch-all, not a `ParamSpec`
@@ -251,14 +437,27 @@ def a[P: (*: *, **: *)](*args: *P) -> None: ...
 def b[P: (*: *, **: *)](**kwargs: **P) -> None: ...
 ```
 
-## nothing may appear between the two halves
+## keyword-only parameters between the two halves
+
+keyword-only parameters may sit between the two halves, which adds them to what the pack holds, as
+the parameters written after the pack of a callable type are
 
 ```by
-def c[P: (*: *, **: *)](
-    *args: *P,
-    # error: [invalid-paramspec] "No parameters may appear between `*args: *P` and `**kwargs: **P`"
+def c[P: (*: *, **: *)](*args: *P, x: int, **kwargs: **P) -> None: ...
+
+reveal_type(c)  # revealed: def c[**P](**P, x: int)
+```
+
+PEP 612 has no such parameter list, so a `.py` file reports one
+
+`pep612.py`:
+
+```py
+def d[**P](
+    *args: P.args,
+    # error: [invalid-paramspec] "No parameters may appear between `*args: P.args` and `**kwargs: P.kwargs`"
     x: int,
-    **kwargs: **P,
+    **kwargs: P.kwargs,
 ) -> None: ...
 ```
 

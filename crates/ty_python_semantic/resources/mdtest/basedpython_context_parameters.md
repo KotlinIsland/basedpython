@@ -429,7 +429,7 @@ def f(context b: str, /): ...  # error: [invalid-syntax] "a positional-only para
 def f(context b: str, *args: int): ...  # error: [invalid-syntax] "`*` parameter cannot follow a `context` parameter"
 ```
 
-## resolution is limited to plain functions and bound methods
+## resolution is limited to functions, bound methods and callable types
 
 The transpiler can only inject implicit arguments where it can see the callee's own signature, so
 constructors (and other indirect callables) keep the plain missing-argument behaviour and require
@@ -447,12 +447,40 @@ a = A(s)
 a.m()  # ok — bound methods resolve
 ```
 
+## a call that unpacks its arguments is not filled
+
+whether `*` or `**` unpacking covers a `context` parameter is not known until the call runs, so the
+call keeps the plain missing-argument behaviour
+
+```by
+def f(x: int, *, c: str) -> int:
+    return x
+
+def g(a: tuple[int]) -> int:
+    context c = "s"
+    return f(*a)  # error: [missing-argument] "No argument provided for required parameter `c` of function `f`"
+```
+
+## a call through an alias or a bounded type variable is filled
+
+```by
+type Handler = (int, context level: str) -> str
+
+def through_alias(handler: Handler) -> str:
+    context level = "alias"
+    return handler(1)
+
+def through_bound[F: (int, context level: str) -> str](handler: F) -> str:
+    context level = "bound"
+    return handler(2)
+```
+
 ## a stored function still has its `context` parameters filled
 
 a type inferred from a stored value is widened, but a `.by` module keeps a function's own type
-rather than widening it to a callable type, which has no `context` parameters. so a function read
-back out of a list, a dict, a tuple or an attribute is still a plain function, and its `context`
-parameters are filled where it is called
+rather than widening it to a callable type. so a function read back out of a list, a dict, a tuple
+or an attribute is still a plain function, and its `context` parameters are filled where it is
+called
 
 ```by
 def f(a: int, context b: str) -> str:
@@ -475,6 +503,88 @@ reveal_type(keyed["a"](1))  # revealed: str
 reveal_type(paired[0](1))  # revealed: str
 reveal_type(held.f(1))  # revealed: str
 reveal_type(appended[0](1))  # revealed: str
+```
+
+## a callable type declares `context` parameters
+
+a callable type declares a `context` parameter as a `def` does, and a call through a value of the
+type fills it
+
+```by
+def serve(handler: (int, context level: str) -> str) -> str:
+    context level = "info"
+    reveal_type(handler)  # revealed: (int, /, context level: str) -> str
+    return handler(1)
+
+def unfilled(handler: (int, context level: str) -> str):
+    handler(1)  # error: [missing-context-argument]
+    context a = "a"
+    context b = "b"
+    handler(2)  # error: [ambiguous-context-argument]
+    handler(3, level="explicit")
+```
+
+a callable type's `context` parameter follows the placement rules of a `def`'s. a `local` or `once`
+modifier comes after it
+
+```by
+# error: [invalid-syntax] "parameter after a `context` parameter must also be `context`"
+a: (int, context level: str, x: int) -> None
+# error: [invalid-syntax] "a positional-only parameter cannot be a `context` parameter"
+b: (int, context level: str, /) -> None
+# error: [invalid-syntax] "`*` parameter cannot follow a `context` parameter"
+c: (int, context level: str, *args: int) -> None
+# error: [invalid-syntax] "a `context` parameter needs a name: its value is passed by keyword"
+d: (context str) -> None
+# error: [invalid-syntax] "a positional-only parameter cannot be a `context` parameter"
+e: (context level: str, /) -> None
+# error: [invalid-syntax] "a `*args` parameter cannot be a `context` parameter"
+f: (context *args: int) -> None
+
+def placed(ok: (int, context level: str, *, x: int) -> None, borrowed: (context once body: () -> None) -> None):
+    reveal_type(ok)  # revealed: (int, /, context level: str, *, x: int) -> None
+    reveal_type(borrowed)  # revealed: (context once body: () -> None) -> None
+```
+
+## a parameter pack cannot follow a `context` parameter
+
+a parameter pack takes positional arguments, which would fill a `context` parameter ahead of it
+
+```by
+def wrap[P: (*: *, **: *), R](
+    # error: [invalid-syntax] "a parameter pack cannot follow a `context` parameter: the positional arguments it takes would fill it"
+    fn: (int, context level: str, **P) -> R,
+) -> R:
+    raise NotImplementedError
+```
+
+## `context` only modifies a parameter
+
+an anonymous named tuple, a tuple and a parenthesized expression declare no parameter, so a
+`context` modifier written in one is an error
+
+```by
+# error: [invalid-syntax] "`context` only modifies a parameter of a callable type or a `def`"
+pair: (context a: int, b: str)
+
+def show(x: str):
+    # error: [invalid-syntax] "`context` only modifies a parameter of a callable type or a `def`"
+    print((context x))
+```
+
+## a function is assignable to a callable type with its `context` parameters
+
+a function with a required `context` parameter is assignable to a callable type that declares it,
+and not to one that leaves it out: a call through that type could not pass it
+
+```by
+def log(message: str, context level: str) -> None: ...
+def quiet(message: str, context level: str = "debug") -> None: ...
+
+kept: (str, context level: str) -> None = log
+also: (str, level: str) -> None = log
+lost: (str) -> None = log  # error: [invalid-assignment]
+defaulted: (str) -> None = quiet
 ```
 
 ## an overloaded callee fills a parameter every overload agrees on

@@ -3725,7 +3725,8 @@ impl<'db> ConstraintSetAnalysis<'db> {
                 SpecializationError::MismatchedBound { argument, .. } => Some(*argument),
                 SpecializationError::MismatchedConstraint { .. }
                 | SpecializationError::UnsatisfiedPackBound { .. }
-                | SpecializationError::MismatchedRelation { .. } => None,
+                | SpecializationError::MismatchedRelation { .. }
+                | SpecializationError::RepeatedSuffixKeyword { .. } => None,
             }
         });
         if lower_bounds.clone().all(|bound| bound.is_some()) {
@@ -5966,6 +5967,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                                 SpecializationError::MismatchedBound { argument, .. }
                                 | SpecializationError::UnsatisfiedPackBound { argument, .. }
                                 | SpecializationError::MismatchedRelation { argument, .. }
+                                | SpecializationError::RepeatedSuffixKeyword { argument, .. }
                                 | SpecializationError::MismatchedConstraint {
                                     evidence: ConstraintFailureEvidence::Lower(argument),
                                     ..
@@ -6495,6 +6497,13 @@ pub(crate) enum SpecializationError<'db> {
         /// Whether `bound` is the lower end of a basedpython bound range rather than the upper.
         is_lower: bool,
     },
+    /// basedpython: a `ParamSpec` was solved to parameters that already take a keyword the
+    /// signature adds to it, `(**P, k: K) -> R`, so a call could not pass both
+    RepeatedSuffixKeyword {
+        bound_typevar: BoundTypeVarInstance<'db>,
+        argument: Type<'db>,
+        name: ruff_python_ast::name::Name,
+    },
 }
 
 impl<'db> SpecializationError<'db> {
@@ -6503,7 +6512,8 @@ impl<'db> SpecializationError<'db> {
             Self::MismatchedBound { bound_typevar, .. }
             | Self::MismatchedConstraint { bound_typevar, .. }
             | Self::UnsatisfiedPackBound { bound_typevar, .. }
-            | Self::MismatchedRelation { bound_typevar, .. } => *bound_typevar,
+            | Self::MismatchedRelation { bound_typevar, .. }
+            | Self::RepeatedSuffixKeyword { bound_typevar, .. } => *bound_typevar,
         }
     }
 }

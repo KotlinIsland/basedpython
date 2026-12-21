@@ -91,6 +91,7 @@ Module(
                                     ),
                                     is_context: false,
                                     is_some: true,
+                                    borrow: None,
                                 },
                                 default: None,
                             },

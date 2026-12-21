@@ -17,6 +17,8 @@ impl FormatNodeRule<Parameter> for FormatParameter {
             annotation,
             is_context,
             is_some,
+            // the modifiers are written from the source below
+            borrow: _,
         } = item;
 
         if *is_context {
@@ -24,10 +26,9 @@ impl FormatNodeRule<Parameter> for FormatParameter {
             space().fmt(f)?;
         }
 
-        // basedpython `local` / `once` lifetime modifiers carry no AST field —
-        // they live in the source span between the parameter's start and its
-        // name — so reconstructing the parameter from the AST alone would
-        // silently drop them. re-emit them in source order
+        // basedpython `local` / `once` lifetime modifiers: `borrow` records only
+        // the one that wins, and `once local` writes both, so re-emit each from
+        // the source span between the parameter's start and its name
         for strip_range in &parameter_modifiers(f.context().source(), item).strip_ranges {
             // a strip range spans the keyword plus the whitespace up to the next
             // token; emit the keyword alone and normalise the separator

@@ -106,6 +106,11 @@ pub(crate) struct Parser<'src> {
     /// basedpython: the anonymous `def`s written as statements of their own (`def (x):`)
     /// whose value no statement expression has yet claimed as a branch's value
     unclaimed_anonymous_functions: Vec<TextRange>,
+    /// basedpython: the parenthesized lists written with a parameter modifier (`context`,
+    /// `local` or `once`) that are neither a callable type's parameters nor yet claimed as a
+    /// subscript's parameter-list argument: the list's range, and the first modified
+    /// element's range and modifier
+    unclaimed_parameter_modifiers: Vec<(TextRange, TextRange, &'static str)>,
     /// basedpython: how many function bodies enclose the statement being parsed,
     /// counting only those not re-entered by a class body since. a visibility
     /// keyword on a declaration in one is written on a local
@@ -211,6 +216,7 @@ impl<'src> Parser<'src> {
             class_body_depth: 0,
             extension_body_depth: None,
             unclaimed_anonymous_functions: Vec::new(),
+            unclaimed_parameter_modifiers: Vec::new(),
             function_body_depth: 0,
             generated_names: GeneratedNames::default(),
             pending_members: Vec::new(),
@@ -243,6 +249,13 @@ impl<'src> Parser<'src> {
                     "a `def` needs a name unless its value is used".to_string(),
                 ),
                 range,
+            );
+        }
+
+        for (_, element, modifier) in std::mem::take(&mut self.unclaimed_parameter_modifiers) {
+            self.add_error(
+                ParseErrorType::OtherError(unclaimed_parameter_modifier_message(modifier)),
+                element,
             );
         }
 
@@ -2000,4 +2013,9 @@ impl RecoveryContext {
                 .expect("Expected context to be of a single kind.")
         })
     }
+}
+
+/// basedpython: the error for a parameter modifier written where no parameter is declared
+fn unclaimed_parameter_modifier_message(modifier: &str) -> String {
+    format!("`{modifier}` only modifies a parameter of a callable type or a `def`")
 }

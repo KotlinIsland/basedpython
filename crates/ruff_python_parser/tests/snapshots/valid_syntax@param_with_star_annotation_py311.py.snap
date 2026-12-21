@@ -56,6 +56,7 @@ Module(
                                 ),
                                 is_context: false,
                                 is_some: false,
+                                borrow: None,
                             },
                         ),
                         kwonlyargs: [],

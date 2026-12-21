@@ -1842,12 +1842,17 @@ fn displayed_parameters_for_signature<'db>(
     let parameters = signature.parameters();
 
     match parameters.kind() {
-        ParametersKind::Standard | ParametersKind::Gradual | ParametersKind::Concatenate(_) => {
+        ParametersKind::Standard
+        | ParametersKind::Gradual
+        | ParametersKind::Concatenate(_)
+        | ParametersKind::ParamSpecWithSuffix(_) => {
             let mut displayed_parameters = Vec::new();
             let mut parameter_to_displayed_parameter_mapping = vec![None; parameters.len()];
 
-            // basedpython: a keyword-variadic pack after a prefix is displayed as one `**P`, so
-            // its `*args` and `**kwargs` both map to that one displayed parameter
+            // basedpython: a keyword-variadic pack after a prefix is displayed as one `**P`, and
+            // so is any pack with keyword-only parameters added after it, so its `*args` and
+            // `**kwargs` both map to that one displayed parameter. the added parameters are
+            // displayed between the two, where they are in the list
             let pack_tail = match parameters.kind() {
                 ParametersKind::Concatenate(ConcatenateTail::ParamSpec(typevar))
                     if typevar.is_keyword_variadic(db) =>
@@ -1856,13 +1861,18 @@ fn displayed_parameters_for_signature<'db>(
                         .as_paramspec_with_prefix()
                         .map(|(prefix, _)| (prefix.len(), typevar))
                 }
+                ParametersKind::ParamSpecWithSuffix(typevar) => parameters
+                    .as_paramspec_with_suffix()
+                    .map(|(prefix, _, _)| (prefix.len(), typevar)),
                 _ => None,
             };
             let mut displayed_pack = None;
 
             for (parameter_index, parameter) in parameters.iter().enumerate() {
                 if let Some((prefix_len, typevar)) = pack_tail
-                    && parameter_index >= prefix_len
+                    && (parameter_index == prefix_len
+                        || (parameter_index > prefix_len
+                            && (parameter.is_variadic() || parameter.is_keyword_variadic())))
                 {
                     if parameter_index == prefix_len
                         && let Some(range) = display_details.parameter_ranges.get(prefix_len)

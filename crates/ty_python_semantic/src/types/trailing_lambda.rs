@@ -258,8 +258,9 @@ pub(crate) fn callee_accepts_block<'db>(db: &'db dyn Db, callee: Type<'db>) -> b
         .is_some_and(|parameter| matches!(parameter.annotated_type(), Type::Callable(_)))
 }
 
-/// the callee's last declared parameter, when the callee has a single
-/// inspectable signature and that parameter is a plain (non-variadic) one.
+/// the callee's last declared parameter that isn't `context`, when the callee
+/// has a single inspectable signature and that parameter is a plain
+/// (non-variadic) one.
 /// `None` for overloaded / uninspectable callees and `*args` / `**kwargs`
 fn last_parameter<'db>(db: &'db dyn Db, callee: Type<'db>) -> Option<Parameter<'db>> {
     let signature = match callee {
@@ -273,7 +274,12 @@ fn last_parameter<'db>(db: &'db dyn Db, callee: Type<'db>) -> Option<Parameter<'
         }
         _ => single_signature(db, callee)?,
     };
-    let parameter = signature.parameters().iter().next_back()?;
+    // a `context` parameter is filled from the call's scope, never by the block
+    let parameter = signature
+        .parameters()
+        .iter()
+        .rev()
+        .find(|parameter| !parameter.is_context())?;
     if parameter.is_variadic() || parameter.is_keyword_variadic() {
         return None;
     }

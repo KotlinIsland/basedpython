@@ -119,9 +119,62 @@ g: (once cb: (int) -> None) -> None
 
 a parameter may carry a [`local` / `once`](local-lifetimes.md) modifier, which
 constrains whatever *implements* the callable: the value passed in does not
-outlive the call, so the body filling it may not let it escape. the modifier is
-erased in lowering — both of the above are ordinary `Callable`s at runtime — and
-does not affect assignability
+outlive the call, so the body filling it may not let it escape. what is checked
+is a [trailing block](trailing-lambdas.md) written where a callee declares its
+callback with the type. the modifier is erased in lowering — both of the above
+are ordinary `Callable`s at runtime
+
+the modifier is written, and displayed, as part of the type, but it does not
+affect assignability: a `(local int) -> None` and an `(int) -> None` are
+mutually assignable, so a value of the type makes no promise that what fills it
+keeps to the modifier. a call through the value doesn't trust it either: a block
+passed to `g` above is an ordinary block, not a
+[`once` block](trailing-lambdas.md#once-blocks)
+
+a [parameter specification](generics.md#parameter-specifications) leaves the
+modifier out of the parameters it captures: a decorator typed `(**P) -> R`
+returns a wrapper that takes the same arguments, and promises nothing about what
+it does with them, so a [trailing block](trailing-lambdas.md#once-blocks) passed
+to the function it returns is not a `once` block
+
+### context parameter
+
+```by
+f: (int, context level: str) -> str
+```
+
+a named parameter may be a [`context` parameter](context-parameters.md), which
+a call through a value of the type fills from the `context` declarations in
+scope, as a call of a function does. it is placed where a `def` may place one,
+and is written ahead of a `local` / `once` modifier. the keyword is erased in
+lowering, and every call site passes the argument by keyword
+
+### parameters after a parameter pack
+
+```by
+def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R: ...
+```
+
+parameters written after a [parameter specification](generics.md#parameter-specifications)
+are keyword-only, and are added to whatever the pack holds: `traced` applied to
+`def fetch(url: str) -> bytes` is `(url: str, *, context trace: Trace) -> bytes`.
+so each needs a name, and neither a `/` nor a variadic may follow the pack. a
+function that already takes one of their names is reported where it is passed to
+`traced`, as its call would be passed the argument twice
+
+a `def` implements such a type by writing the parameters between
+`*args: *P` and `**kwargs: **P`, which a `.py` file may not:
+
+```by
+def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R:
+    def inner(*args: *P, context trace: Trace, **kwargs: **P) -> R:
+        return fn(*args, **kwargs)
+    return inner
+```
+
+python has no spelling for either: PEP 612 allows no parameter between
+`*args: P.args` and `**kwargs: P.kwargs`. both lower to that spelling all the
+same, which runs, and which a python type checker reports
 
 ## generic callable types
 

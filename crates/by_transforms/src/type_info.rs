@@ -979,6 +979,14 @@ pub(crate) trait TypeInfo {
         call: &ExprCall,
     ) -> Result<Vec<ImplicitContextArgument>, String>;
 
+    /// the implicit context arguments of the call a trailing block makes when its callee
+    /// `callee` is written without parentheses (`each:`), whose only argument is the block.
+    /// as [`TypeInfo::implicit_context_arguments`]
+    fn implicit_block_context_arguments(
+        &self,
+        callee: &Expr,
+    ) -> Result<Vec<ImplicitContextArgument>, String>;
+
     /// whether `expr`'s inferred type is a string — a `str` / `Character` /
     /// `LiteralString` / string-literal / `str`-subclass instance. dynamic
     /// types (`Any`, `Unknown`) are excluded. used by the grapheme string-surface
@@ -2000,38 +2008,33 @@ impl TypeInfo for LoweringModel<'_> {
         let Some(callee) = self.chain_receiver_type(&call.func) else {
             return Ok(Vec::new());
         };
-        let implicit = ty_python_semantic::types::context_params::implicit_context_arguments(
-            self.db(),
-            &self.program_environment(),
-            self.file(),
-            callee,
-            call,
-        );
-        if let Some(parameter) = implicit.from_repeated_underscore.first() {
-            return Err(format!(
-                "a repeated `_` parameter cannot supply the context argument `{parameter}`"
-            ));
-        }
-        if implicit.for_repeated_underscore {
-            return Err(
-                "a context argument cannot be supplied implicitly for a repeated `_` parameter"
-                    .to_string(),
-            );
-        }
-        Ok(implicit
-            .arguments
-            .into_iter()
-            .map(|argument| ImplicitContextArgument {
-                parameter: argument.parameter.to_string(),
-                variable: if argument.is_block_receiver {
-                    ContextVariable::Named(RECEIVER_PARAMETER.to_string())
-                } else if argument.is_module_private {
-                    ContextVariable::ModulePrivate(argument.variable.to_string())
-                } else {
-                    ContextVariable::Named(argument.variable.to_string())
-                },
-            })
-            .collect())
+        implicit_context_arguments_written(
+            ty_python_semantic::types::context_params::implicit_context_arguments(
+                self.db(),
+                &self.program_environment(),
+                self.file(),
+                callee,
+                call,
+            ),
+        )
+    }
+
+    fn implicit_block_context_arguments(
+        &self,
+        callee_expr: &Expr,
+    ) -> Result<Vec<ImplicitContextArgument>, String> {
+        let Some(callee) = self.chain_receiver_type(callee_expr) else {
+            return Ok(Vec::new());
+        };
+        implicit_context_arguments_written(
+            ty_python_semantic::types::context_params::implicit_block_context_arguments(
+                self.db(),
+                &self.program_environment(),
+                self.file(),
+                callee,
+                callee_expr,
+            ),
+        )
     }
 
     fn is_string_like(&self, expr: &Expr) -> bool {
@@ -2522,4 +2525,36 @@ fn describe_unpacked_kwargs(reading: Option<&UnpackedKwargsLowering>) -> String 
         ),
         None => "which is nothing a callable type can unpack".to_owned(),
     }
+}
+
+/// the implicit context arguments ty resolved for a call, as the lowering writes them, or
+/// the error that keeps it from writing them
+fn implicit_context_arguments_written(
+    implicit: ty_python_semantic::types::context_params::ImplicitContextArguments,
+) -> Result<Vec<ImplicitContextArgument>, String> {
+    if let Some(parameter) = implicit.from_repeated_underscore.first() {
+        return Err(format!(
+            "a repeated `_` parameter cannot supply the context argument `{parameter}`"
+        ));
+    }
+    if implicit.for_repeated_underscore {
+        return Err(
+            "a context argument cannot be supplied implicitly for a repeated `_` parameter"
+                .to_string(),
+        );
+    }
+    Ok(implicit
+        .arguments
+        .into_iter()
+        .map(|argument| ImplicitContextArgument {
+            parameter: argument.parameter.to_string(),
+            variable: if argument.is_block_receiver {
+                ContextVariable::Named(RECEIVER_PARAMETER.to_string())
+            } else if argument.is_module_private {
+                ContextVariable::ModulePrivate(argument.variable.to_string())
+            } else {
+                ContextVariable::Named(argument.variable.to_string())
+            },
+        })
+        .collect())
 }

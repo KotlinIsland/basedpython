@@ -5,8 +5,9 @@ use ruff_python_ast::helpers::{
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::visitor::{Visitor, walk_body, walk_expr};
 use ruff_python_ast::{
-    self as ast, CastKind, Expr, InterpolatedStringElement, IpyEscapeKind, ModModule, Number,
-    Operator, Pattern, Stmt, StmtFunctionDef, TypeParam, UnaryOp, is_destructure_binder,
+    self as ast, CallableParameterModifiers, CastKind, Expr, InterpolatedStringElement,
+    IpyEscapeKind, ModModule, Number, Operator, ParameterBorrow, Pattern, Stmt, StmtFunctionDef,
+    TypeParam, UnaryOp, is_destructure_binder,
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -1163,10 +1164,16 @@ fn basedpython_local_once_in_callable_type() {
         let Expr::CallableType(callable) = assign.annotation.as_ref() else {
             panic!("expected a callable type for `{source}`");
         };
-        let borrows = callable
+        let borrows: Vec<_> = callable
             .callable_shape
             .as_ref()
-            .map(|shape| shape.borrows.as_ref())
+            .map(|shape| {
+                shape
+                    .modifiers
+                    .iter()
+                    .map(|modifiers| modifiers.borrow)
+                    .collect()
+            })
             .unwrap_or_default();
         assert_eq!(borrows, expected, "recorded borrows for `{source}`");
         assert!(
@@ -1174,6 +1181,241 @@ fn basedpython_local_once_in_callable_type() {
             "borrows are recorded positionally, so they cannot outnumber the \
              parameters in `{source}`"
         );
+    }
+}
+
+#[test]
+fn basedpython_context_in_callable_type() {
+    // `context` marks a callable-type parameter the way it marks a `def`'s, ahead
+    // of any `local` / `once`, and is recorded positionally against it
+    for (source, expected) in [
+        ("f: (context level: str) -> None", &[true][..]),
+        ("f: (int, context level: str) -> None", &[false, true]),
+        ("f: (int, *, context level: str) -> None", &[false, true]),
+        (
+            "f: (a: int, context once cb: () -> None) -> None",
+            &[false, true],
+        ),
+        ("f: (**P, context site: str) -> None", &[false, true]),
+        // a type named `context` is a type, not a modifier
+        ("f: (context) -> None", &[]),
+        ("f: (int, context) -> None", &[]),
+    ] {
+        let parsed = parse_basedpython_module(source);
+        let [Stmt::AnnAssign(assign)] = parsed.syntax().body.as_slice() else {
+            panic!("expected a single AnnAssign for `{source}`");
+        };
+        let Expr::CallableType(callable) = assign.annotation.as_ref() else {
+            panic!("expected a callable type for `{source}`");
+        };
+        let contexts: Vec<_> = callable
+            .callable_shape
+            .as_ref()
+            .map(|shape| {
+                shape
+                    .modifiers
+                    .iter()
+                    .map(|modifiers| modifiers.is_context)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(contexts, expected, "recorded contexts for `{source}`");
+    }
+}
+
+#[test]
+fn basedpython_context_placement_in_callable_type() {
+    // a `context` parameter is filled by keyword, so a callable type places it
+    // where a `def` may
+    for (source, error) in [
+        (
+            "f: (context str) -> None",
+            "a `context` parameter needs a name: its value is passed by keyword",
+        ),
+        (
+            "f: (int, context level: str, /) -> None",
+            "a positional-only parameter cannot be a `context` parameter",
+        ),
+        (
+            "f: (context level: str, x: int) -> None",
+            "parameter after a `context` parameter must also be `context`",
+        ),
+        (
+            "f: (int, context level: str, *args: int) -> None",
+            "`*` parameter cannot follow a `context` parameter",
+        ),
+        (
+            "f: (context level: str, /) -> None",
+            "a positional-only parameter cannot be a `context` parameter",
+        ),
+        (
+            "f: (context *args: int) -> None",
+            "a `*args` parameter cannot be a `context` parameter",
+        ),
+        (
+            "f: (context **kwargs: int) -> None",
+            "a `**kwargs` parameter cannot be a `context` parameter",
+        ),
+        (
+            "f: (int, context level: str, **P) -> None",
+            "a parameter pack cannot follow a `context` parameter: the positional arguments it \
+             takes would fill it",
+        ),
+    ] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        let messages: Vec<_> = parsed
+            .errors()
+            .iter()
+            .map(|error| error.error.to_string())
+            .collect();
+        assert_eq!(messages, [error], "errors for `{source}`");
+    }
+    for source in [
+        "f: (int, context level: str, *, x: int) -> None",
+        "f: (int, context level: str, **kwargs: int) -> None",
+        "f: (context level: str, once body: () -> None) -> None",
+        "f: (int, /, context level: str) -> None",
+    ] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        assert_eq!(parsed.errors(), &[], "expected a clean parse of `{source}`");
+    }
+}
+
+#[test]
+fn a_parameter_modifier_needs_a_parameter() {
+    // only a callable type's parameter list and a parameter list given as a type argument
+    // declare parameters
+    for (source, error) in [
+        (
+            "a: (context a: int, b: str)\n",
+            "`context` only modifies a parameter of a callable type or a `def`",
+        ),
+        (
+            "a: (int, local b: str)\n",
+            "`local` only modifies a parameter of a callable type or a `def`",
+        ),
+        (
+            "print((context x))\n",
+            "`context` only modifies a parameter of a callable type or a `def`",
+        ),
+        (
+            "(context y) = 3\n",
+            "`context` only modifies a parameter of a callable type or a `def`",
+        ),
+        (
+            "z = (once q, r)\n",
+            "`once` only modifies a parameter of a callable type or a `def`",
+        ),
+        (
+            "a: W[(context a: int, b: str) | None]\n",
+            "`context` only modifies a parameter of a callable type or a `def`",
+        ),
+    ] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        let messages: Vec<_> = parsed
+            .errors()
+            .iter()
+            .map(|error| error.error.to_string())
+            .collect();
+        assert_eq!(messages, [error], "errors for `{source}`");
+    }
+    for source in [
+        "a: (context level: str) -> None\n",
+        "a: W[(str, context level: str)]\n",
+        "a: W[int, (local f: F,)]\n",
+        "a: W[P=(context level: str,)]\n",
+        "a: int.(context level: str) -> str\n",
+        "a: [T](context x: T) -> T\n",
+    ] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        assert_eq!(parsed.errors(), &[], "expected a clean parse of `{source}`");
+    }
+}
+
+#[test]
+fn a_type_parameter_bound_or_default_declares_parameters() {
+    // a type parameter's bound and default may be a parameter list, which a `ParamSpec` is
+    // bounded by or defaults to, as a type argument may
+    for (source, expected) in [
+        (
+            "class W[P: (*: *, **: *) = (local a: int,)]: ...\n",
+            CallableParameterModifiers {
+                borrow: ParameterBorrow::Local,
+                is_context: false,
+            },
+        ),
+        (
+            "type H[P: (*: *, **: *) = (context level: str,)] = (**P) -> None\n",
+            CallableParameterModifiers {
+                borrow: ParameterBorrow::None,
+                is_context: true,
+            },
+        ),
+        (
+            "class W[P: (local a: int,)]: ...\n",
+            CallableParameterModifiers {
+                borrow: ParameterBorrow::Local,
+                is_context: false,
+            },
+        ),
+        (
+            "def f[**P = (context level: str,)](): ...\n",
+            CallableParameterModifiers {
+                borrow: ParameterBorrow::None,
+                is_context: true,
+            },
+        ),
+    ] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        assert_eq!(parsed.errors(), &[], "expected a clean parse of `{source}`");
+        let type_params = match parsed.suite().first() {
+            Some(Stmt::ClassDef(class)) => class.type_params.as_deref(),
+            Some(Stmt::TypeAlias(alias)) => alias.type_params.as_deref(),
+            Some(Stmt::FunctionDef(function)) => function.type_params.as_deref(),
+            _ => None,
+        };
+        let Some([type_param]) = type_params.map(|type_params| type_params.type_params.as_slice())
+        else {
+            panic!("expected one type parameter in {source:?}");
+        };
+        let list = match type_param {
+            TypeParam::TypeVar(type_var) => {
+                type_var.default.as_deref().or(type_var.bound.as_deref())
+            }
+            TypeParam::ParamSpec(param_spec) => param_spec.default.as_deref(),
+            TypeParam::TypeVarTuple(_) => None,
+        };
+        let Some(Expr::Tuple(list)) = list else {
+            panic!("expected a parameter list in {source:?}");
+        };
+        assert_eq!(
+            list.parameter_modifiers(0),
+            expected,
+            "modifiers of `{source}`"
+        );
+    }
+}
+
+/// a `/` or `*` marker, or a variadic, may follow a named field of a parameter list
+#[test]
+fn a_parameter_marker_may_follow_a_named_field() {
+    for (source, slash, star) in [
+        ("a: (level: str, /) -> None\n", Some(1), None),
+        ("a: (int, level: str, /) -> None\n", Some(2), None),
+        ("a: (fn: F, *, name: str) -> None\n", None, Some(1)),
+        ("a: (fn: F, *args: int) -> None\n", None, None),
+        ("a: (fn: F, **kwargs: int) -> None\n", None, None),
+    ] {
+        let parsed = parse_basedpython_module_with_errors(source);
+        assert_eq!(parsed.errors(), &[], "expected a clean parse of `{source}`");
+        let Some(Stmt::AnnAssign(assign)) = parsed.suite().first() else {
+            panic!("expected an annotated assignment in {source:?}");
+        };
+        let Expr::CallableType(callable) = assign.annotation.as_ref() else {
+            panic!("expected a callable type in {source:?}");
+        };
+        assert_eq!(callable.parameter_slash(), slash, "`/` of `{source}`");
+        assert_eq!(callable.parameter_star(), star, "`*` of `{source}`");
     }
 }
 
@@ -2384,7 +2626,7 @@ fn test_anon_named_tuple_named_field_after_positionals() {
     };
     for source in [
         "a: (int, str, name: bytes)\n",
-        "a: (int, local b: str)\n",
+        "a: (int, b: str)\n",
         "a: (int, str, name: bytes, int)\n",
         "a: (int, (b := str), name: bytes)\n",
     ] {

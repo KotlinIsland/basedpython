@@ -1265,7 +1265,15 @@ impl<'db> TypeVarInstance<'db> {
             // PEP 695 typevar
             DefinitionKind::TypeVar(typevar) => {
                 let typevar_node = typevar.node(&module);
-                definition_expression_type(db, definition, typevar_node.default.as_ref()?)
+                let default_ty =
+                    definition_expression_type(db, definition, typevar_node.default.as_ref()?);
+                // basedpython: one bounded by the top parameters form, `P: (*: *, **: *)`, is
+                // a `ParamSpec`, whose default is a parameter list
+                if self.is_paramspec(db) && default_ty.as_paramspec_value(db).is_none() {
+                    convert_type_to_paramspec_value(db, default_ty)
+                } else {
+                    default_ty
+                }
             }
             // legacy typevar / ParamSpec
             DefinitionKind::Assignment(assignment) => {

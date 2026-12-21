@@ -82,6 +82,7 @@ use crate::types::constraints::{
     CandidateSolutions, CandidateTypeVarSolution, ConstraintSetBuilder, Solutions,
 };
 use crate::types::context::{InferContext, InferContextResult};
+use crate::types::context_params;
 use crate::types::context_sensitive;
 use crate::types::dedicated::{django, pydantic, pytest};
 use crate::types::deferred::{is_integer_operand, is_symbolic_operand};
@@ -798,19 +799,18 @@ fn transparent_callable_decorator_result<'db>(
     };
     // basedpython: the decorator's type says it hands back something with the function's
     // parameters and return type, which is all it says. what else the function's signature
-    // carries — that it asserts something about an argument, or what a `bool` it returns means —
-    // is about its body, which the wrapper need not run
-    Some(Type::Callable(
-        callable.with_signatures(
-            db,
-            CallableSignature::from_overloads(
-                callable
-                    .signatures(db)
-                    .iter()
-                    .map(|signature| signature.clone().without_body_guards()),
-            ),
-        ),
-    ))
+    // carries — that it asserts something about an argument, what a `bool` it returns means, or
+    // that a `local` / `once` argument doesn't outlive the call — is about its body, which the
+    // wrapper need not run
+    Some(Type::Callable(callable.with_signatures(
+        db,
+        CallableSignature::from_overloads(callable.signatures(db).iter().map(|signature| {
+            signature
+                .clone()
+                .without_body_guards()
+                .without_parameter_borrows()
+        })),
+    )))
 }
 
 /// basedpython: what an underscore name names, which decides the keyword that
@@ -2194,7 +2194,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // basedpython: fill unmatched `context` parameters from the `context`
         // declarations visible at the block, gated like an ordinary call to the
         // callables the transpiler can inject for
-        if matches!(callee_ty, Type::FunctionLiteral(_) | Type::BoundMethod(_)) {
+        if !marker_call.is_some_and(|call| context_params::has_unpacking(&call.arguments))
+            && !context_params::context_callee_signatures(db, env, callee_ty).is_empty()
+        {
             bindings.resolve_context_arguments(db, env, self.scope(), called.range().start());
         }
         let ast_arguments = match marker_call {
@@ -15006,13 +15008,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         // basedpython: fill unmatched `context` parameters from the `context`
         // declarations visible at this call site, before check/report. gated
-        // to the callables the transpiler can also inject for (a plain
-        // function or bound method — `single_signature`), so a call the
-        // checker accepts is always one the lowering completes
-        if matches!(
-            callable_type,
-            Type::FunctionLiteral(_) | Type::BoundMethod(_)
-        ) {
+        // to the calls the transpiler also injects for, so a call the checker
+        // accepts is always one the lowering completes
+        if !context_params::has_unpacking(&call_expression.arguments)
+            && !context_params::context_callee_signatures(db, env, callable_type).is_empty()
+        {
             bindings.resolve_context_arguments(
                 self.db(),
                 env,

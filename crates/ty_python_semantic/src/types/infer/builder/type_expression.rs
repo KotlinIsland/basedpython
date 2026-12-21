@@ -9,7 +9,7 @@ use ruff_python_ast::helpers::{
 };
 use ruff_python_ast::name::{Name, UnqualifiedName};
 use ruff_python_ast::token::parenthesized_range;
-use ruff_python_ast::{self as ast, ParameterBorrow, PythonVersion};
+use ruff_python_ast::{self as ast, CallableParameterModifiers, PythonVersion};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange};
 
@@ -46,8 +46,8 @@ use crate::types::repeated_underscore::{
     lower_repeated_underscores,
 };
 use crate::types::signatures::{
-    CallableSignature, ConcatenateTail, NarrowingGuard, NarrowingGuardKind, Signature,
-    SignatureRaises,
+    CallableSignature, ConcatenateTail, NarrowingGuard, NarrowingGuardKind, ParameterKind,
+    Signature, SignatureRaises,
 };
 use crate::types::special_form::{AliasSpec, LegacyStdlibAlias};
 use crate::types::string_annotation::parse_string_annotation;
@@ -2482,19 +2482,28 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             return Type::single_callable(db, signature);
         }
 
-        // basedpython: a trailing bare `**P` unpacks a parameter pack —
-        // `(**P) -> R` is `Callable[P, R]` and `(T1, …, **P) -> R` is
+        // basedpython: a bare `**P` unpacks a parameter pack — `(**P) -> R` is
+        // `Callable[P, R]` and `(T1, …, **P) -> R` is
         // `Callable[Concatenate[T1, …, P], R]`. the same spelling unpacks a
         // keyword-variadic pack, whose value contributes keyword-only
-        // parameters instead of positional ones. `**P` parses to
-        // `Starred(Starred(Name))`; an annotated `**kwargs: T` is a
-        // `Named` node and is left to the ordinary variadic handling
-        if let Some((last, prefix)) = args.split_last()
-            && let ast::Expr::Starred(outer) = last
-            && let ast::Expr::Starred(inner) = outer.value.as_ref()
-            && matches!(inner.value.as_ref(), ast::Expr::Name(_))
+        // parameters instead of positional ones. what follows the pack is
+        // keyword-only, added to whatever it stands for: `(**P, k: K) -> R`.
+        // `**P` parses to `Starred(Starred(Name))`; an annotated `**kwargs: T`
+        // is a `Named` node and is left to the ordinary variadic handling
+        if let Some((pack_index, paramspec_expr)) =
+            args.iter().enumerate().find_map(|(index, arg)| {
+                if let ast::Expr::Starred(outer) = arg
+                    && let ast::Expr::Starred(inner) = outer.value.as_ref()
+                    && inner.value.is_name_expr()
+                {
+                    Some((index, inner.value.as_ref()))
+                } else {
+                    None
+                }
+            })
         {
-            let paramspec_expr = inner.value.as_ref();
+            let (prefix, rest) = args.split_at(pack_index);
+            let suffix = &rest[1..];
             // resolve the bare name; only a parameter pack takes this path (a
             // plain `**kwargs` that isn't one falls through to the ordinary
             // variadic handling below)
@@ -2514,25 +2523,38 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 // instead, so record the type — the transpiler reads it back to pick
                 // the matching lowering
                 self.store_expression_type(paramspec_expr, ps_ty);
+                let prefix_params: Vec<Parameter<'db>> = receiver_parameter()
+                    .into_iter()
+                    .chain(implicit_receiver)
+                    .chain(prefix.iter().enumerate().map(|(index, t)| {
+                        Parameter::positional_only(None)
+                            .with_annotated_type(self.infer_type_expression(t))
+                            .with_modifiers(callable.parameter_modifiers(receiver_offset + index))
+                    }))
+                    .collect();
+                let suffix_params =
+                    self.infer_parameter_spec_elements(suffix, None, Some(0), |index| {
+                        callable.parameter_modifiers(receiver_offset + pack_index + 1 + index)
+                    });
+                let suffix_is_valid = self.check_parameter_pack_suffix(
+                    callable,
+                    receiver_offset + pack_index,
+                    suffix,
+                    &suffix_params,
+                );
                 let return_type = self.infer_type_expression(&callable.returns);
-                let parameters =
-                    if prefix.is_empty() && receiver.is_none() && implicit_receiver.is_none() {
-                        // pure pack `(**P)` — identical to `Callable[P, R]`
-                        Parameters::paramspec(db, tv)
-                    } else {
-                        // `(T1, …, **P)` — `Callable[Concatenate[T1, …, P], R]`
-                        let prefix_params: Vec<Parameter<'db>> = receiver_parameter()
-                            .into_iter()
-                            .chain(implicit_receiver)
-                            .chain(prefix.iter().map(|t| {
-                                Parameter::positional_only(None)
-                                    .with_annotated_type(self.infer_type_expression(t))
-                            }))
-                            .collect();
-                        self.infer_concatenate_tail(paramspec_expr)
-                            .map(|tail| Parameters::concatenate(db, prefix_params, tail))
-                            .unwrap_or_else(Parameters::unknown)
-                    };
+                let parameters = if !suffix_is_valid {
+                    Parameters::unknown()
+                } else if !suffix_params.is_empty() || prefix_params.is_empty() {
+                    // `(**P)` is `Callable[P, R]`, and `(T1, …, **P, k: K)` is what `P` stands
+                    // for after `T1, …`, with `k` added
+                    Parameters::paramspec_with_suffix(db, prefix_params, tv, suffix_params)
+                } else {
+                    // `(T1, …, **P)` — `Callable[Concatenate[T1, …, P], R]`
+                    self.infer_concatenate_tail(paramspec_expr)
+                        .map(|tail| Parameters::concatenate(db, prefix_params, tail))
+                        .unwrap_or_else(Parameters::unknown)
+                };
                 let signature = self
                     .finish_callable_signature(callable, Signature::new(parameters, return_type));
                 return Type::single_callable(db, signature);
@@ -2553,7 +2575,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 // basedpython: the modifiers are recorded against the written
                 // parameters, so a method receiver taken out of `args` shifts
                 // them the same way the separators are shifted
-                |index| callable.parameter_borrow(index + receiver_offset),
+                |index| callable.parameter_modifiers(index + receiver_offset),
             ))
             .collect();
         let params = self.lower_callable_repeated_underscores(callable, receiver.is_some(), params);
@@ -2568,6 +2590,56 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         self.inference_flags()
             .set(InferenceFlags::CHECK_UNBOUND_TYPEVARS, previous);
         result
+    }
+
+    /// basedpython: reports each parameter written after the parameter pack at `pack_index` of
+    /// `callable` that can't be added to what the pack stands for, and returns whether there is
+    /// none. what follows a pack is keyword-only: a positional argument would reach the pack's
+    /// own positional parameters first, and a `**kwargs` would take the keywords it takes
+    fn check_parameter_pack_suffix(
+        &mut self,
+        callable: &ast::ExprCallableType,
+        pack_index: usize,
+        suffix: &[ast::Expr],
+        suffix_params: &[Parameter<'db>],
+    ) -> bool {
+        let mut is_valid = true;
+        if let Some(slash) = callable.parameter_slash()
+            && slash as usize > pack_index
+        {
+            is_valid = false;
+            let at = suffix
+                .get((slash as usize).saturating_sub(pack_index + 2))
+                .map_or_else(|| callable.range(), Ranged::range);
+            if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, at) {
+                builder.into_diagnostic(
+                    "A `/` marker cannot follow a parameter pack: the parameters after the pack are \
+                     keyword-only",
+                );
+            }
+        }
+        for (element, parameter) in suffix.iter().zip(suffix_params) {
+            let message = match parameter.kind() {
+                ParameterKind::KeywordOnly { .. } => continue,
+                ParameterKind::Variadic { .. } => {
+                    "A `*args` parameter cannot follow a parameter pack, which takes the \
+                     positional arguments"
+                }
+                ParameterKind::KeywordVariadic { .. } => {
+                    "A `**kwargs` parameter cannot follow a parameter pack, which takes the \
+                     keyword arguments its parameters don't"
+                }
+                ParameterKind::PositionalOnly { .. }
+                | ParameterKind::PositionalOrKeyword { .. } => {
+                    "A parameter after a parameter pack is keyword-only, so it needs a name"
+                }
+            };
+            is_valid = false;
+            if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, element) {
+                builder.into_diagnostic(message);
+            }
+        }
+        is_valid
     }
 
     /// basedpython: `signature`, the signature of `callable`, with what the callable type writes
@@ -2700,7 +2772,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         elements: &[ast::Expr],
         slash: Option<usize>,
         star: Option<usize>,
-        borrow_at: impl Fn(usize) -> ParameterBorrow,
+        modifiers_at: impl Fn(usize) -> CallableParameterModifiers,
     ) -> Vec<Parameter<'db>> {
         let env = self.program_environment();
         let db = self.db();
@@ -2822,7 +2894,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         params
             .into_iter()
             .enumerate()
-            .map(|(index, parameter)| parameter.with_borrow(borrow_at(index)))
+            .map(|(index, parameter)| parameter.with_modifiers(modifiers_at(index)))
             .collect()
     }
 

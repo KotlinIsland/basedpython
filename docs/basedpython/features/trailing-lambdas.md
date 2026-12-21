@@ -100,11 +100,25 @@ statement (`page.body:`) rather than nesting as `render(body: …)`
 
 ## binding
 
-the block binds the callee's *last declared parameter*, passed by keyword when
+the block binds the callee's *last declared parameter* that isn't
+[`context`](context-parameters.md), passed by keyword when
 ty can inspect the callee's signature. that is what lets `f:` above leave the
 defaulted `x` untouched. when the signature is not inspectable (an unresolved
 import, a `*args` last parameter, a positional-only parameter) the block is
 appended as the last positional argument instead
+
+a `context` parameter is filled from the call's scope, so a callee may take its
+`context` parameters after the callback. a block never fills one, even a
+`context` callback: it binds the last parameter before it, whatever its type,
+so with
+
+```by
+def mixed(x: int = 0, context body: () -> None):
+    body()
+```
+
+`mixed:` binds `x`, which is reported, as is the missing `body`. a function is
+given to a `context` callback by passing it by keyword, `mixed(body=block)`
 
 `it` is context-typed from the callee: the sole positional parameter of the
 callable the last parameter is declared as. in the example above `a` is

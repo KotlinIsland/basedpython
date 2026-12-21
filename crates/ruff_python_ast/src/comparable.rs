@@ -519,6 +519,7 @@ struct ComparableParameter<'a> {
     arg: &'a str,
     annotation: Option<ComparableExpr<'a>>,
     is_context: bool,
+    borrow: ast::ParameterBorrow,
 }
 
 impl<'a> From<&'a ast::Parameter> for ComparableParameter<'a> {
@@ -529,6 +530,7 @@ impl<'a> From<&'a ast::Parameter> for ComparableParameter<'a> {
             annotation,
             is_context,
             is_some: _,
+            borrow,
             range: _,
             node_index: _,
         } = arg;
@@ -536,6 +538,7 @@ impl<'a> From<&'a ast::Parameter> for ComparableParameter<'a> {
             arg: name.as_str(),
             annotation: annotation.as_ref().map(Into::into),
             is_context: *is_context,
+            borrow: *borrow,
         }
     }
 }

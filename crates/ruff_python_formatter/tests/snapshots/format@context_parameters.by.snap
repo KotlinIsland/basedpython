@@ -34,6 +34,28 @@ class H:
 def local() -> None:
     context inner = "local"
     f(1)
+
+
+# `context` parameters of a callable type, alone and ahead of a lifetime modifier
+def serve(handler: (int, context level: str) -> str, run: (context once body: () -> None) -> None) -> None: ...
+
+
+# a `context` parameter after a parameter pack
+def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: str) -> R: ...
+
+
+# a modifier in a parameter list a type parameter defaults to
+class W[P: (*: *, **: *) = (str, context level: str)]: ...
+
+
+type Handler[P: (*: *, **: *) = (local a: int,)] = (**P) -> None
+
+
+# a modifier in a parameter list given as a type argument
+x: W[(str, context level: str)]
+y: W[int, (local f: F,)]
+z: W[(local F, str)]
+w: W[(int, /, context level: str)]
 ```
 
 ## Output
@@ -68,4 +90,38 @@ class H:
 def local() -> None:
     context inner = "local"
     f(1)
+
+
+# `context` parameters of a callable type, alone and ahead of a lifetime modifier
+def serve(
+    handler: (int, context level: str) -> str,
+    run: (context once body: () -> None) -> None,
+) -> None: ...
+
+
+# a `context` parameter after a parameter pack
+def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: str) -> R: ...
+
+
+# a modifier in a parameter list a type parameter defaults to
+class W[P: (*: *, **: *) = (str, context level: str)]: ...
+
+
+type Handler[
+    P: (*: *, **: *) = (
+        local a: int,
+    )
+] = (**P) -> None
+
+
+# a modifier in a parameter list given as a type argument
+x: W[(str, context level: str)]
+y: W[
+    int,
+    (
+        local f: F,
+    ),
+]
+z: W[(local F, str)]
+w: W[(int, /, context level: str)]
 ```

@@ -46,8 +46,8 @@ info: First overload defined here
 4 | | def f(a: int, *, context b: str) -> int: ...
   | |____________________________________________^ First overload defined here
 info: Possible overloads for function `f`:
-info:   (a: int, *, b: str) -> int
-info:   (a: str, *, b: int) -> str
+info:   (a: int, *, context b: str) -> int
+info:   (a: str, *, context b: int) -> str
 info: Overload implementation defined here
  --> src/mdtest_snippet.by:7:5
   |

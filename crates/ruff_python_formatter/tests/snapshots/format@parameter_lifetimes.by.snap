@@ -4,8 +4,8 @@ input_file: crates/ruff_python_formatter/resources/test/fixtures/ruff/parameter_
 ---
 ## Input
 ```bython
-# basedpython `local` / `once` parameter modifiers carry no AST field, so the
-# formatter recovers them from the source span preceding the parameter name
+# basedpython `local` / `once` parameter modifiers, which the formatter writes
+# from the source span preceding the parameter name
 
 
 def once_only(once done: () -> None) -> None:
@@ -20,7 +20,7 @@ def local_only(local fn: () -> None) -> None:
 def both(once local a: () -> None, local once b: () -> None) -> None: ...
 
 
-# alongside a `context` modifier, which the AST does record
+# alongside a `context` modifier
 def with_context(local fn: () -> None, context c: int) -> None: ...
 
 
@@ -53,8 +53,8 @@ def multiline(
 
 ## Output
 ```bython
-# basedpython `local` / `once` parameter modifiers carry no AST field, so the
-# formatter recovers them from the source span preceding the parameter name
+# basedpython `local` / `once` parameter modifiers, which the formatter writes
+# from the source span preceding the parameter name
 
 
 def once_only(once done: () -> None) -> None:
@@ -69,7 +69,7 @@ def local_only(local fn: () -> None) -> None:
 def both(once local a: () -> None, local once b: () -> None) -> None: ...
 
 
-# alongside a `context` modifier, which the AST does record
+# alongside a `context` modifier
 def with_context(local fn: () -> None, context c: int) -> None: ...
 
 

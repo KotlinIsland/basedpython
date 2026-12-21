@@ -42,6 +42,7 @@ Module(
                                 annotation: None,
                                 is_context: false,
                                 is_some: false,
+                                borrow: None,
                             },
                         ),
                     },

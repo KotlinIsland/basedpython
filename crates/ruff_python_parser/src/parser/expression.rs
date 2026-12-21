@@ -6,10 +6,10 @@ use thin_vec::ThinVec;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{
-    self as ast, AnyStringFlags, AtomicNodeIndex, BoolOp, CallableParameterShape, CastKind, CmpOp,
-    ConversionFlag, Expr, ExprContext, FString, InterpolatedStringElement,
-    InterpolatedStringElements, IpyEscapeKind, Number, Operator, OperatorPrecedence,
-    ParameterBorrow, StringFlags, TString, UnaryOp,
+    self as ast, AnyStringFlags, AtomicNodeIndex, BoolOp, CallableParameterModifiers,
+    CallableParameterShape, CastKind, CmpOp, ConversionFlag, Expr, ExprContext, FString,
+    InterpolatedStringElement, InterpolatedStringElements, IpyEscapeKind, Number, Operator,
+    OperatorPrecedence, ParameterBorrow, StringFlags, TString, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 
@@ -501,7 +501,7 @@ impl<'src> Parser<'src> {
                 is_type_decoration: true,
             }),
             is_parenthesized: false,
-            parameter_borrow: inner.parameter_borrow,
+            parameter_modifiers: inner.parameter_modifiers,
         }
     }
 
@@ -732,7 +732,7 @@ impl<'src> Parser<'src> {
                 left = ParsedExpr {
                     expr: self.parse_callable_type_arrow(None, left, start, context),
                     is_parenthesized: false,
-                    parameter_borrow: ParameterBorrow::None,
+                    parameter_modifiers: CallableParameterModifiers::NONE,
                 };
                 continue;
             }
@@ -805,7 +805,7 @@ impl<'src> Parser<'src> {
                         is_string_tag: false,
                     }),
                     is_parenthesized: false,
-                    parameter_borrow: ParameterBorrow::None,
+                    parameter_modifiers: CallableParameterModifiers::NONE,
                 };
                 continue;
             }
@@ -978,7 +978,7 @@ impl<'src> Parser<'src> {
             return ParsedExpr {
                 expr: Self::wrap_type_modifier_marker(inner.expr, modifier, marker_range),
                 is_parenthesized: false,
-                parameter_borrow: inner.parameter_borrow,
+                parameter_modifiers: inner.parameter_modifiers,
             };
         }
 
@@ -1191,7 +1191,7 @@ impl<'src> Parser<'src> {
                     node_index: AtomicNodeIndex::NONE,
                 }),
                 is_parenthesized: false,
-                parameter_borrow: ParameterBorrow::None,
+                parameter_modifiers: CallableParameterModifiers::NONE,
             };
         }
         // a variadic's annotation may itself be starred (`*: *Ts`), just as in a `def`
@@ -1331,7 +1331,7 @@ impl<'src> Parser<'src> {
         calls: PostfixCalls,
     ) -> ParsedExpr {
         let mut is_parenthesized = false;
-        let mut parameter_borrow = ParameterBorrow::None;
+        let mut parameter_modifiers = CallableParameterModifiers::NONE;
         let start = self.node_start();
 
         let mut lhs = match self.current_token_kind() {
@@ -1501,7 +1501,7 @@ impl<'src> Parser<'src> {
             TokenKind::Lpar => {
                 let parsed = self.parse_parenthesized_expression(context);
                 is_parenthesized = parsed.is_parenthesized;
-                parameter_borrow = parsed.parameter_borrow;
+                parameter_modifiers = parsed.parameter_modifiers;
                 parsed.expr
             }
             TokenKind::Lsqb => self.parse_list_like_expression(context),
@@ -1529,7 +1529,7 @@ impl<'src> Parser<'src> {
             return ParsedExpr {
                 expr: lhs,
                 is_parenthesized,
-                parameter_borrow,
+                parameter_modifiers,
             };
         }
 
@@ -1769,7 +1769,7 @@ impl<'src> Parser<'src> {
         ParsedExpr {
             expr: lhs,
             is_parenthesized,
-            parameter_borrow,
+            parameter_modifiers,
         }
     }
 
@@ -1912,7 +1912,7 @@ impl<'src> Parser<'src> {
                         let (arg, key) = if let ParsedExpr {
                             expr: Expr::Name(ident_expr),
                             is_parenthesized,
-                            parameter_borrow: _,
+                            parameter_modifiers: _,
                         } = parsed_expr
                         {
                             // test_ok parenthesized_kwarg_py37
@@ -2294,6 +2294,23 @@ impl<'src> Parser<'src> {
                     UnsupportedSyntaxErrorKind::StarExpressionInIndex,
                     elt.range(),
                 );
+            }
+        }
+
+        // basedpython: a parameter list written as a type argument, `W[(str, context level:
+        // str)]` or `W[int, (context level: str,)]`, declares the parameters its modifiers
+        // modify
+        if !self.unclaimed_parameter_modifiers.is_empty() {
+            let arguments = match &slice {
+                Expr::Tuple(tuple) if !tuple.parenthesized => tuple.elts.as_slice(),
+                slice => std::slice::from_ref(slice),
+            };
+            for argument in arguments {
+                let argument = match argument {
+                    Expr::Named(named) => named.value.as_ref(),
+                    argument => argument,
+                };
+                self.claim_parameter_list_modifiers(argument);
             }
         }
 
@@ -2769,7 +2786,7 @@ impl<'src> Parser<'src> {
                         node_index: AtomicNodeIndex::NONE,
                     }),
                     is_parenthesized: false,
-                    parameter_borrow: ParameterBorrow::None,
+                    parameter_modifiers: CallableParameterModifiers::NONE,
                 };
                 continue;
             }
@@ -2807,7 +2824,7 @@ impl<'src> Parser<'src> {
                 ParsedExpr {
                     expr: wrapped,
                     is_parenthesized: false,
-                    parameter_borrow: ParameterBorrow::None,
+                    parameter_modifiers: CallableParameterModifiers::NONE,
                 },
                 OperatorPrecedence::ComparisonsMembershipIdentity,
                 context,
@@ -3892,40 +3909,79 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// basedpython: consume a `local` / `once` modifier prefixing a callable-type
-    /// parameter, e.g. the `local` in `(local int) -> None`, and report which one
-    /// was written. The parsed element starts at the type, so the keyword leaves
-    /// no trace in the element itself — the enclosing parameter list records the
-    /// returned [`ParameterBorrow`] positionally instead, and the callable
-    /// transform still sees a plain `Callable[[int], None]`.
-    ///
-    /// Only consumed when a bare name (a type) directly follows, so a
-    /// parenthesized name (`(local)`), a call (`once(x)`), or a subscript
-    /// (`local[i]`) is never mistaken for a modifier.
-    ///
-    /// A run may spell both (`once local fn`); `once` is the stronger of the two
-    /// (it implies the borrow) and wins.
-    fn skip_callable_type_modifiers(&mut self) -> ParameterBorrow {
-        let mut borrow = ParameterBorrow::None;
-        while self.at(TokenKind::Identifier)
-            && matches!(self.src_text(self.current_token_range()), "local" | "once")
-            && self.peek_is_name(0)
-            // `(local x=1)` is an anonymous named tuple *value*, which has no
-            // parameters to borrow — leave the name alone so it keeps its
-            // existing reading
-            && self.peek2().1 != TokenKind::Equal
+    /// basedpython: claims the modifiers written in `argument` when it is a parenthesized
+    /// parameter list, so they modify the parameters it declares rather than being reported
+    /// as written where no parameter is declared. `argument` is an expression written where a
+    /// parameter list may be given: a subscript's type argument, or a type parameter's bound
+    /// or default
+    pub(super) fn claim_parameter_list_modifiers(&mut self, argument: &Expr) {
+        if let Expr::Tuple(tuple) = argument
+            && tuple.parenthesized
         {
+            self.unclaimed_parameter_modifiers
+                .retain(|(list, _, _)| *list != tuple.range());
+        }
+    }
+
+    /// basedpython: consume the modifiers prefixing a callable-type parameter, the
+    /// `local` in `(local int) -> None` or the `context` in
+    /// `(context level: str) -> None`, and report which were written. the parsed
+    /// element starts at the type, so the keywords leave no trace in the element
+    /// itself — the enclosing parameter list records the returned
+    /// [`CallableParameterModifiers`] positionally instead, and the callable
+    /// transform still sees a plain `Callable[[int], None]`
+    ///
+    /// only consumed when a bare name (a type) directly follows, so a
+    /// parenthesized name (`(local)`), a call (`once(x)`), or a subscript
+    /// (`local[i]`) is never mistaken for a modifier. a `context` is consumed
+    /// ahead of a labelled variadic too, `(context *args: int)`, which the
+    /// parameter list then reports
+    ///
+    /// `context` comes first, as on a `def`'s parameter. a run of borrows may
+    /// spell both (`once local fn`); `once` is the stronger of the two (it implies
+    /// the borrow) and wins
+    fn skip_callable_type_modifiers(&mut self) -> CallableParameterModifiers {
+        let mut modifiers = CallableParameterModifiers::NONE;
+        // `(local x=1)` is an anonymous named tuple *value*, which has no
+        // parameters to modify — leave the name alone so it keeps its existing
+        // reading
+        let at_modifier = |parser: &mut Self, keywords: &[&str]| {
+            parser.at(TokenKind::Identifier)
+                && keywords.contains(&parser.src_text(parser.current_token_range()))
+                && parser.peek_is_name(0)
+                && parser.peek2().1 != TokenKind::Equal
+        };
+        // `(context *args: int)` declares a variadic `context` parameter, which the parameter
+        // list reports, rather than multiplying a name `context`
+        let at_context_variadic = |parser: &mut Self| {
+            parser.at(TokenKind::Identifier)
+                && parser.src_text(parser.current_token_range()) == "context"
+                && matches!(parser.peek(), TokenKind::Star | TokenKind::DoubleStar)
+                && match parser.peek_nth(1).0 {
+                    TokenKind::Colon => true,
+                    TokenKind::Identifier => parser.peek_nth(2).0 == TokenKind::Colon,
+                    _ => false,
+                }
+        };
+        if at_modifier(self, &["context"]) || at_context_variadic(self) {
+            self.error_if_not_basedpython(
+                "`context` in a callable type is not valid in .py files".to_string(),
+            );
+            modifiers.is_context = true;
+            self.bump(TokenKind::Identifier);
+        }
+        while at_modifier(self, &["local", "once"]) {
             self.error_if_not_basedpython(
                 "`local` / `once` in a callable type are not valid in .py files".to_string(),
             );
             if self.src_text(self.current_token_range()) == "once" {
-                borrow = ParameterBorrow::Once;
-            } else if borrow.is_none() {
-                borrow = ParameterBorrow::Local;
+                modifiers.borrow = ParameterBorrow::Once;
+            } else if modifiers.borrow.is_none() {
+                modifiers.borrow = ParameterBorrow::Local;
             }
             self.bump(TokenKind::Identifier);
         }
-        borrow
+        modifiers
     }
 
     /// Returns whether the current `protocol` identifier introduces an inline protocol type
@@ -3972,12 +4028,12 @@ impl<'src> Parser<'src> {
     /// itself, or on the tuple.
     fn callable_parameter_spec(parsed: ParsedExpr) -> (Vec<Expr>, CallableParameterShape) {
         if parsed.is_parenthesized {
-            let mut borrows = Vec::new();
-            record_parameter_borrow(&mut borrows, 0, parsed.parameter_borrow);
+            let mut modifiers = Vec::new();
+            record_parameter_modifiers(&mut modifiers, 0, parsed.parameter_modifiers);
             return (
                 vec![parsed.expr],
                 CallableParameterShape {
-                    borrows: borrows.into_boxed_slice(),
+                    modifiers: modifiers.into_boxed_slice(),
                     ..CallableParameterShape::default()
                 },
             );
@@ -4032,8 +4088,11 @@ impl<'src> Parser<'src> {
                 // straight to the spec parser rather than through the parenthesized-expression
                 // dispatch, where `(self, x: int)` would read as an anonymous named tuple
                 self.expect(TokenKind::Lpar);
-                let mut parameters =
-                    self.parse_parameters_spec(signature_start, None, ParameterBorrow::None);
+                let mut parameters = self.parse_parameters_spec(
+                    signature_start,
+                    None,
+                    CallableParameterModifiers::NONE,
+                );
                 // the receiver is a parameter *name*, not a type — mark it a label so it neither
                 // binds a name nor resolves to one, the way an anonymous-named-tuple field name
                 // is. Every later bare name keeps its parameter-spec meaning of a
@@ -4042,6 +4101,9 @@ impl<'src> Parser<'src> {
                     receiver.ctx = ExprContext::Invalid;
                 }
                 let (args, callable_shape) = (parameters.elts, parameters.callable_shape);
+                if let Some(shape) = &callable_shape {
+                    self.check_callable_context_parameters(&args, shape);
+                }
 
                 // unlike the callable arrow `(...) -> T | None`, where `->` binds tighter than
                 // `|` so that the union wraps the whole callable, a method's return annotation
@@ -4195,8 +4257,95 @@ impl<'src> Parser<'src> {
                 context,
             ),
             is_parenthesized: false,
-            parameter_borrow: ParameterBorrow::None,
+            parameter_modifiers: CallableParameterModifiers::NONE,
         })
+    }
+
+    /// basedpython: report each `context` modifier a callable type's parameter list
+    /// cannot honour, by the rules a `def`'s parameter list follows. a `context`
+    /// parameter is filled by keyword, so it needs a name, and must not sit where a
+    /// positional argument could land on it or slide past it
+    fn check_callable_context_parameters(&mut self, args: &[Expr], shape: &CallableParameterShape) {
+        let modifiers = |index: usize| shape.modifiers.get(index).copied().unwrap_or_default();
+        let star = shape.star.map(|star| star as usize);
+        let slash = shape.slash.map(|slash| slash as usize);
+        let mut seen_context = false;
+        let mut keyword_only = false;
+        for (index, arg) in args.iter().enumerate() {
+            keyword_only |= star.is_some_and(|star| index >= star);
+            let (is_labelled, variadic) = match arg {
+                Expr::Named(named) => match named.target.as_ref() {
+                    Expr::Name(name) => (!name.id.is_empty(), None),
+                    Expr::Starred(starred) => (false, Some(!starred.value.is_starred_expr())),
+                    _ => (false, None),
+                },
+                Expr::Starred(starred) => (false, Some(!starred.value.is_starred_expr())),
+                _ => (false, None),
+            };
+            let element = modifiers(index);
+            if element.is_context {
+                if let Some(positional) = variadic {
+                    self.add_error(
+                        ParseErrorType::OtherError(format!(
+                            "a `{}` parameter cannot be a `context` parameter",
+                            if positional { "*args" } else { "**kwargs" }
+                        )),
+                        arg,
+                    );
+                } else if !is_labelled {
+                    self.add_error(
+                        ParseErrorType::OtherError(
+                            "a `context` parameter needs a name: its value is passed by keyword"
+                                .to_string(),
+                        ),
+                        arg,
+                    );
+                } else if slash.is_some_and(|slash| index < slash) {
+                    self.add_error(
+                        ParseErrorType::OtherError(
+                            "a positional-only parameter cannot be a `context` parameter"
+                                .to_string(),
+                        ),
+                        arg,
+                    );
+                }
+                seen_context |= !keyword_only;
+            } else if seen_context && !keyword_only {
+                match variadic {
+                    Some(true) => self.add_error(
+                        ParseErrorType::OtherError(
+                            "`*` parameter cannot follow a `context` parameter".to_string(),
+                        ),
+                        arg,
+                    ),
+                    // a parameter pack, `**P`, takes positional arguments too, which would
+                    // land on the `context` parameter
+                    Some(false) if !matches!(arg, Expr::Named(_)) => self.add_error(
+                        ParseErrorType::OtherError(
+                            "a parameter pack cannot follow a `context` parameter: the positional \
+                             arguments it takes would fill it"
+                                .to_string(),
+                        ),
+                        arg,
+                    ),
+                    Some(false) => {}
+                    // the callback a trailing block fills is passed by keyword, so a
+                    // borrowed callable may follow, as it may in a `def`
+                    None if index + 1 == args.len()
+                        && element.borrow.is_borrow()
+                        && matches!(arg, Expr::Named(named)
+                            if named.value.is_callable_type_expr()) => {}
+                    None => self.add_error(
+                        ParseErrorType::OtherError(
+                            "parameter after a `context` parameter must also be `context`"
+                                .to_string(),
+                        ),
+                        arg,
+                    ),
+                }
+            }
+            keyword_only |= variadic.is_some();
+        }
     }
 
     /// basedpython: [`Self::parse_callable_type_arrow`] for a callable type that may bind
@@ -4216,6 +4365,7 @@ impl<'src> Parser<'src> {
         let returns = self.parse_binary_expression_or_higher(OperatorPrecedence::BitOr, context);
         self.reject_ambiguous_raises_clause(&returns);
         let (args, mut shape) = Self::callable_parameter_spec(params);
+        self.check_callable_context_parameters(&args, &shape);
         shape.type_params = type_params;
 
         // `(int) -> str raises ValueError`: the exception set, read like a
@@ -4261,6 +4411,38 @@ impl<'src> Parser<'src> {
     /// [`tuple`]: https://github.com/python/cpython/blob/v3.15.2/Grammar/python.gram#L1019-L1021
     /// [`genexp`]: https://github.com/python/cpython/blob/v3.15.2/Grammar/python.gram#L1066-L1067
     fn parse_parenthesized_expression(&mut self, outer: ExpressionContext) -> ParsedExpr {
+        let parsed = self.parse_parenthesized_expression_impl(outer);
+        // basedpython: a parameter modifier belongs to a parameter, so the parentheses it is
+        // written in are a callable type's parameter list, `(context level: str) -> None`, or a
+        // parameter list given as a type argument, `W[(str, context level: str)]`, which the
+        // subscript claims once it is parsed. anything else declares no parameter
+        if self.options.is_basedpython && !self.at(TokenKind::Rarrow) {
+            if parsed.is_parenthesized {
+                if let Some(modifier) = parameter_modifier_name(parsed.parameter_modifiers) {
+                    self.add_error(
+                        ParseErrorType::OtherError(super::unclaimed_parameter_modifier_message(
+                            modifier,
+                        )),
+                        &parsed.expr,
+                    );
+                }
+            } else if let Expr::Tuple(tuple) = &parsed.expr
+                && let Some((index, modifier)) = (0..tuple.elts.len()).find_map(|index| {
+                    parameter_modifier_name(tuple.parameter_modifiers(index))
+                        .map(|modifier| (index, modifier))
+                })
+            {
+                self.unclaimed_parameter_modifiers.push((
+                    tuple.range(),
+                    tuple.elts[index].range(),
+                    modifier,
+                ));
+            }
+        }
+        parsed
+    }
+
+    fn parse_parenthesized_expression_impl(&mut self, outer: ExpressionContext) -> ParsedExpr {
         let start = self.node_start();
         self.bump(TokenKind::Lpar);
 
@@ -4293,7 +4475,7 @@ impl<'src> Parser<'src> {
         // modifier (`(local int) -> None`). It binds to the element that follows,
         // so it is consumed before the dispatches below read that element's own
         // leading tokens, and handed to whichever shape claims it
-        let first_borrow = self.skip_callable_type_modifiers();
+        let first_modifiers = self.skip_callable_type_modifiers();
 
         // basedpython: `(name: T, ...)` — anonymous named tuple type literal.
         // Detected before parsing the first element: the very first token after
@@ -4305,11 +4487,11 @@ impl<'src> Parser<'src> {
             self.error_if_not_basedpython(
                 "anonymous named tuple type `(name: T, ...)` is not valid in .py files".to_string(),
             );
-            let tuple = self.parse_anon_named_tuple_type(start, first_borrow);
+            let tuple = self.parse_anon_named_tuple_type(start, first_modifiers);
             return ParsedExpr {
                 expr: Expr::Tuple(tuple),
                 is_parenthesized: false,
-                parameter_borrow: ParameterBorrow::None,
+                parameter_modifiers: CallableParameterModifiers::NONE,
             };
         }
 
@@ -4331,11 +4513,11 @@ impl<'src> Parser<'src> {
                 "Parameters spec syntax is not valid in .py files".to_string(),
             );
             let tuple =
-                self.parse_extended_tuple(start, Vec::new(), Vec::new(), None, first_borrow);
+                self.parse_extended_tuple(start, Vec::new(), Vec::new(), None, first_modifiers);
             return ParsedExpr {
                 expr: Expr::Tuple(tuple),
                 is_parenthesized: false,
-                parameter_borrow: ParameterBorrow::None,
+                parameter_modifiers: CallableParameterModifiers::NONE,
             };
         }
 
@@ -4353,7 +4535,7 @@ impl<'src> Parser<'src> {
             return ParsedExpr {
                 expr: Expr::Tuple(tuple),
                 is_parenthesized: false,
-                parameter_borrow: ParameterBorrow::None,
+                parameter_modifiers: CallableParameterModifiers::NONE,
             };
         }
 
@@ -4383,13 +4565,13 @@ impl<'src> Parser<'src> {
                 let tuple = self.parse_anon_named_tuple_mixed(
                     start,
                     parsed_expr.expr,
-                    first_borrow,
+                    first_modifiers,
                     is_type_form,
                 );
                 return ParsedExpr {
                     expr: Expr::Tuple(tuple),
                     is_parenthesized: false,
-                    parameter_borrow: ParameterBorrow::None,
+                    parameter_modifiers: CallableParameterModifiers::NONE,
                 };
             }
             // basedpython: positional first element followed by `, /` or
@@ -4416,11 +4598,12 @@ impl<'src> Parser<'src> {
                 self.error_if_not_basedpython(
                     "Parameters spec syntax is not valid in .py files".to_string(),
                 );
-                let tuple = self.parse_parameters_spec(start, Some(parsed_expr.expr), first_borrow);
+                let tuple =
+                    self.parse_parameters_spec(start, Some(parsed_expr.expr), first_modifiers);
                 return ParsedExpr {
                     expr: Expr::Tuple(tuple),
                     is_parenthesized: false,
-                    parameter_borrow: ParameterBorrow::None,
+                    parameter_modifiers: CallableParameterModifiers::NONE,
                 };
             }
         }
@@ -4440,7 +4623,7 @@ impl<'src> Parser<'src> {
                 // dispatch
                 let tuple = self.parse_tuple_or_parameters_spec(
                     parsed_expr.expr,
-                    first_borrow,
+                    first_modifiers,
                     start,
                     outer,
                 );
@@ -4448,7 +4631,7 @@ impl<'src> Parser<'src> {
                 ParsedExpr {
                     expr: tuple.into(),
                     is_parenthesized: false,
-                    parameter_borrow: ParameterBorrow::None,
+                    parameter_modifiers: CallableParameterModifiers::NONE,
                 }
             }
             TokenKind::Async | TokenKind::For => {
@@ -4489,7 +4672,7 @@ impl<'src> Parser<'src> {
                 ParsedExpr {
                     expr: generator,
                     is_parenthesized: false,
-                    parameter_borrow: ParameterBorrow::None,
+                    parameter_modifiers: CallableParameterModifiers::NONE,
                 }
             }
             _ => {
@@ -4520,7 +4703,7 @@ impl<'src> Parser<'src> {
                                 is_parameter_shape: false,
                             }),
                             is_parenthesized: true,
-                            parameter_borrow: first_borrow,
+                            parameter_modifiers: first_modifiers,
                         };
                     }
                     self.add_error(ParseErrorType::InvalidStarredExpressionUsage, &parsed_expr);
@@ -4529,7 +4712,7 @@ impl<'src> Parser<'src> {
                 self.expect(TokenKind::Rpar);
 
                 parsed_expr.is_parenthesized = true;
-                parsed_expr.parameter_borrow = first_borrow;
+                parsed_expr.parameter_modifiers = first_modifiers;
                 parsed_expr
             }
         }
@@ -4587,13 +4770,13 @@ impl<'src> Parser<'src> {
     fn parse_anon_named_tuple_type(
         &mut self,
         start: TextSize,
-        first_borrow: ParameterBorrow,
+        first_modifiers: CallableParameterModifiers,
     ) -> ast::ExprTuple {
         self.parse_anon_named_tuple_fields(
             start,
             /* is_type_form = */ true,
             None,
-            first_borrow,
+            first_modifiers,
         )
     }
 
@@ -4605,7 +4788,7 @@ impl<'src> Parser<'src> {
             start,
             /* is_type_form = */ false,
             None,
-            ParameterBorrow::None,
+            CallableParameterModifiers::NONE,
         )
     }
 
@@ -4616,14 +4799,14 @@ impl<'src> Parser<'src> {
         &mut self,
         start: TextSize,
         first_positional: Expr,
-        first_borrow: ParameterBorrow,
+        first_modifiers: CallableParameterModifiers,
         is_type_form: bool,
     ) -> ast::ExprTuple {
         self.parse_anon_named_tuple_fields(
             start,
             is_type_form,
-            Some((first_positional, first_borrow)),
-            ParameterBorrow::None,
+            Some((first_positional, first_modifiers)),
+            CallableParameterModifiers::NONE,
         )
     }
 
@@ -4642,8 +4825,8 @@ impl<'src> Parser<'src> {
         &mut self,
         start: TextSize,
         is_type_form: bool,
-        prefix_positional: Option<(Expr, ParameterBorrow)>,
-        mut pending_borrow: ParameterBorrow,
+        prefix_positional: Option<(Expr, CallableParameterModifiers)>,
+        mut pending_modifiers: CallableParameterModifiers,
     ) -> ast::ExprTuple {
         let separator = if is_type_form {
             TokenKind::Colon
@@ -4654,10 +4837,10 @@ impl<'src> Parser<'src> {
         // basedpython: the type form doubles as a callable's parameter list, so
         // its fields may carry `local` / `once`. The value form never does — the
         // modifier scan does not fire on a `name = value` field
-        let mut borrows: Vec<ParameterBorrow> = Vec::new();
+        let mut modifiers: Vec<CallableParameterModifiers> = Vec::new();
 
-        if let Some((first, first_borrow)) = prefix_positional {
-            record_parameter_borrow(&mut borrows, elts.len(), first_borrow);
+        if let Some((first, first_modifiers)) = prefix_positional {
+            record_parameter_modifiers(&mut modifiers, elts.len(), first_modifiers);
             elts.push(first);
             // The caller has already verified there's a comma here.
             self.expect(TokenKind::Comma);
@@ -4684,13 +4867,19 @@ impl<'src> Parser<'src> {
                 break;
             }
 
-            let borrow = match std::mem::take(&mut pending_borrow) {
-                ParameterBorrow::None => self.skip_callable_type_modifiers(),
+            let element_modifiers = match std::mem::take(&mut pending_modifiers) {
+                pending if pending.is_empty() => self.skip_callable_type_modifiers(),
                 pending => pending,
             };
             let elts_before = elts.len();
             if self.at(TokenKind::Rpar) {
                 break;
+            }
+            // a `/` or `*` marker, or a variadic, after a named field makes the type
+            // form a parameter list, `(level: str, /)` or `(fn: F, *, name: str)`,
+            // which the parameter list's own parser reads from here on
+            if is_type_form && self.at_parameter_spec_marker() {
+                return self.parse_extended_tuple(start, elts, modifiers, None, element_modifiers);
             }
 
             let field_start = self.node_start();
@@ -4754,7 +4943,7 @@ impl<'src> Parser<'src> {
             }
 
             if elts.len() > elts_before {
-                record_parameter_borrow(&mut borrows, elts.len() - 1, borrow);
+                record_parameter_modifiers(&mut modifiers, elts.len() - 1, element_modifiers);
             }
 
             if self.eat(TokenKind::Comma) {
@@ -4774,7 +4963,7 @@ impl<'src> Parser<'src> {
             is_anon_named_tuple: is_type_form,
             is_anon_named_tuple_value: !is_type_form,
             callable_shape: CallableParameterShape {
-                borrows: borrows.into_boxed_slice(),
+                modifiers: modifiers.into_boxed_slice(),
                 ..CallableParameterShape::default()
             }
             .into_stored(),
@@ -4782,22 +4971,36 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// basedpython: whether the current token starts a parameter list's `/` or
+    /// `*` marker or one of its variadics, `*args: T` / `*: T` / `**kwargs: T` /
+    /// `**: T`, rather than an element of a tuple
+    fn at_parameter_spec_marker(&mut self) -> bool {
+        match (self.current_token_kind(), self.peek()) {
+            (TokenKind::Slash | TokenKind::Star, TokenKind::Comma | TokenKind::Rpar)
+            | (TokenKind::Star | TokenKind::DoubleStar, TokenKind::Colon) => true,
+            (TokenKind::Star | TokenKind::DoubleStar, TokenKind::Identifier) => {
+                self.peek2().1 == TokenKind::Colon
+            }
+            _ => false,
+        }
+    }
+
     /// Parses a parenthesized tuple, switching to Parameters spec parsing if
     /// a `/` or standalone `*` marker is encountered mid-list. The first
     /// element has already been parsed; the current token is `,`.
     ///
-    /// `first_borrow` is the `local` / `once` modifier that element was written
+    /// `first_modifiers` is the `local` / `once` modifier that element was written
     /// with, which the caller consumed before parsing it
     fn parse_tuple_or_parameters_spec(
         &mut self,
         first_element: Expr,
-        first_borrow: ParameterBorrow,
+        first_modifiers: CallableParameterModifiers,
         start: TextSize,
         outer: ExpressionContext,
     ) -> ast::ExprTuple {
         let mut elts = vec![first_element];
-        let mut borrows = Vec::new();
-        record_parameter_borrow(&mut borrows, 0, first_borrow);
+        let mut modifiers = Vec::new();
+        record_parameter_modifiers(&mut modifiers, 0, first_modifiers);
         if !self.at_sequence_end() {
             self.expect(TokenKind::Comma);
         }
@@ -4809,7 +5012,7 @@ impl<'src> Parser<'src> {
 
             // basedpython: strip a `local` / `once` modifier on this callable
             // parameter before dispatching on markers / named fields
-            let borrow = self.skip_callable_type_modifiers();
+            let element_modifiers = self.skip_callable_type_modifiers();
             if self.at(TokenKind::Rpar) {
                 break;
             }
@@ -4834,7 +5037,7 @@ impl<'src> Parser<'src> {
                 self.error_if_not_basedpython(
                     "Parameters spec syntax is not valid in .py files".to_string(),
                 );
-                return self.continue_parameters_spec(start, elts, borrows, borrow);
+                return self.continue_parameters_spec(start, elts, modifiers, element_modifiers);
             }
 
             // basedpython: a `Name : type` field also switches to spec form
@@ -4846,7 +5049,7 @@ impl<'src> Parser<'src> {
                 self.error_if_not_basedpython(
                     "Parameters spec syntax is not valid in .py files".to_string(),
                 );
-                return self.continue_parameters_spec(start, elts, borrows, borrow);
+                return self.continue_parameters_spec(start, elts, modifiers, element_modifiers);
             }
 
             // basedpython: anonymous-named-tuple value form `Name = expr`
@@ -4864,7 +5067,7 @@ impl<'src> Parser<'src> {
             let parsed = self.parse_named_expression_or_higher(
                 ExpressionContext::starred_bitwise_or().inheriting_type_expression(outer),
             );
-            record_parameter_borrow(&mut borrows, elts.len(), borrow);
+            record_parameter_modifiers(&mut modifiers, elts.len(), element_modifiers);
             elts.push(parsed.expr);
 
             if self.eat(TokenKind::Comma) {
@@ -4884,7 +5087,7 @@ impl<'src> Parser<'src> {
             is_anon_named_tuple: false,
             is_anon_named_tuple_value: false,
             callable_shape: CallableParameterShape {
-                borrows: borrows.into_boxed_slice(),
+                modifiers: modifiers.into_boxed_slice(),
                 ..CallableParameterShape::default()
             }
             .into_stored(),
@@ -4952,10 +5155,10 @@ impl<'src> Parser<'src> {
         &mut self,
         start: TextSize,
         elts: Vec<Expr>,
-        borrows: Vec<ParameterBorrow>,
-        pending_borrow: ParameterBorrow,
+        modifiers: Vec<CallableParameterModifiers>,
+        pending_modifiers: CallableParameterModifiers,
     ) -> ast::ExprTuple {
-        self.parse_extended_tuple(start, elts, borrows, None, pending_borrow)
+        self.parse_extended_tuple(start, elts, modifiers, None, pending_modifiers)
     }
 
     /// Parses a basedpython extended-tuple / parameter spec like
@@ -4973,38 +5176,38 @@ impl<'src> Parser<'src> {
     /// - bare `*`     → tracked in `parameter_star` (index in elts)
     ///
     /// The opening `(` has already been consumed; `start` points at it.
-    /// `prefix_borrow` is the `local` / `once` modifier `prefix_positional` was
+    /// `prefix_modifiers` is the `local` / `once` modifier `prefix_positional` was
     /// written with, when the caller consumed one before parsing it
     fn parse_parameters_spec(
         &mut self,
         start: TextSize,
         prefix_positional: Option<Expr>,
-        prefix_borrow: ParameterBorrow,
+        prefix_modifiers: CallableParameterModifiers,
     ) -> ast::ExprTuple {
         self.parse_extended_tuple(
             start,
             Vec::new(),
             Vec::new(),
-            prefix_positional.map(|first| (first, prefix_borrow)),
-            ParameterBorrow::None,
+            prefix_positional.map(|first| (first, prefix_modifiers)),
+            CallableParameterModifiers::NONE,
         )
     }
 
-    /// `borrows` is the modifier shape recorded for `elts` so far;
-    /// `pending_borrow` is one the caller already consumed for the *next*
+    /// `modifiers` is the modifier shape recorded for `elts` so far;
+    /// `pending_modifiers` is one the caller already consumed for the *next*
     /// element, which this parse is resuming in the middle of
     fn parse_extended_tuple(
         &mut self,
         start: TextSize,
         mut elts: Vec<Expr>,
-        mut borrows: Vec<ParameterBorrow>,
-        prefix_positional: Option<(Expr, ParameterBorrow)>,
-        mut pending_borrow: ParameterBorrow,
+        mut modifiers: Vec<CallableParameterModifiers>,
+        prefix_positional: Option<(Expr, CallableParameterModifiers)>,
+        mut pending_modifiers: CallableParameterModifiers,
     ) -> ast::ExprTuple {
         let mut slash: Option<u32> = None;
         let mut star: Option<u32> = None;
-        if let Some((first, first_borrow)) = prefix_positional {
-            record_parameter_borrow(&mut borrows, elts.len(), first_borrow);
+        if let Some((first, first_modifiers)) = prefix_positional {
+            record_parameter_modifiers(&mut modifiers, elts.len(), first_modifiers);
             elts.push(first);
             self.expect(TokenKind::Comma);
         }
@@ -5017,8 +5220,8 @@ impl<'src> Parser<'src> {
             // basedpython: strip a `local` / `once` modifier prefixing this
             // callable parameter's type. a modifier the caller already consumed
             // belongs to the first element parsed here
-            let borrow = match std::mem::take(&mut pending_borrow) {
-                ParameterBorrow::None => self.skip_callable_type_modifiers(),
+            let element_modifiers = match std::mem::take(&mut pending_modifiers) {
+                pending if pending.is_empty() => self.skip_callable_type_modifiers(),
                 pending => pending,
             };
             let elts_before = elts.len();
@@ -5221,7 +5424,7 @@ impl<'src> Parser<'src> {
             // `*` separator pushes none — so the modifier belongs to the element
             // this iteration added, if it added one
             if elts.len() > elts_before {
-                record_parameter_borrow(&mut borrows, elts.len() - 1, borrow);
+                record_parameter_modifiers(&mut modifiers, elts.len() - 1, element_modifiers);
             }
 
             if self.eat(TokenKind::Comma) {
@@ -5259,7 +5462,7 @@ impl<'src> Parser<'src> {
             callable_shape: CallableParameterShape {
                 slash,
                 star,
-                borrows: borrows.into_boxed_slice(),
+                modifiers: modifiers.into_boxed_slice(),
                 type_params: None,
                 raises: None,
             }
@@ -6005,7 +6208,7 @@ pub(super) struct ParsedExpr {
     /// when it is the sole element of a callable type's parameter list — the
     /// `local` of `(local int) -> None`. A multi-element list records its
     /// modifiers on the tuple instead
-    pub(super) parameter_borrow: ParameterBorrow,
+    pub(super) parameter_modifiers: CallableParameterModifiers,
 }
 
 impl ParsedExpr {
@@ -6030,33 +6233,33 @@ impl From<Expr> for ParsedExpr {
         ParsedExpr {
             expr,
             is_parenthesized: false,
-            parameter_borrow: ParameterBorrow::None,
+            parameter_modifiers: CallableParameterModifiers::NONE,
         }
     }
 }
 
-/// basedpython: record `borrow` for the element at `index` of a callable
+/// basedpython: record `element` for the element at `index` of a callable
 /// parameter list under construction.
 ///
 /// The list stays sparse: a list where nothing was written never allocates, and
 /// the leading unmodified elements are only padded once a modifier appears. The
 /// result is either empty or exactly as long as the elements, which is what
-/// [`ExprTuple::parameter_borrow`] and [`ExprCallableType::parameter_borrow`]
+/// [`ExprTuple::parameter_modifiers`] and [`ExprCallableType::parameter_modifiers`]
 /// expect.
 ///
-/// [`ExprTuple::parameter_borrow`]: ast::ExprTuple::parameter_borrow
-/// [`ExprCallableType::parameter_borrow`]: ast::ExprCallableType::parameter_borrow
-fn record_parameter_borrow(
-    borrows: &mut Vec<ParameterBorrow>,
+/// [`ExprTuple::parameter_modifiers`]: ast::ExprTuple::parameter_modifiers
+/// [`ExprCallableType::parameter_modifiers`]: ast::ExprCallableType::parameter_modifiers
+fn record_parameter_modifiers(
+    modifiers: &mut Vec<CallableParameterModifiers>,
     index: usize,
-    borrow: ParameterBorrow,
+    element: CallableParameterModifiers,
 ) {
-    if !borrow.is_borrow() {
+    if element.is_empty() {
         return;
     }
-    debug_assert!(borrows.len() <= index, "elements are recorded in order");
-    borrows.resize(index, ParameterBorrow::None);
-    borrows.push(borrow);
+    debug_assert!(modifiers.len() <= index, "elements are recorded in order");
+    modifiers.resize(index, CallableParameterModifiers::NONE);
+    modifiers.push(element);
 }
 
 /// basedpython: the name a keyword argument written in one of the flexible
@@ -6426,5 +6629,16 @@ impl From<InterpolatedStringData> for TString {
             flags: value.flags.into(),
             node_index: AtomicNodeIndex::NONE,
         }
+    }
+}
+
+/// basedpython: the keyword of the first modifier in `modifiers`, `None` when none was written
+fn parameter_modifier_name(modifiers: CallableParameterModifiers) -> Option<&'static str> {
+    if modifiers.is_context {
+        Some("context")
+    } else if modifiers.borrow.is_borrow() {
+        Some(modifiers.borrow.as_str())
+    } else {
+        None
     }
 }

@@ -42,6 +42,7 @@ Module(
                                     annotation: None,
                                     is_context: false,
                                     is_some: false,
+                                    borrow: None,
                                 },
                                 default: Some(
                                     Lambda(
@@ -69,6 +70,7 @@ Module(
                                                                 annotation: None,
                                                                 is_context: false,
                                                                 is_some: false,
+                                                                borrow: None,
                                                             },
                                                             default: None,
                                                         },
@@ -149,6 +151,7 @@ Module(
                                     annotation: None,
                                     is_context: false,
                                     is_some: false,
+                                    borrow: None,
                                 },
                                 default: Some(
                                     If(
@@ -242,6 +245,7 @@ Module(
                                     annotation: None,
                                     is_context: false,
                                     is_some: false,
+                                    borrow: None,
                                 },
                                 default: Some(
                                     Await(
@@ -319,6 +323,7 @@ Module(
                                     annotation: None,
                                     is_context: false,
                                     is_some: false,
+                                    borrow: None,
                                 },
                                 default: Some(
                                     Yield(

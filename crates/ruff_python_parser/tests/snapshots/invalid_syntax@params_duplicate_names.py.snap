@@ -42,6 +42,7 @@ Module(
                                     annotation: None,
                                     is_context: false,
                                     is_some: false,
+                                    borrow: None,
                                 },
                                 default: None,
                             },
@@ -60,6 +61,7 @@ Module(
                                     annotation: None,
                                     is_context: false,
                                     is_some: false,
+                                    borrow: None,
                                 },
                                 default: Some(
                                     NumberLiteral(
@@ -87,6 +89,7 @@ Module(
                                 annotation: None,
                                 is_context: false,
                                 is_some: false,
+                                borrow: None,
                             },
                         ),
                         kwonlyargs: [
@@ -105,6 +108,7 @@ Module(
                                     annotation: None,
                                     is_context: false,
                                     is_some: false,
+                                    borrow: None,
                                 },
                                 default: None,
                             },
@@ -132,6 +136,7 @@ Module(
                                     ),
                                     is_context: false,
                                     is_some: false,
+                                    borrow: None,
                                 },
                                 default: None,
                             },
@@ -149,6 +154,7 @@ Module(
                                 annotation: None,
                                 is_context: false,
                                 is_some: false,
+                                borrow: None,
                             },
                         ),
                     },

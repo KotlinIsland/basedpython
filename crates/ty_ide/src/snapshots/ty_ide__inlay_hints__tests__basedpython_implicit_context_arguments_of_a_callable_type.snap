@@ -1,0 +1,20 @@
+---
+source: crates/ty_ide/src/inlay_hints.rs
+expression: "test.inlay_hints_with_settings(&InlayHintSettings\n{ implicit_arguments: true, ..InlayHintSettings::none() })"
+---
+
+def serve(handler: (int, context level: str) -> None) -> None:
+    context name = 'info'
+    handler(1[, level=name])
+
+---------------------------------------------
+info[inlay-hint-location]: Inlay Hint Target
+ --> main.by:3:13
+  |
+3 |     context name = 'info'
+  |             ^^^^
+info: Source
+ --> main2.py:4:23
+  |
+4 |     handler(1[, level=name])
+  |                       ^^^^

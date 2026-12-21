@@ -120,6 +120,14 @@ impl ContextLowerer<'_, '_> {
         {
             return;
         }
+        // a call through an implicit receiver, `receiver.handler()`, is re-emitted whole too,
+        // as `handler(receiver)`, which writes the `context` arguments itself
+        if let Expr::Attribute(attr) = call.func.as_ref()
+            && attr.ctx.is_load()
+            && self.types.is_implicit_receiver_attribute(attr)
+        {
+            return;
+        }
         let implicit = match self.types.implicit_context_arguments(call) {
             Ok(implicit) if implicit.is_empty() => return,
             Ok(implicit) => implicit,
@@ -419,6 +427,76 @@ mod tests {
     }
 
     #[test]
+    fn a_block_binds_the_callback_ahead_of_a_context_parameter() {
+        // the block binds the last parameter that isn't `context`, and a callee written
+        // without parentheses has its `context` arguments written into the call the block
+        // makes
+        check(
+            indoc! {r#"
+                def each(fn: () -> None, context level: str): ...
+
+                def run():
+                    context level = "info"
+                    each():
+                        pass
+                    each:
+                        pass
+            "#},
+            indoc! {r#"
+                from typing import Callable
+                def each(fn: Callable[[], None], level: str): ...
+
+                def run():
+                    level = "info"
+                    def _trailing_lambda_0(it=None):
+                        pass
+                    each(level=level, fn=_trailing_lambda_0)
+                    def _trailing_lambda_1(it=None):
+                        pass
+                    each(fn=_trailing_lambda_1, level=level)
+            "#},
+        );
+    }
+
+    #[test]
+    fn a_call_through_an_alias_of_a_callable_type_receives_implicit_argument() {
+        let out = transpile(
+            indoc! {r#"
+                type Handler = (int, context level: str) -> str
+
+                def serve(handler: Handler) -> str:
+                    context level = "info"
+                    return handler(1)
+            "#},
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("return handler(1, level=level)"),
+            "got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn a_call_through_an_implicit_receiver_receives_implicit_argument() {
+        // the receiver lowering writes the whole call, the `context` arguments included
+        let out = transpile(
+            indoc! {r#"
+                def serve(handler: int.(context level: str) -> str) -> str:
+                    context level = "info"
+                    receiver = 5
+                    return receiver.handler()
+            "#},
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("return handler(receiver, level=level)"),
+            "got:\n{out}"
+        );
+    }
+
+    #[test]
     fn block_carrying_call_receives_implicit_argument() {
         // a call that carries a trailing block is still a call: its `context`
         // parameter is filled like any other, ahead of the block's own keyword
@@ -692,6 +770,51 @@ mod tests {
 
                 s1 = "asdf"
                 f(2)
+            "#},
+        );
+    }
+
+    #[test]
+    fn a_call_through_a_callable_type_receives_the_implicit_argument() {
+        let out = transpile(
+            indoc! {r#"
+                def serve(handler: (int, context level: str) -> str):
+                    context level = "info"
+                    handler(1)
+            "#},
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(out.contains("    handler(1, level=level)\n"), "got: {out}");
+    }
+
+    #[test]
+    fn a_function_through_a_paramspec_receives_the_implicit_argument() {
+        check(
+            indoc! {r#"
+                def deco[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P) -> R:
+                    return fn
+
+                @deco
+                def f(a: int, context b: str) -> str:
+                    return b
+
+                context s1 = "asdf"
+                f(1)
+            "#},
+            indoc! {r#"
+                from typing import Callable, TypeVar, ParamSpec
+                _P = ParamSpec("_P")
+                _R = TypeVar("_R")
+                def deco(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+                    return fn
+
+                @deco
+                def f(a: int, b: str) -> str:
+                    return b
+
+                s1 = "asdf"
+                f(1, b=s1)
             "#},
         );
     }

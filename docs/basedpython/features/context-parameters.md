@@ -103,8 +103,64 @@ and an untyped `it` offers nothing rather than fitting every parameter
 a `context` parameter receives its implicit argument by keyword, so it must
 not sit where explicit positional arguments could land on it. positional
 parameters after a `context` parameter, positional-only `context` parameters,
-and `*args` after a `context` parameter are parse errors. keyword-only
-`context` parameters (after `*`) are unrestricted
+`*args` after a `context` parameter, and a `*args` or `**kwargs` that is itself
+`context` are parse errors, as is a parameter pack after one in a callable type.
+keyword-only `context` parameters (after `*`) are unrestricted
+
+`context` modifies a parameter, so it is a parse error anywhere else, as in an
+anonymous named tuple `(context a: int, b: str)`
+
+a [trailing block](trailing-lambdas.md#binding) binds the last parameter that
+isn't `context`, so a callee may take its `context` parameters after the
+callback. a block never fills a `context` callback, which is passed by keyword
+
+## callable types
+
+a [callable type](callable.md) declares a `context` parameter the way a `def`
+does, under the same placement rules, and a call through a value of the type
+fills it as a call of a function would:
+
+```by
+def serve(handler: (int, context level: str) -> None):
+    context level = "info"
+    handler(1)          # ok — `level` is passed implicitly
+```
+
+a function with a required `context` parameter is assignable to a callable type
+that declares the parameter, and not to one that leaves it out, as for any
+required keyword parameter the target lacks:
+
+```by
+def log(message: str, context level: str): ...
+
+kept: (str, context level: str) -> None = log  # ok
+lost: (str) -> None = log  # error: nothing could pass `level`
+```
+
+a [parameter specification](generics.md#parameter-specifications) captures a
+function's `context` parameters along with the rest of its signature, so a
+decorator typed `(**P) -> R` returns a callable whose calls are still filled.
+written after the pack, a `context` parameter is added to whatever the pack
+holds:
+
+```by
+class Trace: ...
+
+def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R:
+    def inner(*args: *P, context trace: Trace, **kwargs: **P) -> R:
+        return fn(*args, **kwargs)
+    return inner
+
+@traced
+def fetch(url: str) -> bytes:
+    return url.encode()
+
+context trace = Trace()
+data = fetch("https://example.com")  # `trace` is passed implicitly
+```
+
+a parameter specification carries a parameter's `context` modifier, and not its
+[`local` / `once`](local-lifetimes.md) one
 
 ## lowering
 
@@ -142,10 +198,10 @@ pass the argument themselves
 ## limitations
 
 - resolution happens only at direct call expressions (`f(...)`) whose callee
-    is a plain function or bound method. constructors, `__call__` instances,
-    union-typed callees, dunder dispatch, and calls with `*` / `**` unpacking
-    all keep the plain missing-argument behaviour — pass the argument
-    explicitly there
+    is a function, a bound method or a value of a callable type. constructors,
+    `__call__` instances, union-typed callees, dunder dispatch, and calls with
+    `*` / `**` unpacking all keep the plain missing-argument behaviour — pass
+    the argument explicitly there
 
 - an **overloaded** callee is filled only where its overloads agree. which
     overload a call selects is decided by the arguments it is given, so the
@@ -190,6 +246,12 @@ pass the argument themselves
     name is not filled implicitly either: which of those parameters a keyword
     `_` names is not decided yet. pass the argument positionally, or give the
     parameter a name of its own
+
+- python has no spelling for a `context` parameter added to a parameter
+    specification, `(**P, context trace: Trace) -> R`: PEP 612 allows no
+    parameter between `*args: P.args` and `**kwargs: P.kwargs`. the lowering
+    writes it there all the same, which runs, and which a python type checker
+    reports
 
 ## inlay hints
 

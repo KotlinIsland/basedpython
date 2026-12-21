@@ -2119,6 +2119,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             annotation,
             is_context: _,
             is_some: _,
+            borrow: _,
         } = parameter;
 
         if let Some(annotation) = annotation.as_deref() {

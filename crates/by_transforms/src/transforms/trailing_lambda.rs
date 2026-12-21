@@ -48,6 +48,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::source_util::line_indent;
+use crate::WrittenNames;
 use crate::functions::FunctionRecord;
 use crate::type_info::{CaptureKind, TypeInfo};
 use ty_python_semantic::ImplicitReceiverReference;
@@ -61,7 +62,9 @@ pub(crate) const RECEIVER_PARAMETER: &str = "_by_self";
 
 struct TrailingLambdaLower<'a, 'src> {
     source: &'src str,
+    written: WrittenNames<'src>,
     types: &'a dyn TypeInfo,
+    errors: Vec<String>,
     edits: Vec<(TextRange, Vec<Fragment>)>,
     /// monotonic across the file so sibling lambdas get distinct names
     counter: usize,
@@ -235,10 +238,26 @@ impl TrailingLambdaLower<'_, '_> {
             _ => None,
         };
         let keyword = self.types.trailing_lambda_keyword(signature_callee);
-        let trailing_argument = match &keyword {
+        let mut trailing_argument = match &keyword {
             Some(keyword) => format!("{keyword}={name}"),
             None => name.clone(),
         };
+        // a callee written without parentheses has no argument list for the `context`
+        // lowering to complete, so the call made here writes its `context` arguments too
+        if plain_call.is_none() {
+            match self
+                .types
+                .implicit_block_context_arguments(signature_callee)
+            {
+                Ok(implicit) => {
+                    for argument in implicit {
+                        trailing_argument.push_str(", ");
+                        trailing_argument.push_str(&argument.keyword(self.written));
+                    }
+                }
+                Err(error) => self.errors.push(error),
+            }
+        }
 
         // basedpython: a `once` block runs exactly once, so its `return` targets
         // the enclosing function. collect the block's returns; when present, a
@@ -449,11 +468,12 @@ impl<'ast> Visitor<'ast> for TrailingLambdaLower<'_, '_> {
 
 pub(crate) struct TrailingLambdaPass<'src> {
     source: &'src str,
+    written: WrittenNames<'src>,
 }
 
 impl<'src> TrailingLambdaPass<'src> {
-    pub(crate) fn new(source: &'src str) -> Self {
-        Self { source }
+    pub(crate) fn new(source: &'src str, written: WrittenNames<'src>) -> Self {
+        Self { source, written }
     }
 }
 
@@ -461,7 +481,9 @@ impl TypeAwarePass for TrailingLambdaPass<'_> {
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
         let mut inner = TrailingLambdaLower {
             source: self.source,
+            written: self.written,
             types,
+            errors: Vec::new(),
             edits: Vec::new(),
             counter: 0,
             enclosing: TextRange::default(),
@@ -471,6 +493,7 @@ impl TypeAwarePass for TrailingLambdaPass<'_> {
             inner.visit_stmt(stmt);
         }
         ctx.template_edits.extend(inner.edits);
+        ctx.errors.extend(inner.errors);
     }
 }
 

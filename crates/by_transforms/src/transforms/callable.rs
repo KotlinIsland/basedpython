@@ -738,6 +738,7 @@ impl<'src> CallableSyntax<'src> {
         }
         let names = lowered.names;
         let mut star_emitted = false;
+        let mut trailing_kwargs: Option<String> = None;
         for (i, arg) in args.iter().enumerate() {
             if Some(i) == slash {
                 parts.push("/".to_owned());
@@ -794,6 +795,22 @@ impl<'src> CallableSyntax<'src> {
                                         .push(format!("{name}: {}", self.quotes.quote(&member_ty)));
                                 }
                             }
+                            // what follows a parameter pack is keyword-only, `(**P, k: K)`,
+                            // which python spells between the pack's two halves
+                            Some(UnpackedKwargsLowering::ParameterPack)
+                                if i + 1 < args.len() && trailing_kwargs.is_none() =>
+                            {
+                                let pack = self.rewrite_or_leaf(&inner.value);
+                                parts.push(format!(
+                                    "*args: {}",
+                                    self.quotes.quote(&format!("{pack}.args"))
+                                ));
+                                star_emitted = true;
+                                trailing_kwargs = Some(format!(
+                                    "**kwargs: {}",
+                                    self.quotes.quote(&format!("{pack}.kwargs"))
+                                ));
+                            }
                             Some(UnpackedKwargsLowering::ParameterPack) | None => {
                                 let ty = self.quotes.quote(&self.rewrite_or_leaf(&inner.value));
                                 parts.push(format!("**kwargs: {ty}"));
@@ -827,6 +844,7 @@ impl<'src> CallableSyntax<'src> {
         if Some(after_last) == star && !star_emitted {
             parts.push("*".to_owned());
         }
+        parts.extend(trailing_kwargs);
         parts.join(", ")
     }
 
@@ -2339,6 +2357,40 @@ mod tests {
         .unwrap();
         assert!(
             out.contains("def __call__(self, _0: \"int\", *args: \"*_Args\") -> \"object\": ..."),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn keyword_parameters_after_a_paramspec_sit_between_its_halves() {
+        // python has no spelling for keywords added to a `ParamSpec`: PEP 612 allows no
+        // parameter between `*args: P.args` and `**kwargs: P.kwargs`. they are written there
+        // all the same, the one place python's syntax takes them, which a python type checker
+        // reports
+        let out = transpile(
+            "def f[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: str) -> R: ...\n",
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains(
+                "def __call__(self, *args: \"_P.args\", trace: \"str\", \
+                 **kwargs: \"_P.kwargs\") -> \"_R\": ..."
+            ),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn a_context_parameter_of_a_callable_type_lowers_to_a_positional_or_keyword_one() {
+        // the call through the value passes it by keyword, which such a parameter takes
+        let out = transpile(
+            "f: (int, context level: str) -> str\n",
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("def __call__(self, _0: \"int\", /, level: \"str\") -> \"str\": ..."),
             "got: {out}"
         );
     }

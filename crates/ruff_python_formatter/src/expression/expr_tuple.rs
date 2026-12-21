@@ -1,7 +1,7 @@
 use ruff_formatter::{FormatRuleWithOptions, format_args};
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::helpers::is_top_star_marker;
-use ruff_python_ast::{Expr, ExprTuple};
+use ruff_python_ast::{CallableParameterModifiers, Expr, ExprTuple};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::builders::parenthesize_if_expands;
@@ -158,6 +158,7 @@ impl FormatNodeRule<ExprTuple> for FormatExprTuple {
             [] => empty_parenthesized("(", dangling, ")").fmt(f),
             [single] => match self.parentheses {
                 TupleParentheses::Preserve if !is_parenthesized => {
+                    ParameterModifiers::of(item, 0).fmt(f)?;
                     single.format().fmt(f)?;
                     // The `TupleParentheses::Preserve` is only set by subscript expression
                     // formatting. With PEP 646, a single element starred expression in the slice
@@ -183,9 +184,13 @@ impl FormatNodeRule<ExprTuple> for FormatExprTuple {
                 _ =>
                 // A single element tuple always needs parentheses and a trailing comma, except when inside of a subscript
                 {
-                    parenthesized("(", &format_args![single.format(), token(",")], ")")
-                        .with_dangling_comments(dangling)
-                        .fmt(f)
+                    parenthesized(
+                        "(",
+                        &format_args![ParameterModifiers::of(item, 0), single.format(), token(",")],
+                        ")",
+                    )
+                    .with_dangling_comments(dangling)
+                    .fmt(f)
                 }
             },
             // If the tuple has parentheses, we generally want to keep them. The exception are for
@@ -237,9 +242,46 @@ impl<'a> ExprSequence<'a> {
 
 impl Format<PyFormatContext<'_>> for ExprSequence<'_> {
     fn fmt(&self, f: &mut PyFormatter) -> FormatResult<()> {
-        f.join_comma_separated(self.tuple.end())
-            .nodes(&self.tuple.elts)
-            .finish()
+        let mut joiner = f.join_comma_separated(self.tuple.end());
+        if ParameterModifiers::any_in(self.tuple) {
+            for (index, elt) in self.tuple.elts.iter().enumerate() {
+                joiner.entry(
+                    elt,
+                    &format_args![ParameterModifiers::of(self.tuple, index), elt.format()],
+                );
+            }
+        } else {
+            joiner.nodes(&self.tuple.elts);
+        }
+        joiner.finish()
+    }
+}
+
+/// basedpython: the modifiers a tuple's element was written with where the tuple is a
+/// parameter list, `context` ahead of `local` / `once`, as in `W[(str, context level: str)]`.
+/// the element's own node starts after them, so they are written ahead of it
+#[derive(Clone, Copy)]
+struct ParameterModifiers(CallableParameterModifiers);
+
+impl ParameterModifiers {
+    fn of(tuple: &ExprTuple, index: usize) -> Self {
+        Self(tuple.parameter_modifiers(index))
+    }
+
+    fn any_in(tuple: &ExprTuple) -> bool {
+        (0..tuple.elts.len()).any(|index| !tuple.parameter_modifiers(index).is_empty())
+    }
+}
+
+impl Format<PyFormatContext<'_>> for ParameterModifiers {
+    fn fmt(&self, f: &mut PyFormatter) -> FormatResult<()> {
+        if self.0.is_context {
+            ruff_formatter::write!(f, [token("context"), space()])?;
+        }
+        if !self.0.borrow.is_none() {
+            ruff_formatter::write!(f, [token(self.0.borrow.as_str()), space()])?;
+        }
+        Ok(())
     }
 }
 
@@ -264,7 +306,8 @@ impl Format<PyFormatContext<'_>> for AnonNamedTupleFields<'_> {
         // Type form gets a trailing space after `:` (PEP 8); value form does
         // not insert space around `=` (Python keyword-argument convention).
         let needs_space_after = sep_token == ":";
-        for elt in &self.tuple.elts {
+        for (index, elt) in self.tuple.elts.iter().enumerate() {
+            let modifiers = ParameterModifiers::of(self.tuple, index);
             // Mixed positional + named: a bare expression is a positional
             // field and renders verbatim. An `Expr::Named` node carries the
             // field name and value with the form-appropriate separator.
@@ -272,6 +315,7 @@ impl Format<PyFormatContext<'_>> for AnonNamedTupleFields<'_> {
                 joiner.entry(
                     elt,
                     &format_with(|f| {
+                        modifiers.fmt(f)?;
                         if needs_space_after {
                             ruff_formatter::write!(
                                 f,
@@ -295,7 +339,7 @@ impl Format<PyFormatContext<'_>> for AnonNamedTupleFields<'_> {
                     }),
                 );
             } else {
-                joiner.entry(elt, &elt.format());
+                joiner.entry(elt, &format_args![modifiers, elt.format()]);
             }
         }
         joiner.finish()
@@ -333,6 +377,7 @@ impl Format<PyFormatContext<'_>> for ParameterShapeFields<'_> {
             {
                 joiner.entry(elt, &format_with(|f| token("*").fmt(f)));
             }
+            let modifiers = ParameterModifiers::of(self.tuple, i);
             match elt {
                 Expr::Named(named) => match named.target.as_ref() {
                     Expr::Starred(starred) => match starred.value.as_ref() {
@@ -341,6 +386,7 @@ impl Format<PyFormatContext<'_>> for ParameterShapeFields<'_> {
                             joiner.entry(
                                 elt,
                                 &format_with(|f| {
+                                    modifiers.fmt(f)?;
                                     token("**").fmt(f)?;
                                     inner_inner.value.format().fmt(f)?;
                                     token(":").fmt(f)?;
@@ -361,6 +407,7 @@ impl Format<PyFormatContext<'_>> for ParameterShapeFields<'_> {
                             joiner.entry(
                                 elt,
                                 &format_with(|f| {
+                                    modifiers.fmt(f)?;
                                     token("*").fmt(f)?;
                                     if !anonymous {
                                         starred.value.format().fmt(f)?;
@@ -377,6 +424,7 @@ impl Format<PyFormatContext<'_>> for ParameterShapeFields<'_> {
                         joiner.entry(
                             elt,
                             &format_with(|f| {
+                                modifiers.fmt(f)?;
                                 named.target.format().fmt(f)?;
                                 token(":").fmt(f)?;
                                 space().fmt(f)?;
@@ -394,6 +442,7 @@ impl Format<PyFormatContext<'_>> for ParameterShapeFields<'_> {
                     joiner.entry(
                         elt,
                         &format_with(|f| {
+                            modifiers.fmt(f)?;
                             token("*").fmt(f)?;
                             token(":").fmt(f)?;
                             space().fmt(f)?;
@@ -407,6 +456,7 @@ impl Format<PyFormatContext<'_>> for ParameterShapeFields<'_> {
                         joiner.entry(
                             elt,
                             &format_with(|f| {
+                                modifiers.fmt(f)?;
                                 token("**").fmt(f)?;
                                 token(":").fmt(f)?;
                                 space().fmt(f)?;
@@ -419,6 +469,7 @@ impl Format<PyFormatContext<'_>> for ParameterShapeFields<'_> {
                         joiner.entry(
                             elt,
                             &format_with(|f| {
+                                modifiers.fmt(f)?;
                                 token("*").fmt(f)?;
                                 token(":").fmt(f)?;
                                 space().fmt(f)?;
@@ -428,7 +479,7 @@ impl Format<PyFormatContext<'_>> for ParameterShapeFields<'_> {
                     }
                 },
                 _ => {
-                    joiner.entry(elt, &elt.format());
+                    joiner.entry(elt, &format_args![modifiers, elt.format()]);
                 }
             }
         }

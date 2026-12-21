@@ -68,12 +68,26 @@ class A[P = (int, *: str)]
 A[(bool, a: str, b: str)]
 ```
 
+a parameter specification captures how each parameter is called, its
+[`context`](context-parameters.md) modifier included, so a function passed
+through `f` is filled where it is called. it leaves out the
+[`local` and `once`](local-lifetimes.md) modifiers, which promise what the
+function's body does with the argument, and which the wrapper `f` returns doesn't
+promise
+
 ## concatenate replacement
 
 `Concatenate` is replaced with an unpack:
 
 ```by
 def f[P: (*: *, **: *)](fn: (**P) -> None) -> (int, **P) -> None: ...
+```
+
+parameters written after the unpack are keyword-only, and are added to whatever it
+holds, which `Concatenate` has no spelling for:
+
+```by
+def f[P: (*: *, **: *)](fn: (**P) -> None) -> (**P, context trace: Trace) -> None: ...
 ```
 
 ## forwarding

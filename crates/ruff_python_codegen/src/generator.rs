@@ -12,7 +12,9 @@ use ruff_python_ast::{
     StringLiteralFlags, Suite, TypeParam, TypeParamParamSpec, TypeParamTypeVar,
     TypeParamTypeVarTuple, WithItem,
 };
-use ruff_python_ast::{ParameterWithDefault, TypeParams};
+use ruff_python_ast::{
+    CallableParameterModifiers, ParameterBorrow, ParameterWithDefault, TypeParams,
+};
 use ruff_python_literal::escape::{AsciiEscape, Escape, UnicodeEscape};
 use ruff_source_file::LineEnding;
 
@@ -1765,6 +1767,7 @@ impl<'a> Generator<'a> {
                         &tuple.elts,
                         tuple.parameter_slash(),
                         tuple.parameter_star(),
+                        |index| tuple.parameter_modifiers(index),
                     );
                     // unlike a callable's parameter list, a tuple has no `->` to mark its
                     // parentheses as a parameter list. a lone field that doesn't start with
@@ -1834,6 +1837,7 @@ impl<'a> Generator<'a> {
                     &callable.args,
                     callable.parameter_slash(),
                     callable.parameter_star(),
+                    |index| callable.parameter_modifiers(index),
                 );
                 self.p(") -> ");
                 self.unparse_expr(&callable.returns, precedence::EXPR);
@@ -1901,8 +1905,15 @@ impl<'a> Generator<'a> {
     /// (`(int, /, name: str)`), which share one encoding
     ///
     /// The `/` and `*` markers carry no field of their own: each is an index into `elts`
-    /// naming the field it precedes, and an index of `elts.len()` puts it last
-    fn unparse_parameter_spec(&mut self, elts: &[Expr], slash: Option<u32>, star: Option<u32>) {
+    /// naming the field it precedes, and an index of `elts.len()` puts it last. `modifiers`
+    /// gives the `context`, `local` and `once` each field was written with, by its index
+    fn unparse_parameter_spec(
+        &mut self,
+        elts: &[Expr],
+        slash: Option<u32>,
+        star: Option<u32>,
+        modifiers: impl Fn(usize) -> CallableParameterModifiers,
+    ) {
         let slash = slash.map(|i| i as usize);
         let star = star.map(|i| i as usize);
         let mut first = true;
@@ -1916,6 +1927,10 @@ impl<'a> Generator<'a> {
                 self.p("*");
             }
             self.p_delim(&mut first, ", ");
+            let modifiers = modifiers(i);
+            if self.mode == Mode::BasedPython {
+                self.unparse_parameter_modifiers(modifiers.is_context, modifiers.borrow);
+            }
             self.unparse_parameter_spec_element(elt);
         }
         if Some(elts.len()) == slash {
@@ -2043,10 +2058,10 @@ impl<'a> Generator<'a> {
     }
 
     fn unparse_parameter(&mut self, parameter: &Parameter) {
-        // basedpython surface syntax keeps the `context` prefix; python output
-        // drops it — the lowering passes the argument explicitly instead
-        if self.mode == Mode::BasedPython && parameter.is_context {
-            self.p("context ");
+        // basedpython surface syntax keeps the `context`, `local` and `once` prefixes; python
+        // output drops them — the lowering passes a `context` argument explicitly instead
+        if self.mode == Mode::BasedPython {
+            self.unparse_parameter_modifiers(parameter.is_context, parameter.borrow);
         }
         match &parameter.pattern {
             // the binder is synthetic; the pattern is what was written
@@ -2056,6 +2071,18 @@ impl<'a> Generator<'a> {
         if let Some(ann) = &parameter.annotation {
             self.p(": ");
             self.unparse_expr(ann, precedence::COMMA);
+        }
+    }
+
+    /// basedpython: the modifiers a parameter was written with, `context` ahead of `local` /
+    /// `once` as the parser reads them
+    fn unparse_parameter_modifiers(&mut self, is_context: bool, borrow: ParameterBorrow) {
+        if is_context {
+            self.p("context ");
+        }
+        if borrow.is_borrow() {
+            self.p(borrow.as_str());
+            self.p(" ");
         }
     }
 
@@ -2344,6 +2371,10 @@ mod tests {
     #[test_case::test_case("i: (*Ts) -> None" ; "unpacked pack")]
     #[test_case::test_case("j: (int, *Ts) -> None" ; "unpacked pack after a prefix")]
     #[test_case::test_case("n: (**P) -> None" ; "bare paramspec")]
+    #[test_case::test_case("o: (int, context level: str) -> None" ; "context parameter")]
+    #[test_case::test_case("p: (local int, once fn: () -> None) -> None" ; "borrowed parameters")]
+    #[test_case::test_case("q: (context once body: () -> None) -> None" ; "context and once")]
+    #[test_case::test_case("r: (**P, context trace: str) -> None" ; "keyword after a pack")]
     fn basedpython_callable_type_round_trip(contents: &str) {
         assert_eq!(based_round_trip(contents), contents);
     }
@@ -2362,6 +2393,20 @@ mod tests {
     #[test_case::test_case("q: (int,)" ; "ordinary one element tuple")]
     #[test_case::test_case("r = ()" ; "empty tuple")]
     fn basedpython_parameter_shape_tuple_round_trip(contents: &str) {
+        assert_eq!(based_round_trip(contents), contents);
+    }
+
+    #[test_case::test_case("def f(local x: int, once fn: F):\n    ..." ; "borrowed parameters")]
+    #[test_case::test_case("def f(x: int, *, context level: str):\n    ..." ; "context parameter")]
+    #[test_case::test_case("def f(context once body: F):\n    ..." ; "context and once")]
+    fn basedpython_def_parameter_modifiers_round_trip(contents: &str) {
+        assert_eq!(based_round_trip(contents), contents);
+    }
+
+    /// a parameter list given as a type argument keeps its modifiers
+    #[test]
+    fn basedpython_parameter_list_argument_round_trip() {
+        let contents = "w: W[(str, context level: str)]";
         assert_eq!(based_round_trip(contents), contents);
     }
 

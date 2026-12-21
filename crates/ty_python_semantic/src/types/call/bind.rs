@@ -81,6 +81,7 @@ use crate::types::signatures::{
 use crate::types::tuple::{TupleLength, TupleSpec, TupleSpecBuilder, TupleType, VariableSegment};
 use crate::types::type_alias::walk_type_alias_arguments;
 use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictOpenness, TypedDictSchema};
+use crate::types::typevar::ParamSpecAttrKind;
 
 /// How a keyword-variadic parameter annotated with a type variable aggregates the keyword
 /// arguments that reach it, so the type variable is solved from all of them at once.
@@ -6913,6 +6914,25 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
             }
             self.conditional = false;
             self.match_typed_dict_openness(argument_index, openness);
+        } else if let Some(Type::TypeVar(source)) = keywords.source_type()
+            && source.paramspec_attr(db) == Some(ParamSpecAttrKind::Kwargs)
+            && let Some((parameter_index, parameter)) = self.parameters.keyword_variadic()
+            && parameter.annotated_type() == Type::TypeVar(source)
+        {
+            // basedpython: `**kwargs: P.kwargs` holds the keywords `P` takes, which a callee's own
+            // `**kwargs: P.kwargs` takes, and none of the keyword-only parameters added to `P`
+            // in `(**P, k: K) -> R`, which have to be passed by name
+            let value_type = keywords.value_type(db, env, None);
+            self.assign_argument(
+                argument_index,
+                Argument::Keywords,
+                Some(value_type),
+                InvalidArgumentTypeProvenance::Argument,
+                parameter_index,
+                parameter,
+                false,
+                true,
+            );
         } else {
             // a mapping of unknown keys may hold any of them, or none
             self.conditional = true;
@@ -9024,6 +9044,11 @@ impl<'db> CallInference<'_, 'db> {
             self.call_specialization(inference),
             &mut specialization_errors,
         );
+        self.check_paramspec_suffix_keywords(
+            generic_context,
+            self.call_specialization(inference),
+            &mut specialization_errors,
+        );
 
         InferredCall {
             inferable_typevars: self.inferable_typevars,
@@ -9233,6 +9258,11 @@ impl<'db> CallInference<'_, 'db> {
             &mut specialization_errors,
         );
         self.check_declared_typevar_relations(
+            generic_context,
+            self.call_specialization(inference),
+            &mut specialization_errors,
+        );
+        self.check_paramspec_suffix_keywords(
             generic_context,
             self.call_specialization(inference),
             &mut specialization_errors,
@@ -9603,6 +9633,78 @@ impl<'db> CallInference<'_, 'db> {
                     argument: None,
                 });
             }
+        }
+    }
+
+    /// basedpython: reports a `ParamSpec` solved to parameters that already take a keyword the
+    /// return type adds to it, which a call through the result could not pass twice:
+    /// `traced(fetch)` with `traced` returning `(**P, k: K) -> R` and `fetch` taking `k`
+    fn check_paramspec_suffix_keywords(
+        &self,
+        generic_context: GenericContext<'db>,
+        specialization: Specialization<'db>,
+        specialization_errors: &mut Vec<BindingError<'db>>,
+    ) {
+        let db = self.db;
+        let env = self.env;
+        let suffixes = RefCell::new(Vec::new());
+        any_over_type(db, env, self.signature.return_ty, false, |ty| {
+            if let Type::Callable(callable) = ty {
+                for signature in callable.signatures(db) {
+                    if let Some((_, paramspec, suffix)) =
+                        signature.parameters().as_paramspec_with_suffix()
+                        && generic_context.contains(db, paramspec.identity(db))
+                    {
+                        suffixes.borrow_mut().push((paramspec, suffix.to_vec()));
+                    }
+                }
+            }
+            false
+        });
+        for (paramspec, suffix) in suffixes.into_inner() {
+            let Some(value) = specialization.get(db, paramspec) else {
+                continue;
+            };
+            let Some(ParamSpecValue::Callable(callable)) = value.as_paramspec_value(db) else {
+                continue;
+            };
+            let Some(name) = callable.signatures(db).iter().find_map(|signature| {
+                signature
+                    .parameters()
+                    .keyword_suffix_collisions(&suffix)
+                    .next()
+                    .cloned()
+            }) else {
+                continue;
+            };
+            let argument_index = self
+                .argument_relations()
+                .find(|relation| {
+                    any_over_type(db, env, relation.declared_type, false, |ty| {
+                        matches!(ty, Type::TypeVar(typevar)
+                            if typevar.is_parameter_pack(db)
+                                && typevar.without_paramspec_attr(db).is_same_typevar_as(db, paramspec))
+                            || matches!(ty, Type::Callable(callable)
+                            if callable.signatures(db).iter().any(|signature| {
+                                signature
+                                    .parameters()
+                                    .as_paramspec_with_prefix_and_suffix()
+                                    .is_some_and(|(_, pack, _)| {
+                                        pack.is_same_typevar_as(db, paramspec)
+                                    })
+                            }))
+                    })
+                })
+                .and_then(|relation| relation.adjusted_argument_index);
+            specialization_errors.push(BindingError::SpecializationError {
+                error: SpecializationError::RepeatedSuffixKeyword {
+                    bound_typevar: paramspec,
+                    argument: value,
+                    name,
+                },
+                argument_index,
+                argument: None,
+            });
         }
     }
 
@@ -14475,7 +14577,8 @@ impl<'db> BindingError<'db> {
                     }
                     SpecializationError::MismatchedBound { .. }
                     | SpecializationError::UnsatisfiedPackBound { .. }
-                    | SpecializationError::MismatchedRelation { .. } => (None, None),
+                    | SpecializationError::MismatchedRelation { .. }
+                    | SpecializationError::RepeatedSuffixKeyword { .. } => (None, None),
                 };
                 let defining_class =
                     CallableDescription::defining_class(db, callable_ty).map(Type::ClassLiteral);
@@ -14542,6 +14645,18 @@ impl<'db> BindingError<'db> {
                         diag.set_primary_annotation_message(format_args!(
                             "Argument type `{argument_ty_display}` does not satisfy \
                                 {end} bound `{bound}` of type variable `{typevar_name}`"
+                        ));
+                    }
+                    SpecializationError::RepeatedSuffixKeyword {
+                        bound_typevar,
+                        argument,
+                        name,
+                    } => {
+                        let argument_ty_display = argument.display(db, env);
+                        let typevar_name = bound_typevar.typevar(db).name(db);
+                        diag.set_primary_annotation_message(format_args!(
+                            "`{argument_ty_display}` already takes `{name}`, which the \
+                             signature adds to `{typevar_name}`"
                         ));
                     }
                     SpecializationError::UnsatisfiedPackBound {

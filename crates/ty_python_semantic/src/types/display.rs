@@ -4571,12 +4571,14 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
             f: &mut TypeWriter<'_, '_, 'db>,
             parameters: &[Parameter<'db>],
             arg_separator: &str,
+            after_pack: bool,
         ) -> fmt::Result {
             let db = display.db;
-            let mut star_added = false;
+            // what follows a parameter pack is keyword-only without a `*`
+            let mut star_added = after_pack;
             let mut needs_slash = false;
             let mut after_synthetic_unpack = false;
-            let mut first = true;
+            let mut first = !after_pack;
 
             for parameter in parameters {
                 let is_synthetic_unpack = parameter.definition().is_none()
@@ -4642,7 +4644,7 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
                 ParametersKind::Gradual | ParametersKind::Top | ParametersKind::ParamSpec(_) => {
                     false
                 }
-                ParametersKind::Concatenate(_) => {
+                ParametersKind::Concatenate(_) | ParametersKind::ParamSpecWithSuffix(_) => {
                     // The tail already represents 2 parameters. Additionally, there should be more
                     // than 1 prefix parameters to use multiline, so the limit becomes 3.
                     self.parameters.len() > 3
@@ -4678,14 +4680,28 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
                 if typevar.is_keyword_variadic(db)
                     && let Some((prefix, _)) = self.parameters.as_paramspec_with_prefix() =>
             {
-                display_parameters(self, f, prefix, arg_separator)?;
+                display_parameters(self, f, prefix, arg_separator, false)?;
                 if !prefix.is_empty() {
                     f.write_str(arg_separator)?;
                 }
                 display_parameter_variable(f, typevar)?;
             }
-            ParametersKind::Standard | ParametersKind::Concatenate(_) => {
-                display_parameters(self, f, self.parameters.as_slice(), arg_separator)?;
+            // basedpython: the keyword-only parameters added to a pack are spelled after it, as
+            // the callable arrow `(**P, k: K) -> R` spells them
+            ParametersKind::ParamSpecWithSuffix(typevar)
+                if let Some((prefix, _, suffix)) = self.parameters.as_paramspec_with_suffix() =>
+            {
+                display_parameters(self, f, prefix, arg_separator, false)?;
+                if !prefix.is_empty() {
+                    f.write_str(arg_separator)?;
+                }
+                display_parameter_variable(f, typevar)?;
+                display_parameters(self, f, suffix, arg_separator, true)?;
+            }
+            ParametersKind::Standard
+            | ParametersKind::Concatenate(_)
+            | ParametersKind::ParamSpecWithSuffix(_) => {
+                display_parameters(self, f, self.parameters.as_slice(), arg_separator, false)?;
             }
             ParametersKind::Top => {
                 // TODO: Remove `...`, always display all the parameters
@@ -4701,7 +4717,7 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
             }
             ParametersKind::Gradual => {
                 // ... but otherwise display all the parameters as normal.
-                display_parameters(self, f, self.parameters.as_slice(), arg_separator)?;
+                display_parameters(self, f, self.parameters.as_slice(), arg_separator, false)?;
             }
             ParametersKind::ParamSpec(typevar) => {
                 display_parameter_variable(f, typevar)?;
@@ -4772,6 +4788,18 @@ impl<'db> FmtDetailed<'db> for DisplayParameter<'_, 'db> {
                 .display_with(db, self.env, self.settings.clone())
                 .fmt_detailed(f)?;
             return Ok(());
+        }
+
+        // basedpython: the modifiers lead the parameter, in the order a `def`
+        // writes them. python has no spelling for them
+        if basedpython_display_enabled() {
+            if self.param.is_context() {
+                f.write_str("context ")?;
+            }
+            let borrow = self.param.borrow();
+            if borrow.is_borrow() {
+                write!(f, "{} ", borrow.as_str())?;
+            }
         }
 
         if let Some(name) = self.param.display_name() {

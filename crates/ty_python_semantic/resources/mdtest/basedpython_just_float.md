@@ -342,7 +342,7 @@ class Holder:
 
 def replace(h: Holder):
     reveal_type(h.a)  # revealed: A
-    reveal_type(h.f)  # revealed: def len(obj: Sized, /) -> int
+    reveal_type(h.f)  # revealed: def len(local obj: Sized, /) -> int
     reveal_type(h.out)  # revealed: Out[1]
     reveal_type(h.narrowed)  # revealed: A
     h.a = B()

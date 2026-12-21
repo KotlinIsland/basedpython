@@ -402,6 +402,7 @@ impl ast::Parameter {
             annotation,
             is_context: _,
             is_some: _,
+            borrow: _,
         } = self;
 
         visitor.visit_identifier(name);

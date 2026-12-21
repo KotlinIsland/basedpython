@@ -4,7 +4,7 @@ use itertools::{Either, EitherOrBoth, Itertools};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span};
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::helpers::{is_dotted_name, is_top_star_marker};
-use ruff_python_ast::{self as ast, ArgOrKeyword, ExprContext, ParameterBorrow};
+use ruff_python_ast::{self as ast, ArgOrKeyword, CallableParameterModifiers, ExprContext};
 use ruff_text_size::Ranged;
 use ty_module_resolver::file_to_module;
 
@@ -2057,7 +2057,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     /// Infer the type of the expression that represents an explicit specialization of a
     /// `ParamSpec` type variable.
-    fn infer_paramspec_explicit_specialization_value(
+    pub(super) fn infer_paramspec_explicit_specialization_value(
         &mut self,
         expr: &ast::Expr,
         inferred_type: Option<Type<'db>>,
@@ -2095,8 +2095,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     ),
                     _ => (None, None),
                 };
-                let params = self
-                    .infer_parameter_spec_elements(elts, slash, star, |_| ParameterBorrow::None);
+                // and each element keeps the modifiers it was written with
+                let params =
+                    self.infer_parameter_spec_elements(elts, slash, star, |index| match expr {
+                        ast::Expr::Tuple(tuple) => tuple.parameter_modifiers(index),
+                        _ => CallableParameterModifiers::NONE,
+                    });
                 self.context.inference_flags.set(
                     InferenceFlags::ALLOW_PARAMSPEC_TYPE_EXPR,
                     previously_allowed_paramspec,
