@@ -65,3 +65,17 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+
+# cargo reads profiles from the workspace root alone, and this crate is its own root, so the
+# root `Cargo.toml`'s release profile is repeated here: the wheels and the release archives are
+# built from this crate. `scripts/check_wheel_profile.py` keeps the two the same
+[profile.release]
+lto = "fat"
+codegen-units = 16
+
+[profile.release.package.ruff_python_parser]
+codegen-units = 1
+[profile.release.package.ruff_python_ast]
+codegen-units = 1
+[profile.release.package.salsa]
+codegen-units = 1

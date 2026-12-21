@@ -63,6 +63,15 @@ repos:
         pass_filenames: false
         priority: 0
 
+      - id: check-wheel-profile
+        name: check the basedpython crate's release profile
+        # `--no-project` avoids building ruff from source; tomllib needs 3.11+
+        entry: uv run --no-project --python 3.13 python scripts/check_wheel_profile.py
+        language: system
+        files: '^(Cargo\.toml|crates/basedpython/Cargo\.toml|scripts/check_wheel_profile\.py)$'
+        pass_filenames: false
+        priority: 0
+
       - id: check-by-lexer
         name: check the basedpython pygments lexer
         # `--only-group` avoids building ruff from source. it has to be a group
