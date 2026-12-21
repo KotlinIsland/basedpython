@@ -29,6 +29,10 @@ jobs:
       # For PyPI's trusted publishing.
       id-token: write
     steps:
+      # basedpython: for `scripts/package_index.py`, which picks out the files pypi gets
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: $/.github/actions/setup-ruff-workspace
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -36,7 +40,18 @@ jobs:
           # basedpython: off astral-sh/ruff nothing is signed and `artifacts` is empty, so
           # publish the unsigned wheels and sdist the build uploaded as `wheels-*`
           pattern: ${{ github.repository != 'astral-sh/ruff' && 'wheels-*' || '' }}
-          path: wheels
+          # outside the checkout, so nothing of the repository can be uploaded with them
+          path: ${{ runner.temp }}/wheels
           merge-multiple: true
+      # basedpython: pypi caps a project's size, so it gets the sdist and the wheels for 64-bit x86
+      # and arm, about half of a release. every wheel is on the github release, and so on
+      # basedpython's own package index
+      - name: Pick the files for PyPI
+        env:
+          PLAN: ${{ inputs.plan }}
+          RELEASE_TAG: ${{ fromJson(inputs.plan).announcement_tag }}
+        run: |
+          printf '%s' "$PLAN" > "$RUNNER_TEMP/plan-dist-manifest.json"
+          uv run --locked scripts/package_index.py pypi --wheels "$RUNNER_TEMP/wheels" --out "$RUNNER_TEMP/pypi" --manifest "$RUNNER_TEMP/plan-dist-manifest.json" --tag "$RELEASE_TAG"
       - name: Publish to PyPi
-        run: uv publish -v wheels/*
+        run: uv publish -v "$RUNNER_TEMP"/pypi/*

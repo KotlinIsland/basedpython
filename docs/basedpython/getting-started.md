@@ -72,7 +72,11 @@ pip reads no index from `pyproject.toml`, so name it on the command line:
 pip install --extra-index-url https://kotlinisland.github.io/basedpython/simple/ basedpython
 ```
 
-the older release on pypi still installs with `uv add --dev basedpython` and no index
+the older release on pypi still installs with `uv add --dev basedpython` and no index. pypi caps
+a project's size, so the releases that reach it from 0.0.10 on have wheels for 64-bit x86 and arm
+alone (linux, macos and windows). on any other architecture, 32-bit arm or x86, ppc64le, s390x or
+riscv64, pypi has only the sdist, and building `by` from it takes a rust toolchain, a lot of memory
+and a long time, and fails on a 32-bit host, so use the index there
 
 the rest of these docs write `by` on its own
 

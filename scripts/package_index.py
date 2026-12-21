@@ -29,6 +29,10 @@ directory: one link per wheel and sdist, with the sha256 and upload time github 
 the file, and the `Requires-Python` of its `.metadata`. it refuses to drop a file the
 deployed index lists, or to change its hash, unless told the change is meant
 
+`pypi` checks the same as `check`, then picks out the files a release uploads to pypi: the
+sdist, and the wheels for 64-bit x86 and arm. pypi caps a project's size, and the wheels for other architectures are about half of a
+release, so they are on the index alone
+
 a release is yanked (PEP 592) by a line of its notes that reads `<!-- yanked: <reason> -->`,
 which the rendered notes don't show. its files stay in the index, marked, so a lock file that
 pins them still installs. editing the notes deploys nothing: dispatch the docs workflow after
@@ -71,6 +75,8 @@ PROJECT = "basedpython"
 YANKED = re.compile(r"<!--\s*yanked:(.*?)-->")
 # the first core metadata version whose fields are what the sdist builds, unless `Dynamic`
 STATIC_METADATA = Version("2.2")
+# the architectures whose wheels go to pypi, as the end of a wheel's platform tag
+PYPI_ARCHITECTURES = ("x86_64", "aarch64", "arm64", "amd64")
 
 
 class PackageIndexError(Exception):
@@ -256,6 +262,40 @@ def stage(
         shutil.move(path, artifacts / distribution.filename)
         staged.extend(names)
     return staged
+
+
+def is_for_pypi(distribution: Distribution) -> bool:
+    """whether a release uploads this file to pypi: the sdist, or a wheel for 64-bit x86 or arm"""
+    if not distribution.is_wheel:
+        return True
+    _, _, _, tags = parse_wheel_filename(distribution.filename)
+    return all(
+        tag.platform.endswith(tuple(f"_{arch}" for arch in PYPI_ARCHITECTURES))
+        for tag in tags
+    )
+
+
+def select_for_pypi(
+    wheels: Path, out: Path, manifest: dict[str, Any], tag: str
+) -> list[str]:
+    """`check` the built files, and move the ones a release uploads to pypi to `out`
+
+    returns their names. `out` has to be empty, and the selection has to hold a wheel
+    """
+    if any(out.iterdir()):
+        raise PackageIndexError(f"`{out}` is not empty")
+    selected = [
+        distribution
+        for distribution in check(wheels, manifest, tag)
+        if is_for_pypi(distribution)
+    ]
+    if not any(distribution.is_wheel for distribution in selected):
+        raise PackageIndexError(
+            f"no wheel in `{wheels}` is for {', '.join(PYPI_ARCHITECTURES)}"
+        )
+    for distribution in selected:
+        shutil.move(wheels / distribution.filename, out / distribution.filename)
+    return [distribution.filename for distribution in selected]
 
 
 @dataclass(frozen=True)
@@ -544,6 +584,20 @@ def main():
                 help="the files the release uploads",
             )
 
+    pypi_parser = commands.add_parser(
+        "pypi", help="move the files a release uploads to pypi into a directory"
+    )
+    pypi_parser.add_argument(
+        "--wheels", type=Path, required=True, help="the built wheels and sdist"
+    )
+    pypi_parser.add_argument(
+        "--out", type=Path, required=True, help="where to put the files for pypi"
+    )
+    pypi_parser.add_argument(
+        "--manifest", type=Path, required=True, help="the `dist plan` manifest"
+    )
+    pypi_parser.add_argument("--tag", required=True, help="the release's tag")
+
     build_parser = commands.add_parser("build", help="write the index of every release")
     build_parser.add_argument(
         "--repository", default=os.environ.get("GITHUB_REPOSITORY"), help="`owner/name`"
@@ -568,6 +622,11 @@ def main():
             else:
                 for name in stage(args.wheels, args.artifacts, manifest, args.tag):
                     print(f"staged {name}")
+        elif args.command == "pypi":
+            args.out.mkdir(parents=True, exist_ok=True)
+            manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+            for name in select_for_pypi(args.wheels, args.out, manifest, args.tag):
+                print(f"for pypi: {name}")
         else:
             if not args.repository:
                 parser.error("`--repository` is required outside github actions")

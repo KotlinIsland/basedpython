@@ -61,8 +61,10 @@ from package_index import (
     build,
     check,
     fetch_deployed,
+    is_for_pypi,
     listed_files,
     parse_distribution,
+    select_for_pypi,
     stage,
 )
 
@@ -388,9 +390,13 @@ def test_a_deployed_page_reads_back_as_written():
 
 
 def write_wheel(
-    directory: Path, version: str, *, dist_info_version: str | None = None
+    directory: Path,
+    version: str,
+    *,
+    dist_info_version: str | None = None,
+    platform: str = "macosx_11_0_arm64",
 ) -> Path:
-    path = directory / WHEEL.format(version=version)
+    path = directory / f"basedpython-{version}-py3-none-{platform}.whl"
     with zipfile.ZipFile(path, "w") as wheel:
         wheel.writestr("basedpython/__init__.py", "")
         wheel.writestr(
@@ -518,3 +524,84 @@ def test_staging_a_file_that_is_not_a_distribution_is_an_error(
     (wheels / "notes.txt").write_text("")
     with pytest.raises(PackageIndexError, match="not a basedpython wheel or sdist"):
         _ = stage(wheels, artifacts, manifest(0), "0.0.10")
+
+
+@pytest.mark.parametrize(
+    ("platform", "for_pypi"),
+    [
+        ("manylinux2014_x86_64.manylinux_2_17_x86_64", True),
+        ("manylinux2014_aarch64.manylinux_2_17_aarch64", True),
+        ("musllinux_1_2_x86_64", True),
+        ("macosx_10_12_x86_64", True),
+        ("macosx_11_0_arm64", True),
+        ("win_amd64", True),
+        ("win_arm64", True),
+        ("linux_armv6l", False),
+        ("manylinux2014_armv7l.manylinux_2_17_armv7l", False),
+        ("musllinux_1_2_i686", False),
+        ("manylinux2014_ppc64le.manylinux_2_17_ppc64le", False),
+        ("manylinux2014_s390x.manylinux_2_17_s390x", False),
+        ("manylinux_2_31_riscv64", False),
+        ("win32", False),
+    ],
+)
+def test_pypi_gets_the_wheels_for_64_bit_x86_and_arm(platform: str, for_pypi: bool):
+    distribution = parse_distribution(f"basedpython-0.0.10-py3-none-{platform}.whl")
+    assert distribution is not None
+    assert is_for_pypi(distribution) is for_pypi
+
+
+def test_pypi_gets_the_sdist():
+    distribution = parse_distribution("basedpython-0.0.10.tar.gz")
+    assert distribution is not None
+    assert is_for_pypi(distribution)
+
+
+def test_selecting_for_pypi_moves_its_files_and_leaves_the_rest(
+    staging: tuple[Path, Path],
+):
+    wheels, out = staging
+    _ = write_wheel(wheels, "0.0.10", platform="win_amd64")
+    _ = write_wheel(wheels, "0.0.10", platform="win32")
+    _ = write_sdist(wheels, "0.0.10", metadata("0.0.10"))
+    selected = [
+        "basedpython-0.0.10-py3-none-win_amd64.whl",
+        "basedpython-0.0.10.tar.gz",
+    ]
+    assert select_for_pypi(wheels, out, manifest(2), "0.0.10") == selected
+    assert sorted(path.name for path in out.iterdir()) == selected
+    assert [path.name for path in wheels.iterdir()] == [
+        "basedpython-0.0.10-py3-none-win32.whl"
+    ]
+
+
+def test_selecting_for_pypi_checks_the_release_first(staging: tuple[Path, Path]):
+    wheels, out = staging
+    _ = write_wheel(wheels, "0.0.10", platform="win_amd64")
+    _ = write_wheel(wheels, "0.0.9", platform="win32")
+    _ = write_sdist(wheels, "0.0.10", metadata("0.0.10"))
+    with pytest.raises(PackageIndexError, match=re.escape("not `0.0.10`")):
+        _ = select_for_pypi(wheels, out, manifest(2), "0.0.10")
+    assert list(out.iterdir()) == []
+
+
+def test_selecting_for_pypi_without_a_wheel_for_it_is_an_error(
+    staging: tuple[Path, Path],
+):
+    wheels, out = staging
+    _ = write_wheel(wheels, "0.0.10", platform="win32")
+    _ = write_sdist(wheels, "0.0.10", metadata("0.0.10"))
+    with pytest.raises(PackageIndexError, match="no wheel"):
+        _ = select_for_pypi(wheels, out, manifest(1), "0.0.10")
+    assert list(out.iterdir()) == []
+
+
+def test_selecting_for_pypi_into_a_directory_with_files_is_an_error(
+    staging: tuple[Path, Path],
+):
+    wheels, out = staging
+    _ = write_wheel(wheels, "0.0.10", platform="win_amd64")
+    _ = write_sdist(wheels, "0.0.10", metadata("0.0.10"))
+    (out / "pyproject.toml").write_text("")
+    with pytest.raises(PackageIndexError, match="is not empty"):
+        _ = select_for_pypi(wheels, out, manifest(1), "0.0.10")
