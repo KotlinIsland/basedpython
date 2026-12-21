@@ -107,7 +107,7 @@ pub(crate) fn lower<'a>(source: &'a str, config: &Config) -> EnumLowering<'a> {
             }
             let mut seen_default = false;
             for field in &variant.fields {
-                if field.default_src.is_some() {
+                if field.default.is_some() {
                     seen_default = true;
                 } else if seen_default {
                     errors.push(format!(
@@ -267,7 +267,8 @@ enum VariantKind {
 struct Field {
     name: String,
     type_src: String,
-    default_src: Option<String>,
+    /// copied as it is written, so a call in it keeps its place in the source
+    default: Option<TextRange>,
 }
 
 struct Variant {
@@ -313,14 +314,11 @@ fn extract_variant(class: &StmtClassDef, source: &str, kind: VariantKind) -> Var
                 _ => continue,
             };
             let type_src = slice(source, a.annotation.range()).to_string();
-            let default_src = a
-                .value
-                .as_ref()
-                .map(|v| slice(source, v.range()).to_string());
+            let default = a.value.as_ref().map(|v| v.range());
             fields.push(Field {
                 name,
                 type_src,
-                default_src,
+                default,
             });
         }
     }
@@ -543,11 +541,12 @@ fn emit_variant_class(
                 out.push_gen("    pass\n");
             }
             for field in &variant.fields {
-                match &field.default_src {
-                    Some(default) => out.push_gen(&format!(
-                        "    {}: {} = {}\n",
-                        field.name, field.type_src, default
-                    )),
+                match field.default {
+                    Some(default) => {
+                        out.push_gen(&format!("    {}: {} = ", field.name, field.type_src));
+                        out.push_verbatim(source, default);
+                        out.push_gen("\n");
+                    }
                     None => {
                         out.push_gen(&format!("    {}: {}\n", field.name, field.type_src));
                     }

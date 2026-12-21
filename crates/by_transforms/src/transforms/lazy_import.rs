@@ -92,7 +92,7 @@ pub(crate) struct LazyImport<'src> {
     pub(crate) edits: Vec<Fix>,
     /// True when at least one statement was rewritten to call
     /// `_lazy_module`; the preamble must define the module helper
-    pub(crate) needs_module_helper: bool,
+    needs_module_helper: bool,
     /// the `from` import names [`deferrable_from_imports`] found every read of, and
     /// whose names may be deferred, by the range of their `ast::Alias`
     ///
@@ -105,18 +105,21 @@ pub(crate) struct LazyImport<'src> {
     pub(crate) deferred: Vec<(TextRange, String)>,
     /// True when at least one `from ty_extensions import X` was rewritten to
     /// a `_TyExtMarker` assignment; the preamble must define the marker
-    pub(crate) needs_ty_ext_marker: bool,
+    needs_ty_ext_marker: bool,
     /// an `Intersection` assignment; the preamble must define what it is assigned
-    pub(crate) needs_intersection: bool,
+    needs_intersection: bool,
     /// a `Top` assignment; the preamble must define what it is assigned
-    pub(crate) needs_top: bool,
+    needs_top: bool,
     /// a `LiteralRange` assignment; the preamble must define what it is assigned
-    pub(crate) needs_literal_range: bool,
+    needs_literal_range: bool,
     /// True when `Character` was imported from `ty_extensions`. unlike the
     /// other type-only names, `Character` is a *concrete* runtime class
     /// (`class Character(str)`) that the grapheme accessors construct, so the
     /// preamble must define the real class rather than the marker
-    pub(crate) needs_character_class: bool,
+    needs_character_class: bool,
+    /// True when `CallSite` was imported from `ty_extensions`: a concrete runtime class too,
+    /// which the sites a module's calls are given are made of
+    needs_call_site_class: bool,
     /// the names `JustFloat` / `JustComplex` are bound to at runtime: the builtin `float` /
     /// `complex`, under a name of its own where the module binds the builtin's
     builtin_float: String,
@@ -159,6 +162,7 @@ impl<'src> LazyImport<'src> {
             needs_top: false,
             needs_literal_range: false,
             needs_character_class: false,
+            needs_call_site_class: false,
         }
     }
 
@@ -395,22 +399,26 @@ impl<'src> LazyImport<'src> {
         // `(bound, imported)`, and the slot in `lines` the registration goes in
         let mut registered: Vec<(&str, &str)> = Vec::new();
         let mut registration_line: Option<usize> = None;
-        // whether the statement imported a bare `Character` that contributed no
+        // whether the statement imported a bare `Character` or `CallSite` that contributed no
         // binding line — the import must still be *removed* (the preamble class
-        // defines `Character`), so force an empty replacement below
+        // defines it), so force an empty replacement below
         let mut character_only = false;
         for alias in &node.names {
             let name = alias.name.id.as_str();
             let bind = alias.asname.as_ref().map(|a| a.id.as_str()).unwrap_or(name);
             if is_ty_ext {
-                // `Character` is a concrete runtime class, not a type-only
-                // marker — the preamble defines `class Character(str)`. a bare
-                // `Character` import needs no binding line (the class *is* the
-                // binding); an aliased one binds the alias to the class
-                if name == "Character" {
-                    self.needs_character_class = true;
-                    if bind != "Character" {
-                        lines.push(format!("{bind} = Character"));
+                // `Character` and `CallSite` are concrete runtime classes, not
+                // type-only markers — the preamble defines them. a bare import of
+                // one needs no binding line (the class *is* the binding); an
+                // aliased one binds the alias to the class
+                if name == "Character" || name == "CallSite" {
+                    if name == "Character" {
+                        self.needs_character_class = true;
+                    } else {
+                        self.needs_call_site_class = true;
+                    }
+                    if bind != name {
+                        lines.push(format!("{bind} = {name}"));
                     } else {
                         character_only = true;
                     }
@@ -497,9 +505,9 @@ impl<'src> LazyImport<'src> {
                 names.join(", ")
             );
         }
-        // `character_only` means a bare `Character` import produced no lines but
-        // must still be dropped (the preamble class defines `Character`) so it
-        // doesn't survive as a runtime `from ty_extensions import Character`
+        // `character_only` means a bare `Character` or `CallSite` import produced no
+        // lines but must still be dropped (the preamble class defines it) so it
+        // doesn't survive as a runtime `from ty_extensions import ...`
         if lines.is_empty() {
             if character_only {
                 self.edits.push(Fix::safe_edit(Edit::deletion(
@@ -827,44 +835,35 @@ fn ends_deferral(stmt: &Stmt) -> bool {
 /// The runtime helpers a polyfill-mode lazified module calls, by the name it
 /// calls them under. What each of those needs in turn — `_lazy_module`, the
 /// `sys` binding — is settled in [`crate::runtime`], off the calls in their own
-/// bodies
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "independent which-helpers-are-needed flags, not a state machine"
-)]
-pub(crate) fn polyfill_helpers(
-    needs_module: bool,
-    needs_from: bool,
-    needs_ty_ext: bool,
-    needs_intersection: bool,
-    needs_top: bool,
-    needs_literal_range: bool,
-    needs_character_class: bool,
-) -> Vec<crate::runtime::Helper> {
+/// bodies. `needs_from` is whether a `from` import registers names with the module's holder
+pub(crate) fn polyfill_helpers(lazy: &LazyImport, needs_from: bool) -> Vec<crate::runtime::Helper> {
     let mut helpers = Vec::new();
     // each only where the emitted code names it, and what those call in turn
     // is the runtime's business
-    if needs_module {
+    if lazy.needs_module_helper {
         helpers.push(crate::runtime::LAZY_MODULE);
     }
     if needs_from {
         helpers.push(crate::runtime::LAZY_FROM_HOLDER);
         helpers.push(crate::runtime::LAZY_FROM);
     }
-    if needs_ty_ext {
+    if lazy.needs_ty_ext_marker {
         helpers.push(crate::runtime::TY_EXT_MARKER);
     }
-    if needs_intersection {
+    if lazy.needs_intersection {
         helpers.push(crate::runtime::INTERSECTION);
     }
-    if needs_top {
+    if lazy.needs_top {
         helpers.push(crate::runtime::TOP);
     }
-    if needs_literal_range {
+    if lazy.needs_literal_range {
         helpers.push(crate::runtime::LITERAL_RANGE);
     }
-    if needs_character_class {
+    if lazy.needs_character_class {
         helpers.push(crate::runtime::CHARACTER);
+    }
+    if lazy.needs_call_site_class {
+        helpers.push(crate::runtime::CALL_SITE);
     }
     helpers
 }

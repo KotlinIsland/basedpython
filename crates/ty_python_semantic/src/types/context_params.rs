@@ -23,6 +23,14 @@
 //! candidates are typed at their declaration site (`binding_type` of the
 //! declaration's definition), so a later reassignment that changes the type
 //! is not accounted for
+//!
+//! a `context` parameter of type `CallSite` is not filled from a declaration at
+//! all: a call fills it with the call's own site, or, inside a function that
+//! declares such a parameter itself, with that parameter's child for the call
+//! (`ContextResolution::CallSite`). the function is the lexically nearest one
+//! declaring such a parameter, whatever its name means where the call is
+//! written, as the lowering binds the site to a name of the function's own as it
+//! is entered
 
 use ruff_db::files::{File, FileRange};
 use ruff_db::parsed::parsed_module;
@@ -36,10 +44,11 @@ use ty_python_core::{place_table, semantic_index};
 
 use crate::Db;
 use crate::types::ProgramEnvironment;
+use crate::types::infer::{InferredDeclaration, infer_definition_types};
 use crate::types::receivers::{ImplicitReceiverName, implicit_receiver_name};
 use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::trailing_lambda::{enclosing_block_callee, trailing_lambda_it_type};
-use crate::types::{Type, TypeVarBoundOrConstraints, binding_type};
+use crate::types::{KnownClass, Type, TypeVarBoundOrConstraints, binding_type};
 use ty_python_core::ProgramFile;
 
 /// the outcome of resolving one unmatched `context` parameter at a call site
@@ -64,6 +73,97 @@ pub(crate) enum ContextResolution<'db> {
     /// parameters a keyword `_` names is not decided, so no argument can be
     /// written for it
     RepeatedUnderscoreParameter,
+    /// the parameter is of type `CallSite`, which the call fills with its own site. `parent`
+    /// is the `CallSite` parameter of the function the call is written in, nearest first, when
+    /// there is one, and the call passes on that parameter's child for the call
+    CallSite { parent: Option<CallSiteParent<'db>> },
+    /// the parameter is of type `CallSite` and the call is written in a python file, which
+    /// nothing transpiles, so nothing writes the site: the call has to pass one itself
+    CallSiteUnwritten,
+}
+
+/// the `context` parameter of type `CallSite` that the function a call is written in
+/// declares, whose child for the call the call is given
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallSiteParent<'db> {
+    name: Name,
+    /// the name of the function declaring it, `lambda` for a lambda
+    function: Name,
+    definition: Definition<'db>,
+}
+
+/// the path a call site names the file it is written in by: the file's path relative to the
+/// root of the search path its module is found on, its packaging root, `/`-separated. a file
+/// that is no module of any search path, a script run by its path, is its own directory's,
+/// which is where python finds the modules it imports, and is named by its file name
+pub fn call_site_file(db: &dyn Db, file: File) -> String {
+    let path = file.path(db);
+    let Some(system) = path.as_system_path() else {
+        return path.as_str().to_owned();
+    };
+    let root = ty_module_resolver::file_to_module(db, db.program_file(file).resolver_file(db))
+        .and_then(|module| module.search_path(db))
+        .and_then(|search_path| search_path.as_system_path());
+    if let Some(root) = root
+        && let Ok(relative) = system.strip_prefix(root)
+    {
+        return relative
+            .components()
+            .map(|component| component.as_str())
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    system
+        .file_name()
+        .map_or_else(|| system.as_str().to_owned(), ToOwned::to_owned)
+}
+
+/// whether `ty` is the `CallSite` class's instance type, however it is spelled: the type of a
+/// `context` parameter that a call fills with its own site
+///
+/// a type narrower than it, a `NewType` of `CallSite` or a type variable bounded by it, is not:
+/// the call's site is a `CallSite` and nothing narrower
+fn is_call_site_type<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'db>) -> bool {
+    ty.is_equivalent_to(db, env, KnownClass::CallSite.to_instance(db, env))
+}
+
+/// whether `definition`, a `context` declaration or parameter, is written with the type
+/// `CallSite`, or for a declaration written with no type, has a `CallSite` value
+///
+/// such a parameter is filled with the site of each call and such a declaration is reported,
+/// and neither is a candidate for any other `context` parameter: a function's own site is not
+/// an ambient value its calls pass on, whatever the type of the parameter they fill.
+/// `context let kept: object = site` declares an `object`, and is an ordinary candidate
+pub(crate) fn is_call_site_declaration<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+) -> bool {
+    let inference = infer_definition_types(db, definition);
+    let declared = match inference.inferred_declaration(definition) {
+        InferredDeclaration::Declared(declared) => declared.inner_type(),
+        InferredDeclaration::Rejected => None,
+    };
+    is_call_site_type(
+        db,
+        env,
+        declared.unwrap_or_else(|| binding_type(db, definition)),
+    )
+}
+
+/// whether a load of `name` in `scope` reads something other than what an enclosing scope
+/// binds to the name: the scope binds or declares the name itself, or names it `global`. a
+/// `nonlocal` name is the enclosing binding
+///
+/// the lowering writes the name a `context` argument resolves to at the call, so a scope between
+/// the call and the binding that shadows the name would have the call read the shadowing value
+fn shadows_enclosing<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &str) -> bool {
+    place_table(db, scope)
+        .symbol_by_name(name)
+        .is_some_and(|symbol| {
+            !symbol.is_nonlocal()
+                && (symbol.is_global() || symbol.is_bound() || symbol.is_declared())
+        })
 }
 
 /// a value that can fill a `context` parameter, found in one scope
@@ -117,9 +217,12 @@ pub(crate) fn resolve_context_argument<'db>(
         return ContextResolution::RepeatedUnderscoreParameter;
     }
     let parameter_ty = parameter.annotated_type();
+    if is_call_site_type(db, env, parameter_ty) {
+        return resolve_call_site(db, env, scope);
+    }
     let file = scope.file(db);
     let index = semantic_index(db, scope.program_file(db));
-    let module = parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db);
+    let module = parsed_source(db, file);
 
     // a trailing lambda block's implicit names belong to the block's own scope,
     // which is the first enclosing scope that is not a comprehension — a block
@@ -155,11 +258,9 @@ pub(crate) fn resolve_context_argument<'db>(
         // a scope between the call and this one holding the name shadows the
         // candidate, exactly as it would shadow an ordinary load of that name
         candidates.retain(|candidate| {
-            !nearer_scopes.iter().any(|nearer| {
-                place_table(db, *nearer)
-                    .symbol_by_name(&candidate.name)
-                    .is_some_and(|place| place.is_bound() || place.is_declared())
-            })
+            !nearer_scopes
+                .iter()
+                .any(|nearer| shadows_enclosing(db, *nearer, &candidate.name))
         });
 
         // a name redeclared later shadows its earlier declaration. a repeated `_`
@@ -181,6 +282,16 @@ pub(crate) fn resolve_context_argument<'db>(
 
         let matching: Vec<(Candidate<'db>, Type<'db>)> = candidates
             .into_iter()
+            // a site is never an ambient value, whether a declaration, a parameter or a name a
+            // block binds holds it
+            .filter(|candidate| match candidate.binding {
+                CandidateBinding::Written(definition) => {
+                    !is_call_site_declaration(db, env, definition)
+                }
+                CandidateBinding::BlockArgument(ty) | CandidateBinding::BlockReceiver(ty) => {
+                    !is_call_site_type(db, env, ty)
+                }
+            })
             .filter_map(|candidate| {
                 let ty = candidate.binding.ty(db);
                 ty.is_assignable_to(db, env, parameter_ty)
@@ -217,6 +328,86 @@ pub(crate) fn resolve_context_argument<'db>(
     }
 
     ContextResolution::NotFound
+}
+
+/// the site a call written in `scope` passes to a `context` parameter of type `CallSite`
+///
+/// the site is the call's own, unless a function the call is written in declares a `context`
+/// parameter of type `CallSite` itself: then it is the child, for the call, of the parameter of
+/// the lexically nearest such function. which function that is follows from how the scopes
+/// nest and nothing else, so a name a scope between binds, or the function rebinds, leaves the
+/// parent as it is: the lowering reads the parameter's value under a name of its own, bound as
+/// the function is entered
+fn resolve_call_site<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+) -> ContextResolution<'db> {
+    if !scope.file(db).source_type(db).is_basedpython() {
+        return ContextResolution::CallSiteUnwritten;
+    }
+    let index = semantic_index(db, scope.program_file(db));
+    let parsed = parsed_source(db, scope.file(db));
+    for (_, ancestor) in index.visible_ancestor_scopes(scope.file_scope_id(db)) {
+        let (function, parameters) = match ancestor.node() {
+            NodeWithScopeKind::Function(function) => {
+                let function = function.node(&parsed);
+                (function.name.id.clone(), Some(&*function.parameters))
+            }
+            NodeWithScopeKind::Lambda(lambda) => (
+                Name::new_static("lambda"),
+                lambda.node(&parsed).parameters.as_deref(),
+            ),
+            _ => continue,
+        };
+        let Some(parameters) = parameters else {
+            continue;
+        };
+        // each `CallSite` parameter of this function, and whether it is a `_` the function
+        // repeats
+        let underscores = parameters
+            .iter()
+            .filter(|parameter| parameter.name() == "_")
+            .count();
+        let found: Vec<(CallSiteParent<'db>, bool)> = parameters
+            .iter()
+            .map(ast::AnyParameterRef::as_parameter)
+            .filter(|parameter| parameter.is_context)
+            .filter_map(|parameter| {
+                let definition = index.try_definition(db, parameter)?;
+                is_call_site_declaration(db, env, definition).then(|| {
+                    (
+                        CallSiteParent {
+                            name: parameter.name.id.clone(),
+                            function: function.clone(),
+                            definition,
+                        },
+                        parameter.name.id == "_" && underscores > 1,
+                    )
+                })
+            })
+            .collect();
+        if found
+            .iter()
+            .any(|(_, is_repeated_underscore)| *is_repeated_underscore)
+        {
+            return ContextResolution::RepeatedUnderscore;
+        }
+        match <[_; 1]>::try_from(found) {
+            Ok([(parent, _)]) => {
+                return ContextResolution::CallSite {
+                    parent: Some(parent),
+                };
+            }
+            Err(found) if found.is_empty() => {}
+            Err(found) => {
+                return ContextResolution::Ambiguous(
+                    found.into_iter().map(|(parent, _)| parent.name).collect(),
+                );
+            }
+        }
+    }
+    ContextResolution::CallSite { parent: None }
 }
 
 /// whether `parameter` is one of several `parameters` the source names `_`, and no keyword
@@ -259,6 +450,25 @@ fn written_name<'db>(db: &'db dyn Db, parameter: &Parameter<'db>) -> Option<Name
 pub struct ImplicitContextArgument {
     /// the `context` parameter left unmatched by the explicit arguments
     pub parameter: Name,
+    /// the keyword python binds the parameter by, which the lowering writes: the parameter's
+    /// name, or for a private name in a class, the name python mangles it to
+    pub keyword: Name,
+    /// what fills it
+    pub value: ImplicitContextValue,
+}
+
+/// what fills a `context` parameter a call leaves implicit
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImplicitContextValue {
+    /// a value in scope
+    Variable(ContextVariable),
+    /// the site of the call itself, for a parameter of type `CallSite`
+    CallSite(CallSiteArgument),
+}
+
+/// a value in scope that fills a `context` parameter
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextVariable {
     /// the in-scope value resolved for it, spelled as the source spells it
     pub variable: Name,
     /// where that name is written, for an IDE to navigate to. `None` for a name
@@ -274,6 +484,30 @@ pub struct ImplicitContextArgument {
     /// shares the name is not this one, which is why the question is answered
     /// off the binding rather than the name
     pub is_module_private: bool,
+}
+
+/// the site a call passes to a `context` parameter of type `CallSite`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSiteArgument {
+    /// the expression the site is the identity of: the call, or the callee of a trailing
+    /// block written without parentheses (`each:`)
+    pub call: TextRange,
+    /// the `CallSite` parameter of the function the call is written in, whose child for the
+    /// call is passed, or `None` when the call's own site is
+    pub parent: Option<CallSiteParentArgument>,
+}
+
+/// the `CallSite` parameter a call's site is a child of
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSiteParentArgument {
+    /// the parameter's name
+    pub name: Name,
+    /// the name of the function declaring it, `lambda` for a lambda, which names the parent
+    /// where the parameter's name may mean something else
+    pub function: Name,
+    /// where it is declared: the parameter's name, which the lowering keys the function's
+    /// binding of it by, and which an IDE navigates to
+    pub declaration: FileRange,
 }
 
 /// the `context` arguments a call site leaves implicit
@@ -381,6 +615,7 @@ fn implicit_context_arguments_at<'db>(
 
     let call = WrittenCall {
         offset: site.range().start(),
+        range: site.range(),
         positional_count: args.len(),
         keywords,
     };
@@ -400,6 +635,8 @@ fn implicit_context_arguments_at<'db>(
 struct WrittenCall<'a> {
     /// where the call is written, which decides the declarations it sees
     offset: TextSize,
+    /// the expression the call's site is the identity of
+    range: TextRange,
     positional_count: usize,
     keywords: &'a [ast::Keyword],
 }
@@ -508,6 +745,7 @@ pub(crate) fn overload_fillable_context_parameters<'db>(
                         Some((_, ContextResolution::Resolved { name, .. })) => {
                             ContextChoice::Takes(name.clone())
                         }
+                        Some((_, ContextResolution::CallSite { .. })) => ContextChoice::Site,
                         Some(_) => ContextChoice::NoValue,
                     }
                 })
@@ -551,6 +789,8 @@ pub(crate) enum ContextChoice {
     Takes(Name),
     /// it declares it, and no visible declaration supplies a value for it
     NoValue,
+    /// it declares it as a `CallSite`, which the call's site fills
+    Site,
 }
 
 impl ContextChoice {
@@ -560,6 +800,7 @@ impl ContextChoice {
             ContextChoice::Undeclared => format!("does not declare `{parameter}`"),
             ContextChoice::Takes(name) => format!("would take `{name}`"),
             ContextChoice::NoValue => format!("finds no value for `{parameter}`"),
+            ContextChoice::Site => format!("would take the call's site for `{parameter}`"),
         }
     }
 }
@@ -617,13 +858,9 @@ fn implicit_context_arguments_for<'db>(
         } = resolution
         {
             let declaration = match binding {
-                CandidateBinding::Written(definition) => Some(
-                    definition.focus_range(
-                        db,
-                        &parsed_module(db, crate::types::context::chosen_python_file(db, file))
-                            .load(db),
-                    ),
-                ),
+                CandidateBinding::Written(definition) => {
+                    Some(definition.focus_range(db, &parsed_source(db, file)))
+                }
                 CandidateBinding::BlockArgument(_) | CandidateBinding::BlockReceiver(_) => None,
             };
             let is_module_private = match binding {
@@ -635,14 +872,64 @@ fn implicit_context_arguments_for<'db>(
             };
             implicit.arguments.push(ImplicitContextArgument {
                 parameter: name.clone(),
-                variable,
-                declaration,
-                is_block_receiver: matches!(binding, CandidateBinding::BlockReceiver(_)),
-                is_module_private,
+                keyword: runtime_keyword(db, parameter, name),
+                value: ImplicitContextValue::Variable(ContextVariable {
+                    variable,
+                    declaration,
+                    is_block_receiver: matches!(binding, CandidateBinding::BlockReceiver(_)),
+                    is_module_private,
+                }),
+            });
+        } else if let ContextResolution::CallSite { parent } = resolution {
+            implicit.arguments.push(ImplicitContextArgument {
+                parameter: name.clone(),
+                keyword: runtime_keyword(db, parameter, name),
+                value: ImplicitContextValue::CallSite(CallSiteArgument {
+                    call: call.range,
+                    parent: parent.map(|parent| CallSiteParentArgument {
+                        declaration: parent.definition.focus_range(db, &parsed_source(db, file)),
+                        name: parent.name,
+                        function: parent.function,
+                    }),
+                }),
             });
         }
     }
     implicit
+}
+
+/// the keyword python binds `parameter`, named `name`, by
+///
+/// python mangles a private name, one that starts with two underscores and doesn't end with
+/// them, in every function written in a class's body, so `__s` of a method of `K` is the
+/// parameter `_K__s`. it mangles no keyword a call writes, inside the class or out of it, so a
+/// call reaches the parameter by the mangled name wherever it is written. an extension's
+/// members are lowered to functions of the module, outside any class, and keep their names
+fn runtime_keyword<'db>(db: &'db dyn Db, parameter: &Parameter<'db>, name: &Name) -> Name {
+    if !ruff_python_stdlib::identifiers::is_mangled_private(name) {
+        return name.clone();
+    }
+    let Some(definition) = parameter.definition() else {
+        return name.clone();
+    };
+    let scope = definition.scope(db);
+    let index = semantic_index(db, scope.program_file(db));
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    let class = index
+        .ancestor_scopes(scope.file_scope_id(db))
+        .find_map(|(_, ancestor)| ancestor.node().as_class())
+        .map(|class| class.node(&parsed));
+    match class {
+        Some(class) if !class.is_extension() => Name::new(
+            crate::types::visibility::mangled_private_name(class.name.as_str(), &name[2..]),
+        ),
+        _ => name.clone(),
+    }
+}
+
+/// the parsed module `file` is read from, which a declaration's range is a range of
+fn parsed_source(db: &dyn Db, file: File) -> ruff_db::parsed::ParsedModuleRef {
+    parsed_module(db, crate::types::context::chosen_python_file(db, file)).load(db)
 }
 
 /// the `context` parameters of `callee` that a decoration cannot fill.

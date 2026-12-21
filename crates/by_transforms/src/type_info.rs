@@ -18,6 +18,7 @@ use ty_python_core::scope::ScopeKind;
 use ty_python_core::{global_scope, place_table, semantic_index, use_def_map};
 use ty_python_semantic::RuntimeSpelling;
 use ty_python_semantic::types::call_type_forms::CallTypeForm;
+use ty_python_semantic::types::context_params::ImplicitContextValue;
 use ty_python_semantic::types::exceptions::RaisesRuntimeTarget;
 use ty_python_semantic::types::ide_support::BaseTypeArgument;
 use ty_python_semantic::types::ide_support::SealedListing;
@@ -130,6 +131,9 @@ pub(crate) struct SynthesizedType {
     /// the module's own type parameters the text names, each by its name there and the range of
     /// the list declaring it
     pub(crate) type_parameters: Vec<(String, TextRange)>,
+    /// the classes the text reads as a `.by` file's implicit names, `Character` and `CallSite`,
+    /// which the lowering defines in the module that reads them
+    pub(crate) implicit_classes: Vec<String>,
 }
 
 impl SynthesizedType {
@@ -293,8 +297,8 @@ pub(crate) enum CaptureKind {
 
 /// a `context` argument a call is given implicitly
 pub(crate) struct ImplicitContextArgument {
-    /// the parameter it fills
-    parameter: String,
+    /// the keyword python binds the parameter it fills by
+    keyword: String,
     variable: ContextVariable,
 }
 
@@ -304,17 +308,45 @@ enum ContextVariable {
     Named(String),
     /// a module-level `private` variable, which the lowering emits under another name
     ModulePrivate(String),
+    /// the site of the expression at `call`, a call or the callee of a trailing block, which
+    /// the module binds as a constant. inside a function with a `CallSite` parameter of its own,
+    /// the one whose name is at `parent`, the call passes that parameter's child for the site
+    CallSite {
+        call: TextRange,
+        parent: Option<TextRange>,
+    },
 }
 
 impl ImplicitContextArgument {
-    /// the `parameter=variable` keyword argument, the variable spelled as the lowered module
-    /// binds it
-    pub(crate) fn keyword(&self, written: crate::WrittenNames) -> String {
+    /// the `keyword=variable` argument, the variable spelled as the lowered module binds it, and
+    /// a site as the constant `sites` names for it, or the child of the site of the function
+    /// around the call, read from the name `sites` says the function binds it to
+    pub(crate) fn keyword(
+        &self,
+        written: crate::WrittenNames,
+        sites: &crate::transforms::call_site::CallSites,
+    ) -> String {
         let variable = match &self.variable {
             ContextVariable::Named(variable) => variable.clone(),
             ContextVariable::ModulePrivate(variable) => written.module_private(variable),
+            ContextVariable::CallSite { call, parent } => {
+                let constant = sites.constant(*call);
+                match parent {
+                    Some(parent) => format!("{}.at({constant})", sites.parent(*parent)),
+                    None => constant,
+                }
+            }
         };
-        format!("{}={variable}", self.parameter)
+        format!("{}={variable}", self.keyword)
+    }
+
+    /// the expression this argument is the site of and the name of the `CallSite` parameter
+    /// whose child it is, for an argument that is a site
+    pub(crate) fn call_site(&self) -> Option<(TextRange, Option<TextRange>)> {
+        match self.variable {
+            ContextVariable::CallSite { call, parent } => Some((call, parent)),
+            ContextVariable::Named(_) | ContextVariable::ModulePrivate(_) => None,
+        }
     }
 }
 
@@ -2345,6 +2377,7 @@ fn spell_for_python<'db>(
         refuses_subscript: spelling.refuses_subscript,
         module_private: spelling.module_private_classes,
         type_parameters: spelling.type_parameters,
+        implicit_classes: spelling.implicit_classes,
     };
     resolvable_in_output(
         model,
@@ -2547,13 +2580,21 @@ fn implicit_context_arguments_written(
         .arguments
         .into_iter()
         .map(|argument| ImplicitContextArgument {
-            parameter: argument.parameter.to_string(),
-            variable: if argument.is_block_receiver {
-                ContextVariable::Named(RECEIVER_PARAMETER.to_string())
-            } else if argument.is_module_private {
-                ContextVariable::ModulePrivate(argument.variable.to_string())
-            } else {
-                ContextVariable::Named(argument.variable.to_string())
+            keyword: argument.keyword.to_string(),
+            variable: match argument.value {
+                ImplicitContextValue::Variable(variable) if variable.is_block_receiver => {
+                    ContextVariable::Named(RECEIVER_PARAMETER.to_string())
+                }
+                ImplicitContextValue::Variable(variable) if variable.is_module_private => {
+                    ContextVariable::ModulePrivate(variable.variable.to_string())
+                }
+                ImplicitContextValue::Variable(variable) => {
+                    ContextVariable::Named(variable.variable.to_string())
+                }
+                ImplicitContextValue::CallSite(site) => ContextVariable::CallSite {
+                    call: site.call,
+                    parent: site.parent.map(|parent| parent.declaration.range()),
+                },
             },
         })
         .collect())

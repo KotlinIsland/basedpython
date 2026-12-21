@@ -31,7 +31,9 @@ use ty_python_semantic::importer::{ImportAction, ImportRequest, Importer, Member
 use ty_python_semantic::reified::{
     inferred_reified_class_type_param_names, inferred_reified_type_param_names,
 };
-use ty_python_semantic::types::context_params::implicit_context_arguments;
+use ty_python_semantic::types::context_params::{
+    ImplicitContextValue, call_site_file, implicit_context_arguments,
+};
 use ty_python_semantic::types::ide_support::{
     BaseTypeArgument, InferredInvalidations, InferredReturnPredicate, InferredStateReads,
     InlayHintCallArgumentDetails, ParameterTypeSource, StateRead, WriteSite,
@@ -93,6 +95,27 @@ impl BlockPlacement {
             Self::Below => "below",
         }
     }
+}
+
+/// what an implicit `context` argument's hint shows for the value
+enum ImplicitArgumentValue<'a> {
+    /// the variable the argument is, with where it is declared
+    Variable(&'a Name, Option<NavigationTarget>),
+    /// the site of the call, where it is written, as the child of the site of the function it
+    /// is written in, `parent`, named by the function and the parameter holding its site
+    Site {
+        parent: Option<SiteParent<'a>>,
+        location: String,
+    },
+}
+
+/// the site of the function a call is written in, which the call is given a child of
+struct SiteParent<'a> {
+    /// the function declaring the `CallSite` parameter, `lambda` for a lambda
+    function: &'a Name,
+    /// the parameter
+    parameter: &'a Name,
+    declaration: NavigationTarget,
 }
 
 impl InlayHint {
@@ -477,16 +500,41 @@ impl InlayHint {
     fn implicit_context_arguments(
         position: TextSize,
         leading_comma: bool,
-        arguments: &[(&Name, &Name, Option<NavigationTarget>)],
+        arguments: &[(&Name, ImplicitArgumentValue)],
     ) -> Self {
         let mut parts = Vec::new();
 
-        for (index, (parameter, variable, declaration)) in arguments.iter().enumerate() {
+        for (index, (parameter, value)) in arguments.iter().enumerate() {
             if leading_comma || index > 0 {
                 parts.push(", ".into());
             }
             parts.push(format!("{parameter}=").into());
-            parts.push(InlayHintLabelPart::new(variable.as_str()).with_target(declaration.clone()));
+            match value {
+                ImplicitArgumentValue::Variable(variable, declaration) => {
+                    parts.push(
+                        InlayHintLabelPart::new(variable.as_str()).with_target(declaration.clone()),
+                    );
+                }
+                ImplicitArgumentValue::Site {
+                    parent: None,
+                    location,
+                } => parts.push(location.clone().into()),
+                // the parent is named by its function: a name the parameter is read by at the
+                // call may mean something else there
+                ImplicitArgumentValue::Site {
+                    parent: Some(parent),
+                    location,
+                } => {
+                    parts.push(
+                        InlayHintLabelPart::new(format!(
+                            "{}'s {}",
+                            parent.function, parent.parameter
+                        ))
+                        .with_target(Some(parent.declaration.clone())),
+                    );
+                    parts.push(format!(".at({location})").into());
+                }
+            }
         }
 
         Self {
@@ -2840,14 +2888,36 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
             return;
         }
 
+        let source = source_text(self.db, self.model.file());
+        let lines = line_index(self.db, self.model.file());
         let labelled: Vec<_> = arguments
             .iter()
             .map(|argument| {
-                (
-                    &argument.parameter,
-                    &argument.variable,
-                    argument.declaration.map(NavigationTarget::from),
-                )
+                let value = match &argument.value {
+                    ImplicitContextValue::Variable(variable) => ImplicitArgumentValue::Variable(
+                        &variable.variable,
+                        variable.declaration.map(NavigationTarget::from),
+                    ),
+                    // a site is shown as where the call is written, `app.by:7:13`, which is
+                    // what the constant the lowering passes holds
+                    ImplicitContextValue::CallSite(site) => {
+                        let start = lines.line_column(site.call.start(), &source);
+                        ImplicitArgumentValue::Site {
+                            parent: site.parent.as_ref().map(|parent| SiteParent {
+                                function: &parent.function,
+                                parameter: &parent.name,
+                                declaration: NavigationTarget::from(parent.declaration),
+                            }),
+                            location: format!(
+                                "{}:{}:{}",
+                                call_site_file(self.db, self.model.file()),
+                                start.line,
+                                start.column
+                            ),
+                        }
+                    }
+                };
+                (&argument.parameter, value)
             })
             .collect();
 
@@ -15241,6 +15311,29 @@ def each(fn: (int) -> None) -> None:
             def serve(handler: (int, context level: str) -> None) -> None:
                 context name = 'info'
                 handler(1)
+            ",
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            implicit_arguments: true,
+            ..InlayHintSettings::none()
+        }));
+    }
+
+    /// a call fills a `CallSite` parameter with its own site, shown as where the call is
+    /// written, and inside a function with a site of its own with that site's child, whose
+    /// name navigates to the parameter
+    #[test]
+    fn basedpython_implicit_call_site_arguments() {
+        let mut test = basedpython_inlay_hint_test(
+            "
+            def state(initial: int, context site: CallSite) -> CallSite:
+                return site
+
+            count = state(0)
+
+            def pair(context site: CallSite) -> CallSite:
+                return state(1)
             ",
         );
 

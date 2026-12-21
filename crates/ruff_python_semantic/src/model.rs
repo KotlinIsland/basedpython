@@ -856,7 +856,7 @@ impl<'a> SemanticModel<'a> {
             return false;
         }
         match name.id.as_str() {
-            "Some" => true,
+            "Some" | "CallSite" => true,
             "ignorable_return_value" | "must_use_return_value" | "required_init" => {
                 !self.in_type_definition()
             }

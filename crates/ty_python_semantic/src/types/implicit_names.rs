@@ -124,7 +124,7 @@ impl ImplicitName {
 const TYPING_MODULES: &[KnownModule] = &[KnownModule::Typing, KnownModule::TypingExtensions];
 
 /// the implicit names that are not `typing` members.
-const EXTRA_IMPLICIT_NAMES: &[&str] = &["dynamic", "Character", "Overlapping"];
+const EXTRA_IMPLICIT_NAMES: &[&str] = &["dynamic", "Character", "Overlapping", "CallSite"];
 
 /// the checker markers, which name themselves: the return-value markers and
 /// `required_init`
@@ -158,6 +158,16 @@ pub(crate) fn implicit_name(name: &str) -> Option<ImplicitName> {
             modules: &[KnownModule::TyExtensions],
             member,
             position: ImplicitNamePosition::ValueExpression,
+            is_keyword: false,
+        });
+    }
+    // the identity of a call: a type a `context` parameter is filled with, and a class python
+    // code constructs one with (`CallSite.here()`), so it means the member wherever it is written
+    if name == "CallSite" {
+        return Some(ImplicitName {
+            modules: &[KnownModule::TyExtensions],
+            member: "CallSite",
+            position: ImplicitNamePosition::Anywhere,
             is_keyword: false,
         });
     }

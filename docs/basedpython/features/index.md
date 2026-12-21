@@ -233,6 +233,8 @@ syntax inside a function body
     discarding a callable's return where the site asked for `None`
 - [frozen container displays](frozen-displays.md) — `{1}` for a `frozenset`
 - [context parameters](context-parameters.md)
+- [call sites (`CallSite`)](call-sites.md) — a `context` parameter filled with where the
+    call is written, for reporting the caller's line or keying state by the call
 - [local lifetimes (`local` / `once`)](local-lifetimes.md)
 - [exception tracking (`raises`)](exceptions.md)
 

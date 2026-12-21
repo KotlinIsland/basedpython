@@ -573,10 +573,15 @@ fn is_chain_access(attribute: &ast::ExprAttribute) -> bool {
 ///
 /// A `class def` is handed the class object, through `type(…)` when the receiver is an
 /// instance, and a `static def` no receiver at all.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the call is written whole here, so everything spelling its parts is passed in"
+)]
 pub(super) fn extension_call_fragments(
     source: &str,
     types: &dyn TypeInfo,
     written: WrittenNames,
+    sites: &super::call_site::CallSites,
     info: &ty_python_semantic::ExtensionAttributeInfo,
     receiver: &[Fragment],
     call: &ast::ExprCall,
@@ -618,7 +623,7 @@ pub(super) fn extension_call_fragments(
         if written_any {
             fragments.push(Fragment::Lit(", ".to_owned()));
         }
-        fragments.push(Fragment::Lit(argument.keyword(written)));
+        fragments.push(Fragment::Lit(argument.keyword(written, sites)));
         written_any = true;
     }
     fragments.push(Fragment::Lit(")".to_owned()));
@@ -690,6 +695,7 @@ struct ExtensionCallLower<'a> {
     source: &'a str,
     types: &'a dyn TypeInfo,
     written: WrittenNames<'a>,
+    sites: &'a super::call_site::CallSites<'a>,
     /// the name the `functools` module is imported under
     functools: String,
     edits: Vec<(TextRange, Vec<Fragment>)>,
@@ -702,11 +708,17 @@ struct ExtensionCallLower<'a> {
 }
 
 impl<'a> ExtensionCallLower<'a> {
-    fn new(source: &'a str, types: &'a dyn TypeInfo, written: WrittenNames<'a>) -> Self {
+    fn new(
+        source: &'a str,
+        types: &'a dyn TypeInfo,
+        written: WrittenNames<'a>,
+        sites: &'a super::call_site::CallSites<'a>,
+    ) -> Self {
         Self {
             source,
             types,
             written,
+            sites,
             functools: written.imported_module("functools"),
             edits: Vec::new(),
             imports: BTreeSet::new(),
@@ -749,6 +761,7 @@ impl<'ast> Visitor<'ast> for ExtensionCallLower<'_> {
                     self.source,
                     self.types,
                     self.written,
+                    self.sites,
                     &info,
                     &receiver,
                     call,
@@ -841,11 +854,12 @@ fn operator_operands(expr: &Expr) -> Option<(&Expr, Option<&Expr>)> {
 pub(crate) struct ExtensionCallPass<'src> {
     pub(crate) source: &'src str,
     pub(crate) written: WrittenNames<'src>,
+    pub(crate) sites: &'src super::call_site::CallSites<'src>,
 }
 
 impl TypeAwarePass for ExtensionCallPass<'_> {
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
-        let mut inner = ExtensionCallLower::new(self.source, types, self.written);
+        let mut inner = ExtensionCallLower::new(self.source, types, self.written, self.sites);
         for stmt in stmts {
             inner.visit_stmt(stmt);
         }

@@ -12766,7 +12766,12 @@ impl<'db> Binding<'db> {
                     return true;
                 }
                 match resolve_context_argument(db, env, scope, call_offset, parameters, parameter) {
-                    ContextResolution::Resolved { .. } => false,
+                    ContextResolution::Resolved { .. } | ContextResolution::CallSite { .. } => {
+                        false
+                    }
+                    // nothing transpiles a python file, so nothing writes the site there, and the
+                    // call is missing the argument as it is written
+                    ContextResolution::CallSiteUnwritten => true,
                     ContextResolution::NotFound => {
                         context_errors.push(BindingError::NoContextArgument {
                             parameter: parameter_context.clone(),

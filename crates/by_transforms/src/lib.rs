@@ -273,6 +273,19 @@ fn transpile_with_report(
         && !qualified_changed
         && matches!(enum_lowered.output, std::borrow::Cow::Borrowed(_));
     let told = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let site_origin = transforms::call_site::SiteOrigin {
+        by_source: as_written,
+        file: ty_python_semantic::types::context_params::call_site_file(&local_db, local_file),
+        working_columns: working_columns_against_by(
+            source,
+            as_written,
+            [
+                enum_lowered.columns.as_ref(),
+                qualified_columns.as_ref(),
+                reified_columns.as_ref(),
+            ],
+        ),
+    };
     let transforms::ast_driver::PhaseZero {
         output: source,
         errors: ast_errors,
@@ -290,6 +303,7 @@ fn transpile_with_report(
             transforms::ast_driver::SemanticSource::Fresh(python_version)
         },
         &told,
+        &site_origin,
     );
     if let Some(first) = ast_errors.first() {
         return Err(first.clone());
@@ -698,6 +712,19 @@ pub fn transpile_typed_with_report(
     let eager_imports = eager_model.eagerly_imported_modules();
     let eager_names = eager_model.eagerly_imported_names();
     let told = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    let site_origin = transforms::call_site::SiteOrigin {
+        by_source: original_source,
+        file: ty_python_semantic::types::context_params::call_site_file(db, file),
+        working_columns: working_columns_against_by(
+            working_source,
+            original_source,
+            [
+                enum_lowered.columns.as_ref(),
+                qualified_columns.as_ref(),
+                reified_columns.as_ref(),
+            ],
+        ),
+    };
     let transforms::ast_driver::PhaseZero {
         output: spliced,
         errors: ast_errors,
@@ -711,6 +738,7 @@ pub fn transpile_typed_with_report(
         config,
         project,
         &told,
+        &site_origin,
     );
     if let Some(first) = ast_errors.first() {
         return Err(first.clone().into());
@@ -915,6 +943,25 @@ impl Described<'_> {
         let working = columns::verified(working, self.working, self.original);
         functions::kinds(records, self.working, &working)
     }
+}
+
+/// the columns of `working`, the source phase 0 reads, against `original`, the `.by`, which the
+/// steps before phase 0 that changed what they were given describe, the last step first. `None`
+/// when no step changed it, and the two are one text
+fn working_columns_against_by(
+    working: &str,
+    original: &str,
+    before_phase0: [Option<&Runs>; 3],
+) -> Option<Runs> {
+    (working != original).then(|| {
+        let composed = before_phase0
+            .into_iter()
+            .flatten()
+            .fold(columns::identity(working), |columns, inner| {
+                columns::compose(&columns, inner)
+            });
+        columns::verified(composed, working, original)
+    })
 }
 
 fn newline_count(s: &str) -> usize {
@@ -1308,15 +1355,7 @@ fn run_lazy_import_phase(
         .map(|(_, bound)| bound.clone())
         .collect();
 
-    let helpers = transforms::lazy_import::polyfill_helpers(
-        lazy.needs_module_helper,
-        !deferred_names.is_empty(),
-        lazy.needs_ty_ext_marker,
-        lazy.needs_intersection,
-        lazy.needs_top,
-        lazy.needs_literal_range,
-        lazy.needs_character_class,
-    );
+    let helpers = transforms::lazy_import::polyfill_helpers(&lazy, !deferred_names.is_empty());
     if edits.is_empty() && helpers.is_empty() {
         let columns = columns::identity(&source);
         return Ok((source, columns));

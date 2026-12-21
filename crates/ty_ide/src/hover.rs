@@ -10262,6 +10262,123 @@ Alias: TypeAlias = "int <CURSOR>& str"
         ");
     }
 
+    /// `CallSite` is a builtin of a `.by` file, which a hover documents as the class it is
+    #[test]
+    fn hover_basedpython_call_site_class() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+                def state(context site: Call<CURSOR>Site) -> CallSite:
+                    return site
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.hover(), @"
+        class ty_extensions.CallSite
+        ---------------------------------------------
+        CallSite
+        ---------------------------------------------
+        the identity of a call expression
+
+        a `context` parameter of type `CallSite` is filled at every call the checker
+        resolves with the site of that call, rather than from a declaration in scope:
+
+        ```by
+        def state(initial: int, context site: CallSite) -> int: ...
+
+        let count = state(0)  # `site` is the site of `state(0)`
+        ```
+
+        inside a function that declares a `context` parameter of this type itself,
+        the site a call passes on is the child, for the call, of the site of the
+        lexically nearest such function, `site.at(<the call's own site>)`
+
+        two calls are two sites, and the same call is the same object every time it
+        runs: identity is the object, and a site hashes and compares by identity, is
+        its own copy, and can't be pickled
+
+        ---------------------------------------------
+        class `ty_extensions.CallSite`
+        ---
+        ```python
+        CallSite
+        ```
+        ---
+        the identity of a call expression  
+          
+        a `context` parameter of type `CallSite` is filled at every call the checker  
+        resolves with the site of that call, rather than from a declaration in scope:  
+          
+        ```by
+        def state(initial: int, context site: CallSite) -> int: ...
+
+        let count = state(0)  # `site` is the site of `state(0)`
+        ```  
+          
+        inside a function that declares a `context` parameter of this type itself,  
+        the site a call passes on is the child, for the call, of the site of the  
+        lexically nearest such function, `site.at(<the call's own site>)`  
+          
+        two calls are two sites, and the same call is the same object every time it  
+        runs: identity is the object, and a site hashes and compares by identity, is  
+        its own copy, and can't be pickled
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> main.by:2:25
+          |
+        2 | def state(context site: CallSite) -> CallSite:
+          |                         ^^^^-^^^
+          |                         |   |
+          |                         |   Cursor offset
+          |                         source
+        ");
+    }
+
+    /// the callee's signature shows the `CallSite` parameter a call fills, with its modifier
+    #[test]
+    fn hover_basedpython_call_filling_a_site() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+                def state(initial: int, context site: CallSite) -> CallSite:
+                    return site
+
+                count = sta<CURSOR>te(0)
+                "#,
+            )
+            .build();
+
+        assert_snapshot!(test.hover(), @"
+        function main.state
+        ---------------------------------------------
+        def state(
+            initial: int,
+            context site: CallSite
+        ) -> CallSite
+        ---------------------------------------------
+        function `main.state`
+        ---
+        ```python
+        def state(
+            initial: int,
+            context site: CallSite
+        ) -> CallSite
+        ```
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> main.by:5:9
+          |
+        5 | count = state(0)
+          |         ^^^-^
+          |         |  |
+          |         |  Cursor offset
+          |         source
+        ");
+    }
+
     /// `**Name` declares a keyword-variadic pack in a basedpython file, not a
     /// `ParamSpec` — python builds a `ParamSpec` object for it at runtime, but
     /// naming the hover after that describes none of what the pack does

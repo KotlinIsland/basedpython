@@ -33526,3 +33526,50 @@ fn the_landing_page_shows_what_by_writes_for_its_example() {
          paste this into docs/basedpython/index.md, indented four spaces under the tab:\n{written}"
     );
 }
+
+/// a class attribute whose value is a site is annotated `CallSite`, the class the module is
+/// given, in a module that reads `CallSite` nowhere as in one that declares the parameter
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn a_class_attribute_holding_a_site_runs() {
+    let Some(python) = native_interpreter() else {
+        eprintln!("skipping: no interpreter new enough to run the program");
+        return;
+    };
+    let dir = Scratch::new("by_cli_call_site_class_attribute");
+    fs::create_dir_all(&*dir).unwrap();
+    fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sites.by"),
+        "def state(initial: int, context site: CallSite) -> CallSite:\n    return site\n\n\
+         def made() -> CallSite:\n    return state(0)\n\n\
+         class Here:\n    site = state(1)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.by"),
+        "from sites import Here, made\n\n\
+         class There:\n    site = made()\n\n\
+         print(Here.site.name, Here.site.start_line, There.site.start_line)\n",
+    )
+    .unwrap();
+    let ran = by_command()
+        .args(["run", "main"])
+        .env("PYTHON", &python)
+        .current_dir(&*dir)
+        .output()
+        .expect("failed to spawn by");
+    assert!(
+        ran.status.success(),
+        "by run failed:\n{}",
+        output_text(&ran.stderr)
+    );
+    assert_eq!(output_text(&ran.stdout).trim(), "site 8 5");
+}

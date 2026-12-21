@@ -218,6 +218,9 @@ pub enum KnownClass {
 
     /// `ty_extensions.Character`
     Character,
+    /// basedpython: `ty_extensions.CallSite`, the identity of a call expression, which a
+    /// `context` parameter of its type is filled with
+    CallSite,
     /// basedpython: `ty_extensions.Yield`, the fate of an exception thrown in at a `yield`, in a
     /// `raises` clause
     Yield,
@@ -509,6 +512,7 @@ impl KnownClass {
             | Self::ReMatch
             | Self::RePattern
             | Self::Character
+            | Self::CallSite
             | Self::Yield
             | Self::ByStaticProperty
             | Self::DjangoOneToOneField
@@ -679,6 +683,7 @@ impl KnownClass {
             | Self::AssertionError
             | Self::RuntimeError
             | Self::Character
+            | Self::CallSite
             | Self::Yield
             | Self::ByStaticProperty
             | Self::DjangoOneToOneField
@@ -768,7 +773,7 @@ impl KnownClass {
             Self::Bytearray => Properties::empty(),
             Self::Bytes => Properties::empty(),
             Self::ChainMap => Properties::empty(),
-            Self::Character | Self::Yield => Properties::empty(),
+            Self::Character | Self::CallSite | Self::Yield => Properties::empty(),
             Self::Classmethod => Properties::empty(),
             Self::Complex => Properties::empty(),
             Self::ConstraintSet => Properties::empty(),
@@ -1029,6 +1034,7 @@ impl KnownClass {
             Self::NamedTupleFallback => "NamedTupleFallback",
             Self::NamedTupleLike => "NamedTupleLike",
             Self::Character => "Character",
+            Self::CallSite => "CallSite",
             Self::Yield => "Yield",
             Self::ConstraintSet => "ConstraintSet",
             Self::ConstraintSetSolution => "ConstraintSetSolution",
@@ -1510,7 +1516,7 @@ impl KnownClass {
             | Self::OrderedDict => KnownModule::Collections,
             Self::Field | Self::KwOnly => KnownModule::Dataclasses,
             Self::NamedTupleFallback | Self::TypedDictFallback => KnownModule::TypeCheckerInternals,
-            Self::Character | Self::Yield => KnownModule::TyExtensions,
+            Self::Character | Self::CallSite | Self::Yield => KnownModule::TyExtensions,
             Self::NamedTupleLike
             | Self::ConstraintSet
             | Self::ConstraintSetSolution
@@ -1672,6 +1678,7 @@ impl KnownClass {
             "NamedTupleFallback" => &[Self::NamedTupleFallback],
             "NamedTupleLike" => &[Self::NamedTupleLike],
             "Character" => &[Self::Character],
+            "CallSite" => &[Self::CallSite],
             "Yield" => &[Self::Yield],
             "ConstraintSet" => &[Self::ConstraintSet],
             "ConstraintSetSolution" => &[Self::ConstraintSetSolution],
@@ -1842,6 +1849,7 @@ impl KnownClass {
             | Self::ReMatch
             | Self::RePattern
             | Self::Character
+            | Self::CallSite
             | Self::Yield
             | Self::ByStaticProperty
             | Self::DjangoOneToOneField

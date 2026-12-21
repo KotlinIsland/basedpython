@@ -300,6 +300,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&UNUSED_IMPORT);
     registry.register_lint(&MISSING_CONTEXT_ARGUMENT);
     registry.register_lint(&AMBIGUOUS_CONTEXT_ARGUMENT);
+    registry.register_lint(&INVALID_CONTEXT_DECLARATION);
     registry.register_lint(&REIFIED_WITHOUT_RECEIVER);
     registry.register_lint(&UNSPECIALIZED_REIFIED_GENERIC);
     registry.register_lint(&REIFIED_CLASSMETHOD);
@@ -4433,6 +4434,32 @@ declare_lint! {
     pub(crate) static AMBIGUOUS_CONTEXT_ARGUMENT = {
         summary: "detects calls whose `context` parameter matches several context values",
         status: LintStatus::stable("0.0.61"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for `context` declarations of a `CallSite`.
+    ///
+    /// ## Why is this bad?
+    /// A `context` parameter of type `CallSite` is filled with the site of the
+    /// call that passes it, never from a declaration in scope, so a declaration
+    /// of one fills nothing. A site comes only from a call: one a framework
+    /// saved is passed explicitly.
+    ///
+    /// ## Examples
+    /// ```by
+    /// def state(initial: int, context site: CallSite) -> int: ...
+    ///
+    /// def replay(saved: CallSite):
+    ///     context let s: CallSite = saved  # error
+    ///     state(0, site=saved)             # ok — explicit
+    /// ```
+    pub(crate) static INVALID_CONTEXT_DECLARATION = {
+        summary: "detects `context` declarations that no call can be filled from",
+        status: LintStatus::stable("0.0.10"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }

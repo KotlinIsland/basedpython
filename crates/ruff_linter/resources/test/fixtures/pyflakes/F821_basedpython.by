@@ -99,6 +99,10 @@ not_implicit: Protocol
 # `Optional(...)` wrapper — it has no runtime definition to import
 some_value = Some(1)
 
+# `CallSite` is a builtin class the transpiler binds, in a type position and as a value
+def site_of(context site: CallSite) -> CallSite: ...
+here = CallSite.here()
+
 # `Character` and `Overlapping` are `ty_extensions` special forms implicitly
 # available in a type position
 a_character: Character

@@ -135,6 +135,13 @@ impl State<'_> {
         self.modules.extend(annotation.modules.iter().cloned());
         self.imports
             .extend(annotation.typing_imports_in(self.written));
+        // the lowering defines the class an implicit name reads in place of this import
+        self.imports.extend(
+            annotation
+                .implicit_classes
+                .iter()
+                .map(|class| format!("from ty_extensions import {class}")),
+        );
     }
 }
 

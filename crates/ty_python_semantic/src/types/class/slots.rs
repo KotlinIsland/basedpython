@@ -213,6 +213,7 @@ impl InstanceDictionary {
             | KnownClass::BasedpythonUiAmbient
             | KnownClass::SqlModelSqlModel
             | KnownClass::Character
+            | KnownClass::CallSite
             | KnownClass::Yield => None,
         }
     }

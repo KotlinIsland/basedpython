@@ -53,7 +53,7 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, NodeWithScopeRef, ScopeId};
 use ty_python_core::{ProgramFile, SemanticIndex, semantic_index};
 
-use crate::types::context_params::implicit_context_arguments;
+use crate::types::context_params::{ImplicitContextValue, implicit_context_arguments};
 use crate::types::dedicated::basedpython_ui::{ObservableKind, observable_kind};
 use crate::types::function::{FunctionLiteral, OverloadLiteral};
 use crate::types::infer::ScopeInference;
@@ -790,10 +790,16 @@ impl<'a, 'db> ReadsCollector<'a, 'db> {
                 implicit_context_arguments(db, &self.env, self.program_file.file(db), callee, call)
                     .arguments
             {
-                if implicit.is_block_receiver {
+                // a site reads no state: a call's own site is a constant of the module, and the
+                // child of the site of the function around the call is read from the name the
+                // function binds that site to as it is entered, which nothing rebinds
+                let ImplicitContextValue::Variable(variable) = implicit.value else {
+                    continue;
+                };
+                if variable.is_block_receiver {
                     continue;
                 }
-                let place = self.place_of_name(implicit.variable.as_str());
+                let place = self.place_of_name(variable.variable.as_str());
                 keywords.push((implicit.parameter, place));
             }
         }

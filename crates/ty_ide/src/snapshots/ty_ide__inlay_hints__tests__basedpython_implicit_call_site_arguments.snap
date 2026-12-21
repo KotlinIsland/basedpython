@@ -1,0 +1,24 @@
+---
+source: crates/ty_ide/src/inlay_hints.rs
+expression: "test.inlay_hints_with_settings(&InlayHintSettings\n{ implicit_arguments: true, ..InlayHintSettings::none() })"
+---
+
+def state(initial: int, context site: CallSite) -> CallSite:
+    return site
+
+count = state(0[, site=main.by:5:9])
+
+def pair(context site: CallSite) -> CallSite:
+    return state(1[, site=pair's site.at(main.by:8:12)])
+
+---------------------------------------------
+info[inlay-hint-location]: Inlay Hint Target
+ --> main.by:7:18
+  |
+7 | def pair(context site: CallSite) -> CallSite:
+  |                  ^^^^
+info: Source
+ --> main2.py:8:27
+  |
+8 |     return state(1[, site=pair's site.at(main.by:8:12)])
+  |                           ^^^^^^^^^^^

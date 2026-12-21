@@ -63,6 +63,7 @@ pub(crate) const RECEIVER_PARAMETER: &str = "_by_self";
 struct TrailingLambdaLower<'a, 'src> {
     source: &'src str,
     written: WrittenNames<'src>,
+    sites: &'src super::call_site::CallSites<'src>,
     types: &'a dyn TypeInfo,
     errors: Vec<String>,
     edits: Vec<(TextRange, Vec<Fragment>)>,
@@ -252,7 +253,7 @@ impl TrailingLambdaLower<'_, '_> {
                 Ok(implicit) => {
                     for argument in implicit {
                         trailing_argument.push_str(", ");
-                        trailing_argument.push_str(&argument.keyword(self.written));
+                        trailing_argument.push_str(&argument.keyword(self.written, self.sites));
                     }
                 }
                 Err(error) => self.errors.push(error),
@@ -375,8 +376,8 @@ impl TrailingLambdaLower<'_, '_> {
                         None if fills_context => ", ",
                         None => "",
                         // a trailing comma in the source already separates
-                        Some(end)
-                            if self.source[usize::from(end)..usize::from(rparen)].contains(',') =>
+                        Some(_)
+                            if super::context_params::ends_with_comma(self.source, arguments) =>
                         {
                             " "
                         }
@@ -469,11 +470,20 @@ impl<'ast> Visitor<'ast> for TrailingLambdaLower<'_, '_> {
 pub(crate) struct TrailingLambdaPass<'src> {
     source: &'src str,
     written: WrittenNames<'src>,
+    sites: &'src super::call_site::CallSites<'src>,
 }
 
 impl<'src> TrailingLambdaPass<'src> {
-    pub(crate) fn new(source: &'src str, written: WrittenNames<'src>) -> Self {
-        Self { source, written }
+    pub(crate) fn new(
+        source: &'src str,
+        written: WrittenNames<'src>,
+        sites: &'src super::call_site::CallSites<'src>,
+    ) -> Self {
+        Self {
+            source,
+            written,
+            sites,
+        }
     }
 }
 
@@ -482,6 +492,7 @@ impl TypeAwarePass for TrailingLambdaPass<'_> {
         let mut inner = TrailingLambdaLower {
             source: self.source,
             written: self.written,
+            sites: self.sites,
             types,
             errors: Vec::new(),
             edits: Vec::new(),

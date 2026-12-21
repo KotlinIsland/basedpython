@@ -92,15 +92,15 @@ use crate::types::diagnostic::{
     AssignmentDeclaration, CONFLICTING_DECLARATIONS, CYCLIC_TYPE_ALIAS_DEFINITION,
     DYNAMIC_FUNCTION_DECORATOR_RETURN, ERASED_CAST_ARGUMENT, ExpectedName, FINAL_ON_VARIABLE,
     GeneratorMismatchKind, IMPLICIT_DECLARATION, INACCESSIBLE_MEMBER, INEFFECTIVE_FINAL,
-    INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_ATTRIBUTE_ACCESS, INVALID_DECLARATION,
-    INVALID_ENUM_MEMBER_ANNOTATION, INVALID_FIELD_LOOKUP, INVALID_MODEL_DEFINITION,
-    INVALID_NEWTYPE, INVALID_PARAMSPEC, INVALID_REGEX, INVALID_REIFIED_TYPE_PARAM,
-    INVALID_SERIALIZER_FIELD, INVALID_SIGNAL_RECEIVER, INVALID_SUPER_ARGUMENT,
-    INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM, INVALID_TYPE_VARIABLE_DEFAULT,
-    INVALID_VARIANCE_DECLARATION, MISMATCHED_NEWTYPE_NAME, MISMATCHED_SENTINEL_NAME,
-    MISMATCHED_TYPE_ALIAS_NAME, MISSING_ATTRIBUTE, MISSING_UNION_ATTRIBUTE,
-    NARROWING_GUARD_AS_VALUE, NON_EXHAUSTIVE_STATEMENT_EXPRESSION, NON_OVERLAPPING_CAST,
-    NON_OVERLAPPING_TYPE_TEST, NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION,
+    INVALID_ARGUMENT_TYPE, INVALID_ASSIGNMENT, INVALID_ATTRIBUTE_ACCESS,
+    INVALID_CONTEXT_DECLARATION, INVALID_DECLARATION, INVALID_ENUM_MEMBER_ANNOTATION,
+    INVALID_FIELD_LOOKUP, INVALID_MODEL_DEFINITION, INVALID_NEWTYPE, INVALID_PARAMSPEC,
+    INVALID_REGEX, INVALID_REIFIED_TYPE_PARAM, INVALID_SERIALIZER_FIELD, INVALID_SIGNAL_RECEIVER,
+    INVALID_SUPER_ARGUMENT, INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM,
+    INVALID_TYPE_VARIABLE_DEFAULT, INVALID_VARIANCE_DECLARATION, MISMATCHED_NEWTYPE_NAME,
+    MISMATCHED_SENTINEL_NAME, MISMATCHED_TYPE_ALIAS_NAME, MISSING_ATTRIBUTE,
+    MISSING_UNION_ATTRIBUTE, NARROWING_GUARD_AS_VALUE, NON_EXHAUSTIVE_STATEMENT_EXPRESSION,
+    NON_OVERLAPPING_CAST, NON_OVERLAPPING_TYPE_TEST, NOT_CALLABLE, OPTIONAL_OBJECT_CONVERSION,
     POSSIBLY_MISSING_IMPLICIT_CALL, POSSIBLY_MISSING_SUBMODULE, PRIVATE_CONSTRUCTOR,
     REDUNDANT_FORCE_UNWRAP, REDUNDANT_TYPE_TEST, REFUTABLE_DESTRUCTURING, REFUTABLE_UNPACKING,
     SHARED_FIELD_DEFAULT, SLICED_QUERYSET_CHANGE, TRAILING_LAMBDA_PARAMETERS,
@@ -6078,6 +6078,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
             self.report_shadowed_receiver_member(target);
             self.infer_definition(assignment);
+            if assignment.is_context {
+                self.report_call_site_declaration(assignment);
+            }
             if let Some(value) = &assignment.value {
                 self.check_django_relation_field(value);
                 self.check_django_field_default(value);
@@ -17393,6 +17396,31 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 member_ty.display(db, env),
             ));
         }
+    }
+
+    /// basedpython: report a `context` declaration of a `CallSite`. a site comes only from a
+    /// call, which fills a `CallSite` parameter itself and never from a declaration in scope, so
+    /// the declaration would fill nothing
+    fn report_call_site_declaration(&self, assignment: &ast::StmtAnnAssign) {
+        let db = self.db();
+        let Some(definition) = self.index.try_definition(db, assignment) else {
+            return;
+        };
+        if !context_params::is_call_site_declaration(db, self.program_environment(), definition) {
+            return;
+        }
+        let Some(builder) = self
+            .context
+            .report_lint(&INVALID_CONTEXT_DECLARATION, assignment.target.as_ref())
+        else {
+            return;
+        };
+        let mut diagnostic =
+            builder.into_diagnostic("A `CallSite` cannot be declared as a `context` value");
+        diagnostic.info(
+            "a call fills a `context` parameter of type `CallSite` with its own site, never \
+             from a declaration; pass a saved site explicitly instead",
+        );
     }
 
     /// basedpython: a declaration inside a trailing lambda block takes its name

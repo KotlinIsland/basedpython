@@ -6,6 +6,7 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprName, Stmt, UnaryOp};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
+use super::call_site::CallSites;
 use crate::transforms::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use crate::transforms::extension::{extension_call_fragments, member_reference_fragments};
 use crate::transforms::operand::Operand;
@@ -25,6 +26,7 @@ pub(crate) struct NoneChain<'src> {
     types: &'src dyn TypeInfo,
     regions: &'src WalrusRegions,
     written: WrittenNames<'src>,
+    sites: &'src CallSites<'src>,
     /// the name the `functools` module is imported under
     functools: String,
     template_edits: Vec<(TextRange, Vec<Fragment>)>,
@@ -358,6 +360,7 @@ impl NoneChain<'_> {
                 self.source,
                 self.types,
                 self.written,
+                self.sites,
                 info,
                 receiver,
                 call,
@@ -424,11 +427,12 @@ fn chain_head<'a>(expr: &'a Expr, types: &dyn TypeInfo) -> Option<(&'a Expr, Cha
 
 pub(crate) struct NoneChainPass<'src> {
     source: &'src str,
+    sites: &'src CallSites<'src>,
 }
 
 impl<'src> NoneChainPass<'src> {
-    pub(crate) fn new(source: &'src str) -> Self {
-        Self { source }
+    pub(crate) fn new(source: &'src str, sites: &'src CallSites<'src>) -> Self {
+        Self { source, sites }
     }
 }
 
@@ -444,6 +448,7 @@ impl TypeAwarePass for NoneChainPass<'_> {
             types,
             regions: &ctx.walrus_regions,
             written,
+            sites: self.sites,
             functools: written.imported_module("functools"),
             template_edits: Vec::new(),
             errors: Vec::new(),

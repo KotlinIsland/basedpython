@@ -39,9 +39,9 @@ use super::operand::Operand;
 use super::quotes::WrittenQuotes;
 use super::source_util::{expression_on_one_line, preamble_offset};
 use super::{
-    annotation, anon_named_tuple, auto_quote, build_stamps, callable, character_type, checked_cast,
-    checker_markers, class_pattern_star, class_subscript, coalesce, compat, conformance,
-    context_params, conversion, debug_field, decl_site_variance, decorated_binding,
+    annotation, anon_named_tuple, auto_quote, build_stamps, call_site, callable, character_type,
+    checked_cast, checker_markers, class_pattern_star, class_subscript, coalesce, compat,
+    conformance, context_params, conversion, debug_field, decl_site_variance, decorated_binding,
     decorator_keyword, dedent_string, destructure, django_lookup, dunder_all, dynamic_keyword,
     empty_declarations, export_import, extension, flexible_keyword, float_const, force_unwrap,
     frameworks, generic_call, generics, grapheme_string, identity_swap, if_let, implicit_receiver,
@@ -1675,6 +1675,7 @@ pub(crate) fn run_against_source<'a>(
     config: &Config,
     project: SemanticSource<'_>,
     told: &RefCell<BTreeMap<String, String>>,
+    site_origin: &call_site::SiteOrigin,
 ) -> PhaseZero<'a> {
     let spelling_helpers = RefCell::new(BTreeSet::new());
     let told_classes = RefCell::new(BTreeMap::new());
@@ -1834,6 +1835,8 @@ pub(crate) fn run_against_source<'a>(
         written,
     );
     let written = written.with_rewrites(&name_rewrites);
+    // the constant each call given a site passes, named as the passes writing the call ask
+    let call_sites = call_site::CallSites::new(written);
     ctx.errors.extend(repeated_underscore::refused_reads(
         parsed_handle.suite(),
         &semantic_model,
@@ -2114,7 +2117,7 @@ pub(crate) fn run_against_source<'a>(
     let flexible_keyword_pass = flexible_keyword::FlexibleKeywordPass;
     let some_ctor_pass = some_ctor::SomeCtorPass::new();
     let propagate_pass = propagate::PropagatePass::new(source_ref, written);
-    let none_chain_pass = none_chain::NoneChainPass::new(source_ref);
+    let none_chain_pass = none_chain::NoneChainPass::new(source_ref, &call_sites);
     let optional_type_pass =
         optional_type::OptionalTypePass::new(source_ref, written, config.min_version);
     let runtime_union_pass =
@@ -2135,19 +2138,34 @@ pub(crate) fn run_against_source<'a>(
         written,
     };
     let module_api_pass = module_api::ModuleApiPass::new(source_ref);
-    let trailing_lambda_pass = trailing_lambda::TrailingLambdaPass::new(source_ref, written);
+    let trailing_lambda_pass =
+        trailing_lambda::TrailingLambdaPass::new(source_ref, written, &call_sites);
     let if_let_pass = if_let::IfLetPass::new(source_ref);
     let class_pattern_star_pass = class_pattern_star::ClassPatternStarPass::new(source_ref);
     let destructure_pass = destructure::DestructurePass::new(source_ref);
     let statement_expression_pass =
         statement_expression::StatementExpressionPass::new(source_ref, config.min_version);
-    let context_params_pass = context_params::ContextParamsPass::new(source_ref, written);
+    let context_params_pass =
+        context_params::ContextParamsPass::new(source_ref, written, &call_sites);
+    let call_site_name_pass = call_site::CallSiteNamePass;
+    let call_site_parent_pass = call_site::CallSiteParentPass {
+        source: source_ref,
+        sites: &call_sites,
+    };
     let extension_block_pass =
         extension::ExtensionBlockPass::new(source_ref, written, accessor_bodies, config.is_stub);
-    let extension_call_pass = extension::ExtensionCallPass { source, written };
+    let extension_call_pass = extension::ExtensionCallPass {
+        source,
+        written,
+        sites: &call_sites,
+    };
     let witness_dispatch_pass = conformance::WitnessDispatchPass;
     let conversion_pass = conversion::ConversionPass::new(source_ref);
-    let implicit_receiver_pass = implicit_receiver::ImplicitReceiverPass { source, written };
+    let implicit_receiver_pass = implicit_receiver::ImplicitReceiverPass {
+        source,
+        written,
+        sites: &call_sites,
+    };
     let django_lookup_pass = django_lookup::DjangoLookupPass;
     let frameworks_pass = frameworks::FrameworksPass::new(source_ref);
     let variance_pass = decl_site_variance::VarianceStripPass::new(source_ref);
@@ -2272,9 +2290,15 @@ pub(crate) fn run_against_source<'a>(
         // `def` line, so it composes with every edit inside the signature and
         // body (the clause deletion among them)
         &raises_guard_pass,
+        // finds every call given a site ahead of the passes writing them, which names the
+        // constants in source order, and binds the site of each function whose calls take its
+        // children at the top of its body ahead of everything else written there, a default
+        // lowered into the body among them, which reads the site of the function around it
+        &call_site_parent_pass,
         // a `.by` operator dunder tests its operand before anything else in its body runs, so
-        // it inserts at the top of the body ahead of every other pass that writes there: the
-        // soundness pass's entry checks would raise for an operand this hands back
+        // it inserts at the top of the body ahead of every other pass that writes there but the
+        // binding of the function's site: the soundness pass's entry checks would raise for an
+        // operand this hands back
         &operand_guard_pass,
         // `init(...)` shorthand: rewrite to `def __init__`, strip `let`, and
         // synthesize `self.<name>: <ann> = <name>`. type-aware because the
@@ -2355,6 +2379,8 @@ pub(crate) fn run_against_source<'a>(
         // import-only companion to the ty-side implicit `Character` resolution;
         // emits no text edits, so ordering among the type passes is free
         &character_type_pass,
+        // the same for `CallSite`, which a value position reads as well
+        &call_site_name_pass,
         &just_float_pass,
         &float_const_pass,
         &kw_subscript_pass,
@@ -2621,6 +2647,17 @@ pub(crate) fn run_against_source<'a>(
         }
     }
 
+    // every pass that writes a call has asked for the site it passes by now. the constants
+    // are definitions, so they follow the imports, `CallSite`'s among them
+    match call_sites.declarations(site_origin, source_ref, config.is_stub) {
+        Ok(Some(constants)) => {
+            ctx.required_imports
+                .push(call_site::CALL_SITE_IMPORT.to_owned());
+            ctx.required_imports.push(constants);
+        }
+        Ok(None) => {}
+        Err(error) => ctx.errors.push(error),
+    }
     ctx.required_imports.sort();
     ctx.required_imports.dedup();
     let (imports, definitions) = merge_from_imports(std::mem::take(&mut ctx.required_imports));
@@ -3476,6 +3513,11 @@ mod driver_tests {
             &Config::test_default(),
             SemanticSource::Fresh(ruff_python_ast::PythonVersion::latest_ty()),
             &RefCell::new(BTreeMap::new()),
+            &call_site::SiteOrigin {
+                by_source: src,
+                file: "input.by".to_owned(),
+                working_columns: None,
+            },
         )
         .output;
         assert!(!out.contains("??"), "still has ??: {out}");

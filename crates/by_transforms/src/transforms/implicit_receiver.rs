@@ -34,6 +34,7 @@ struct ImplicitReceiverLower<'a> {
     source: &'a str,
     types: &'a dyn TypeInfo,
     written: WrittenNames<'a>,
+    sites: &'a super::call_site::CallSites<'a>,
     /// the name the `functools` module is imported under
     functools: String,
     edits: Vec<(TextRange, Vec<Fragment>)>,
@@ -163,7 +164,7 @@ impl ImplicitReceiverLower<'_> {
                 for argument in implicit {
                     fragments.push(Fragment::Lit(format!(
                         ", {}",
-                        argument.keyword(self.written)
+                        argument.keyword(self.written, self.sites)
                     )));
                 }
             }
@@ -187,6 +188,7 @@ fn chain_error(name: &str, verb: &str) -> String {
 pub(crate) struct ImplicitReceiverPass<'src> {
     pub(crate) source: &'src str,
     pub(crate) written: WrittenNames<'src>,
+    pub(crate) sites: &'src super::call_site::CallSites<'src>,
 }
 
 impl TypeAwarePass for ImplicitReceiverPass<'_> {
@@ -195,6 +197,7 @@ impl TypeAwarePass for ImplicitReceiverPass<'_> {
             source: self.source,
             types,
             written: self.written,
+            sites: self.sites,
             functools: self.written.imported_module("functools"),
             edits: Vec::new(),
             handled: Vec::new(),

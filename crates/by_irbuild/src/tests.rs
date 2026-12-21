@@ -1600,6 +1600,44 @@ def outer(xs: list[list[int]], y: list[int]) -> object:
 }
 
 #[test]
+fn a_call_filling_a_context_parameter_declines() {
+    // the call is given an argument the source does not write: the value a `context`
+    // declaration in scope holds, or the call's own site, which the module the transpiler writes
+    // binds. the lowering writes the arguments the source does, so it declines a call missing
+    // one, and the function runs from that module. an argument the source writes is lowered
+    assert_eq!(
+        declines(
+            "\
+def state(initial: int, context site: CallSite) -> CallSite:
+    return site
+
+def show(x: int, context level: str) -> str:
+    return level
+
+def uses_a_site() -> CallSite:
+    return state(0)
+
+def passes_one(site: CallSite) -> CallSite:
+    return state(0, site=site)
+
+def uses_a_level(context level: str) -> str:
+    return show(1)
+"
+        ),
+        [
+            (
+                "uses_a_site".to_owned(),
+                "`state` needs an argument for `site`".to_owned()
+            ),
+            (
+                "uses_a_level".to_owned(),
+                "`show` needs an argument for `level`".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
 fn a_body_reading_a_repeated_underscore_parameter_declines() {
     // python's `_` is the first of the parameters, the transpiler numbering the rest,
     // where ty takes a read of it for the last one. a transpiled build refuses such a read,

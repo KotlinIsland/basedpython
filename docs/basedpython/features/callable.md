@@ -149,6 +149,10 @@ scope, as a call of a function does. it is placed where a `def` may place one,
 and is written ahead of a `local` / `once` modifier. the keyword is erased in
 lowering, and every call site passes the argument by keyword
 
+one of type [`CallSite`](call-sites.md) is filled with the site of the call
+through the value, and a function that takes one is not assignable to a callable
+type that leaves it out
+
 ### parameters after a parameter pack
 
 ```by

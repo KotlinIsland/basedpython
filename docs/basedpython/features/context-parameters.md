@@ -62,6 +62,10 @@ the rules:
 - an **explicit argument** (positional or keyword) always wins; no resolution
     happens for a parameter that is matched
 
+a parameter of type [`CallSite`](call-sites.md) is the exception: it is never
+filled from a declaration, but with the site of the call, and declaring a
+`CallSite` as a `context` value is an `invalid-context-declaration` error
+
 a function's own `context` parameters are declarations in its body scope, so a
 requirement propagates through call chains:
 
@@ -194,6 +198,8 @@ pass the argument themselves
     which has no argument list to write the value in
 - `ambiguous-context-argument` — several declarations in the winning scope fit
     it
+- `invalid-context-declaration` — a `context` declaration of a
+    [`CallSite`](call-sites.md), which no call is filled from
 
 ## limitations
 
@@ -268,6 +274,10 @@ context b = 1
 f(⟨a=b⟩)
 g("y"⟨, a=b⟩)
 ```
+
+a [`CallSite`](call-sites.md) argument is shown as where the call is written,
+`site=app.by:4:13`, or inside a function with a site of its own as that site's
+child, named by the function, `site=pair's site.at(app.by:8:12)`
 
 a parameter given explicitly is not hinted, and neither is one that failed to
 resolve — `missing-context-argument` and `ambiguous-context-argument` already

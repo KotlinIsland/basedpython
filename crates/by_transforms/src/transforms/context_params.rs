@@ -46,20 +46,31 @@
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, Stmt};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{PassContext, TypeAwarePass};
+use super::call_site::CallSites;
 use super::repeated_underscore::WrittenNames;
 use crate::type_info::TypeInfo;
 
 pub(crate) struct ContextParamsPass<'src> {
     source: &'src str,
     written: WrittenNames<'src>,
+    sites: &'src CallSites<'src>,
 }
 
 impl<'src> ContextParamsPass<'src> {
-    pub(crate) fn new(source: &'src str, written: WrittenNames<'src>) -> Self {
-        Self { source, written }
+    pub(crate) fn new(
+        source: &'src str,
+        written: WrittenNames<'src>,
+        sites: &'src CallSites<'src>,
+    ) -> Self {
+        Self {
+            source,
+            written,
+            sites,
+        }
     }
 }
 
@@ -72,6 +83,7 @@ impl TypeAwarePass for ContextParamsPass<'_> {
         let mut lowerer = ContextLowerer {
             source: self.source,
             written: self.written,
+            sites: self.sites,
             types,
             edits: Vec::new(),
             errors: Vec::new(),
@@ -87,6 +99,7 @@ impl TypeAwarePass for ContextParamsPass<'_> {
 struct ContextLowerer<'src, 'ti> {
     source: &'src str,
     written: WrittenNames<'src>,
+    sites: &'src CallSites<'src>,
     types: &'ti dyn TypeInfo,
     edits: Vec<(TextRange, String)>,
     errors: Vec<String>,
@@ -138,22 +151,38 @@ impl ContextLowerer<'_, '_> {
         };
         let arguments = implicit
             .iter()
-            .map(|argument| argument.keyword(self.written))
+            .map(|argument| argument.keyword(self.written, self.sites))
             .collect::<Vec<_>>()
             .join(", ");
         let parens = call.arguments.range();
-        let inner = &self.source
-            [usize::from(parens.start()) + 1..usize::from(parens.end()).saturating_sub(1)];
-        let separator = match inner.trim_end().as_bytes().last() {
-            None => "",
-            Some(b',') => " ",
-            Some(_) => ", ",
+        let separator = if call.arguments.is_empty() {
+            ""
+        } else if ends_with_comma(self.source, &call.arguments) {
+            " "
+        } else {
+            ", "
         };
         self.edits.push((
             TextRange::empty(parens.end() - TextSize::from(1)),
             format!("{separator}{arguments}"),
         ));
     }
+}
+
+/// whether the argument list `arguments` ends with a comma after its last argument, found from
+/// its tokens, so a comment after the comma is passed over and a comma in a comment isn't read
+pub(crate) fn ends_with_comma(source: &str, arguments: &ast::Arguments) -> bool {
+    let Some(last) = arguments
+        .iter_source_order()
+        .map(|argument| argument.range().end())
+        .max()
+    else {
+        return false;
+    };
+    let close = arguments.range().end() - TextSize::from(1);
+    SimpleTokenizer::new(source, TextRange::new(last, close))
+        .skip_trivia()
+        .any(|token| token.kind() == SimpleTokenKind::Comma)
 }
 
 impl<'ast> Visitor<'ast> for ContextLowerer<'_, '_> {
@@ -282,6 +311,66 @@ mod tests {
 
                 @deco(b=s1)
                 def g(): ...
+            "#},
+        );
+    }
+
+    /// the separator ahead of the argument is read off the tokens of the argument list, so a
+    /// trailing comma followed by a comment separates it, and a comma in a comment doesn't
+    #[test]
+    fn an_argument_list_ending_in_a_comment() {
+        check(
+            indoc! {r#"
+                def f(a: int, context b: str): ...
+
+                context s1 = "asdf"
+                f(
+                    2,  # the value, of course
+                )
+                f(
+                    2  # a, b
+                )
+            "#},
+            indoc! {r#"
+                def f(a: int, b: str): ...
+
+                s1 = "asdf"
+                f(
+                    2,  # the value, of course
+                 b=s1)
+                f(
+                    2  # a, b
+                , b=s1)
+            "#},
+        );
+    }
+
+    /// python mangles a private name in the signature of a method, and no keyword a call
+    /// writes, so the argument is passed by the mangled name inside the class and out of it
+    #[test]
+    fn a_private_parameter_of_a_method_is_passed_by_its_mangled_name() {
+        check(
+            indoc! {r#"
+                context s1 = "asdf"
+
+                class K:
+                    def m(self, context __b: str): ...
+
+                    def n(self):
+                        self.m()
+
+                K().m()
+            "#},
+            indoc! {r#"
+                s1 = "asdf"
+
+                class K:
+                    def m(self, __b: str): ...
+
+                    def n(self):
+                        self.m(_K__b=s1)
+
+                K().m(_K__b=s1)
             "#},
         );
     }

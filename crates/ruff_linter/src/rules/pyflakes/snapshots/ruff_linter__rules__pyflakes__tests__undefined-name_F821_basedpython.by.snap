@@ -138,116 +138,116 @@ F821 Undefined name `Protocol`
    |
 
 F821 Undefined name `Character`
-   --> F821_basedpython.by:107:7
+   --> F821_basedpython.by:111:7
     |
-105 | overlapping_arg: Overlapping[int]
-106 | # in value position they are ordinary names — still flagged when unbound
-107 | print(Character, Overlapping)
+109 | overlapping_arg: Overlapping[int]
+110 | # in value position they are ordinary names — still flagged when unbound
+111 | print(Character, Overlapping)
     |       ^^^^^^^^^
-108 |
-109 | # the return-value markers are decorators, implicitly available where a value is
+112 |
+113 | # the return-value markers are decorators, implicitly available where a value is
     |
 
 F821 Undefined name `Overlapping`
-   --> F821_basedpython.by:107:18
+   --> F821_basedpython.by:111:18
     |
-105 | overlapping_arg: Overlapping[int]
-106 | # in value position they are ordinary names — still flagged when unbound
-107 | print(Character, Overlapping)
+109 | overlapping_arg: Overlapping[int]
+110 | # in value position they are ordinary names — still flagged when unbound
+111 | print(Character, Overlapping)
     |                  ^^^^^^^^^^^
-108 |
-109 | # the return-value markers are decorators, implicitly available where a value is
+112 |
+113 | # the return-value markers are decorators, implicitly available where a value is
     |
 
 F821 Undefined name `ignorable_return_value`
-   --> F821_basedpython.by:122:17
+   --> F821_basedpython.by:126:17
     |
-121 | # in a type position they are ordinary names — flagged when unbound
-122 | marker_as_type: ignorable_return_value  # F821
+125 | # in a type position they are ordinary names — flagged when unbound
+126 | marker_as_type: ignorable_return_value  # F821
     |                 ^^^^^^^^^^^^^^^^^^^^^^
-123 |
-124 | # known gap: an enum member reached by context-sensitive resolution is an
+127 |
+128 | # known gap: an enum member reached by context-sensitive resolution is an
     |
 
 F821 Undefined name `Bleu`
-   --> F821_basedpython.by:148:19
+   --> F821_basedpython.by:152:19
     |
-147 | chosen: Colour = Green
-148 | missing: Colour = Bleu  # F821
+151 | chosen: Colour = Green
+152 | missing: Colour = Bleu  # F821
     |                   ^^^^
 
 F821 Undefined name `a_receiver_member`
-   --> F821_basedpython.by:170:1
+   --> F821_basedpython.by:174:1
     |
-169 | # but the deferral stops at the block: the same name outside one is reported
-170 | a_receiver_member("x")  # F821
+173 | # but the deferral stops at the block: the same name outside one is reported
+174 | a_receiver_member("x")  # F821
     | ^^^^^^^^^^^^^^^^^
 
 F821 Undefined name `UndefinedPattern`
-   --> F821_basedpython.by:201:12
+   --> F821_basedpython.by:205:12
     |
-199 | # an unbound name inside a pattern is still reported
-200 | def undefined_in_pattern(value: object) -> None:
-201 |     if let UndefinedPattern(captured) := value:  # F821
+203 | # an unbound name inside a pattern is still reported
+204 | def undefined_in_pattern(value: object) -> None:
+205 |     if let UndefinedPattern(captured) := value:  # F821
     |            ^^^^^^^^^^^^^^^^
-202 |         print(captured)
+206 |         print(captured)
     |
 
 F821 Undefined name `UndefinedInterface`
-   --> F821_basedpython.by:225:32
+   --> F821_basedpython.by:229:32
     |
-223 | # the extended type is looked up rather than resolved, so an undefined one is a
-224 | # known gap here — `by check` reports it as an unresolved type
-225 | extension UndefinedImplemented(UndefinedInterface):  # F821
+227 | # the extended type is looked up rather than resolved, so an undefined one is a
+228 | # known gap here — `by check` reports it as an unresolved type
+229 | extension UndefinedImplemented(UndefinedInterface):  # F821
     |                                ^^^^^^^^^^^^^^^^^^
-226 |     pass
+230 |     pass
     |
 
 F821 Undefined name `bare_name`
-   --> F821_basedpython.by:245:21
+   --> F821_basedpython.by:249:21
     |
-244 | # but the suppression is only for that shape, so each of these is still reported
-245 | Book.objects.filter(bare_name)  # F821
+248 | # but the suppression is only for that shape, so each of these is still reported
+249 | Book.objects.filter(bare_name)  # F821
     |                     ^^^^^^^^^
-246 | Book.objects.annotate(not_a_lookup_method.x == 1)  # F821
-247 | Book.objects.filter(data[undefined_index] == 1)  # F821
+250 | Book.objects.annotate(not_a_lookup_method.x == 1)  # F821
+251 | Book.objects.filter(data[undefined_index] == 1)  # F821
     |
 
 F821 Undefined name `not_a_lookup_method`
-   --> F821_basedpython.by:246:23
+   --> F821_basedpython.by:250:23
     |
-244 | # but the suppression is only for that shape, so each of these is still reported
-245 | Book.objects.filter(bare_name)  # F821
-246 | Book.objects.annotate(not_a_lookup_method.x == 1)  # F821
+248 | # but the suppression is only for that shape, so each of these is still reported
+249 | Book.objects.filter(bare_name)  # F821
+250 | Book.objects.annotate(not_a_lookup_method.x == 1)  # F821
     |                       ^^^^^^^^^^^^^^^^^^^
-247 | Book.objects.filter(data[undefined_index] == 1)  # F821
-248 | Book.objects.filter(no_lookup_for_ne != 1)  # F821
+251 | Book.objects.filter(data[undefined_index] == 1)  # F821
+252 | Book.objects.filter(no_lookup_for_ne != 1)  # F821
     |
 
 F821 Undefined name `undefined_index`
-   --> F821_basedpython.by:247:26
+   --> F821_basedpython.by:251:26
     |
-245 | Book.objects.filter(bare_name)  # F821
-246 | Book.objects.annotate(not_a_lookup_method.x == 1)  # F821
-247 | Book.objects.filter(data[undefined_index] == 1)  # F821
+249 | Book.objects.filter(bare_name)  # F821
+250 | Book.objects.annotate(not_a_lookup_method.x == 1)  # F821
+251 | Book.objects.filter(data[undefined_index] == 1)  # F821
     |                          ^^^^^^^^^^^^^^^
-248 | Book.objects.filter(no_lookup_for_ne != 1)  # F821
+252 | Book.objects.filter(no_lookup_for_ne != 1)  # F821
     |
 
 F821 Undefined name `no_lookup_for_ne`
-   --> F821_basedpython.by:248:21
+   --> F821_basedpython.by:252:21
     |
-246 | Book.objects.annotate(not_a_lookup_method.x == 1)  # F821
-247 | Book.objects.filter(data[undefined_index] == 1)  # F821
-248 | Book.objects.filter(no_lookup_for_ne != 1)  # F821
+250 | Book.objects.annotate(not_a_lookup_method.x == 1)  # F821
+251 | Book.objects.filter(data[undefined_index] == 1)  # F821
+252 | Book.objects.filter(no_lookup_for_ne != 1)  # F821
     |                     ^^^^^^^^^^^^^^^^
 
 F821 Undefined name `UndefinedRaised`
-   --> F821_basedpython.by:253:31
+   --> F821_basedpython.by:257:31
     |
-251 | # a `raises` clause is an ordinary type expression, so an undefined name written
-252 | # there is a real reference and is reported
-253 | def raises_undefined() raises UndefinedRaised:  # F821
+255 | # a `raises` clause is an ordinary type expression, so an undefined name written
+256 | # there is a real reference and is reported
+257 | def raises_undefined() raises UndefinedRaised:  # F821
     |                               ^^^^^^^^^^^^^^^
-254 |     raise ValueError
+258 |     raise ValueError
     |

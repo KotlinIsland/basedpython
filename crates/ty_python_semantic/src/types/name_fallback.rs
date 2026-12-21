@@ -133,7 +133,7 @@ pub(crate) fn claimed_by_name_resolution(
             .is_undefined()
         || is_basedpython_implicit_typing_name(name)
         // the implicit basedpython names that have no stub to resolve through
-        || matches!(name, "Character" | "Some")
+        || matches!(name, "Character" | "CallSite" | "Some")
 }
 
 #[cfg(test)]

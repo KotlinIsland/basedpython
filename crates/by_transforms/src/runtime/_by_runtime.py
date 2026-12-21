@@ -3307,6 +3307,149 @@ def _by_character_class():
 Character = _by_character_class()
 
 
+# `CallSite` is the identity of a call, which a `context` parameter of its type is filled
+# with. a site one package made is handed to another, which may test it with `isinstance`, so
+# the class is interned in a `sys.modules` registry, as `Character` is, and the first definer
+# wins
+
+
+def _by_call_site_class():
+    import sys
+
+    registry = sys.modules.setdefault("_by_call_site_registry", type(sys)("_by_call_site_registry"))
+    if not hasattr(registry, "CallSite"):
+
+        class CallSite:
+            __slots__ = (
+                "file",
+                "start_line",
+                "start_column",
+                "end_line",
+                "end_column",
+                "name",
+                "key",
+                "parent",
+                "_children",
+            )
+
+            # what `here` built for each position it was called from, by the identity of the
+            # code object and the instruction. each entry holds the code object, which keeps the
+            # identity from being reused while the entry stands, as equal code objects of two
+            # files would be under equality
+            _here = {}
+
+            def __init__(self, file, start_line, start_column, end_line, end_column, name, key, /):
+                self.file = file
+                self.start_line = start_line
+                self.start_column = start_column
+                self.end_line = end_line
+                self.end_column = end_column
+                self.name = name
+                self.key = key
+                self.parent = None
+                self._children = {}
+
+            def at(self, child, /):
+                found = self._children.get(child)
+                if found is None:
+                    found = CallSite(
+                        child.file,
+                        child.start_line,
+                        child.start_column,
+                        child.end_line,
+                        child.end_column,
+                        child.name,
+                        _fnv(f"{self.key}\0{child.key}"),
+                    )
+                    found.parent = self
+                    found = self._children.setdefault(child, found)
+                return found
+
+            @property
+            def location(self):
+                site = self
+                while site.parent is not None:
+                    site = site.parent
+                return site
+
+            @classmethod
+            def here(cls):
+                frame = sys._getframe(1)
+                code = frame.f_code
+                position = (id(code), frame.f_lasti)
+                entry = cls._here.get(position)
+                if entry is not None and entry[0] is code:
+                    return entry[1]
+                # a frame records the columns of each instruction from python 3.11 on, and only
+                # its line before that, which leaves both columns 0
+                start_line = end_line = frame.f_lineno
+                start_column = end_column = 0
+                positions = getattr(code, "co_positions", None)
+                if positions is not None:
+                    for index, (first, last, start, end) in enumerate(positions()):
+                        if index == frame.f_lasti // 2:
+                            if first is not None and last is not None:
+                                start_line, end_line = first, last
+                            if start is not None and end is not None:
+                                start_column = _characters(code.co_filename, start_line, start) + 1
+                                end_column = _characters(code.co_filename, end_line, end) + 1
+                            break
+                described = f"{code.co_filename}\0{start_line}\0{start_column}\0{end_line}\0{end_column}"
+                found = cls(
+                    code.co_filename,
+                    start_line,
+                    start_column,
+                    end_line,
+                    end_column,
+                    None,
+                    _fnv(described),
+                )
+                return cls._here.setdefault(position, (code, found))[1]
+
+            # a site is its identity, so a copy of one is the site itself, and a site can't be
+            # pickled, which would make another
+            def __copy__(self):
+                return self
+
+            def __deepcopy__(self, memo, /):
+                return self
+
+            def __reduce__(self):
+                raise TypeError(
+                    "a CallSite can't be pickled: a site is the identity of a call, which an"
+                    " unpickled copy would not have"
+                )
+
+            def __repr__(self):
+                place = f"{self.file}:{self.start_line}:{self.start_column}"
+                name = "" if self.name is None else f" {self.name}"
+                parent = "" if self.parent is None else f" in {self.parent!r}"
+                return f"<CallSite {place}{name}{parent}>"
+
+        # the 64-bit FNV-1a hash of `text`'s UTF-8
+        def _fnv(text):
+            key = 0xCBF29CE484222325
+            for byte in text.encode():
+                key = ((key ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+            return key
+
+        # how many characters of line `line` of `file` its first `offset` UTF-8 bytes are, which
+        # is `offset` where the source isn't there to read
+        def _characters(file, line, offset):
+            import linecache
+
+            text = linecache.getline(file, line).encode()
+            if len(text) < offset:
+                return offset
+            return len(text[:offset].decode(errors="replace"))
+
+        registry.CallSite = CallSite
+    return registry.CallSite
+
+
+CallSite = _by_call_site_class()
+
+
 # --- the generated `__all__` -----------------------------------------------
 # a module that does not bind `__all__` itself is given one, listing every name it
 # binds itself. a name it may not have bound once it has run, one bound under an

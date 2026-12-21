@@ -10,7 +10,7 @@ uv add ty-extensions
 ```
 """
 
-from typing import Generic, Literal, _SpecialForm
+from typing import Final, Generic, Literal, _SpecialForm, final
 
 from typing_extensions import LiteralString, Never, TypeVar
 
@@ -357,6 +357,85 @@ class Character(str):
     def first(self) -> Character: ...
     @property
     def last(self) -> Character: ...
+
+@final
+class CallSite:
+    r"""the identity of a call expression
+
+    a `context` parameter of type `CallSite` is filled at every call the checker
+    resolves with the site of that call, rather than from a declaration in scope:
+
+    ```by
+    def state(initial: int, context site: CallSite) -> int: ...
+
+    let count = state(0)  # `site` is the site of `state(0)`
+    ```
+
+    inside a function that declares a `context` parameter of this type itself,
+    the site a call passes on is the child, for the call, of the site of the
+    lexically nearest such function, `site.at(<the call's own site>)`
+
+    two calls are two sites, and the same call is the same object every time it
+    runs: identity is the object, and a site hashes and compares by identity, is
+    its own copy, and can't be pickled
+    """
+
+    __slots__ = (
+        "_children",
+        "end_column",
+        "end_line",
+        "file",
+        "key",
+        "name",
+        "parent",
+        "start_column",
+        "start_line",
+    )
+
+    file: Final[str]
+    """the `.by` file the call is written in, relative to its packaging root and `/`-separated"""
+    start_line: Final[int]
+    """the line the call starts on, numbered from 1"""
+    start_column: Final[int]
+    """the column the call starts at, numbered from 1, as a diagnostic numbers it"""
+    end_line: Final[int]
+    """the line the call ends on, numbered from 1"""
+    end_column: Final[int]
+    """the column just after the call ends, numbered from 1"""
+    name: Final[str | None]
+    """the target the call's value is bound to, when the call is the whole value bound"""
+    key: Final[int]
+    """a hash of the path of the definition the call is written in and the call's place
+    inside it, which stays the same across runs and across edits outside that definition, and
+    which no other call of the module shares. a child's is a hash of its parent's key and the
+    key of the call it was made for"""
+    parent: Final[CallSite | None]
+    """the site this one is the child of, `None` for a call's own site"""
+
+    def __init__(
+        self,
+        file: str,
+        start_line: int,
+        start_column: int,
+        end_line: int,
+        end_column: int,
+        name: str | None,
+        key: int,
+        /,
+    ) -> None: ...
+    def at(self, child: CallSite, /) -> CallSite:
+        """this site's child for `child`: a site with `child`'s place and name whose parent is
+        this one, keyed by both keys, the same object every time it is asked for with the same
+        `child`"""
+
+    @property
+    def location(self) -> CallSite:
+        """the outermost written call this site descends from, itself when it has no parent"""
+
+    @classmethod
+    def here(cls) -> CallSite:
+        """a site for the position of the frame this is called from, in the python file that
+        runs, with no name. the same position gives back the same object"""
 
 # `Yield`'s parameters, written as legacy type variables because these stubs are
 # linted for python 3.12, which has no syntax for a parameter's default. a keyword

@@ -136,6 +136,7 @@ helpers! {
     TOP = "_ByTop",
     LITERAL_RANGE = "_ByLiteralRange",
     CHARACTER = "Character",
+    CALL_SITE = "CallSite",
     MATCH_MISS = "_by_match_miss",
     MATCH_SEQ = "_by_match_seq",
     MATCH_MAP = "_by_match_map",

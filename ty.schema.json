@@ -1605,6 +1605,16 @@
             }
           ]
         },
+        "invalid-context-declaration": {
+          "title": "detects `context` declarations that no call can be filled from",
+          "description": "## What it does\nChecks for `context` declarations of a `CallSite`.\n\n## Why is this bad?\nA `context` parameter of type `CallSite` is filled with the site of the\ncall that passes it, never from a declaration in scope, so a declaration\nof one fills nothing. A site comes only from a call: one a framework\nsaved is passed explicitly.\n\n## Examples\n```by\ndef state(initial: int, context site: CallSite) -> int: ...\n\ndef replay(saved: CallSite):\n    context let s: CallSite = saved  # error\n    state(0, site=saved)             # ok — explicit\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "invalid-context-manager": {
           "title": "detects expressions used in with statements that don't implement the context manager protocol",
           "description": "## What it does\n\nChecks for expressions used in `with` statements that do not implement the context manager protocol.\n\n## Why is this bad?\n\nSuch a statement will raise `TypeError` at runtime.\n\n## Examples\n\n```python\n# TypeError: 'int' object does not support the context manager protocol\nwith 1:  # error\n    print(2)\n```",

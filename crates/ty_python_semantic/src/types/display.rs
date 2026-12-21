@@ -1,6 +1,7 @@
 //! Display implementations for types.
 
 use crate::ProgramEnvironment;
+use crate::types::implicit_names::implicit_name;
 use crate::types::typevar::TypeVarSet;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -1203,6 +1204,9 @@ pub struct SourceSpelling {
     /// each type parameter of the file's own that [`Self::text`] names, by its name there and the
     /// range of the list declaring it. no two share a name
     pub type_parameters: Vec<(String, TextRange)>,
+    /// basedpython: those of [`Self::bare_classes`] that a `.by` file reads without binding them,
+    /// `Character` and `CallSite`, which whatever writes the text has to define where it is read
+    pub implicit_classes: Vec<String>,
 }
 
 /// Collects every class a type names, so each can be spelled for a particular file.
@@ -1458,6 +1462,18 @@ impl<'db> Type<'db> {
             })
             .map(|name| (*name).to_owned())
             .collect();
+        let implicit_classes = classes
+            .iter()
+            .filter(|class| {
+                bare.contains(&class.name(db).as_str())
+                    && matches!(
+                        global_symbol(db, file, class.name(db)).place,
+                        Place::Undefined
+                    )
+                    && reads_implicit_runtime_class(db, file, class.name(db), **class)
+            })
+            .map(|class| class.name(db).to_string())
+            .collect();
         let bare_classes = bare.into_iter().map(str::to_owned).collect();
         let refuses_subscript = classes
             .iter()
@@ -1475,6 +1491,7 @@ impl<'db> Type<'db> {
             module_private_classes,
             refuses_subscript,
             type_parameters,
+            implicit_classes,
         })
     }
 }
@@ -1510,9 +1527,30 @@ fn file_binds_class<'db>(
     let binds = |place: Place<'db>| matches!(place, Place::Defined(defined) if defined.ty == Type::ClassLiteral(class));
     // a name the file binds is no builtin's there
     match global_symbol(db, file, name).place {
-        Place::Undefined => binds(builtins_symbol(db, env, name).place),
+        Place::Undefined => {
+            binds(builtins_symbol(db, env, name).place)
+                || reads_implicit_runtime_class(db, file, name, class)
+        }
         global @ Place::Defined(_) => binds(global),
     }
+}
+
+/// basedpython: whether a `.by` file reads `class` by its own `name` without binding it: the
+/// `ty_extensions` classes the implicit names make builtins of, which the lowering defines in
+/// the module that reads them, rather than importing a `ty_extensions` python has no module for
+fn reads_implicit_runtime_class<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    name: &str,
+    class: ClassLiteral<'db>,
+) -> bool {
+    file.file(db).source_type(db).is_basedpython()
+        && implicit_name(name).is_some_and(|implicit| implicit.member == name)
+        && matches!(
+            class.known(db),
+            Some(KnownClass::Character | KnownClass::CallSite)
+        )
+        && class.name(db) == name
 }
 
 /// What a file's module scope already binds the leading name of a qualified spelling to.
