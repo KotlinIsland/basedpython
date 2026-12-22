@@ -47,7 +47,7 @@ use crate::type_info::{ImplicitContextArgument, TypeInfo};
 
 /// the import a module reading `CallSite` is given. a stub keeps it, for the checker that reads
 /// the stub, and in a module python runs the import is replaced by the runtime's class
-pub(crate) const CALL_SITE_IMPORT: &str = "from ty_extensions import CallSite";
+pub(crate) const CALL_SITE_IMPORT: &str = "from _basedpython_extensions import CallSite";
 
 /// gives a module that reads the implicit name `CallSite` the class
 pub(crate) struct CallSiteNamePass;
@@ -913,7 +913,7 @@ mod tests {
         // the import of `CallSite` is replaced by the runtime's class, as it is in a build
         let config = Config {
             runtime_module: Some("_by_runtime".to_owned()),
-            bind_ty_extensions: true,
+            bind_extension_modules: true,
             ..Config::test_default()
         };
         transpile(&format!("{STATE}{input}"), &config)
@@ -938,8 +938,8 @@ mod tests {
         check(
             "let count = state(0)\n",
             indoc! {r#"
-                from _by_runtime import CallSite
-
+                from _by_runtime import _by_call_site_class
+                CallSite = _by_call_site_class()
                 from typing import Final
                 _by_site_0 = CallSite("input.by", 2, 13, 2, 21, "count", 0x2e658f6bd610beee)
                 def state(initial: int, site: CallSite) -> CallSite: ...
@@ -956,8 +956,8 @@ mod tests {
                     return (state(0), state(1))
             "},
             indoc! {r#"
-                from _by_runtime import CallSite
-
+                from _by_runtime import _by_call_site_class
+                CallSite = _by_call_site_class()
                 _by_site_0 = CallSite("input.by", 3, 13, 3, 21, None, 0x28e39382c8790760)
                 _by_site_1 = CallSite("input.by", 3, 23, 3, 31, None, 0x4c2535825fc081ec)
                 def state(initial: int, site: CallSite) -> CallSite: ...
@@ -1064,8 +1064,8 @@ mod tests {
         check(
             "let saved = state(0)\nstate(1, site=saved)\n",
             indoc! {r#"
-                from _by_runtime import CallSite
-
+                from _by_runtime import _by_call_site_class
+                CallSite = _by_call_site_class()
                 from typing import Final
                 _by_site_0 = CallSite("input.by", 2, 13, 2, 21, "saved", 0x2e658f6bd610beee)
                 def state(initial: int, site: CallSite) -> CallSite: ...
@@ -1177,6 +1177,8 @@ mod tests {
             lowered.contains("    total: \"CallSite\" = state(0, site=_by_site_0)\n"),
             "{lowered}"
         );
+        // the name is bound once, to the class
+        assert_eq!(lowered.matches("CallSite = ").count(), 1, "{lowered}");
         assert!(!lowered.contains("ty_extensions"), "{lowered}");
     }
 
@@ -1191,7 +1193,7 @@ mod tests {
         let lowered = transpile(&format!("{STATE}let count = state(0)\n"), &config)
             .unwrap_or_else(|error| panic!("{error}"));
         assert!(
-            lowered.contains("from ty_extensions import CallSite\n"),
+            lowered.contains("from _basedpython_extensions import CallSite\n"),
             "{lowered}"
         );
         assert!(lowered.contains("_by_site_0: CallSite\n"), "{lowered}");

@@ -802,7 +802,7 @@ mod tests {
     #[test]
     fn a_range_is_checked_by_its_values() {
         let out = check_with(
-            "from typing import Any\nfrom ty_extensions import LiteralRange\ndef f(a: Any, b: LiteralRange[None, 0]) -> LiteralRange[0, 3] | str:\n    y: LiteralRange[0, 10] = a\n    return a\n",
+            "from typing import Any\nfrom _basedpython_extensions import LiteralRange\ndef f(a: Any, b: LiteralRange[None, 0]) -> LiteralRange[0, 3] | str:\n    y: LiteralRange[0, 10] = a\n    return a\n",
             crate::SoundnessPositions::all(),
         );
         assert!(

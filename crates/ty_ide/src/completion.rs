@@ -3214,6 +3214,16 @@ fn is_type_check_only_module<'db>(
         return false;
     }
 
+    // basedpython: a transpile binds what a basedpython file imports from an extension module to
+    // what it is at run time, so the file needs nothing installed
+    if importing_from.file(db).source_type(db).is_basedpython()
+        && module
+            .known(db)
+            .is_some_and(KnownModule::is_extension_module)
+    {
+        return false;
+    }
+
     if module.name(db).first_component() != "typing_extensions" {
         return true;
     }
@@ -17390,6 +17400,38 @@ from .imp<CURSOR>
         assert_snapshot!(completions.snapshot(), @"static_assert() :: ty_extensions");
     }
 
+    /// `basedpython_extensions` is the `basedpython-extensions` distribution, which nothing here
+    /// installs, and the bundled core that declares the same names is never offered
+    #[test]
+    fn basedpython_extensions_auto_import_needs_the_distribution() {
+        for file in ["main.py", "main.by"] {
+            let builder = CursorTest::builder()
+                .source(file, "LiteralRan<CURSOR>")
+                .completion_test_builder()
+                .module_names()
+                .filter(|completion| completion.name == "LiteralRange");
+            assert!(builder.build().completions().is_empty(), "{file}");
+        }
+    }
+
+    #[test]
+    fn installed_basedpython_extensions_auto_import_is_not_type_check_only() {
+        let builder = CursorTest::builder()
+            .source("basedpython_extensions/__init__.py", "LiteralRange = 1")
+            .source("main.py", "LiteralRan<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .filter(|completion| completion.name == "LiteralRange");
+        let completions = builder.build();
+        assert!(
+            completions
+                .completions()
+                .iter()
+                .all(|completion| !completion.is_type_check_only)
+        );
+        assert_snapshot!(completions.snapshot(), @"LiteralRange :: basedpython_extensions");
+    }
+
     #[test]
     fn typeshed_auto_import_is_type_check_only_in_stub() {
         let builder = CursorTest::builder()
@@ -19317,7 +19359,7 @@ def f(x: Intersection[int, Any] | str):
     fn unsafe_union_type_annotation() {
         let builder = completion_test_builder(
             r#"
-from ty_extensions import UnsafeUnion
+from _basedpython_extensions import UnsafeUnion
 
 def f(x: UnsafeUnion[int, str]):
     x.is<CURSOR>

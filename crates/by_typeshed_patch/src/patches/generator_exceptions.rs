@@ -159,11 +159,11 @@ impl Patch for GeneratorExceptions {
     }
 }
 
-/// `from ty_extensions import Yield`, after the last top-level import
+/// `from _basedpython_extensions import Yield`, after the last top-level import
 fn import_yield(body: &[Stmt], source: &str, edits: &mut Vec<Edit>) {
     let already = body.iter().any(|stmt| {
         matches!(stmt, Stmt::ImportFrom(import)
-            if import.module.as_deref() == Some("ty_extensions")
+            if import.module.as_deref() == Some("_basedpython_extensions")
                 && import.names.iter().any(|alias| alias.name.as_str() == "Yield"))
     });
     if already {
@@ -181,7 +181,10 @@ fn import_yield(body: &[Stmt], source: &str, edits: &mut Vec<Edit>) {
         return;
     };
     let end = line_end(source, last_import.end());
-    edits.push(insertion(end, "from ty_extensions import Yield\n"));
+    edits.push(insertion(
+        end,
+        "from _basedpython_extensions import Yield\n",
+    ));
 }
 
 /// `class _GeneratorContextManager[..., out Raised = ..., out MaySuppressed = ..., in Suppressed: MaySuppressed = ...]`,
@@ -392,7 +395,7 @@ def contextmanager[Parameters: (*: *, **: *), Element](func: (**Parameters) -> G
         let expected = "\
 import abc
 from types import TracebackType
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 class _GeneratorContextManager[out Element, in Send = None, out Return = None, out Raised: BaseException = dynamic, out MaySuppressed: BaseException = dynamic, in Suppressed: MaySuppressed = dynamic](ContextDecorator):
     override def __enter__(self) -> Element raises Raised
@@ -415,7 +418,7 @@ class suppress(AbstractContextManager[None, bool]):
 ";
         let expected = "\
 import abc
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 class suppress[out MaySuppressed: BaseException = dynamic, in Suppressed: MaySuppressed = MaySuppressed](AbstractContextManager[None, bool]):
     def __new__[Given: BaseException](cls, *exceptions: type[final Given]) -> suppress[Given, Given]
@@ -436,10 +439,9 @@ import abc
 
 class suppress(AbstractContextManager[None, bool]): ...
 ";
-        assert!(
-            run(src)
-                .starts_with("\"\"\"docs\"\"\"\n\nimport abc\nfrom ty_extensions import Yield\n")
-        );
+        assert!(run(src).starts_with(
+            "\"\"\"docs\"\"\"\n\nimport abc\nfrom _basedpython_extensions import Yield\n"
+        ));
     }
 
     #[test]

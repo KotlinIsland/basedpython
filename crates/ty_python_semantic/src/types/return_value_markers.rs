@@ -353,8 +353,7 @@ pub(crate) fn callee_marker<'db>(
     }
 }
 
-/// Whether `ty` is the `@ignorable_return_value` marker, as `ty_extensions` and
-/// `basedpython.markers` declare it.
+/// Whether `ty` is the `@ignorable_return_value` marker `basedpython_extensions` declares.
 pub fn is_ignorable_return_value_marker<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
     matches!(ty, Type::FunctionLiteral(function)
         if function.is_known(db, KnownFunction::IgnorableReturnValue))

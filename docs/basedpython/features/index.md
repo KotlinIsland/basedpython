@@ -30,6 +30,8 @@ code the transpiler adds to the python it writes
 
 - [polyfills](polyfills.md): write modern python, run it on older versions
 - [runtime type-soundness checks](soundness.md)
+- [basedpython-extensions](basedpython-extensions.md): basedpython's typing features for a
+    python module at run time
 
 </div>
 

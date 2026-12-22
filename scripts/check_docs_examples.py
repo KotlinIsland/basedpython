@@ -21,8 +21,10 @@ import argparse
 import difflib
 import os
 import re
+import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import venv
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +35,7 @@ from pathlib import Path
 ROOT = Path(__file__).parent.parent
 DOCS = ROOT / "docs/basedpython"
 SNAPSHOT = ROOT / "scripts/docs_examples.snap"
+EXTENSIONS = ROOT / "python/basedpython-extensions/src/basedpython_extensions"
 
 PYPROJECT = """\
 [project]
@@ -194,11 +197,19 @@ def snapshot(by: Path) -> str:
     with tempfile.TemporaryDirectory() as name:
         directory = Path(name).resolve()
         (directory / "pyproject.toml").write_text(PYPROJECT, encoding="utf-8")
-        # with no package installed, what is imported doesn't depend on the machine
+        # with nothing installed but `basedpython_extensions`, which the examples import, what is
+        # imported doesn't depend on the machine
         #
         # linked, as `python -m venv` does: macos scans a copied interpreter when it first runs,
         # which can take longer than `by` gives a `type def` to finish
-        venv.create(directory / ".venv", symlinks=os.name != "nt")
+        environment = directory / ".venv"
+        venv.create(environment, symlinks=os.name != "nt")
+        packages = sysconfig.get_path(
+            "purelib", "venv", {"base": str(environment), "platbase": str(environment)}
+        )
+        extensions = shutil.copytree(EXTENSIONS, Path(packages) / EXTENSIONS.name)
+        # its wheel has the marker that makes the checker read the `.by` source
+        (extensions / "by.typed").touch()
         for example in found:
             text = "\n".join(example.lines) + "\n"
             (directory / example.file).write_text(text, encoding="utf-8")

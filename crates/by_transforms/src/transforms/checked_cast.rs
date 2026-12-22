@@ -521,7 +521,7 @@ mod tests {
     #[test]
     fn range_target_checks_class_and_ends() {
         let out = check(
-            "from ty_extensions import LiteralRange\n\ndef f(a: object):\n    b = a cast! LiteralRange[0, 10]\n    c = a cast? LiteralRange[None, -1] | LiteralRange[5, None]\n",
+            "from _basedpython_extensions import LiteralRange\n\ndef f(a: object):\n    b = a cast! LiteralRange[0, 10]\n    c = a cast? LiteralRange[None, -1] | LiteralRange[5, None]\n",
         );
         assert!(
             out.contains(

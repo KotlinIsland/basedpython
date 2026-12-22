@@ -490,7 +490,7 @@ def gradual_callee[A, Fn: (A) -> object, Gn: (A) -> Any](fn: Fn, gn: Gn, a: A) -
 unannotated helper unusable in symbolic code.
 
 ```by
-from ty_extensions import Unknown
+from _basedpython_extensions import Unknown
 
 def unannotated(x) -> Unknown:
     return x

@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn a_union_with_a_range_is_spelled_out() {
         let out = lowered(indoc! {"
-            from ty_extensions import LiteralRange
+            from _basedpython_extensions import LiteralRange
             R = LiteralRange[0, 3] | None
             S = LiteralRange[0, 3] | str
         "});

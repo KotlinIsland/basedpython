@@ -37,6 +37,9 @@
 //! for the names that stay eager.
 //!
 //! A stub defers nothing — see [`Deferral::Never`].
+//!
+//! A `from` import of an extension module is never deferred, at any depth: each name it
+//! imports is bound to what the name is at run time
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::word_token_ranges;
@@ -47,11 +50,12 @@ use ruff_python_ast::visitor::source_order::{
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Stmt, StmtImport, StmtImportFrom};
 use ruff_text_size::{Ranged, TextRange, TextSize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::own_line::statement_separator;
 #[cfg(doc)]
 use crate::Config;
+use crate::runtime::{ExtensionModule, RuntimeValue};
 
 /// How a module-level import is deferred.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,9 +93,9 @@ pub(crate) struct LazyImport<'src> {
     deferral: Deferral,
     /// whether an import written neither `lazy` nor `eager` is deferred
     defer_unmarked: bool,
-    /// whether a `ty_extensions` import is replaced by runtime bindings, see
-    /// [`crate::Config::bind_ty_extensions`]
-    bind_ty_extensions: bool,
+    /// whether an import of an extension module is replaced by runtime bindings, see
+    /// [`crate::Config::bind_extension_modules`]
+    bind_extension_modules: bool,
     pub(crate) edits: Vec<Fix>,
     /// True when at least one statement was rewritten to call
     /// `_lazy_module`; the preamble must define the module helper
@@ -106,27 +110,12 @@ pub(crate) struct LazyImport<'src> {
     holder: &'src str,
     /// each name the walk deferred, with the range of the alias that imports it
     pub(crate) deferred: Vec<(TextRange, String)>,
-    /// True when at least one `from ty_extensions import X` was rewritten to
-    /// a `_TyExtMarker` assignment; the preamble must define the marker
-    needs_ty_ext_marker: bool,
-    /// an `Intersection` assignment; the preamble must define what it is assigned
-    needs_intersection: bool,
-    /// a `Top` assignment; the preamble must define what it is assigned
-    needs_top: bool,
-    /// a `LiteralRange` assignment; the preamble must define what it is assigned
-    needs_literal_range: bool,
-    /// True when `Character` was imported from `ty_extensions`. unlike the
-    /// other type-only names, `Character` is a *concrete* runtime class
-    /// (`class Character(str)`) that the grapheme accessors construct, so the
-    /// preamble must define the real class rather than the marker
-    needs_character_class: bool,
-    /// True when `CallSite` was imported from `ty_extensions`: a concrete runtime class too,
-    /// which the sites a module's calls are given are made of
-    needs_call_site_class: bool,
-    /// the names `JustFloat` / `JustComplex` are bound to at runtime: the builtin `float` /
-    /// `complex`, under a name of its own where the module binds the builtin's
-    builtin_float: String,
-    builtin_complex: String,
+    /// the runtime's definitions the names imported from extension modules are bound to, which
+    /// the preamble must define
+    extension_helpers: BTreeSet<crate::runtime::Helper>,
+    /// the names the builtins are read by, which is a name of its own where the module binds
+    /// the builtin's
+    written: super::repeated_underscore::WrittenNames<'src>,
 }
 
 impl<'src> LazyImport<'src> {
@@ -139,16 +128,15 @@ impl<'src> LazyImport<'src> {
         tokens: &'src Tokens,
         deferral: Deferral,
         defer_unmarked: bool,
-        bind_ty_extensions: bool,
+        bind_extension_modules: bool,
         eager: &[String],
         eager_names: &[String],
         deferrable: HashSet<TextRange>,
         holder: &'src str,
-        written: super::repeated_underscore::WrittenNames,
+        written: super::repeated_underscore::WrittenNames<'src>,
     ) -> Self {
         Self {
-            builtin_float: written.builtin("float"),
-            builtin_complex: written.builtin("complex"),
+            written,
             source,
             tokens,
             at_module_level: true,
@@ -156,18 +144,13 @@ impl<'src> LazyImport<'src> {
             eager_names: eager_names.to_vec(),
             deferral,
             defer_unmarked,
-            bind_ty_extensions,
+            bind_extension_modules,
             edits: Vec::new(),
             needs_module_helper: false,
             deferrable,
             holder,
             deferred: Vec::new(),
-            needs_ty_ext_marker: false,
-            needs_intersection: false,
-            needs_top: false,
-            needs_literal_range: false,
-            needs_character_class: false,
-            needs_call_site_class: false,
+            extension_helpers: BTreeSet::new(),
         }
     }
 
@@ -280,6 +263,52 @@ impl<'src> LazyImport<'src> {
         )));
     }
 
+    /// the extension module `node` imports from, where the import is one this pass binds to what
+    /// each name is at run time
+    fn extension_import(&self, node: &StmtImportFrom) -> Option<&'static ExtensionModule> {
+        if !self.bind_extension_modules || self.deferral == Deferral::Never || node.level != 0 {
+            return None;
+        }
+        crate::runtime::extension_module(node.module.as_ref()?.id.as_str())
+    }
+
+    /// Replace an import from an extension module with a binding of each name it imports to
+    /// what the name is at run time, wherever the import is written: the emitted python needs
+    /// neither module installed, and an import that waited until something read one of its
+    /// names would fail as `typing.get_type_hints` reads an annotation
+    fn bind_extension_import(&mut self, node: &StmtImportFrom, module: &ExtensionModule) {
+        let mut bindings: Vec<(&str, Option<RuntimeValue>)> = Vec::new();
+        for alias in &node.names {
+            let name = alias.name.id.as_str();
+            if name == "*" {
+                bindings.extend(module.members().map(|(name, value)| (name, Some(value))));
+            } else {
+                let bind = alias
+                    .asname
+                    .as_ref()
+                    .map_or(name, |asname| asname.id.as_str());
+                bindings.push((bind, module.member(name)));
+            }
+        }
+        let lines: Vec<String> = bindings
+            .into_iter()
+            .map(|(bind, value)| {
+                // a name the module does not declare is one the checker reports, and is bound
+                // to the marker meanwhile
+                let value = value.unwrap_or(RuntimeValue::Helper(crate::runtime::TY_EXT_MARKER));
+                self.extension_helpers.extend(value.helper());
+                let value = value.expression(|builtin| self.written.builtin(builtin));
+                format!("{bind} = {value}")
+            })
+            .collect();
+        // one line, padded to the statement's height, as `process_from` writes it
+        let height = self.source[node.range()].matches('\n').count();
+        self.edits.push(Fix::safe_edit(Edit::range_replacement(
+            format!("{}{}", lines.join("; "), "\n".repeat(height)),
+            node.range(),
+        )));
+    }
+
     fn process_from(&mut self, node: &StmtImportFrom) {
         let stays_eager = self.stays_eager(node.is_eager, node.is_lazy);
         if self.deferral == Deferral::Never {
@@ -320,27 +349,13 @@ impl<'src> LazyImport<'src> {
             return;
         }
 
-        // `ty_extensions` exists only for a checker, so its names are bound to their runtime
-        // stand-ins below however the other imports are deferred: a `lazy` import of it fails
-        // as soon as anything reads one of them — `typing.get_type_hints` on an annotation
-        let is_ty_extensions = node.level == 0
-            && node
-                .module
-                .as_ref()
-                .is_some_and(|m| m.id.as_str() == "ty_extensions");
-        if is_ty_extensions && !self.bind_ty_extensions {
-            if node.is_lazy || node.is_eager {
-                self.strip_import_keyword(node.range());
-            }
-            return;
-        }
-        if stays_eager && !is_ty_extensions {
+        if stays_eager {
             if node.is_eager {
                 self.strip_import_keyword(node.range());
             }
             return;
         }
-        if self.deferral == Deferral::Keyword && !is_ty_extensions {
+        if self.deferral == Deferral::Keyword {
             if is_future || is_star {
                 if node.is_lazy || node.is_eager {
                     self.strip_import_keyword(node.range());
@@ -373,18 +388,6 @@ impl<'src> LazyImport<'src> {
         let module_part = node.module.as_ref().map(|m| m.id.as_str()).unwrap_or("");
         let dots: String = ".".repeat(node.level as usize);
         let is_relative = node.level > 0;
-        // `ty_extensions` is a ty-only module — it has no runtime existence on
-        // PyPI. Names imported from it (`Intersection`, `Not`, `TypeOf`,
-        // `Top`) are type-only markers. Replace with a stub class that supports
-        // `X[T]`, `X | Y`, and use-as-base.
-        //
-        // `JustFloat` / `JustComplex` are the exception: they mean *just* the
-        // builtin (basedpython's int-excluding `float` / `complex`), and that
-        // exclusion is static-only — at runtime they are the builtins. Binding
-        // them to the marker breaks any consumer that evaluates the annotation
-        // at runtime (`get_type_hints`, and so pydantic / dataclasses schema
-        // generation), so bind them to the builtin instead
-        let is_ty_ext = !is_relative && module_part == "ty_extensions";
         let mut lines: Vec<String> = Vec::new();
         // the names of this statement the pass leaves eager, and the slot in
         // `lines` the one import line they share is written into
@@ -394,59 +397,9 @@ impl<'src> LazyImport<'src> {
         // `(bound, imported)`, and the slot in `lines` the registration goes in
         let mut registered: Vec<(&str, &str)> = Vec::new();
         let mut registration_line: Option<usize> = None;
-        // whether the statement imported a bare `Character` or `CallSite` that contributed no
-        // binding line — the import must still be *removed* (the preamble class
-        // defines it), so force an empty replacement below
-        let mut character_only = false;
         for alias in &node.names {
             let name = alias.name.id.as_str();
             let bind = alias.asname.as_ref().map(|a| a.id.as_str()).unwrap_or(name);
-            if is_ty_ext {
-                // `Character` and `CallSite` are concrete runtime classes, not
-                // type-only markers — the preamble defines them. a bare import of
-                // one needs no binding line (the class *is* the binding); an
-                // aliased one binds the alias to the class
-                if name == "Character" || name == "CallSite" {
-                    if name == "Character" {
-                        self.needs_character_class = true;
-                    } else {
-                        self.needs_call_site_class = true;
-                    }
-                    if bind != name {
-                        lines.push(format!("{bind} = {name}"));
-                    } else {
-                        character_only = true;
-                    }
-                    continue;
-                }
-                // `JustFloat` / `JustComplex` are type-only aliases whose
-                // runtime value is the builtin, so `get_type_hints` (and thus
-                // pydantic / dataclasses schema generation) resolves them
-                match name {
-                    "JustFloat" => lines.push(format!("{bind} = {}", self.builtin_float)),
-                    "JustComplex" => lines.push(format!("{bind} = {}", self.builtin_complex)),
-                    // a test can be asked about one of these, so it keeps what it is made of
-                    "Intersection" => {
-                        self.needs_intersection = true;
-                        lines.push(format!("{bind} = _ByIntersection"));
-                    }
-                    "Top" => {
-                        self.needs_top = true;
-                        lines.push(format!("{bind} = _ByTop"));
-                    }
-                    // `LiteralRange[0, 3]` evaluates to the range itself, which a type argument
-                    // records and `get_type_hints` reads
-                    "LiteralRange" => {
-                        self.needs_literal_range = true;
-                        lines.push(format!("{bind} = _ByLiteralRange"));
-                    }
-                    _ => {
-                        self.needs_ty_ext_marker = true;
-                        lines.push(format!("{bind} = _TyExtMarker"));
-                    }
-                }
-                continue;
-            }
             let eager = stays_eager || self.eager_names.iter().any(|eager| eager == bind);
             // `from . import x` is no different: `x` is read off the package, and
             // imported as its submodule only when the package has no `x`
@@ -500,16 +453,7 @@ impl<'src> LazyImport<'src> {
                 names.join(", ")
             );
         }
-        // `character_only` means a bare `Character` or `CallSite` import produced no
-        // lines but must still be dropped (the preamble class defines it) so it
-        // doesn't survive as a runtime `from ty_extensions import ...`
         if lines.is_empty() {
-            if character_only {
-                self.edits.push(Fix::safe_edit(Edit::deletion(
-                    node.range().start(),
-                    node.range().end(),
-                )));
-            }
             return;
         }
         // one line, padded to the statement's height: everything after the
@@ -793,6 +737,10 @@ impl<'ast> Visitor<'ast> for LazyImport<'_> {
             // *execution*, which an import written inside a function has
             // usually been placed there to control — so both modes leave a
             // nested import exactly as written
+            // an extension module's import is bound at any depth, since nothing is deferred
+            Stmt::ImportFrom(n) if let Some(module) = self.extension_import(n) => {
+                self.bind_extension_import(n, module);
+            }
             Stmt::Import(n) if self.at_module_level => self.process_import(n),
             Stmt::ImportFrom(n) if self.at_module_level => self.process_from(n),
             Stmt::Import(n) => {
@@ -842,24 +790,7 @@ pub(crate) fn polyfill_helpers(lazy: &LazyImport, needs_from: bool) -> Vec<crate
         helpers.push(crate::runtime::LAZY_FROM_HOLDER);
         helpers.push(crate::runtime::LAZY_FROM);
     }
-    if lazy.needs_ty_ext_marker {
-        helpers.push(crate::runtime::TY_EXT_MARKER);
-    }
-    if lazy.needs_intersection {
-        helpers.push(crate::runtime::INTERSECTION);
-    }
-    if lazy.needs_top {
-        helpers.push(crate::runtime::TOP);
-    }
-    if lazy.needs_literal_range {
-        helpers.push(crate::runtime::LITERAL_RANGE);
-    }
-    if lazy.needs_character_class {
-        helpers.push(crate::runtime::CHARACTER);
-    }
-    if lazy.needs_call_site_class {
-        helpers.push(crate::runtime::CALL_SITE);
-    }
+    helpers.extend(&lazy.extension_helpers);
     helpers
 }
 
@@ -874,7 +805,7 @@ mod tests {
             min_version: PythonVersion::from((3, 15)),
             ..Config {
                 lazy_imports: true,
-                bind_ty_extensions: true,
+                bind_extension_modules: true,
                 ..Config::test_default()
             }
         }
@@ -965,7 +896,7 @@ mod tests {
             input,
             &Config {
                 lazy_imports: true,
-                bind_ty_extensions: true,
+                bind_extension_modules: true,
                 ..Config::test_default()
             },
         )
@@ -1029,7 +960,7 @@ mod tests {
             "import os.path\n",
             &Config {
                 lazy_imports: true,
-                bind_ty_extensions: true,
+                bind_extension_modules: true,
                 ..Config::test_default()
             },
         )
@@ -1058,7 +989,7 @@ mod tests {
             input,
             &Config {
                 lazy_imports: true,
-                bind_ty_extensions: true,
+                bind_extension_modules: true,
                 ..Config::test_default()
             },
         )
@@ -1134,7 +1065,7 @@ mod tests {
     #[test]
     fn ty_ext_literal_range_binds_to_the_range_form() {
         let out = transpile_polyfill(
-            "from ty_extensions import LiteralRange, LiteralRange as Rg\na: LiteralRange[0, 3]\n",
+            "from _basedpython_extensions import LiteralRange, LiteralRange as Rg\na: LiteralRange[0, 3]\n",
         );
         assert!(
             out.contains("LiteralRange = _ByLiteralRange")
@@ -1175,7 +1106,7 @@ mod tests {
             "from os import *\n",
             &Config {
                 lazy_imports: true,
-                bind_ty_extensions: true,
+                bind_extension_modules: true,
                 ..Config::test_default()
             },
         )
@@ -1189,7 +1120,7 @@ mod tests {
             "from __future__ import annotations\n",
             &Config {
                 lazy_imports: true,
-                bind_ty_extensions: true,
+                bind_extension_modules: true,
                 ..Config::test_default()
             },
         )
@@ -1203,7 +1134,7 @@ mod tests {
             "import sys\n",
             &Config {
                 lazy_imports: true,
-                bind_ty_extensions: true,
+                bind_extension_modules: true,
                 ..Config::test_default()
             },
         )
@@ -1219,7 +1150,7 @@ mod tests {
             "class str:\n    pass\n\ndef f(a: object) -> bool:\n    return a is \"x\"\n",
             &Config {
                 lazy_imports: true,
-                bind_ty_extensions: true,
+                bind_extension_modules: true,
                 ..Config::test_default()
             },
         )
@@ -1624,7 +1555,7 @@ mod tests {
             source,
             &Config {
                 lazy_imports: true,
-                bind_ty_extensions: true,
+                bind_extension_modules: true,
                 min_version: PythonVersion::from((3, 14)),
                 ..Config::test_default()
             },
@@ -1818,7 +1749,7 @@ mod tests {
                 is_python: true,
                 ..Config {
                     lazy_imports: true,
-                    bind_ty_extensions: true,
+                    bind_extension_modules: true,
                     ..Config::test_default()
                 }
             },
@@ -1953,7 +1884,7 @@ mod tests {
         let out = transpile(
             "from ty_extensions import Intersection\n",
             &Config {
-                bind_ty_extensions: true,
+                bind_extension_modules: true,
                 ..Config::test_default()
             },
         )

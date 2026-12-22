@@ -1,6 +1,6 @@
 # Integer range types
 
-`LiteralRange[start, stop]` from `ty_extensions` is the set of exact `int` values `v` with
+`LiteralRange[start, stop]` from `basedpython_extensions` is the set of exact `int` values `v` with
 `start <= v < stop`. An end written `None` is open.
 
 ## Spelling a range
@@ -10,7 +10,7 @@
 The bounds read as `range()`'s own arguments, and the display spells them the same way:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(
     a: LiteralRange[3, 10],
@@ -29,7 +29,7 @@ def f(
 A range of one value is that int literal:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[5, 6], b: LiteralRange[-1, 0]):
     reveal_type(a)  # revealed: Literal[5]
@@ -40,7 +40,7 @@ The ends are `i64`s, except that `stop` may be one past the largest, so that a r
 largest `i64` has a spelling:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(
     a: LiteralRange[-9223372036854775808, 0],
@@ -58,7 +58,7 @@ The display is the same in a `.by` file, where the arguments stay values rather 
 literal types:
 
 ```by
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[3, 10], b: LiteralRange[None, -1]):
     reveal_type(a)  # revealed: LiteralRange[3, 10]
@@ -70,7 +70,7 @@ def f(a: LiteralRange[3, 10], b: LiteralRange[None, -1]):
 Written as a value, a range is a type form, as `Literal[1]` is. `isinstance` does not take one:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 reveal_type(LiteralRange[0, 3])  # revealed: <special-form 'LiteralRange[0, 3]'>
 
@@ -81,7 +81,7 @@ def f(x: int):
 `|` joins it into a union, which an alias can name:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 R = LiteralRange[0, 3] | None
 reveal_type(R)  # revealed: <types.UnionType special-form 'LiteralRange[0, 3] | None'>
@@ -95,12 +95,12 @@ def f(x: R):
 `LiteralRange` takes exactly two arguments:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
-# error: [invalid-type-form] "Special form `ty_extensions.LiteralRange` expected exactly 2 type arguments, got 1"
+# error: [invalid-type-form] "Special form `basedpython_extensions.LiteralRange` expected exactly 2 type arguments, got 1"
 def f(a: LiteralRange[10]): ...
 
-# error: [invalid-type-form] "Special form `ty_extensions.LiteralRange` expected exactly 2 type arguments, got 3"
+# error: [invalid-type-form] "Special form `basedpython_extensions.LiteralRange` expected exactly 2 type arguments, got 3"
 def g(a: LiteralRange[0, 10, 2]): ...
 ```
 
@@ -108,16 +108,16 @@ A wrong number of arguments is the only error reported for the form, so a starre
 one argument, is reported once:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
-# error: [invalid-type-form] "Special form `ty_extensions.LiteralRange` expected exactly 2 type arguments, got 1"
+# error: [invalid-type-form] "Special form `basedpython_extensions.LiteralRange` expected exactly 2 type arguments, got 1"
 def f(a: LiteralRange[*(0, 3)]): ...
 ```
 
 Each argument is an int literal, with or without a `-`, or `None`:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 N = 10
 
@@ -137,7 +137,7 @@ def i(a: LiteralRange[int, 10]): ...
 An empty range would mean `Never`, which has its own spelling:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 # error: [invalid-type-form] "A `LiteralRange` must hold at least one value; use `Never`"
 def f(a: LiteralRange[5, 5]): ...
@@ -149,7 +149,7 @@ def g(a: LiteralRange[5, 3]): ...
 An end past `i64` has no representation:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 # error: [invalid-type-form] "The start of a `LiteralRange` must be between `-9223372036854775808` and `9223372036854775807`"
 def f(a: LiteralRange[9223372036854775808, None]): ...
@@ -172,7 +172,7 @@ A range is a subtype of `int`, and holds the int literals between its ends:
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10]):
     a: int = x
@@ -198,7 +198,7 @@ The values are exact `int`s, so neither a `bool` nor a value typed `int` is in a
 is accepted where `final int` is:
 
 ```by
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10], b: bool, i: int):
     # error: [invalid-assignment]
@@ -216,7 +216,7 @@ A protocol `int` satisfies is satisfied by a range:
 
 ```py
 from typing import SupportsIndex
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10]):
     a: SupportsIndex = x
@@ -230,7 +230,7 @@ A range is assignable to a union whose members cover it between them:
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10], y: LiteralRange[0, 3]):
     a: LiteralRange[0, 5] | LiteralRange[5, 10] = x
@@ -249,7 +249,8 @@ A range and the union of the int literals it holds are equivalent:
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange, static_assert
+from _basedpython_extensions import LiteralRange
+from ty_extensions import static_assert
 from ty_extensions._internal import is_equivalent_to, is_subtype_of
 
 static_assert(is_equivalent_to(LiteralRange[0, 2], Literal[0, 1]))
@@ -266,7 +267,7 @@ inside it and keeps the others:
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10] | Literal[5, 100], b: Literal[100, 5] | LiteralRange[0, 10]):
     reveal_type(a)  # revealed: LiteralRange[0, 10] | Literal[100]
@@ -276,7 +277,7 @@ def f(a: LiteralRange[0, 10] | Literal[5, 100], b: Literal[100, 5] | LiteralRang
 A range is absorbed by a wider one:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10] | LiteralRange[3, 5], b: LiteralRange[3, 5] | LiteralRange[0, 10]):
     reveal_type(a)  # revealed: LiteralRange[0, 10]
@@ -287,7 +288,7 @@ Members that overlap or touch merge into one range:
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(
     a: LiteralRange[0, 5] | LiteralRange[3, 10],
@@ -306,7 +307,7 @@ shown as written. A range merges with a run of literals next to it:
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: Literal[0, 1], b: Literal[3, 4] | LiteralRange[5, 9], c: Literal[0, 2] | LiteralRange[1, 3]):
     reveal_type(a)  # revealed: Literal[0, 1]
@@ -318,7 +319,7 @@ The members are the same whatever order the literals and ranges are written in:
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(
     a: Literal[0, 1] | LiteralRange[1, 3],
@@ -338,7 +339,7 @@ An int literal inferred from an expression is promotable, and one inside an unpr
 absorbed by it:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(r: LiteralRange[0, 10], flag: bool):
     reveal_type(r if flag else 5)  # revealed: LiteralRange[0, 10]
@@ -351,7 +352,7 @@ def f(r: LiteralRange[0, 10], flag: bool):
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10] | int, b: Literal[20] | LiteralRange[0, 10] | int):
     reveal_type(a)  # revealed: int
@@ -363,7 +364,7 @@ def f(a: LiteralRange[0, 10] | int, b: Literal[20] | LiteralRange[0, 10] | int):
 So does `final int`:
 
 ```by
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10] | 20 | final int, b: final int | LiteralRange[0, 10]):
     reveal_type(a)  # revealed: final int
@@ -412,7 +413,8 @@ start a set of their own, which is not widened:
 
 ```by
 from typing import Literal, Union
-from ty_extensions import Intersection, Not, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import Intersection, Not
 
 Positive = Intersection[int, Not[LiteralRange[None, 0]]]
 
@@ -435,7 +437,8 @@ literals and ranges, join into one that leaves out only the values both leave ou
 
 ```py
 from typing import Literal
-from ty_extensions import Intersection, Not, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import Intersection, Not
 
 def f(
     a: Intersection[int, Not[LiteralRange[None, 10]]] | Intersection[int, Not[LiteralRange[10, None]]],
@@ -452,7 +455,8 @@ def f(
 The joined intersection can absorb other members of the union:
 
 ```py
-from ty_extensions import Intersection, Not, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import Intersection, Not
 
 def f(
     a: LiteralRange[0, 5] | Intersection[int, Not[LiteralRange[None, 10]]] | Intersection[int, Not[LiteralRange[10, None]]],
@@ -465,7 +469,8 @@ exclusion as it is, so a join gives one type whichever order its members arrive 
 
 ```py
 from typing import Literal
-from ty_extensions import Intersection, Not, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import Intersection, Not
 
 def f(x: int, flag: bool) -> Intersection[int, Not[LiteralRange[0, 10]]] | Literal[0, 5]:
     y = x if x < 0 or x >= 10 else 0
@@ -480,7 +485,8 @@ def f(x: int, flag: bool) -> Intersection[int, Not[LiteralRange[0, 10]]] | Liter
 ```py
 from typing import Literal
 from typing_extensions import LiteralString
-from ty_extensions import LiteralRange, static_assert
+from _basedpython_extensions import LiteralRange
+from ty_extensions import static_assert
 from ty_extensions._internal import is_disjoint_from
 
 static_assert(is_disjoint_from(LiteralRange[0, 10], Literal[10]))
@@ -510,7 +516,8 @@ The overlap of two ranges is a range, an int literal or `Never`:
 
 ```py
 from typing import Literal
-from ty_extensions import Intersection, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import Intersection
 
 def f(
     a: Intersection[LiteralRange[0, 10], LiteralRange[5, 20]],
@@ -531,7 +538,8 @@ a range and a `bool` literal to `Never`:
 
 ```py
 from typing import Literal
-from ty_extensions import Intersection, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import Intersection
 
 def f(
     a: Intersection[LiteralRange[0, 10], Literal[5]],
@@ -550,7 +558,8 @@ def f(
 ### `final int`
 
 ```by
-from ty_extensions import Intersection, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import Intersection
 
 def f(a: Intersection[LiteralRange[0, 10], final int]):
     reveal_type(a)  # revealed: LiteralRange[0, 10]
@@ -562,7 +571,8 @@ A negated int literal or range cuts its values out of a range, leaving at most t
 
 ```py
 from typing import Literal
-from ty_extensions import Intersection, Not, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import Intersection, Not
 
 def f(
     a: Intersection[LiteralRange[0, 10], Not[Literal[5]]],
@@ -588,7 +598,8 @@ An int literal and a negated range intersect to the literal or `Never`:
 
 ```py
 from typing import Literal
-from ty_extensions import Intersection, Not, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import Intersection, Not
 
 def f(
     a: Intersection[Literal[5], Not[LiteralRange[0, 10]]],
@@ -602,7 +613,8 @@ def f(
 `int`, which no range describes, so it stays as written:
 
 ```py
-from ty_extensions import Intersection, Not, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import Intersection, Not
 
 def f(a: Intersection[int, Not[LiteralRange[0, 10]]]):
     reveal_type(a)  # revealed: int & ~LiteralRange[0, 10]
@@ -614,7 +626,8 @@ def f(a: Intersection[int, Not[LiteralRange[0, 10]]]):
 are `Literal[0]` or none:
 
 ```py
-from ty_extensions import AlwaysFalsy, AlwaysTruthy, Intersection, Not, LiteralRange
+from _basedpython_extensions import LiteralRange
+from ty_extensions import AlwaysFalsy, AlwaysTruthy, Intersection, Not
 
 def f(
     a: Intersection[LiteralRange[0, 10], AlwaysTruthy],
@@ -637,7 +650,7 @@ def f(
 A range is always truthy when 0 is outside it:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[1, 10], b: LiteralRange[None, 0], c: LiteralRange[0, 10]):
     reveal_type(bool(a))  # revealed: Literal[True]
@@ -648,7 +661,7 @@ def f(a: LiteralRange[1, 10], b: LiteralRange[None, 0], c: LiteralRange[0, 10]):
 So a truthiness check narrows a range to its truthy and falsy values:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10]):
     if x:
@@ -666,7 +679,7 @@ can give.
 ### Addition and subtraction
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10], b: LiteralRange[-5, 5]):
     reveal_type(a + 1)  # revealed: LiteralRange[1, 11]
@@ -680,7 +693,7 @@ def f(a: LiteralRange[0, 10], b: LiteralRange[-5, 5]):
 An open end stays open:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, None], b: LiteralRange[None, 0]):
     reveal_type(a + 1)  # revealed: LiteralRange[1, None]
@@ -693,7 +706,7 @@ def f(a: LiteralRange[0, None], b: LiteralRange[None, 0]):
 The result spans the smallest and largest of the products of the ends:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[-2, 3], b: LiteralRange[3, 5]):
     reveal_type(a * b)  # revealed: LiteralRange[-8, 9]
@@ -705,7 +718,7 @@ def f(a: LiteralRange[-2, 3], b: LiteralRange[3, 5]):
 Zero times an open end is zero:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, None], b: LiteralRange[None, 0]):
     reveal_type(a * 2)  # revealed: LiteralRange[0, None]
@@ -719,7 +732,7 @@ def f(a: LiteralRange[0, None], b: LiteralRange[None, 0]):
 Floor division rounds towards negative infinity, as it does on int literals:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10], b: LiteralRange[2, 4], n: LiteralRange[-4, -1]):
     reveal_type(a // 2)  # revealed: LiteralRange[0, 5]
@@ -732,7 +745,7 @@ Dividing by an open end of the divisor gives 0 for a non-negative dividend and -
 one:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[-3, 10], b: LiteralRange[1, None], n: LiteralRange[None, 0]):
     reveal_type(a // b)  # revealed: LiteralRange[-3, 10]
@@ -743,7 +756,7 @@ def f(a: LiteralRange[-3, 10], b: LiteralRange[1, None], n: LiteralRange[None, 0
 A divisor that may be 0 gives `int`, as dividing by 0 raises:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10], z: LiteralRange[-1, 2]):
     reveal_type(a // z)  # revealed: int
@@ -757,7 +770,7 @@ def f(a: LiteralRange[0, 10], z: LiteralRange[-1, 2]):
 The result has the sign of the divisor and is smaller than it in magnitude:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 100], b: LiteralRange[3, 6], n: LiteralRange[-6, -2], c: LiteralRange[1, None]):
     reveal_type(a % 10)  # revealed: LiteralRange[0, 10]
@@ -770,7 +783,7 @@ def f(a: LiteralRange[0, 100], b: LiteralRange[3, 6], n: LiteralRange[-6, -2], c
 A dividend inside one period of a one-value divisor is shifted into the result:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[12, 15], b: LiteralRange[-8, -5]):
     reveal_type(a % 10)  # revealed: LiteralRange[2, 5]
@@ -781,7 +794,7 @@ def f(a: LiteralRange[12, 15], b: LiteralRange[-8, -5]):
 A divisor that may be 0 gives `int`:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10], z: LiteralRange[0, 3]):
     reveal_type(a % z)  # revealed: int
@@ -790,7 +803,7 @@ def f(a: LiteralRange[0, 10], z: LiteralRange[0, 3]):
 ### Unary operators
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10], b: LiteralRange[None, 0]):
     reveal_type(-a)  # revealed: LiteralRange[-9, 1]
@@ -804,7 +817,7 @@ def f(a: LiteralRange[0, 10], b: LiteralRange[None, 0]):
 An end that overflows `i64` opens, since the true value lies past anything `i64` can bound:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 9223372036854775808], b: LiteralRange[-9223372036854775808, 0]):
     reveal_type(a + 1)  # revealed: LiteralRange[1, None]
@@ -819,7 +832,7 @@ def f(a: LiteralRange[0, 9223372036854775808], b: LiteralRange[-9223372036854775
 A bool counts as its value:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10]):
     reveal_type(a + True)  # revealed: LiteralRange[1, 11]
@@ -833,7 +846,7 @@ def f(a: LiteralRange[0, 10]):
 with any other literal:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10]):
     reveal_type(a**2)  # revealed: int
@@ -850,7 +863,7 @@ A [symbolic type operation](./basedpython_symbolic_type_ops.md) folds a range as
 does:
 
 ```by
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10] + 1, b: LiteralRange[0, 10] * LiteralRange[0, 10], c: -LiteralRange[0, 10]):
     reveal_type(a)  # revealed: LiteralRange[1, 11]
@@ -866,7 +879,7 @@ every pair of values compares true, `Literal[False]` when none does, and `bool` 
 ### Ordering
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10], b: LiteralRange[10, 20], c: LiteralRange[5, 15]):
     reveal_type(a < 10)  # revealed: Literal[True]
@@ -882,7 +895,7 @@ def f(a: LiteralRange[0, 10], b: LiteralRange[10, 20], c: LiteralRange[5, 15]):
 An open end compares past every value:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, None], b: LiteralRange[None, 0]):
     reveal_type(a >= 0)  # revealed: Literal[True]
@@ -897,7 +910,7 @@ A range equals another operand for every pair of values only when both hold the 
 which a range never does, so equality folds to `Literal[False]` or `bool`:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10], b: LiteralRange[5, 15], c: LiteralRange[10, 20]):
     reveal_type(a == 20)  # revealed: Literal[False]
@@ -913,7 +926,7 @@ def f(a: LiteralRange[0, 10], b: LiteralRange[5, 15], c: LiteralRange[10, 20]):
 A bool counts as its value:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 5], b: LiteralRange[2, 5]):
     reveal_type(a == True)  # revealed: bool
@@ -926,7 +939,7 @@ def f(a: LiteralRange[0, 5], b: LiteralRange[2, 5]):
 A comparison with any other operand keeps the dispatch of `int`:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 5], n: int):
     reveal_type(a < 1.5)  # revealed: bool
@@ -936,7 +949,7 @@ def f(a: LiteralRange[0, 5], n: int):
 ### In a type expression
 
 ```by
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10] < 10, b: LiteralRange[0, 10] == LiteralRange[5, 15]):
     reveal_type(a)  # revealed: True
@@ -950,7 +963,7 @@ promoted, as an int literal written in one is not:
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10], y: Literal[5]):
     reveal_type([x])  # revealed: list[LiteralRange[0, 10]]
@@ -961,7 +974,7 @@ The result of an operation is promotable, as the result of an operation on int l
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10], y: Literal[5]):
     reveal_type([x + 1])  # revealed: list[int]
@@ -974,7 +987,7 @@ A range in a template hole holds the decimal spellings of the ints inside it, so
 hole is `int` is wider:
 
 ```by
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: f"v{LiteralRange[0, 10]}", b: f"v{int}", c: f"v{LiteralRange[0, 100]}"):
     d: f"v{int}" = a
@@ -995,7 +1008,8 @@ A range open at both ends holds every exact int, so its hole holds the same stri
 hole, and the two templates are equivalent:
 
 ```by
-from ty_extensions import LiteralRange, static_assert
+from _basedpython_extensions import LiteralRange
+from ty_extensions import static_assert
 from ty_extensions._internal import is_equivalent_to
 
 def f(a: f"v{LiteralRange[None, None]}", b: f"v{int}"):
@@ -1011,7 +1025,7 @@ A range target is checked at runtime by the value's class and its ends, so it ne
 `erased-cast-argument`:
 
 ```by
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: object):
     b = a cast! LiteralRange[0, 10]
@@ -1024,7 +1038,7 @@ A template hole holding a range has no regular expression to check it with, so a
 template can check only that the value is a `str`:
 
 ```by
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: object):
     # error: [erased-cast-argument] "The pattern of `f"id{LiteralRange[0, 10]}"` is not checked at runtime"
@@ -1103,7 +1117,7 @@ reveal_type(i)  # revealed: LiteralRange[None, None]
 A range whose ends do not move between rounds is kept:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def cond() -> bool:
     return True
@@ -1118,7 +1132,7 @@ def f(r: LiteralRange[0, 3]):
 A range assigned in a nested loop holds the literal from before the loops, so nothing grows:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def cond() -> bool:
     return True
@@ -1282,7 +1296,7 @@ An argument that is a range or a union of int literals contributes every value i
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(stop: LiteralRange[0, 5], start: LiteralRange[0, 5], far: LiteralRange[10, 20], two: Literal[2, 7]):
     for i in range(stop):
@@ -1314,7 +1328,7 @@ type parameter to them, and the range is accepted where an iterable of them is e
 ```py
 from collections.abc import Iterable
 from typing import TypeVar
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 T = TypeVar("T")
 
@@ -1337,7 +1351,7 @@ small: Iterable[LiteralRange[0, 5]] = range(10)  # error: [invalid-assignment]
 whose values it holds:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(any_range: range, digits: range[LiteralRange[0, 10]]):
     reveal_type(any_range)  # revealed: range[int]
@@ -1422,7 +1436,7 @@ def f(n: int):
 A range known to be non-empty runs the body of a `for` loop at least once:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(n: LiteralRange[1, 5]):
     for i in range(n):
@@ -1463,7 +1477,7 @@ reveal_type(7 in range(10, 0, -3))  # revealed: Literal[True]
 A value that lies in some of the ranges, or a range that only partly overlaps, gives `bool`:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(n: int, step: int, inside: LiteralRange[0, 5], straddling: LiteralRange[5, 15]):
     reveal_type(inside in range(10))  # revealed: Literal[True]
@@ -1489,7 +1503,7 @@ def f(n: int):
 `len()` gives the length, or the smallest range holding every length the arguments allow:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(n: int, stop: LiteralRange[0, 5], step: int):
     reveal_type(len(range(10)))  # revealed: Literal[10]
@@ -1585,7 +1599,7 @@ def f(args: tuple[int, int]):
 comparison:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100]):
     if x > 9:
@@ -1605,7 +1619,7 @@ def f(x: LiteralRange[0, 100]):
 The operand being narrowed can be on either side:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100]):
     if 9 < x:
@@ -1621,7 +1635,7 @@ def f(x: LiteralRange[0, 100]):
 A bool literal on the other side counts as its value:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100]):
     if x > True:
@@ -1646,7 +1660,7 @@ Against a range, a branch keeps the values that satisfy the comparison for *some
 `x > y`, the true branch has `x > min(y)` and the false branch `x <= max(y)`:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100], y: LiteralRange[10, 20]):
     if x > y:
@@ -1674,7 +1688,7 @@ def f(x: LiteralRange[0, 100], y: LiteralRange[10, 20]):
 The other operand is narrowed too, by the comparison read the other way round:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100], y: LiteralRange[10, 20]):
     if x > y:
@@ -1702,7 +1716,7 @@ def f(x: Literal[1, 5, 10]):
 An open end bounds nothing, so a comparison with it narrows only from the other end:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100], y: LiteralRange[50, None]):
     if x < y:
@@ -1796,7 +1810,7 @@ def f(x: MyInt, c: Color):
 A chained comparison narrows by each of its comparisons:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[-100, 100], n: int):
     if 0 <= x < 10:
@@ -1853,7 +1867,7 @@ def g(x: int):
 `==` and `!=` against an int literal narrow a range:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10]):
     if x == 3:
@@ -1870,7 +1884,7 @@ Against a range, the true branch of `==` keeps the shared values. The false bran
 out: `x` may still be 3, when `y` was 5:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100], y: LiteralRange[0, 10], n: int):
     if x == y:
@@ -1886,7 +1900,7 @@ def f(x: LiteralRange[0, 100], y: LiteralRange[0, 10], n: int):
 A range equals the bools whose value it holds:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: bool, y: LiteralRange[1, 10]):
     if x == y:
@@ -1896,7 +1910,7 @@ def f(x: bool, y: LiteralRange[1, 10]):
 `not in` rules out only what equals one value:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10], y: LiteralRange[0, 5]):
     if x not in (y,):
@@ -1910,7 +1924,7 @@ def f(x: LiteralRange[0, 10], y: LiteralRange[0, 5]):
 `in range(...)` compares against the values iterating the range yields:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100], b: bool):
     if x in range(11):
@@ -1934,7 +1948,7 @@ def f(n: int):
 so it rules nothing out:
 
 ```py
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100]):
     if x not in range(11):

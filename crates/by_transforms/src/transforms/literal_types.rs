@@ -819,8 +819,8 @@ mod tests {
     #[test]
     fn range_arguments_unchanged() {
         check(
-            "from ty_extensions import LiteralRange\na: LiteralRange[3, 10]\nb: LiteralRange[None, -1]\n",
-            "from ty_extensions import LiteralRange\na: LiteralRange[3, 10]\nb: LiteralRange[None, -1]\n",
+            "from _basedpython_extensions import LiteralRange\na: LiteralRange[3, 10]\nb: LiteralRange[None, -1]\n",
+            "from _basedpython_extensions import LiteralRange\na: LiteralRange[3, 10]\nb: LiteralRange[None, -1]\n",
         );
     }
 

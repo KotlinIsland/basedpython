@@ -5241,7 +5241,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         }
     }
 
-    /// basedpython: `ty_extensions.LiteralRange[start, stop]`, the exact ints `v` with
+    /// basedpython: `basedpython_extensions.LiteralRange[start, stop]`, the exact ints `v` with
     /// `start <= v < stop`. its arguments are values, as `Literal`'s are: an int literal, a
     /// negated one, or `None` for an open end
     pub(crate) fn infer_range_type_expression(

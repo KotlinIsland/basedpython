@@ -1631,3 +1631,43 @@ typing_extensions.py,sha256=a,1
 # error: [undeclared-dependency] "This project does not directly depend on `typing_extensions`"
 import typing_extensions
 ```
+
+## An import of `basedpython_extensions` needs the distribution, in a `.by` module too
+
+`basedpython_extensions` is the `basedpython-extensions` distribution, and a `.by` module's import
+of it runs as a python module's does.
+
+```toml
+[environment]
+python = "/.venv"
+
+[dependencies]
+name = "my-lib"
+project = []
+```
+
+`/.venv/<path-to-site-packages>/basedpython_extensions/__init__.py`:
+
+```py
+LiteralRange = 1
+```
+
+`/.venv/<path-to-site-packages>/basedpython_extensions-0.0.1.dist-info/RECORD`:
+
+```text
+basedpython_extensions/__init__.py,sha256=a,1
+```
+
+`transpiled.by`:
+
+```by
+# error: [undeclared-dependency] "This project does not directly depend on `basedpython_extensions`"
+from basedpython_extensions import LiteralRange
+```
+
+`main.py`:
+
+```py
+# error: [undeclared-dependency] "This project does not directly depend on `basedpython_extensions`"
+from basedpython_extensions import LiteralRange
+```

@@ -1471,8 +1471,8 @@ impl<'db> SemanticModel<'db> {
 
     /// basedpython: what `expr` binds on each path that reaches it where a subscript of it can
     /// succeed, with the typing form whose subscript is written apart from any other's,
-    /// `typing.Annotated`, `typing.Literal` or `ty_extensions.LiteralRange`, it is on that path, if
-    /// any. a type variable with a bound binds what the bound does (an unannotated parameter holds
+    /// `typing.Annotated`, `typing.Literal` or `basedpython_extensions.LiteralRange`, it is on
+    /// that path, if any. a type variable with a bound binds what the bound does (an unannotated parameter holds
     /// one, bound by its default). a dynamic path is left out, as it constrains nothing, and so is
     /// a path no runtime value of which can be subscripted
     pub fn typing_form_paths(&self, expr: &Expr) -> Vec<(Type<'db>, Option<SpecialFormType>)> {

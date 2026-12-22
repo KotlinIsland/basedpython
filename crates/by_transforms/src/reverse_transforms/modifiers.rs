@@ -365,16 +365,16 @@ mod tests {
     #[test]
     fn required_init_on_a_constructor() {
         check(
-            "from ty_extensions import required_init\nclass A:\n    @required_init\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
-            "from ty_extensions import required_init\nclass A:\n    required def __init__(self, a: int) -> None:\n        self.a = a\n",
+            "from _basedpython_extensions import required_init\nclass A:\n    @required_init\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+            "from _basedpython_extensions import required_init\nclass A:\n    required def __init__(self, a: int) -> None:\n        self.a = a\n",
         );
     }
 
     #[test]
     fn required_init_on_new() {
         check(
-            "from ty_extensions import required_init\nclass A:\n    @required_init\n    def __new__(cls, a: int) -> A:\n        return object.__new__(cls)\n",
-            "from ty_extensions import required_init\nclass A:\n    required def __new__(cls, a: int) -> A:\n        return object.__new__(cls)\n",
+            "from _basedpython_extensions import required_init\nclass A:\n    @required_init\n    def __new__(cls, a: int) -> A:\n        return object.__new__(cls)\n",
+            "from _basedpython_extensions import required_init\nclass A:\n    required def __new__(cls, a: int) -> A:\n        return object.__new__(cls)\n",
         );
     }
 
@@ -387,7 +387,7 @@ mod tests {
         };
         assert_eq!(
             reverse_transpile(
-                "from ty_extensions import required_init\nclass A:\n    @required_init\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+                "from _basedpython_extensions import required_init\nclass A:\n    @required_init\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
                 &config,
             )
             .unwrap(),
@@ -400,8 +400,8 @@ mod tests {
     #[test]
     fn required_init_on_a_class_is_kept() {
         check(
-            "from ty_extensions import required_init\n@required_init\nclass A:\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
-            "from ty_extensions import required_init\n@required_init\nclass A:\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+            "from _basedpython_extensions import required_init\n@required_init\nclass A:\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+            "from _basedpython_extensions import required_init\n@required_init\nclass A:\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
         );
     }
 
@@ -418,8 +418,8 @@ mod tests {
     #[test]
     fn required_init_under_another_decorator_is_kept() {
         check(
-            "from ty_extensions import required_init\nclass A:\n    @required_init\n    @final\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
-            "from ty_extensions import required_init\nclass A:\n    @required_init\n    final def __init__(self, a: int) -> None:\n        self.a = a\n",
+            "from _basedpython_extensions import required_init\nclass A:\n    @required_init\n    @final\n    def __init__(self, a: int) -> None:\n        self.a = a\n",
+            "from _basedpython_extensions import required_init\nclass A:\n    @required_init\n    final def __init__(self, a: int) -> None:\n        self.a = a\n",
         );
     }
 

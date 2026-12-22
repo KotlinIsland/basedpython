@@ -10394,7 +10394,7 @@ Alias: TypeAlias = "int <CURSOR>& str"
             .build();
 
         assert_snapshot!(test.hover(), @"
-        class ty_extensions.CallSite
+        class _basedpython_extensions.CallSite
         ---------------------------------------------
         CallSite
         ---------------------------------------------
@@ -10418,7 +10418,7 @@ Alias: TypeAlias = "int <CURSOR>& str"
         its own copy, and can't be pickled
 
         ---------------------------------------------
-        class `ty_extensions.CallSite`
+        class `_basedpython_extensions.CallSite`
         ---
         ```python
         CallSite

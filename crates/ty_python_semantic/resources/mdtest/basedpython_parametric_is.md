@@ -743,7 +743,7 @@ an `erased-type-check`:
 
 ```by
 from typing import Protocol
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 class Getter[T](Protocol):
     def get(self) -> T: ...

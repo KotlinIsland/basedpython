@@ -368,7 +368,7 @@ is a grapheme cluster, which no regular expression spells, so a cast to its patt
 that the value is a `str`:
 
 ```by
-from ty_extensions import Character
+from _basedpython_extensions import Character
 
 def f(a: object):
     b = a cast! f"id{int}"  # ok

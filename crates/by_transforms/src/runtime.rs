@@ -133,11 +133,13 @@ helpers! {
     LAZY_FROM_HOLDER = "_LazyFrom",
     LAZY_FROM = "_lazy_from",
     TY_EXT_MARKER = "_TyExtMarker",
+    STATIC_ASSERT = "_by_static_assert",
+    RETURN_VALUE_MARKER = "_by_return_value_marker",
     INTERSECTION = "_ByIntersection",
     TOP = "_ByTop",
     LITERAL_RANGE = "_ByLiteralRange",
-    CHARACTER = "Character",
-    CALL_SITE = "CallSite",
+    CHARACTER_CLASS = "_by_character_class",
+    CALL_SITE_CLASS = "_by_call_site_class",
     MATCH_MISS = "_by_match_miss",
     MATCH_SEQ = "_by_match_seq",
     MATCH_MAP = "_by_match_map",
@@ -146,6 +148,112 @@ helpers! {
     MATCH_ARGS = "_by_match_args",
     MATCH_ATTR = "_by_match_attr",
     DATACLASS_SLOTS = "_by_dataclass_slots",
+}
+
+/// a module of names the checker reads from bundled stubs, which a transpile binds to what each
+/// name is at run time, so that an import of it never reaches the emitted python
+pub(crate) struct ExtensionModule {
+    /// the module's qualified name
+    name: &'static str,
+    members: &'static [(&'static str, RuntimeValue)],
+}
+
+/// what a name of an [`ExtensionModule`] is at run time
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeValue {
+    /// one of the runtime's definitions
+    Helper(Helper),
+    /// what calling one of the runtime's definitions returns
+    Returned(Helper),
+    /// a builtin, read as the module that imports it reads the builtin
+    Builtin(&'static str),
+}
+
+impl RuntimeValue {
+    /// the runtime definition the value needs, if any
+    pub(crate) const fn helper(self) -> Option<Helper> {
+        match self {
+            Self::Helper(helper) | Self::Returned(helper) => Some(helper),
+            Self::Builtin(_) => None,
+        }
+    }
+
+    /// the value as an expression, with `builtin` spelling a builtin as the module reads it
+    pub(crate) fn expression(self, builtin: impl FnOnce(&'static str) -> String) -> String {
+        match self {
+            Self::Helper(helper) => helper.name().to_owned(),
+            Self::Returned(helper) => format!("{}()", helper.name()),
+            Self::Builtin(name) => builtin(name),
+        }
+    }
+}
+
+impl ExtensionModule {
+    /// every name the module declares, with what it is at run time, which is what a star
+    /// import of the module binds
+    pub(crate) fn members(&self) -> impl Iterator<Item = (&'static str, RuntimeValue)> {
+        self.members.iter().copied()
+    }
+
+    /// what `name` is at run time, or `None` where the module declares no such name
+    pub(crate) fn member(&self, name: &str) -> Option<RuntimeValue> {
+        self.members
+            .iter()
+            .find(|(member, _)| *member == name)
+            .map(|(_, value)| *value)
+    }
+}
+
+/// `ty_extensions`, the typing features ty adds, whose runtime is astral's `ty-extensions`
+/// distribution
+const TY_EXTENSIONS: ExtensionModule = ExtensionModule {
+    name: "ty_extensions",
+    members: &[
+        ("static_assert", RuntimeValue::Helper(STATIC_ASSERT)),
+        ("Not", RuntimeValue::Helper(TY_EXT_MARKER)),
+        ("Intersection", RuntimeValue::Helper(INTERSECTION)),
+        ("Top", RuntimeValue::Helper(TOP)),
+        ("Bottom", RuntimeValue::Helper(TY_EXT_MARKER)),
+        ("AlwaysTruthy", RuntimeValue::Helper(TY_EXT_MARKER)),
+        ("AlwaysFalsy", RuntimeValue::Helper(TY_EXT_MARKER)),
+        // `JustFloat` excludes `int` only to the checker
+        ("JustFloat", RuntimeValue::Builtin("float")),
+        ("JustComplex", RuntimeValue::Builtin("complex")),
+    ],
+};
+
+/// `_basedpython_extensions`, the bundled core of the typing features basedpython adds: what the
+/// transpile writes for a name a basedpython file uses without importing it. the module a program
+/// imports, `basedpython_extensions`, is the `basedpython-extensions` distribution, and an import
+/// of it is left as it is written
+const BASEDPYTHON_EXTENSIONS_CORE: ExtensionModule = ExtensionModule {
+    name: "_basedpython_extensions",
+    members: &[
+        ("Unknown", RuntimeValue::Helper(TY_EXT_MARKER)),
+        (
+            "ignorable_return_value",
+            RuntimeValue::Helper(RETURN_VALUE_MARKER),
+        ),
+        (
+            "must_use_return_value",
+            RuntimeValue::Helper(RETURN_VALUE_MARKER),
+        ),
+        ("required_init", RuntimeValue::Helper(RETURN_VALUE_MARKER)),
+        ("Overlapping", RuntimeValue::Helper(TY_EXT_MARKER)),
+        ("UnsafeUnion", RuntimeValue::Helper(TY_EXT_MARKER)),
+        ("LiteralRange", RuntimeValue::Helper(LITERAL_RANGE)),
+        // a call rather than a name, so an import inside a function can bind it
+        ("Character", RuntimeValue::Returned(CHARACTER_CLASS)),
+        ("CallSite", RuntimeValue::Returned(CALL_SITE_CLASS)),
+        ("Yield", RuntimeValue::Helper(TY_EXT_MARKER)),
+    ],
+};
+
+/// the extension modules, by name
+pub(crate) fn extension_module(name: &str) -> Option<&'static ExtensionModule> {
+    [&TY_EXTENSIONS, &BASEDPYTHON_EXTENSIONS_CORE]
+        .into_iter()
+        .find(|module| module.name == name)
 }
 
 /// whether `helpers` read what the runtime is told of a stub's classes, which is to say whether

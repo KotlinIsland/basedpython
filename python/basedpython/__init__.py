@@ -8,9 +8,8 @@ can name it in `[build-system]`:
     requires = ["basedpython"]
     build-backend = "basedpython.build"
 
-and `basedpython.markers`, the decorators a python module imports to say
-whether the result of a call may be thrown away, and what a subclass's
-constructor must accept.
+The typing features a python module imports at run time are the separate
+`basedpython-extensions` distribution.
 """
 
 from __future__ import annotations

@@ -1,0 +1,26 @@
+[project]
+name = "basedpython-extensions"
+version = "0.0.1b1"
+description = "the typing features basedpython adds to python"
+authors = [{ name = "KotlinIsland" }]
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["basedpython", "typing", "type checker"]
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+[project.urls]
+Repository = "https://github.com/KotlinIsland/basedpython"
+Documentation = "https://kotlinisland.github.io/basedpython/features/basedpython-extensions/"
+
+# the module is written in basedpython, so the wheel carries the `.by` source beside the python it
+# transpiles to, for a basedpython project to read. the runtime of basedpython 0.0.10b1 and
+# older defines its own `Character` when the module imports it, ahead of the module's own
+[build-system]
+requires = ["basedpython>=0.0.10b2"]
+build-backend = "basedpython.build"
+
+[tool.ty]

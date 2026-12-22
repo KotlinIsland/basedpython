@@ -186,7 +186,7 @@ swallow no more, and suppress no less:
 
 ```byi
 from collections.abc import Generator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 class Base:
     def items(self) -> Generator[None] raises Yield[Suppresses=KeyError]: ...

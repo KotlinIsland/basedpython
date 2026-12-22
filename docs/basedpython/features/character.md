@@ -91,7 +91,7 @@ reverse transpiling leaves these expressions as they are
 `character_at` and `characters` return it:
 
 ```by
-from ty_extensions import Character
+from basedpython_extensions import Character
 
 def first_grapheme(s: str) -> Character:
     return s.character_at(0)
@@ -147,7 +147,7 @@ def f(c: Character):
 ## scope
 
 in a type, `Character` needs no import. as a value, such as in `isinstance(x, Character)`, import
-it with `from ty_extensions import Character`. a local definition named `Character` takes
+it with `from basedpython_extensions import Character`. a local definition named `Character` takes
 precedence
 
 every module of a program uses the same `Character` class, so

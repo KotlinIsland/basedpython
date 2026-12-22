@@ -830,7 +830,7 @@ features/required-init.md example 4
 
 features/required-init.md example 5
     not in the output: from dataclasses import dataclass
-    not in the output: from basedpython.markers import required_init
+    not in the output: from basedpython_extensions import required_init
     not in the output: @required_init
     not in the output: @dataclass(frozen=True)
 

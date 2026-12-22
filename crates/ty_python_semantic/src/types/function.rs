@@ -323,7 +323,7 @@ pub(crate) fn synthetic_decorator_target_type<'db>(
         ),
         "static" => (&[KnownModule::Builtins], "staticmethod"),
         "classmethod" => (&[KnownModule::Builtins], "classmethod"),
-        "required" => (&[KnownModule::TyExtensions], "required_init"),
+        "required" => (&[KnownModule::BasedpythonExtensionsCore], "required_init"),
         // basedpython: a property accessor block synthesizes a getter tagged with
         // this marker instead of a literal `@property`, since there is no `@` in
         // the surface syntax. resolving it to the builtin makes ty's existing
@@ -4258,11 +4258,11 @@ pub enum KnownFunction {
 
     /// `ty_extensions.static_assert`
     StaticAssert,
-    /// basedpython: `ty_extensions.ignorable_return_value`
+    /// basedpython: `basedpython_extensions.ignorable_return_value`
     IgnorableReturnValue,
-    /// basedpython: `ty_extensions.must_use_return_value`
+    /// basedpython: `basedpython_extensions.must_use_return_value`
     MustUseReturnValue,
-    /// basedpython: `ty_extensions.required_init`
+    /// basedpython: `basedpython_extensions.required_init`
     RequiredInit,
     /// `ty_extensions._internal.is_equivalent_to`
     IsEquivalentTo,
@@ -4417,8 +4417,11 @@ impl KnownFunction {
             Self::TotalOrdering => module.is_functools(),
             Self::GetattrStatic => module.is_inspect(),
             Self::StaticAssert => module.is_ty_extensions(),
+            // basedpython: the bundled core declares them for a basedpython file, which uses them
+            // without importing them, and the `basedpython-extensions` distribution defines them
+            // for a program to import
             Self::IgnorableReturnValue | Self::MustUseReturnValue | Self::RequiredInit => {
-                module.is_ty_extensions() || matches!(module, KnownModule::BasedpythonMarkers)
+                module.is_basedpython_extensions_core() || module.is_basedpython_extensions()
             }
             Self::IsAssignableTo
             | Self::IsConstraintSetAssignableTo
@@ -4594,10 +4597,11 @@ pub(crate) mod tests {
 
                 KnownFunction::TypeCheckOnly => KnownModule::Typing,
 
-                KnownFunction::StaticAssert
-                | KnownFunction::IgnorableReturnValue
+                KnownFunction::StaticAssert => KnownModule::TyExtensions,
+
+                KnownFunction::IgnorableReturnValue
                 | KnownFunction::MustUseReturnValue
-                | KnownFunction::RequiredInit => KnownModule::TyExtensions,
+                | KnownFunction::RequiredInit => KnownModule::BasedpythonExtensionsCore,
 
                 KnownFunction::IsSingleton
                 | KnownFunction::IsDeeplyImmutable

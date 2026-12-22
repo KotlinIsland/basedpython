@@ -53,8 +53,7 @@ to move to a newer release, run the installer again
 ### as a python package
 
 the `basedpython` package installs the same two executables into a project's environment. it also
-carries what python itself imports: the [build backend](packaging.md) and
-[`basedpython.markers`](features/unused-return-value.md)
+carries the [build backend](packaging.md), which python itself imports
 
 name basedpython's package index in the project's `pyproject.toml`:
 

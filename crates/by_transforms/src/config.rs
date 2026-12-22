@@ -47,11 +47,11 @@ pub struct Config {
     /// the arrow form). Tests that compare verbatim preservation should set
     /// this to `false`
     pub prune_unused_imports_after_reverse: bool,
-    /// when true (the default), an import from `ty_extensions`, which exists only for a
-    /// checker, is replaced by runtime bindings of the names it imports. Tests that compare
-    /// exact transpile output set this to `false` to keep their expected strings free of
-    /// those bindings
-    pub bind_ty_extensions: bool,
+    /// when true (the default), an import from `ty_extensions` or the bundled
+    /// `_basedpython_extensions` is replaced by runtime bindings of the names it imports, so the
+    /// emitted python needs neither installed. Tests that compare exact transpile output set this
+    /// to `false` to keep their expected strings free of those bindings
+    pub bind_extension_modules: bool,
     /// which runtime `_soundness_check` insertions are enabled (all on by
     /// default). each field guards one syntactic position where ty's
     /// inference rests on an unverifiable assumption; see [`SoundnessPositions`].
@@ -159,7 +159,7 @@ impl Default for Config {
             defer_from_imports: true,
             inject_future_annotations: false,
             prune_unused_imports_after_reverse: true,
-            bind_ty_extensions: true,
+            bind_extension_modules: true,
             soundness: SoundnessPositions::defaults(),
             runtime_raises_checks: false,
             unique_loop_bindings: true,
@@ -179,7 +179,7 @@ impl Default for Config {
 
 impl Config {
     /// Config used by the in-tree transform unit tests. Identical to
-    /// [`Config::default`] but with `lazy_imports`, `bind_ty_extensions` and
+    /// [`Config::default`] but with `lazy_imports`, `bind_extension_modules` and
     /// `prune_unused_imports_after_reverse` disabled so test expected
     /// strings don't need to include the lazy preamble or worry about pruning,
     /// and all soundness checks, class variance and the generated `__all__` off so plain
@@ -191,7 +191,7 @@ impl Config {
             compatibility: true,
             lazy_imports: false,
             prune_unused_imports_after_reverse: false,
-            bind_ty_extensions: false,
+            bind_extension_modules: false,
             soundness: SoundnessPositions::none(),
             class_variance: false,
             told_in_module: false,

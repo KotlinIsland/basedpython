@@ -91,17 +91,10 @@ fn decorate(db: &dyn Db, declaration: CalleeDeclaration<'_>) -> Option<QuickFix>
     .ok()?;
     let indent = &source[TextRange::new(line_start, first)];
 
-    // a basedpython file resolves the marker without an import. a stub imports it from
-    // `ty_extensions`, which only a type checker reads, and a python module from the runtime
-    // module the `basedpython` distribution ships, as its decorators run
-    let source_type = file.file(db).source_type(db);
-    let marker_module = if source_type.is_basedpython() {
-        None
-    } else if source_type.is_stub() {
-        Some("ty_extensions")
-    } else {
-        Some("basedpython.markers")
-    };
+    // a basedpython file resolves the marker without an import, and anything else imports it
+    // from `basedpython_extensions`
+    let marker_module =
+        (!file.file(db).source_type(db).is_basedpython()).then_some("basedpython_extensions");
     let importer = import_order::importer(db, file, &module);
     let members = importer.members_in_scope_at(AnyNodeRef::from(function), first);
     let mut edits = Vec::new();
@@ -369,7 +362,7 @@ mod tests {
         --- jobs.py
         import os
 
-        from basedpython.markers import ignorable_return_value
+        from basedpython_extensions import ignorable_return_value
 
 
         @ignorable_return_value
@@ -383,14 +376,14 @@ mod tests {
         let fix = Project::default()
             .file(
                 "jobs.py",
-                "from basedpython.markers import must_use_return_value\n\n\ndef queue(name: str) -> int:\n    return 1\n",
+                "from basedpython_extensions import must_use_return_value\n\n\ndef queue(name: str) -> int:\n    return 1\n",
             )
             .file("main.py", "from jobs import queue\n\nqueue(\"a\")\n")
             .fix("queue(\"a\")");
         assert_snapshot!(fix, @"
         Mark `queue` with `@ignorable_return_value`
         --- jobs.py
-        from basedpython.markers import ignorable_return_value, must_use_return_value
+        from basedpython_extensions import ignorable_return_value, must_use_return_value
 
 
         @ignorable_return_value
@@ -400,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stub_declaration_imports_the_marker_from_ty_extensions() {
+    fn a_stub_declaration_imports_the_marker_as_a_python_module_does() {
         let fix = Project::default()
             .file("jobs.pyi", "def queue(name: str) -> int: ...\n")
             .file("jobs.py", "def queue(name):\n    return 1\n")
@@ -409,7 +402,7 @@ mod tests {
         assert_snapshot!(fix, @"
         Mark `queue` with `@ignorable_return_value`
         --- jobs.pyi
-        from ty_extensions import ignorable_return_value
+        from basedpython_extensions import ignorable_return_value
 
 
         @ignorable_return_value
@@ -451,7 +444,7 @@ mod tests {
         --- jobs.py
         from typing import overload
 
-        from basedpython.markers import ignorable_return_value
+        from basedpython_extensions import ignorable_return_value
 
 
         @overload
@@ -479,7 +472,7 @@ mod tests {
         --- jobs.pyi
         from typing import overload
 
-        from ty_extensions import ignorable_return_value
+        from basedpython_extensions import ignorable_return_value
 
         @ignorable_return_value
         @overload

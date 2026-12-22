@@ -19,7 +19,7 @@ use interpreters::Interpreter;
 /// parameter, an annotated assignment, a return, each element a loop draws, and the arm of a union
 const SOUNDNESS_PROGRAM: &str = r#"
 from typing import Any
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 class MyInt(int):
     pass
@@ -85,7 +85,7 @@ fn a_soundness_check_of_a_range_tests_its_values() {
 const WRITTEN_RANGE_PROGRAM: &str = r#"
 import pickle
 from typing import Literal, Optional, get_type_hints
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(
     a: LiteralRange[0, 3],
@@ -122,7 +122,7 @@ fn a_written_range_evaluates_to_the_range() {
 /// recording one pickles
 const WRITTEN_RANGE_IN_A_CELL_PROGRAM: &str = r#"
 import pickle
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def test[T](x: object) -> bool:
     return x is T
@@ -162,7 +162,7 @@ fn a_type_parameter_holding_a_written_range_tests_its_values() {
 /// holds the range as written
 const RANGE_VARIANCE_PROGRAM: &str = r#"
 from typing import Literal
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def test[T](x: object) -> bool:
     return x is T
@@ -213,7 +213,7 @@ fn a_range_type_argument_relates_as_the_checker_says() {
 const SOLVED_RANGE_PROGRAM: &str = r#"
 import pickle
 from typing import Protocol
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 class A[T]:
     def __init__(self, v: T):
@@ -309,7 +309,7 @@ fn a_type_argument_solved_to_a_range_records_the_range() {
 /// a program's own `_by_int_range` is its own, and a range type argument still reaches the
 /// helper that makes the range
 const OWN_INT_RANGE_NAME_PROGRAM: &str = r#"
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 _by_int_range = 5
 
@@ -348,7 +348,7 @@ fn a_program_may_use_the_name_of_the_helper_that_makes_a_range() {
 const ONE_RANGE_RUNTIME_PROGRAM: &str = r#"
 import pickle
 from typing import Any
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def f(a: Any) -> LiteralRange[0, 3]:
     return a
@@ -395,7 +395,7 @@ fn a_module_is_given_the_range_runtime_once() {
 
 /// a reified type parameter solved to a range holds the range
 const SOLVED_RANGE_IN_A_CELL_PROGRAM: &str = r#"
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def r() -> LiteralRange[0, 3]:
     return 1
@@ -436,7 +436,7 @@ fn a_reified_type_parameter_solved_to_a_range_holds_the_range() {
 const GENERIC_RANGE_PROGRAM: &str = r#"
 from collections.abc import Iterable
 from typing import Protocol
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def total(r: range[LiteralRange[0, 10]]) -> int:
     return sum(r)

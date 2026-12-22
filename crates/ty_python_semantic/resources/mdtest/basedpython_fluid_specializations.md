@@ -1598,7 +1598,7 @@ adopted and locks the specialization
 
 ```py
 from typing import Any
-from ty_extensions import Unknown
+from _basedpython_extensions import Unknown
 
 class Cell[T]:
     def set(self, t: T) -> None: ...

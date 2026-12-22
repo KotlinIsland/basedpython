@@ -725,7 +725,7 @@ def has_range(x: object) -> bool:
 a range type argument leaves some ranges out, and asking which needs the subscript
 
 ```by
-from ty_extensions import LiteralRange
+from _basedpython_extensions import LiteralRange
 
 def narrower(x: object) -> bool:
     return x is range[LiteralRange[0, 3]]  # snapshot: erased-type-check

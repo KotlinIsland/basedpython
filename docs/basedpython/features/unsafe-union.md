@@ -3,7 +3,7 @@
 `UnsafeUnion[A, B]` is a type that is either `A` or `B`, where the type checker lets you use it as both:
 
 ```by
-from ty_extensions import UnsafeUnion
+from basedpython_extensions import UnsafeUnion
 
 def f(a: UnsafeUnion[int, str]):
     a.imag     # ok, `int` has it
@@ -17,7 +17,7 @@ it is less strict than `A | B`, and stricter than [`dynamic`](dynamic.md). an op
 still an error:
 
 ```by
-from ty_extensions import UnsafeUnion
+from basedpython_extensions import UnsafeUnion
 
 def takes_bytes(x: bytes): ...
 

@@ -1,9 +1,10 @@
-//! Emits the `from ty_extensions import Character` import for bare `Character` in
+//! Emits the `from _basedpython_extensions import Character` import for bare `Character` in
 //! type-expression position.
 //!
 //! `Character` — the single-character string type — is implicitly available in
-//! basedpython type expressions (ty resolves the bare name to
-//! `ty_extensions.Character`), but generated Python needs the explicit import. the
+//! basedpython type expressions (ty resolves the bare name to the bundled core's
+//! `_basedpython_extensions.Character`), but generated Python needs the explicit import, which
+//! the lazy-import phase binds to the class itself, so nothing needs installing. the
 //! name itself is left untouched; only the import is injected, and only when
 //! the unshadowed implicit name is used (a local `Character = …` binding keeps its
 //! identity and needs no import).
@@ -23,7 +24,7 @@ use crate::transforms::type_expr_walker::{
 };
 use crate::type_info::TypeInfo;
 
-pub(crate) const CHARACTER_IMPORT: &str = "from ty_extensions import Character";
+pub(crate) const CHARACTER_IMPORT: &str = "from _basedpython_extensions import Character";
 
 pub(crate) struct CharacterType<'src> {
     types: &'src dyn TypeInfo,
@@ -95,7 +96,7 @@ mod tests {
         check(
             "c: Character\n",
             indoc! {"
-                from ty_extensions import Character
+                from _basedpython_extensions import Character
                 c: Character
             "},
         );
@@ -109,7 +110,7 @@ mod tests {
                     return c
             "},
             indoc! {"
-                from ty_extensions import Character
+                from _basedpython_extensions import Character
                 def f(c: Character) -> Character:
                     return c
             "},
@@ -121,7 +122,7 @@ mod tests {
         check(
             "a: list[Character]\nb: Character | None\n",
             indoc! {"
-                from ty_extensions import Character
+                from _basedpython_extensions import Character
                 a: list[Character]
                 b: Character | None
             "},
@@ -133,7 +134,7 @@ mod tests {
         check(
             "a: Character\nb: Character\n",
             indoc! {"
-                from ty_extensions import Character
+                from _basedpython_extensions import Character
                 a: Character
                 b: Character
             "},
@@ -142,7 +143,7 @@ mod tests {
 
     #[test]
     fn explicit_import_not_duplicated() {
-        unchanged("from ty_extensions import Character\nc: Character\n");
+        unchanged("from basedpython_extensions import Character\nc: Character\n");
     }
 
     #[test]

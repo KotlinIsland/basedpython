@@ -1,4 +1,4 @@
-//! `ty_extensions.Overlapping` — a safe-variance escape hatch for input positions
+//! `basedpython_extensions.Overlapping` — a safe-variance escape hatch for input positions
 //!
 //! `Overlapping[Key]` is a parameter-only special form. it lets a covariant
 //! (`out Key`) class declare a method that *consumes* `Key` without giving up

@@ -5,7 +5,7 @@ program knows about an integer's bounds through iteration, arithmetic and
 comparisons
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 for i in range(3, 10):
     reveal_type(i)      # LiteralRange[3, 10]
@@ -58,9 +58,9 @@ display of `Literal[...]` unions everywhere, including in `.py` files
 
 ### the special form
 
-`LiteralRange` is a `ty_extensions` special form, beside `UnsafeUnion`, `Not` and
-`Intersection`. it takes exactly two arguments, each an int literal (a `-`
-before it is allowed) or `None`
+`LiteralRange` is a `basedpython_extensions` special form, beside `UnsafeUnion`, and like
+`ty_extensions`'s `Not` and `Intersection`. it takes exactly two arguments, each an int literal (a
+`-` before it is allowed) or `None`
 
 - `start` must fit in `i64`. `stop` may be one past it, up to `2**63`, so that
     every range has a spelling, including one whose last value is `i64::MAX`.
@@ -78,7 +78,7 @@ literal-type promotion must not rewrite `LiteralRange[3, 10]` into
 `LiteralRange[Literal[3], Literal[10]]`. `transforms/literal_types.rs` already
 exempts `Literal` and `Annotated` this way, and `LiteralRange` joins them. at runtime
 the import binds `LiteralRange = _ByLiteralRange`, not the `_TyExtMarker` most other
-`ty_extensions` names are bound to: see [the runtime record](#the-runtime-record)
+extension names are bound to: see [the runtime record](#the-runtime-record)
 
 ### display
 
@@ -531,10 +531,11 @@ subclass is not in it, as it is not to the checker. that one object is:
     and a test or a cast against `A[LiteralRange[0, 3]]` refuses a value recording
     `A[int]`. the checker relies on that when it narrows to the specialization and
     folds `x.v is LiteralRange[0, 3]`
-- the value of a written `LiteralRange[start, stop]`. the `ty_extensions` import
-    binds `LiteralRange = _ByLiteralRange`, whose subscript returns the range, or
-    `_by_lit(start)` for a range of one value, which the checker reads as that
-    literal. `get_type_hints` reads an annotation as the range it names, a string
+- the value of a written `LiteralRange[start, stop]`, which the
+    `basedpython-extensions` distribution defines. its subscript returns the range,
+    or `Literal[start]` for a range of one value, which the checker reads as that
+    literal. the distribution's ranges are not the runtime's own, so the runtime
+    tells a range by its `__by_int_range__` marker and its `start` and `stop`. `get_type_hints` reads an annotation as the range it names, a string
     annotation included, and a type argument written as a range records it
 
 the relation the runtime asks of type arguments (`_by_is_sub`, under
@@ -553,7 +554,7 @@ metaclass that pickles a range as the call that makes it: pickle consults
 
 the reverse transform turns `_by_int_range(start, stop)` in a type position, a type
 argument or the right side of a type test, back into `LiteralRange[start, stop]`,
-and `X = _ByLiteralRange` back into `from ty_extensions import LiteralRange as X`.
+and `X = _ByLiteralRange` back into `from basedpython_extensions import LiteralRange as X`.
 a module that binds no such name, and nothing else called `LiteralRange`, is given
 the import. as a value, in a soundness check, the call stays
 

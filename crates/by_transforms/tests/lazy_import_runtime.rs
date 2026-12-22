@@ -594,7 +594,7 @@ made_here: Character = "a"
 /// make each module's class a distinct object and fail this across the import
 /// boundary — even though `==` (plain `str` equality) would still pass
 const CHAR_MAIN: &str = r#"
-from ty_extensions import Character
+from _basedpython_extensions import Character
 from by_char_mod import made_here
 
 made_there: Character = "a"
@@ -605,6 +605,34 @@ assert isinstance(made_here, Character), "Character identity must survive an imp
 # `===` is identity here — in basedpython `is` means isinstance
 assert type(made_here) === type(made_there), "one Character class per process"
 assert made_here.__class__.__name__ == "Character", "still named Character"
+print("ok")
+"#;
+
+/// an import from an extension module, written anywhere an import can be, binds what each name
+/// is at run time: neither module is installed where this runs
+const EXTENSION_IMPORTS_MAIN: &str = r#"
+def in_a_function():
+    from _basedpython_extensions import Character, LiteralRange as Rg
+    Character = Character
+    return Character("a"), Rg[0, 3]
+
+class InAClass:
+    from _basedpython_extensions import Character
+
+try:
+    from ty_extensions import static_assert
+except ImportError:
+    raise
+
+if True: from _basedpython_extensions import ignorable_return_value
+
+from _basedpython_extensions import *
+
+c, r = in_a_function()
+assert c is Character and InAClass.Character === Character, "one Character class"
+assert r === LiteralRange[0, 3], "the same range"
+assert ignorable_return_value(len) === len, "the marker hands back what it is given"
+static_assert(True)
 print("ok")
 "#;
 
@@ -882,6 +910,15 @@ fn character_identity_survives_an_import() {
         "char_identity",
         &[("by_char_mod", CHAR_MODULE), ("main", CHAR_MAIN)],
     );
+    run_main(&python, dir.path());
+}
+
+#[test]
+fn an_extension_module_import_is_bound_wherever_it_is_written() {
+    let Some(python) = python() else {
+        return;
+    };
+    let dir = build_case("extension_imports", &[("main", EXTENSION_IMPORTS_MAIN)]);
     run_main(&python, dir.path());
 }
 

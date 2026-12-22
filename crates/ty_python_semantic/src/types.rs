@@ -2621,8 +2621,8 @@ pub enum Type<'db> {
     Union(UnionType<'db>),
     /// The set of objects in all of the types in the intersection
     Intersection(IntersectionType<'db>),
-    /// `ty_extensions.UnsafeUnion[A, B]`: a gradual type whose materializations are exactly
-    /// `A` and `B`. It is a union in target position (both an `A` and a `B` can be assigned
+    /// `basedpython_extensions.UnsafeUnion[A, B]`: a gradual type whose materializations are
+    /// exactly `A` and `B`. It is a union in target position (both an `A` and a `B` can be assigned
     /// to it) and an intersection in source position (it can be used as an `A` or as a `B`,
     /// and offers the members of both). See [`UnsafeUnionType`].
     UnsafeUnion(UnsafeUnionType<'db>),
@@ -2648,7 +2648,7 @@ pub enum Type<'db> {
     TypeGuard(TypeGuardType<'db>),
     /// The set of type-form objects that represent a type assignable to the argument.
     TypeForm(TypeFormType<'db>),
-    /// `ty_extensions.Overlapping[Key]`: a parameter-only marker whose argument is
+    /// `basedpython_extensions.Overlapping[Key]`: a parameter-only marker whose argument is
     /// accepted iff it is not disjoint from `Key`. Only meaningful as a parameter
     /// annotation; inside a body it is erased to `Key`'s upper bound (see
     /// [`OverlappingType`]).

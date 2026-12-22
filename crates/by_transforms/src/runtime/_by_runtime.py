@@ -336,7 +336,7 @@ def _by_int_range(start, stop):
     return found
 
 
-# what `from ty_extensions import LiteralRange` binds: `LiteralRange[0, 3]` evaluates to the range
+# what `from _basedpython_extensions import LiteralRange` binds: `LiteralRange[0, 3]` evaluates to the range
 # itself, so `get_type_hints` tells one range from another, and a type argument written as a range
 # records it. a range of one value is that value's literal type, as it is to the checker
 class _ByLiteralRange:
@@ -3345,13 +3345,25 @@ def _lazy_from(lazy, mod, names, package=None):
         lazy.__by_from__[bound] = (mod, attr)
 
 
-# a type-only marker for `ty_extensions` names, which have no runtime import
-# to make. it supports the type-expression operations the language allows on
-# them and nothing else
+# a type-only marker for the names of `ty_extensions` and `_basedpython_extensions` that are only
+# types. it supports the type-expression operations the language allows on them and nothing else
 
 
 class _TyExtMarker:
     def __class_getitem__(cls, k): return cls
+
+
+# `static_assert` holds at check time, and a false condition raises at run time too, even where
+# python runs with assertions off
+def _by_static_assert(condition, msg=None):
+    if not condition:
+        raise AssertionError() if msg is None else AssertionError(msg)
+
+
+# `@ignorable_return_value` and `@must_use_return_value` say how a caller may treat a result,
+# which only the checker reads, so each hands back what it decorates
+def _by_return_value_marker(declaration, /):
+    return declaration
 
 
 # `A & B` is a type a test can be asked about, so what it is made of is kept
@@ -3385,14 +3397,28 @@ def _by_character_class():
 
     registry = sys.modules.setdefault("_by_character_registry", type(sys)("_by_character_registry"))
     if not hasattr(registry, "Character"):
+        # a transpile lowers these on any string, but a python module reads them off the class.
+        # a `Character` is one grapheme, so it is its own first and last
         class Character(str):
             __slots__ = ()
 
-        registry.Character = Character
+            @property
+            def character_count(self):
+                return 1
+
+            @property
+            def first(self):
+                return self
+
+            @property
+            def last(self):
+                return self
+
+        # it is found under `Character` in the module that defined it, which is how pickle finds it
+        Character.__qualname__ = "Character"
+        # another thread may have defined it since, and the first definition is the one kept
+        return vars(registry).setdefault("Character", Character)
     return registry.Character
-
-
-Character = _by_character_class()
 
 
 # `CallSite` is the identity of a call, which a `context` parameter of its type is filled
@@ -3531,11 +3557,11 @@ def _by_call_site_class():
                 return offset
             return len(text[:offset].decode(errors="replace"))
 
-        registry.CallSite = CallSite
+        # it is found under `CallSite` in the module that defined it, which is how pickle finds it
+        CallSite.__qualname__ = "CallSite"
+        # another thread may have defined it since, and the first definition is the one kept
+        return vars(registry).setdefault("CallSite", CallSite)
     return registry.CallSite
-
-
-CallSite = _by_call_site_class()
 
 
 # --- the generated `__all__` -----------------------------------------------

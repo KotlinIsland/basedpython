@@ -1,8 +1,8 @@
 # `Character` and the grapheme string surface
 
 basedpython adds `Character`, a concrete subtype of `str` representing one extended grapheme cluster
-(a user-perceived character). `Character` is defined in `ty_extensions` and is implicitly available
-in type expressions.
+(a user-perceived character). `Character` is defined in `basedpython_extensions` and is implicitly
+available in type expressions.
 
 Raw string operations — `s[i]`, `s[i:j]`, `for c in s`, `len(s)` — keep python's **code-point**
 semantics; `Character`s come from the dedicated grapheme accessors (`first`, `last`, `character_at`,
@@ -61,7 +61,7 @@ def f(s: str, i: int):
 materialises grapheme values at runtime):
 
 ```by
-from ty_extensions import Character
+from _basedpython_extensions import Character
 
 def f(s: str):
     c = Character(s[0])
@@ -181,7 +181,8 @@ from typing import Literal
 
 from typing_extensions import LiteralString
 
-from ty_extensions import Character, static_assert
+from _basedpython_extensions import Character
+from ty_extensions import static_assert
 from ty_extensions._internal import is_disjoint_from, is_subtype_of
 
 static_assert(is_subtype_of(Literal["a"], Character))
@@ -245,7 +246,7 @@ def f(c: Character):
 It can also be imported explicitly, which is how transpiled Python spells it:
 
 ```by
-from ty_extensions import Character as ExplicitChar
+from _basedpython_extensions import Character as ExplicitChar
 
 def f(c: ExplicitChar):
     reveal_type(c)  # revealed: Character
@@ -254,7 +255,7 @@ def f(c: ExplicitChar):
 ### Value positions
 
 In a value position, bare `Character` is an ordinary (undefined) identifier — import it from
-`ty_extensions` to construct one:
+`basedpython_extensions` to construct one:
 
 ```by
 def f():
@@ -269,7 +270,7 @@ indexing stays code-point `str`:
 `mod.py`:
 
 ```py
-from ty_extensions import Character
+from _basedpython_extensions import Character
 
 def f(s: str, c: Character):
     reveal_type(s[0])  # revealed: str

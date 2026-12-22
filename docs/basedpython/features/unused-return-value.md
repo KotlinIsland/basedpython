@@ -69,19 +69,17 @@ when a declaration has both, `@must_use_return_value` is used
 
 ### in a python module
 
-a `.py` file has to import the decorators from `basedpython.markers`, which is part of the `basedpython` package. they
-return the function unchanged:
+a `.py` file or a stub (`.pyi`) has to import the decorators from
+[`basedpython_extensions`](basedpython-extensions.md). they return the function unchanged:
 
 ```python
-from basedpython.markers import ignorable_return_value
+from basedpython_extensions import ignorable_return_value
 
 @ignorable_return_value
 def prime_cache(key: str) -> bytes: ...
 
 prime_cache("k")  # ok
 ```
-
-a stub file (`.pyi`) imports them from `ty_extensions`
 
 ## functions from a package
 

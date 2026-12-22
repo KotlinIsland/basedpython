@@ -2718,8 +2718,8 @@ impl<'db> FmtDetailed<'db> for DisplayRepresentation<'_, 'db> {
                         f.write_char(']')
                     }
                 }
-                // basedpython: a range is spelled as `ty_extensions.LiteralRange` takes it, with
-                // the half-open `stop` one past the largest value
+                // basedpython: a range is spelled as `basedpython_extensions.LiteralRange` takes it,
+                // with the half-open `stop` one past the largest value
                 LiteralValueTypeKind::IntRange(range) => {
                     let interval = range.interval(db);
                     f.with_type(Type::SpecialForm(SpecialFormType::LiteralRange))

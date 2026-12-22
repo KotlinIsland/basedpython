@@ -202,8 +202,8 @@ mod tests {
     }
 
     /// `x + y` of two unannotated parameters is a type ty does not know, and `Unknown` is no type
-    /// an annotation can name: `ty_extensions` exists only for the checker. writing the rest of
-    /// the union would claim more than the body says
+    /// an annotation should name: it would claim a gradual type the author never chose. writing
+    /// the rest of the union would claim more than the body says
     #[test]
     fn a_partly_unknown_return_type_is_not_written() {
         assert_snapshot!(

@@ -93,11 +93,14 @@ pub enum SpecialFormType {
     Not,
     /// The symbol `ty_extensions.Intersection`
     Intersection,
-    /// The symbol `ty_extensions.UnsafeUnion`
+    /// basedpython: the symbol `basedpython_extensions.UnsafeUnion`, which the bundled core
+    /// `_basedpython_extensions` declares too
     UnsafeUnion,
-    /// basedpython: the symbol `ty_extensions.LiteralRange`
+    /// basedpython: the symbol `basedpython_extensions.LiteralRange`, which the bundled core
+    /// `_basedpython_extensions` declares too
     LiteralRange,
-    /// The symbol `ty_extensions.Overlapping`
+    /// basedpython: the symbol `basedpython_extensions.Overlapping`, which the bundled core
+    /// `_basedpython_extensions` declares too
     Overlapping,
     /// The symbol `ty_extensions._internal.TypeOf`
     TypeOf,
@@ -564,13 +567,21 @@ impl SpecialFormType {
             | Self::Not
             | Self::Top
             | Self::Bottom
-            | Self::Intersection
-            | Self::UnsafeUnion
-            | Self::LiteralRange
-            | Self::Overlapping => module.is_ty_extensions(),
+            | Self::Intersection => module.is_ty_extensions(),
 
-            Self::Unknown
-            | Self::Divergent
+            // basedpython: the bundled core declares these for the checker's own use, and the
+            // `basedpython-extensions` distribution defines them for a program to import
+            Self::UnsafeUnion | Self::LiteralRange | Self::Overlapping => {
+                module.is_basedpython_extensions_core() || module.is_basedpython_extensions()
+            }
+
+            // basedpython: `ty_extensions._internal` declares it, and the `basedpython-extensions`
+            // distribution defines it for a program to import
+            Self::Unknown => {
+                module.is_ty_extensions_internal() || module.is_basedpython_extensions()
+            }
+
+            Self::Divergent
             | Self::Todo
             | Self::TypeOf
             | Self::CallableTypeOf
@@ -811,14 +822,23 @@ impl SpecialFormType {
             | SpecialFormType::AlwaysFalsy
             | SpecialFormType::Not
             | SpecialFormType::Intersection
-            | SpecialFormType::UnsafeUnion
-            | SpecialFormType::LiteralRange
-            | SpecialFormType::Overlapping
             | SpecialFormType::Top
             | SpecialFormType::Bottom => &[KnownModule::TyExtensions],
 
-            SpecialFormType::Unknown
-            | SpecialFormType::Divergent
+            // basedpython: the definition a program imports comes first, where it is installed
+            SpecialFormType::UnsafeUnion
+            | SpecialFormType::LiteralRange
+            | SpecialFormType::Overlapping => &[
+                KnownModule::BasedpythonExtensions,
+                KnownModule::BasedpythonExtensionsCore,
+            ],
+
+            SpecialFormType::Unknown => &[
+                KnownModule::TyExtensionsInternal,
+                KnownModule::BasedpythonExtensions,
+            ],
+
+            SpecialFormType::Divergent
             | SpecialFormType::Todo
             | SpecialFormType::TypeOf
             | SpecialFormType::CallableTypeOf

@@ -19,7 +19,7 @@ in the body, the parameter has the upper bound of `T` as its type, which is `obj
 [covariant](variance.md) class can therefore use `Overlapping` with its type parameter
 
 `Overlapping` is meant for parameters. anywhere else it is the same as the upper bound of `T`. in
-a `.py` file, import it from `ty_extensions`
+a `.py` file, import it from [`basedpython_extensions`](basedpython-extensions.md)
 
 ## in the standard library
 

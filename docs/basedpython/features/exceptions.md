@@ -213,8 +213,8 @@ def f() raises Never:
 | `Yield[MaySuppress=T]`        | of type `T` may escape or be suppressed |
 | `Yield`, or no `Yield` at all | always escapes                          |
 
-`Yield` is imported from `ty_extensions`, and is combined with the exceptions that the
-generator raises itself: `raises OSError | Yield[Suppresses=TypeError]`
+`Yield` is imported from [`basedpython_extensions`](basedpython-extensions.md), and is
+combined with the exceptions that the generator raises itself: `raises OSError | Yield[Suppresses=TypeError]`
 
 `MaySuppress` has to include everything in `Suppresses`, and defaults to it:
 `Yield[Suppresses=KeyError, MaySuppress=KeyError | OSError]`
@@ -223,7 +223,7 @@ generator raises itself: `raises OSError | Yield[Suppresses=TypeError]`
 
 ```by
 from collections.abc import Generator
-from ty_extensions import Yield
+from basedpython_extensions import Yield
 
 def ignore_missing(path: str) -> Generator[None] raises Yield[MaySuppress=FileNotFoundError]:
     try:

@@ -200,7 +200,7 @@ pub(crate) fn leaf_rewrites(
             .map(|(range, any)| Edit::range_replacement(any, range)),
     );
 
-    // `Character` needs its `ty_extensions` import but no text change — the name
+    // `Character` needs its `_basedpython_extensions` import but no text change — the name
     // passes through as-is
     let mut ct = crate::transforms::character_type::CharacterType::new(types);
     ct.emit_in_type_expr(expr);

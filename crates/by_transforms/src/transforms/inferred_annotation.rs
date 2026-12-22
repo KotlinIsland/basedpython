@@ -140,7 +140,7 @@ impl State<'_> {
             annotation
                 .implicit_classes
                 .iter()
-                .map(|class| format!("from ty_extensions import {class}")),
+                .map(|class| format!("from _basedpython_extensions import {class}")),
         );
     }
 }

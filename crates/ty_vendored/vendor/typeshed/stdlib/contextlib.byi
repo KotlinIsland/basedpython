@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from types import TracebackType
 from typing import Generic, ParamSpec, Protocol, TypeAlias, TypeVar, runtime_checkable, type_check_only
 from typing_extensions import Self, deprecated
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 __all__ = [
     "aclosing",

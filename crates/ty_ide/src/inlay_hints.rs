@@ -2031,9 +2031,8 @@ fn spell_type_with<'db>(
         match detail {
             TypeDetail::Type(ty) => {
                 // `Unknown` is what ty says where it knows nothing, not a type a program can
-                // name: `ty_extensions` exists only for the checker, so an annotation naming it
-                // fails to import when the program runs, and one that held would claim a
-                // gradual type the author never chose. a type mentioning it has no annotation
+                // name: an annotation naming it would claim a gradual type the author never
+                // chose. a type mentioning it has no annotation
                 if ty.is_unknown() {
                     editable = false;
                 }
@@ -11348,6 +11347,31 @@ Source with applied edits:
         4 + bar(x=1)
           |
         ");
+    }
+
+    /// nothing at run time answers to the bundled core of the typing features basedpython adds,
+    /// so a hint naming one of its types offers no edit that would import it
+    #[test]
+    fn a_type_of_the_bundled_core_is_not_imported() {
+        let mut test = inlay_hint_test(
+            "
+            from foo import make
+
+            x = make()",
+        );
+
+        test.with_extra_file(
+            "foo.py",
+            "
+from _basedpython_extensions import CallSite
+
+def make() -> CallSite: ...
+",
+        );
+
+        let hints = test.inlay_hints();
+        assert!(hints.contains("x[: CallSite] = make()"), "{hints}");
+        assert!(!hints.contains("inlay-hint-edit"), "{hints}");
     }
 
     #[test]

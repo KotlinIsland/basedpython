@@ -1,0 +1,483 @@
+"""the typing features basedpython adds to python
+
+    from basedpython_extensions import LiteralRange, ignorable_return_value
+
+    @ignorable_return_value
+    def score(text: str) -> LiteralRange[0, 101]:
+        ...
+
+basedpython reads each name here as the type it is, and python runs each one as written
+here: the decorators hand back what they decorate, `LiteralRange[start, stop]` is a
+class that holds the ints of the range, `Character` is a `str` subclass, `CallSite` is
+the class a call's site is an instance of, and the others are markers that can be
+subscripted
+"""
+
+import sys
+import typing
+from types import CodeType, ModuleType
+
+
+# ----------------
+# return value use
+# ----------------
+
+
+def ignorable_return_value[T](declaration: T, /) -> T:
+    """the result of a call to `declaration` may be thrown away
+
+    basedpython reports a discarded result by default, which is what makes `parse(text)`
+    on a line of its own a mistake worth hearing about. some results genuinely are
+    optional, `list.pop()` called to shorten a list or a fluent method returning `self`,
+    and this marks them
+
+    on a class it marks every method the class body defines, and constructing the class.
+    `must_use_return_value` puts one member back
+    """
+    return declaration
+
+
+def must_use_return_value[T](declaration: T, /) -> T:
+    """the result of a call to `declaration` must be used
+
+    this is already the default, so it says something new only where a call would
+    otherwise go unreported: inside a class marked `ignorable_return_value`, where the
+    terminal operation of a fluent builder is the result the whole chain was for, and on
+    a function that hands back what it was given, such as `copy.copy`, which is
+    otherwise judged by what it was given
+    """
+    return declaration
+
+
+# -------------------
+# constructor promise
+# -------------------
+
+
+def required_init[T](declaration: T, /) -> T:
+    """every subclass of the class this marks can be built with the class's arguments
+
+    a subclass may take more, a wider type for a parameter or a new optional one, but
+    never less: narrowing a parameter, adding a required one or dropping one is reported
+    as `incompatible-constructor-override`. that is the promise a call through `type[A]`,
+    `type(a)(...)`, `cls(...)` or `dataclasses.replace(a, ...)` relies on, since any of
+    them may be building a subclass. the promise binds every descendant
+
+    on a class it marks the class. on the class's own `__init__` or `__new__` it marks
+    the class too, the way the `required` keyword does in a `.by` file
+    """
+    return declaration
+
+
+# -------------
+# special forms
+# -------------
+
+
+private class Marker:
+    """what a special form that is only a type is at run time
+
+    a subscript of it is itself, so an annotation that writes one evaluates
+    """
+
+    def __class_getitem__(cls, arguments: object) -> type[Marker]:
+        return cls
+
+
+UnsafeUnion = Marker
+"""`UnsafeUnion[A, B]` fuses a union with an intersection: a gradual type whose possible
+materializations are exactly `A` and `B`
+
+like a union, an `A` or a `B` can be assigned to it. like an intersection, a value of it
+can be used where an `A` or where a `B` is wanted, and offers the members of both:
+
+    def f(a: UnsafeUnion[int, str]):
+        a.imag     # ok: `int` has it
+        a.upper()  # ok: `str` has it
+
+    f(1)    # ok
+    f("s")  # ok
+
+unlike `Any` the materializations are finite, so the type still rejects things: an
+`UnsafeUnion[int, str]` is not assignable to `bytes`, and a member that neither `int`
+nor `str` has is an error. basedpython infers it where a call to an overloaded function
+is ambiguous because an argument is gradual: the return types of the overloads that
+remain are the possible results
+"""
+
+Overlapping = Marker
+"""`Overlapping[T]` lets a covariant class declare a parameter that consumes a `T`
+
+the class stays covariant in `T`. at a call an argument is accepted where the body can
+take it and it overlaps `T`, so for a `Mapping[int, V]` both `1 in m` and `object() in
+m` are accepted, while `"a" in m` is rejected, since a `str` is never an `int`. in the
+body the parameter is the upper bound of `T`, which keeps the value it receives from
+being stored where a `T` is. it is only meaningful as the annotation of a parameter
+"""
+
+Unknown = Marker
+"""`Unknown` is the gradual type basedpython infers where nothing says what a type is
+
+it is `Any` with no one having chosen it, which is what tells it apart where a check
+cares
+"""
+
+
+private class IntRange(type):
+    """what `LiteralRange[start, stop]` is at run time
+
+    a range is a class whose instances are the exact ints of the range. the runtime of a
+    transpiled program tells a range by `__by_int_range__` and its `start` and `stop`,
+    rather than by which copy of the runtime made it
+    """
+
+    __by_int_range__ = True
+    start: int?
+    stop: int?
+
+    override def __instancecheck__(cls, value: object) -> bool:
+        return (
+            value is int
+            and type(value) === int
+            and (cls.start is None or cls.start <= value)
+            and (cls.stop is None or value < cls.stop)
+        )
+
+
+private int_ranges: dict[(int?, int?), IntRange] = {}
+
+
+private def int_range(start: int?, stop: int?) -> IntRange:
+    """the one range of the ints from `start` up to `stop`"""
+    found = int_ranges.get((start, stop))
+    if found is None:
+        # a class pickles as the name it is found under, and a range is found under
+        # none, so it pickles as the call that makes it. pickle asks `copyreg` before it
+        # treats an instance of a metaclass as a class, and never asks the metaclass's
+        # `__reduce__`
+        import copyreg
+
+        copyreg.pickle(IntRange, lambda cls: (int_range, (cls.start, cls.stop)))
+        found = int_ranges.setdefault(
+            (start, stop),
+            IntRange(
+                f"LiteralRange[{start}, {stop}]", (), {"start": start, "stop": stop}
+            ),
+        )
+    return found
+
+
+private let ENDS = "LiteralRange takes a start and a stop, each an int or None"
+
+
+private def range_end(end: object) -> int?:
+    """`end` as an end of a range: an exact int, or `None` for an open end"""
+    if end is None or (end is int and type(end) === int):
+        return end
+    raise TypeError(ENDS)
+
+
+private class LiteralRangeForm:
+    """what `LiteralRange` is at run time: a subscript of it is the range it names"""
+
+    def __class_getitem__(cls, ends: object) -> object:
+        if not (ends is tuple and len(ends) == 2):
+            raise TypeError(ENDS)
+        start, stop = range_end(ends[0]), range_end(ends[1])
+        if start is not None and stop is not None and stop - start == 1:
+            return typing.Literal.__getitem__(start)
+        return int_range(start, stop)
+
+
+LiteralRange = LiteralRangeForm
+"""`LiteralRange[start, stop]` is the exact ints `v` with `start <= v < stop`
+
+the ends read as `range()`'s own arguments, so the elements of `range(3, 10)` are
+`LiteralRange[3, 10]`:
+
+    def f(x: LiteralRange[0, 10]):
+        y: int = x                   # ok: a range is a subtype of `int`
+        z: LiteralRange[0, 100] = x  # ok: every value of `x` is one of `z`'s
+        w: LiteralRange[0, 5] = x    # error: `x` may be 7
+
+    f(3)   # ok
+    f(10)  # error: 10 is not in the range
+
+an end is an int literal or `None`, which leaves that end open: `LiteralRange[10, None]`
+is every int from 10 up. a range holds exact ints, as `Literal[1]` does, so `True` and
+instances of subclasses of `int` are in no range. a range of one value is that int
+literal, and an empty range is an error
+
+at run time `LiteralRange[0, 10]` is a class whose instances are the ints of the range,
+which `typing.get_type_hints` reads an annotation as, and which a basedpython type test,
+`x is LiteralRange[0, 10]`, tests a value against
+"""
+
+
+# -----
+# types
+# -----
+
+
+private def interned[C: type](cls: C, registry_name: str) -> C:
+    """the class `cls` defines: `cls`, unless a transpiled program made the class first
+
+    a transpiled program makes the `Character`s its string accessors return, and the
+    `CallSite`s its calls pass, without importing this module, and an `isinstance` tests
+    a class's identity, so each class lives in a registry in `sys.modules`, and whichever
+    defines it first is the one every other uses
+    """
+    registry = sys.modules.setdefault(registry_name, ModuleType(registry_name))
+    return vars(registry).setdefault(cls.__name__, cls)
+
+
+@lambda cls: interned(cls, "_by_character_registry")
+class Character(str):
+    """a single extended grapheme cluster: one user-perceived character
+
+    `Character` is the element type of `str`. it is one user-perceived character, an
+    extended grapheme cluster per unicode UAX #29, which may span several code points:
+    the US flag `"\\U0001F1FA\\U0001F1F8"` is a single `Character`, though its `len()`,
+    a count of code points, is 2
+
+    a `Character` has a `character_count` of exactly 1 and is never empty. like every
+    `str`, its indexing and iteration are over its code points: `first`, `last`,
+    `characters` and `character_at` read graphemes
+    """
+
+    __slots__ = ()
+
+    @property
+    def character_count(self) -> 1:
+        """the number of graphemes, which for a `Character` is 1"""
+        return 1
+
+    @property
+    def first(self) -> Self:
+        """the first grapheme, which a `Character` is itself"""
+        return self
+
+    @property
+    def last(self) -> Self:
+        """the last grapheme, which a `Character` is itself"""
+        return self
+
+
+private def fnv(text: str) -> int:
+    """the 64-bit FNV-1a hash of the UTF-8 of `text`"""
+    var key = 0xCBF29CE484222325
+    for byte in text.encode():
+        key = ((key ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return key
+
+
+private def characters(file: str, line: int, offset: int) -> int:
+    """how many characters of line `line` of `file` its first `offset` UTF-8 bytes are
+
+    `offset` itself where the source isn't there to read
+    """
+    import linecache
+
+    text = linecache.getline(file, line).encode()
+    if len(text) < offset:
+        return offset
+    return len(text[:offset].decode(errors="replace"))
+
+
+@lambda cls: interned(cls, "_by_call_site_registry")
+final class CallSite:
+    """the identity of a call expression
+
+    a `context` parameter of type `CallSite` is filled at every call basedpython resolves
+    with the site of that call, rather than from a declaration in scope:
+
+        def state(initial: int, context site: CallSite) -> int: ...
+
+        let count = state(0)  # `site` is the site of `state(0)`
+
+    inside a function that declares a `context` parameter of this type itself, the site a
+    call passes on is the child, for the call, of the site of the lexically nearest such
+    function, `site.at(<the call's own site>)`
+
+    two calls are two sites, and the same call is the same object every time it runs:
+    identity is the object, and a site hashes and compares by identity, is its own copy,
+    and can't be pickled
+    """
+
+    __slots__ = (
+        "children",
+        "end_column",
+        "end_line",
+        "file",
+        "key",
+        "name",
+        "parent",
+        "start_column",
+        "start_line",
+    )
+
+    file: str
+    """the `.by` file the call is written in, relative to its packaging root and `/`-separated"""
+    start_line: int
+    """the line the call starts on, numbered from 1"""
+    start_column: int
+    """the column the call starts at, numbered from 1, as a diagnostic numbers it"""
+    end_line: int
+    """the line the call ends on, numbered from 1"""
+    end_column: int
+    """the column just after the call ends, numbered from 1"""
+    name: str?
+    """the target the call's value is bound to, when the call is the whole value bound"""
+    key: int
+    """a hash of the path of the definition the call is written in and the call's place
+    inside it, which stays the same across runs and across edits outside that definition,
+    and which no other call of the module shares. a child's is a hash of its parent's key
+    and the key of the call it was made for"""
+    parent: CallSite?
+    """the site this one is the child of, `None` for a call's own site"""
+    children: dict[CallSite, CallSite]
+    """what `at` has made, by the site each was made for"""
+
+    # what `here` built for each position it was called from, by the identity of the code
+    # object and the instruction. each entry holds the code object, which keeps the
+    # identity from being reused while the entry stands, as equal code objects of two
+    # files would be under equality. it is on the class, so it lasts as long as the class
+    # does where the module is reloaded
+    asked: dict[(int, int), (CodeType, CallSite)] = {}
+
+    def __init__(
+        self,
+        file: str,
+        start_line: int,
+        start_column: int,
+        end_line: int,
+        end_column: int,
+        name: str?,
+        key: int,
+        /,
+    ):
+        self.file = file
+        self.start_line = start_line
+        self.start_column = start_column
+        self.end_line = end_line
+        self.end_column = end_column
+        self.name = name
+        self.key = key
+        self.parent = None
+        self.children = {}
+
+    def at(self, child: CallSite, /) -> CallSite:
+        """this site's child for `child`
+
+        a site with the place and name of `child` whose parent is this one, keyed by both
+        keys, the same object every time it is asked for with the same `child`
+        """
+        found = self.children.get(child)
+        if found is None:
+            made = CallSite(
+                child.file,
+                child.start_line,
+                child.start_column,
+                child.end_line,
+                child.end_column,
+                child.name,
+                fnv(f"{self.key}\0{child.key}"),
+            )
+            # a parent is final to whoever reads one, and set only here
+            object.__setattr__(made, "parent", self)
+            found = self.children.setdefault(child, made)
+        return found
+
+    @property
+    def location(self) -> CallSite:
+        """the outermost written call this site descends from, itself when it has no parent"""
+        # the checker reads the name `CallSite` as its own bundled class, and `self` as the
+        # class this statement defines
+        var site: CallSite = self  # ty: ignore[invalid-assignment]
+        while site.parent is not None:
+            site = site.parent
+        return site
+
+    @classmethod
+    def here(cls) -> CallSite:
+        """a site for the position of the frame this is called from
+
+        the position is in the python file that runs, and the site has no name. the same
+        position gives back the same object
+        """
+        frame = sys._getframe(1)
+        code = frame.f_code
+        position = (id(code), frame.f_lasti)
+        entry = cls.asked.get(position)
+        if entry is not None and entry[0] === code:
+            return entry[1]
+        # a frame records the columns of each instruction from python 3.11 on, and only
+        # its line before that, which leaves both columns 0
+        var start_line = frame.f_lineno
+        var end_line = start_line
+        var start_column = 0
+        var end_column = 0
+        if sys.version_info >= (3, 11):
+            for index, (first, last, start, end) in enumerate(code.co_positions()):
+                if index == frame.f_lasti // 2:
+                    if first is not None and last is not None:
+                        start_line, end_line = first, last
+                    if start is not None and end is not None:
+                        start_column = characters(code.co_filename, start_line, start) + 1
+                        end_column = characters(code.co_filename, end_line, end) + 1
+                    break
+        described = (
+            f"{code.co_filename}\0{start_line}\0{start_column}\0{end_line}\0{end_column}"
+        )
+        found = CallSite(
+            code.co_filename,
+            start_line,
+            start_column,
+            end_line,
+            end_column,
+            None,
+            fnv(described),
+        )
+        return cls.asked.setdefault(position, (code, found))[1]
+
+    # a site is its identity, so a copy of one is the site itself, and a site can't be
+    # pickled, which would make another
+    def __copy__(self) -> Self:
+        return self
+
+    def __deepcopy__(self, memo: object, /) -> Self:
+        return self
+
+    override def __reduce__(self) -> Never:  # ty: ignore[override-raise]
+        raise TypeError(
+            "a CallSite can't be pickled: a site is the identity of a call, which an"
+            " unpickled copy would not have"
+        )
+
+    override def __repr__(self) -> str:
+        place = f"{self.file}:{self.start_line}:{self.start_column}"
+        name = "" if self.name is None else f" {self.name}"
+        parent = "" if self.parent is None else f" in {self.parent!r}"
+        return f"<CallSite {place}{name}{parent}>"
+
+
+class Yield[in Suppresses: BaseException = Never, out MaySuppress: BaseException = Suppresses]:
+    """the fate of an exception thrown in at a `yield`, as a member of a `raises` clause
+
+    a generator can be handed an exception where it is suspended: `generator.throw` does
+    it, and so does `contextlib.contextmanager` for whatever the body of a `with` statement
+    raises. what the generator does with it decides whether that `with` statement swallows
+    it:
+
+    - one in `Suppresses` never escapes: the generator always handles it
+    - one in `MaySuppress` may be handled, and may escape unless `Suppresses` has it
+    - anything else passes straight through
+
+    `MaySuppress` defaults to `Suppresses`, so `raises Yield` passes everything through,
+    `raises Yield[Suppresses=BaseException]` swallows everything, and
+    `raises Yield[Suppresses=TypeError, MaySuppress=TypeError | ValueError]` always
+    swallows `TypeError` and sometimes `ValueError`. the generator's own exceptions sit
+    beside it in the clause: `raises OSError | Yield[Suppresses=TypeError]`
+
+    it is a type-only marker: nothing is ever an instance of it
+    """

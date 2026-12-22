@@ -34,9 +34,10 @@
 //! the right side of a type test. written as a value, the literal it would leave isn't that type.
 //! a projection is the same, and so is `_by_int_range`
 //!
-//! `LiteralRange = _ByLiteralRange` is how `from ty_extensions import LiteralRange` lowers, so it is
-//! that import again. a range is written with the name the module binds that way, and a module
-//! that binds no such name, and nothing else called `LiteralRange`, is given the import
+//! `LiteralRange = _ByLiteralRange` is how `from basedpython_extensions import LiteralRange`
+//! lowers, so it is that import again. a range is written with the name the module binds that way,
+//! and a module that binds no such name, and nothing else called `LiteralRange`, is given the
+//! import
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::is_dotted_name;
@@ -125,9 +126,9 @@ pub(crate) struct RuntimeHelpersReverse<'src> {
 /// the name a module writes `LiteralRange` with
 struct RangeForm {
     name: String,
-    /// where `from ty_extensions import LiteralRange` is written, for a module that has no name for
-    /// it: the end of the statement that gives the module `_by_int_range`, where no other rewrite
-    /// starts. `None` once it is written, or for a module that has the name already
+    /// where `from basedpython_extensions import LiteralRange` is written, for a module that has no
+    /// name for it: the end of the statement that gives the module `_by_int_range`, where no other
+    /// rewrite starts. `None` once it is written, or for a module that has the name already
     import_at: Option<TextSize>,
 }
 
@@ -558,7 +559,7 @@ impl<'src> RuntimeHelpersReverse<'src> {
         }
         if let Some(at) = import_at {
             self.edits.push(Fix::safe_edit(Edit::insertion(
-                "\nfrom ty_extensions import LiteralRange".to_owned(),
+                "\nfrom basedpython_extensions import LiteralRange".to_owned(),
                 at,
             )));
             if let Some(form) = &mut self.range_form {
@@ -568,15 +569,15 @@ impl<'src> RuntimeHelpersReverse<'src> {
         true
     }
 
-    /// `X = _ByLiteralRange` → `from ty_extensions import LiteralRange as X`
+    /// `X = _ByLiteralRange` → `from basedpython_extensions import LiteralRange as X`
     fn reverse_literal_range_binding(&mut self, stmt: &Stmt) -> bool {
         let Some(name) = self.literal_range_binding(stmt) else {
             return false;
         };
         let import = if name == "LiteralRange" {
-            "from ty_extensions import LiteralRange".to_owned()
+            "from basedpython_extensions import LiteralRange".to_owned()
         } else {
-            format!("from ty_extensions import LiteralRange as {name}")
+            format!("from basedpython_extensions import LiteralRange as {name}")
         };
         self.edits.push(Fix::safe_edit(Edit::range_replacement(
             import,
@@ -972,16 +973,19 @@ impl<'src> RuntimeHelpersReverse<'src> {
     }
 }
 
-/// whether `stmt` imports `LiteralRange` from `ty_extensions` under the name `local`
+/// whether `stmt` imports `LiteralRange` under the name `local` from `basedpython_extensions`, or
+/// from the bundled `_basedpython_extensions`, whose `LiteralRange` is the same special form
 fn is_literal_range_import(stmt: &Stmt, local: &str) -> bool {
     let Stmt::ImportFrom(import) = stmt else {
         return false;
     };
     import.level == 0
-        && import
-            .module
-            .as_ref()
-            .is_some_and(|module| module.id.as_str() == "ty_extensions")
+        && import.module.as_ref().is_some_and(|module| {
+            matches!(
+                module.id.as_str(),
+                "basedpython_extensions" | "_basedpython_extensions"
+            )
+        })
         && import.names.iter().any(|alias| {
             alias.name.id.as_str() == "LiteralRange"
                 && alias
@@ -1503,19 +1507,21 @@ mod tests {
     fn a_range_type_argument_is_written_as_the_range() {
         assert_eq!(
             rev("LiteralRange = _ByLiteralRange\nB[_by_int_range(0, 3)](1)\n"),
-            "from ty_extensions import LiteralRange\nB[LiteralRange[0, 3]](1)\n"
+            "from basedpython_extensions import LiteralRange\nB[LiteralRange[0, 3]](1)\n"
         );
         assert_eq!(
             rev("Rg = _ByLiteralRange\nB[_by_int_range(None, -1) | str]\n"),
-            "from ty_extensions import LiteralRange as Rg\nB[Rg[None, -1] | str]\n"
+            "from basedpython_extensions import LiteralRange as Rg\nB[Rg[None, -1] | str]\n"
         );
         assert_eq!(
-            rev("from ty_extensions import LiteralRange as R\nB[_by_int_range(2, None)]\n"),
-            "from ty_extensions import LiteralRange as R\nB[R[2, None]]\n"
+            rev(
+                "from basedpython_extensions import LiteralRange as R\nB[_by_int_range(2, None)]\n"
+            ),
+            "from basedpython_extensions import LiteralRange as R\nB[R[2, None]]\n"
         );
         assert_eq!(
             rev("_by_cell_is(x, _by_int_range(0, 3))\n"),
-            "from ty_extensions import LiteralRange\nx is LiteralRange[0, 3]\n"
+            "from basedpython_extensions import LiteralRange\nx is LiteralRange[0, 3]\n"
         );
     }
 
@@ -1525,7 +1531,7 @@ mod tests {
     fn a_range_type_argument_imports_the_range_form() {
         assert_eq!(
             rev("B[_by_int_range(0, 3)](1)\nC[_by_int_range(1, 9)]\n"),
-            "from ty_extensions import LiteralRange\nB[LiteralRange[0, 3]](1)\nC[LiteralRange[1, 9]]\n"
+            "from basedpython_extensions import LiteralRange\nB[LiteralRange[0, 3]](1)\nC[LiteralRange[1, 9]]\n"
         );
     }
 
@@ -1549,7 +1555,7 @@ mod tests {
     #[test]
     fn a_range_stays_where_a_scope_rebinds_its_name() {
         for source in [
-            "from ty_extensions import LiteralRange as R\ndef g(R):\n    return B[_by_int_range(0, 3)]\n",
+            "from basedpython_extensions import LiteralRange as R\ndef g(R):\n    return B[_by_int_range(0, 3)]\n",
             "def g():\n    LiteralRange = 1\n    return B[_by_int_range(0, 3)]\n",
         ] {
             assert_eq!(rev(source), source);
@@ -1559,7 +1565,7 @@ mod tests {
     #[test]
     fn a_range_type_argument_round_trips() {
         let (lowered, reversed) = round_trip(indoc! {"
-            from ty_extensions import LiteralRange
+            from _basedpython_extensions import LiteralRange
 
             def r() -> LiteralRange[0, 3]:
                 return 1
@@ -1578,8 +1584,9 @@ mod tests {
             "{reversed}"
         );
         assert!(
-            reversed.contains("from ty_extensions import LiteralRange\n"),
-            "{reversed}"
+            reversed.contains("from _basedpython_extensions import LiteralRange\n")
+                && !reversed.contains("from basedpython_extensions"),
+            "the import it was written with names the range\n{reversed}"
         );
         assert!(!reversed.contains("_by_int_range"), "{reversed}");
         assert!(!reversed.contains("_ByLiteralRange"), "{reversed}");

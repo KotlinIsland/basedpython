@@ -2,7 +2,7 @@
 //! int set: int literals, bool literals and ranges
 //!
 //! ```py
-//! from ty_extensions import LiteralRange
+//! from basedpython_extensions import LiteralRange
 //!
 //! def f(x: LiteralRange[0, 100], n: int):
 //!     if x > 9:

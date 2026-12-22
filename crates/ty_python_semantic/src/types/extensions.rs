@@ -58,7 +58,7 @@ const EXTENSION_SYMBOL_PREFIX: &str = "<extension:";
 /// `__of__`) every basedpython file sees without importing. its members are
 /// type-only: the transpiler lowers each access to a plain python expression, so
 /// the generic extension-call rewrite skips them (see [`is_prelude_extension`])
-const PRELUDE_MODULE: &str = "ty_extensions._prelude";
+const PRELUDE_MODULE: &str = "_basedpython_extensions._prelude";
 
 /// the prelude module's file, resolved from `from_file`'s search paths. `None`
 /// when the vendored stub is unavailable

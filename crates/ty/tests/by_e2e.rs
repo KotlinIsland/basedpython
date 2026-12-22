@@ -2148,11 +2148,18 @@ fn run_takes_an_installed_module_ahead_of_an_editable_install_s() {
     assert_eq!(output_text(&ran.stdout), "installed\n", "{ran:?}");
 }
 
-/// the return value markers the `basedpython` distribution installs for a python module are the ones
-/// `by check` reads, and a function they decorate runs as it would undecorated
+/// the `basedpython-extensions` distribution, built from its `.by` source and installed, is what
+/// a module of either kind checks against and runs against: a function a return value marker
+/// decorates runs as it would undecorated, an annotation reads as the range it names, and the
+/// distribution's `Character` is the class a `.by` module constructs where it writes none,
+/// whichever of the two is defined first
 #[test]
-fn the_runtime_markers_are_read_by_check_and_leave_a_function_unchanged() {
-    let dir = Scratch::new("by_cli_runtime_return_value_markers");
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn a_module_runs_against_the_basedpython_extensions_distribution() {
+    let dir = Scratch::new("by_cli_basedpython_extensions_distribution");
     for (path, contents) in [
         (
             "pyproject.toml",
@@ -2161,7 +2168,11 @@ fn the_runtime_markers_are_read_by_check_and_leave_a_function_unchanged() {
         ),
         (
             "main.py",
-            "from basedpython.markers import ignorable_return_value, must_use_return_value\n\
+            "from typing import get_type_hints\n\
+             \n\
+             from basedpython_extensions import (\n\
+             \x20   Character, LiteralRange, ignorable_return_value, must_use_return_value\n\
+             )\n\
              \n\
              @ignorable_return_value\n\
              def prime(key: str) -> str:\n    return key.upper()\n\
@@ -2170,7 +2181,33 @@ fn the_runtime_markers_are_read_by_check_and_leave_a_function_unchanged() {
              def build(key: str) -> str:\n    return key + \"!\"\n\
              \n\
              prime(\"k\")\n\
-             print(prime.__name__, prime(\"a\"), build(\"b\"))\n",
+             def digit(c: Character) -> LiteralRange[0, 10]:\n    return 7\n\
+             \n\
+             print(prime.__name__, prime(\"a\"), build(\"b\"), digit(Character(\"7\")))\n\
+             print(get_type_hints(digit))\n",
+        ),
+        ("characters.by", "made_here: Character = \"a\"\n"),
+        (
+            "distribution_first.by",
+            "from basedpython_extensions import Character\n\
+             \n\
+             # an import is lazy, so the names are read in the order they are to be defined\n\
+             print(Character.__name__)\n\
+             import characters\n\
+             \n\
+             c: Character = characters.made_here\n\
+             assert type(c) === Character\n\
+             print(\"distribution first\")\n",
+        ),
+        (
+            "runtime_first.by",
+            "import characters\n\
+             \n\
+             c = characters.made_here\n\
+             from basedpython_extensions import Character\n\
+             \n\
+             assert type(c) === Character\n\
+             print(\"runtime first\")\n",
         ),
     ] {
         let path = dir.join(path);
@@ -2180,39 +2217,88 @@ fn the_runtime_markers_are_read_by_check_and_leave_a_function_unchanged() {
     let Some(installed) = environment_with_pth(&dir.join(".venv"), "") else {
         return;
     };
-    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python/basedpython");
-    fs::create_dir_all(installed.join("basedpython")).unwrap();
-    fs::write(installed.join("basedpython/__init__.py"), "").unwrap();
-    fs::copy(
-        package.join("markers.py"),
-        installed.join("basedpython/markers.py"),
-    )
-    .unwrap();
-
-    let checked = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .env_remove("VIRTUAL_ENV")
-        .env_remove("CONDA_PREFIX")
-        .env_remove("PYTHONPATH")
-        .args(["check", "--output-format", "concise"])
-        .current_dir(&*dir)
-        .output()
-        .expect("failed to spawn by");
-    assert!(checked.status.success(), "`by check` passes\n{checked:?}");
-
     let python = dir.join(".venv").join(if cfg!(windows) {
         "Scripts/python.exe"
     } else {
         "bin/python"
     });
-    let ran = Command::new(python)
+    let version = Command::new(&python)
+        .args(["-c", "import sys; print('%d.%d' % sys.version_info[:2])"])
+        .output()
+        .expect("failed to spawn python");
+    let version = output_text(&version.stdout).trim().to_owned();
+    let minor: u32 = version
+        .strip_prefix("3.")
+        .and_then(|minor| minor.parse().ok())
+        .unwrap_or(0);
+    // below 3.12 the distribution's `override` comes from `typing_extensions`, which a
+    // virtual environment made without pip does not have
+    if minor < 12 {
+        eprintln!("skipping: python {version} needs `typing_extensions` for the distribution");
+        return;
+    }
+
+    // the distribution is built as its wheel is, lowered to the python that runs it
+    let built = dir.join("basedpython-extensions");
+    let build = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["build", "--min-version", &version, "--out"])
+        .arg(&built)
+        .current_dir(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python/basedpython-extensions"),
+        )
+        .output()
+        .expect("failed to spawn by");
+    assert!(build.status.success(), "`by build` builds\n{build:?}");
+    let package = built.join("src/basedpython_extensions");
+    fs::create_dir_all(installed.join("basedpython_extensions")).unwrap();
+    for file in ["__init__.by", "__init__.py", "by.typed", "_by_runtime.py"] {
+        fs::copy(
+            package.join(file),
+            installed.join("basedpython_extensions").join(file),
+        )
+        .unwrap();
+    }
+
+    let by = |args: &[&str]| {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("CONDA_PREFIX")
+            .env_remove("PYTHONPATH")
+            .args(args)
+            .current_dir(&*dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+    let checked = by(&["check", "--output-format", "concise"]);
+    assert!(checked.status.success(), "`by check` passes\n{checked:?}");
+
+    let ran = Command::new(&python)
         .arg("main.py")
         .env_remove("PYTHONPATH")
         .current_dir(&*dir)
         .output()
         .expect("failed to spawn python");
     assert!(ran.status.success(), "the module runs\n{ran:?}");
-    assert_eq!(output_text(&ran.stdout), "prime A b!\n", "{ran:?}");
+    assert_eq!(
+        output_text(&ran.stdout),
+        "prime A b! 7\n{'c': <class 'basedpython_extensions.Character'>, \
+         'return': <class 'basedpython_extensions.LiteralRange[0, 10]'>}\n",
+        "{ran:?}"
+    );
+    for module in ["distribution_first", "runtime_first"] {
+        let ran = by(&["run", module]);
+        assert!(ran.status.success(), "`by run {module}` runs\n{ran:?}");
+        assert_eq!(
+            output_text(&ran.stdout),
+            match module {
+                "distribution_first" => "Character\ndistribution first\n",
+                _ => "runtime first\n",
+            },
+            "{ran:?}"
+        );
+    }
 }
 
 /// an editable install of a directory of the project stays among the installed packages, where
@@ -26838,7 +26924,7 @@ fn raises_guard_of_an_async_generator_lets_a_thrown_in_exception_through() {
 import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def boom(kind: dynamic):
     raise kind(\"boom\")

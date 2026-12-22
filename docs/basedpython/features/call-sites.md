@@ -230,8 +230,7 @@ a site made with `here()` has
     line is known, and the columns are 0
 - `None` as its `name`
 
-a `.py` module cannot import `CallSite` in a way that both checks and runs, see
-[limitations](#limitations)
+a `.py` module imports `CallSite` from [`basedpython_extensions`](basedpython-extensions.md)
 
 ## durable keys
 
@@ -273,11 +272,6 @@ the call changes its key
     a decoration, a call that unpacks its arguments, a call of an object with `__call__`, a
     call of a union of functions or an operator. see the
     [limitations of context parameters](context-parameters.md#limitations)
-- in a `.py` module, `from ty_extensions import CallSite` type checks and fails to import.
-    python code can make a site with `type(site).here()` from one it was given
-- in a `.by` module, `CallSite` needs no import. `from ty_extensions import CallSite` works
-    at module level only: inside a function, or read as `ty_extensions.CallSite`, it type
-    checks and raises `ModuleNotFoundError` at runtime
 - `copy.copy(site)` and `copy.deepcopy(site)` return the site itself, and pickling one
     raises `TypeError`
 - `by compile` does not compile a function that contains a call receiving a site

@@ -643,7 +643,7 @@ back what it was given is unknown, and it is judged as itself.
 ```py
 from typing import Callable
 
-from ty_extensions import must_use_return_value
+from _basedpython_extensions import must_use_return_value
 
 def traced[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
     return fn
@@ -675,41 +675,33 @@ def use(x: int):
     same(parse("1"))  # error: [unused-return-value]
 ```
 
-## a python module imports the markers from `basedpython.markers`
+## a python module imports the markers from `basedpython_extensions`
 
-a python module has no markers in scope, so it imports them from the `basedpython` distribution,
-whose decorators hand back what they decorate.
+a python module has no markers in scope, so it imports them from `basedpython_extensions`, the
+`basedpython-extensions` distribution.
 
 ```toml
 [environment]
-python-version = "3.12"
 python = "/.venv"
 
 [rules]
 unused-return-value = "warn"
 ```
 
-`/.venv/<path-to-site-packages>/basedpython/__init__.py`:
+`/.venv/<path-to-site-packages>/basedpython_extensions/__init__.py`:
 
 ```py
-```
-
-`/.venv/<path-to-site-packages>/basedpython/markers.py`:
-
-```py
-from typing import TypeVar
-
-_Declaration = TypeVar("_Declaration")
-
-def ignorable_return_value(declaration: _Declaration, /) -> _Declaration:
+def ignorable_return_value[T](declaration: T, /) -> T:
     return declaration
 
-def must_use_return_value(declaration: _Declaration, /) -> _Declaration:
+def must_use_return_value[T](declaration: T, /) -> T:
     return declaration
 ```
 
+`main.py`:
+
 ```py
-from basedpython.markers import ignorable_return_value, must_use_return_value
+from basedpython_extensions import ignorable_return_value, must_use_return_value
 
 @ignorable_return_value
 def prime_cache(key: str) -> bytes:

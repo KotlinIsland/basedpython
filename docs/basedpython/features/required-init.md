@@ -114,12 +114,13 @@ the decorator is removed from the output
 
 ## in python
 
-in a `.py` file, import the decorator from `basedpython.markers`. in a stub, import it from
-`ty_extensions`. it can be used on the class, or on its `__init__` or `__new__`:
+in a `.py` file or a stub, import the decorator from
+[`basedpython_extensions`](basedpython-extensions.md). it can be used on the class, or on its
+`__init__` or `__new__`:
 
 ```python
 from dataclasses import dataclass
-from basedpython.markers import required_init
+from basedpython_extensions import required_init
 
 @required_init
 @dataclass(frozen=True)

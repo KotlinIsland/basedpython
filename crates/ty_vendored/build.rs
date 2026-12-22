@@ -29,9 +29,15 @@ const TY_EXTENSIONS_STUBS: &[(&str, &str)] = &[
         "ty_extensions/pydantic.pyi",
         "stdlib/ty_extensions/pydantic.pyi",
     ),
+];
+const BASEDPYTHON_CORE_STUBS: &[(&str, &str)] = &[
     (
-        "ty_extensions/_prelude.byi",
-        "stdlib/ty_extensions/_prelude.byi",
+        "_basedpython_extensions/__init__.pyi",
+        "stdlib/_basedpython_extensions/__init__.pyi",
+    ),
+    (
+        "_basedpython_extensions/_prelude.byi",
+        "stdlib/_basedpython_extensions/_prelude.byi",
     ),
 ];
 const TYPESHED_ZIP_LOCATION: &str = "/zipped_typeshed.zip";
@@ -100,6 +106,8 @@ fn write_zipped_typeshed_to(writer: File) -> ZipResult<String> {
             // Patch the VERSIONS file to make `ty_extensions` available
             if normalized_relative_path == "stdlib/VERSIONS" {
                 writeln!(&mut contents, "ty_extensions: 3.0-")?;
+                // basedpython: and `_basedpython_extensions`
+                writeln!(&mut contents, "_basedpython_extensions: 3.0-")?;
             }
 
             add_file(
@@ -120,6 +128,20 @@ fn write_zipped_typeshed_to(writer: File) -> ZipResult<String> {
     // Patch typeshed and add the stubs for the `ty_extensions` package.
     zip.add_directory("stdlib/ty_extensions/", options)?;
     for (source, destination) in TY_EXTENSIONS_STUBS {
+        println!("adding file {source} as {destination} ...");
+        add_file(
+            &mut zip,
+            &mut hasher,
+            options,
+            destination,
+            &std::fs::read(source)?,
+        )?;
+    }
+
+    // basedpython: and the stubs of `_basedpython_extensions`, the definitions the checker itself
+    // needs
+    zip.add_directory("stdlib/_basedpython_extensions/", options)?;
+    for (source, destination) in BASEDPYTHON_CORE_STUBS {
         println!("adding file {source} as {destination} ...");
         add_file(
             &mut zip,

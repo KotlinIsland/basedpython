@@ -337,7 +337,7 @@ fn definitions_for_name_in_scope<'db>(
     // If we didn't find any definitions in scopes, fallback to builtins
     let Some(builtins_scope) = implicit_builtins_symbol_scope(db, &env, name_str) else {
         // basedpython: a name with no import behind it is not always a builtin —
-        // `Character` is `ty_extensions.Character` — so the implicit-name table is
+        // `Character` is `basedpython_extensions.Character` — so the implicit-name table is
         // asked before giving up
         return implicit_name_definitions(db, &env, model, node, name_str);
     };
@@ -425,7 +425,7 @@ fn block_receiver_definitions<'db>(
 /// basedpython: the definitions of the member a name with no import behind it
 /// means.
 ///
-/// `Mapping` is `typing.Mapping` and `Character` is `ty_extensions.Character`
+/// `Mapping` is `typing.Mapping` and `Character` is `basedpython_extensions.Character`
 /// without the file importing anything, so the member a click on one should land
 /// on is in another module's scope entirely, not this file's.
 fn implicit_name_definitions<'db>(

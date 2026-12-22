@@ -153,7 +153,7 @@ impl<'db> Module<'db> {
             .is_some_and(SearchPath::is_standard_library)
             && matches!(
                 self.name(db).first_component(),
-                "_typeshed" | "ty_extensions"
+                "_typeshed" | "ty_extensions" | "_basedpython_extensions"
             )
     }
 
@@ -307,6 +307,11 @@ pub enum KnownModule {
     TyExtensionsInternal,
     #[strum(serialize = "ty_extensions.pydantic")]
     TyExtensionsPydantic,
+    /// basedpython: the bundled definitions the checker itself needs of the typing features
+    /// basedpython adds, whether or not anything is installed: the types it infers where nothing
+    /// imports them, and the names a basedpython file uses without importing them
+    #[strum(serialize = "_basedpython_extensions")]
+    BasedpythonExtensionsCore,
     #[strum(serialize = "importlib")]
     ImportLib,
     /// The standard-library `unittest.case` module.
@@ -386,13 +391,12 @@ pub enum KnownModule {
     RestFrameworkSerializers,
     #[strum(serialize = "sqlmodel.main")]
     SqlModelMain,
-    /// the markers the `basedpython` distribution ships for a python module to import, the
-    /// same markers `ty_extensions` declares
-    #[strum(serialize = "basedpython.markers")]
-    BasedpythonMarkers,
-    // basedpython-ui framework modules. unlike the third-party modules above
-    // these are recognised on *any* search path: the framework is developed in
-    // place as a first-party package, and installed as a third-party one
+    // basedpython: the modules below are recognised on *any* search path, unlike the
+    // third-party modules above: each is developed in place as a first-party package, and
+    // installed as a third-party one
+    /// basedpython: the typing features basedpython adds, as the `basedpython-extensions`
+    /// distribution defines them
+    BasedpythonExtensions,
     #[strum(serialize = "basedpython_ui")]
     BasedpythonUi,
     #[strum(serialize = "basedpython_ui.runtime")]
@@ -432,6 +436,7 @@ impl KnownModule {
             Self::TyExtensions => "ty_extensions",
             Self::TyExtensionsInternal => "ty_extensions._internal",
             Self::TyExtensionsPydantic => "ty_extensions.pydantic",
+            Self::BasedpythonExtensionsCore => "_basedpython_extensions",
             Self::ImportLib => "importlib",
             Self::Warnings => "warnings",
             Self::UnittestCase => "unittest.case",
@@ -476,9 +481,9 @@ impl KnownModule {
             Self::PytestPyPath => "_pytest._py.path",
             Self::RestFrameworkSerializers => "rest_framework.serializers",
             Self::SqlModelMain => "sqlmodel.main",
+            Self::BasedpythonExtensions => "basedpython_extensions",
             Self::BasedpythonUi => "basedpython_ui",
             Self::BasedpythonUiRuntime => "basedpython_ui.runtime",
-            Self::BasedpythonMarkers => "basedpython.markers",
             Self::BasedpythonUiWidgets => "basedpython_ui.widgets",
             Self::BasedpythonUiApp => "basedpython_ui.app",
         }
@@ -513,7 +518,8 @@ impl KnownModule {
     const fn is_framework(self) -> bool {
         matches!(
             self,
-            Self::BasedpythonUi
+            Self::BasedpythonExtensions
+                | Self::BasedpythonUi
                 | Self::BasedpythonUiRuntime
                 | Self::BasedpythonUiWidgets
                 | Self::BasedpythonUiApp
@@ -556,7 +562,7 @@ impl KnownModule {
             | Self::PytestPyPath
             | Self::RestFrameworkSerializers
             | Self::SqlModelMain
-            | Self::BasedpythonMarkers
+            | Self::BasedpythonExtensions
             | Self::BasedpythonUi
             | Self::BasedpythonUiRuntime
             | Self::BasedpythonUiWidgets
@@ -588,6 +594,7 @@ impl KnownModule {
             | Self::TyExtensions
             | Self::TyExtensionsInternal
             | Self::TyExtensionsPydantic
+            | Self::BasedpythonExtensionsCore
             | Self::ImportLib
             | Self::UnittestCase
             | Self::UnittestMock
@@ -617,6 +624,23 @@ impl KnownModule {
 
     pub const fn is_ty_extensions_internal(self) -> bool {
         matches!(self, Self::TyExtensionsInternal)
+    }
+
+    pub const fn is_basedpython_extensions(self) -> bool {
+        matches!(self, Self::BasedpythonExtensions)
+    }
+
+    /// basedpython: whether this is the module of the bundled definitions of the typing features
+    /// basedpython adds
+    pub const fn is_basedpython_extensions_core(self) -> bool {
+        matches!(self, Self::BasedpythonExtensionsCore)
+    }
+
+    /// basedpython: whether this is a module of names the checker reads from bundled stubs, which
+    /// a transpile binds to what they are at run time where a basedpython file imports them from
+    /// it, so the transpiled file imports neither
+    pub const fn is_extension_module(self) -> bool {
+        matches!(self, Self::TyExtensions | Self::BasedpythonExtensionsCore)
     }
 
     pub const fn is_inspect(self) -> bool {

@@ -2928,7 +2928,7 @@ class Private[out T]:
 which is the escape hatch for a covariant parameter that has to appear in an input position:
 
 ```by
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class Contains[out T]:
     def __contains__(self, item: Overlapping[T], /) -> bool:

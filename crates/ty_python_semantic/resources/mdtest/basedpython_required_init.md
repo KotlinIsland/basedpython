@@ -20,7 +20,7 @@ constructor, and `replace` through an `A` could build a `B` holding an `int`
 
 ```py
 from dataclasses import dataclass
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 @dataclass(frozen=True)
@@ -69,7 +69,7 @@ a new field with a default still accepts every call the promised constructor doe
 
 ```py
 from dataclasses import dataclass
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 @dataclass(frozen=True)
@@ -85,7 +85,7 @@ class B(A):  # ok
 
 ```py
 from dataclasses import dataclass
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 @dataclass(frozen=True)
@@ -103,7 +103,7 @@ the promise is about the constructor, however it is written. one that takes a wi
 parameter accepts every call the promised constructor does
 
 ```py
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 class A:
@@ -123,7 +123,7 @@ class Renamed(A):  # error: [incompatible-constructor-override]
 
 ```py
 from typing import Self
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 class A:
@@ -142,7 +142,7 @@ take it after, so a subclass is held to the promise through both
 
 ```py
 from typing import Any
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 class Meta(type):
     def __call__[T](cls: type[T], *args: Any, **kwargs: Any) -> T:
@@ -177,7 +177,7 @@ info: `B` is built behind its metaclass `__call__` as `(a: str) -> B`
 a class below a subclass is held to the promise too, or it could narrow what the subclass kept
 
 ```py
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 class A:
@@ -192,7 +192,7 @@ class C(B):  # error: [incompatible-constructor-override]
 ## the marker on the constructor marks the class
 
 ```py
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 class A:
     @required_init
@@ -205,7 +205,7 @@ class B(A):  # error: [incompatible-constructor-override]
 ## a generic class is held to the specialization it is subclassed at
 
 ```py
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 class Box[T]:
@@ -227,7 +227,7 @@ a subclass is built through `type[...]` of whatever it is specialized as, so its
 the promise at every specialization, not only at one a call could pick
 
 ```py
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 class Box[T]:
@@ -248,7 +248,8 @@ promise the class is also built through `type[...]` of its own type, which passe
 
 ```py
 from dataclasses import dataclass
-from ty_extensions import required_init, static_assert
+from _basedpython_extensions import required_init
+from ty_extensions import static_assert
 from ty_extensions._internal import is_assignable_to
 
 @dataclass(frozen=True)
@@ -272,7 +273,7 @@ static_assert(not is_assignable_to(Below[bool], Below[int]))
 
 ```py
 from typing import Callable
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 class Wraps[**P]:
@@ -294,7 +295,7 @@ built with is unknown and there is nothing to hold it to
 
 ```py
 from typing import Any
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 class A:
@@ -319,7 +320,7 @@ its marker makes no promise they are held to
 
 ```py
 from typing import Any
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 def make(base: Any):
     @required_init
@@ -336,7 +337,7 @@ would pass it
 
 ```py
 from dataclasses import dataclass, field
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 @dataclass(frozen=True)
@@ -351,7 +352,7 @@ class B(A):  # error: [incompatible-constructor-override]
 ## the marker anywhere but a class or its constructor
 
 ```py
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 class A:
     @required_init  # error: [invalid-required-init]
@@ -369,7 +370,7 @@ marker it is applied on
 
 ```py
 from typing import Any, Callable
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 def replace_it(f: Callable[[Any, int], None]) -> Callable[[Any, int], None]:
     return f
@@ -417,7 +418,7 @@ a function defined outside the class is not a constructor where it is defined, s
 reported there and makes no promise
 
 ```py
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init  # error: [invalid-required-init]
 def init(self, a: int) -> None: ...
@@ -438,7 +439,7 @@ enum's member up. the marker makes no promise, so their subclasses aren't held t
 ```py
 from enum import Enum
 from typing import Protocol, TypedDict
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 class P(Protocol):  # error: [invalid-required-init]
@@ -467,7 +468,7 @@ the promise is reported, and holds none of them to it
 
 ```py
 from typing import Self
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 class Node:  # snapshot: invalid-required-init
@@ -502,7 +503,7 @@ class Tree(Base): ...  # error: [invalid-required-init]
 ```py
 from dataclasses import dataclass
 from typing import Self
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 @dataclass(frozen=True)
@@ -521,7 +522,7 @@ one that narrows the parameter breaks it
 
 ```py
 from typing import Callable, Self
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 @required_init
 class Node:
@@ -554,7 +555,7 @@ defines, so its promise is read off that constructor
 ```py
 from dataclasses import dataclass
 from typing import Self
-from ty_extensions import required_init
+from _basedpython_extensions import required_init
 
 class Base:
     def __init__(self, other: Self | None = None) -> None: ...
@@ -644,7 +645,7 @@ extension int:
     def __init__(self, a: int): ...
 ```
 
-## a python module imports the marker from `basedpython.markers`
+## a python module imports the marker from `basedpython_extensions`
 
 ```toml
 [environment]
@@ -652,24 +653,17 @@ python-version = "3.13"
 python = "/.venv"
 ```
 
-`/.venv/<path-to-site-packages>/basedpython/__init__.py`:
+`/.venv/<path-to-site-packages>/basedpython_extensions/__init__.py`:
 
 ```py
-```
-
-`/.venv/<path-to-site-packages>/basedpython/markers.py`:
-
-```py
-from typing import TypeVar
-
-_Declaration = TypeVar("_Declaration")
-
-def required_init(declaration: _Declaration, /) -> _Declaration:
+def required_init[T](declaration: T, /) -> T:
     return declaration
 ```
 
+`main.py`:
+
 ```py
-from basedpython.markers import required_init
+from basedpython_extensions import required_init
 
 @required_init
 class A:

@@ -4057,7 +4057,7 @@ declare_lint! {
     /// ```by
     /// from typing import Protocol
     /// from collections.abc import Callable
-    /// from ty_extensions import LiteralRange
+    /// from basedpython_extensions import LiteralRange
     ///
     /// def f(x: object):
     ///     a = x cast! list[int]   # warning: only `list` is checked
@@ -5412,7 +5412,7 @@ declare_lint! {
     ///
     /// ```python
     /// from dataclasses import dataclass, replace
-    /// from basedpython.markers import required_init
+    /// from basedpython_extensions import required_init
     ///
     /// @required_init
     /// @dataclass(frozen=True)
@@ -5449,7 +5449,7 @@ declare_lint! {
     /// ## Example
     ///
     /// ```python
-    /// from basedpython.markers import required_init
+    /// from basedpython_extensions import required_init
     ///
     /// class A:
     ///     @required_init  # error: not a constructor

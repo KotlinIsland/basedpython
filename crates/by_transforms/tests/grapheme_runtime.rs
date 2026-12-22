@@ -26,7 +26,7 @@ mod interpreters;
 /// multiple code points, so a code-point implementation would give wrong
 /// answers.
 const PROGRAM: &str = r#"
-from ty_extensions import Character
+from _basedpython_extensions import Character
 
 # US flag: two regional-indicator code points, one Character
 assert "🇺🇸".character_count == 1, "flag count"
@@ -78,7 +78,7 @@ print("ok")
 /// python refuses to bind with `:=` in a comprehension's iterable or anywhere in a
 /// comprehension in a class body
 const BOUND_RECEIVER: &str = r#"
-from ty_extensions import Character
+from _basedpython_extensions import Character
 
 def greeting() -> str:
     return "a🇺🇸é"
@@ -89,6 +89,11 @@ class Letters:
     let firsts: list[Character?] = [greeting().first for _ in [0]]
 
 assert Letters.firsts == ["a"], "in a class body comprehension"
+
+class Initial:
+    letter = "abc".first
+
+assert isinstance(Initial.letter, Character), "a class attribute's inferred annotation"
 
 print("ok")
 "#;

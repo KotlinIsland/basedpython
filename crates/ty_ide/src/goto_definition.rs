@@ -2388,7 +2388,7 @@ a = Test()
         assert_snapshot!(test.goto_definition(), @"No goto target found");
     }
 
-    /// basedpython: `Character` comes from `ty_extensions` rather than `typing`,
+    /// basedpython: `Character` comes from `basedpython_extensions` rather than `typing`,
     /// and means the member only where a type is being written. The value
     /// position below is an unresolved name, which leads nowhere.
     #[test]
@@ -2404,7 +2404,7 @@ a = Test()
         LL | a: Character
            |    ^^^^^^^^^ Clicking here
         info: Found 1 definition
-          --> stdlib/ty_extensions/__init__.pyi:LL:7
+          --> stdlib/_basedpython_extensions/__init__.pyi:LL:7
            |
         LL | class Character(str):
            |       ---------

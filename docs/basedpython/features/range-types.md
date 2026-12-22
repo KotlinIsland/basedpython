@@ -18,11 +18,11 @@ this applies to `.py` files as well as `.by` files
 
 ## writing a range
 
-`LiteralRange` is imported from `ty_extensions`. it takes a start and a stop, and `None` for no
-limit:
+`LiteralRange` is imported from [`basedpython_extensions`](basedpython-extensions.md). it takes a
+start and a stop, and `None` for no limit:
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(
     a: LiteralRange[3, 10],  # 3 to 9
@@ -37,18 +37,17 @@ def f(
 - a literal has to fit in a signed 64-bit integer. the stop can also be `2**63`
 - a range of one value is a literal: `LiteralRange[5, 6]` is `Literal[5]`
 
-`ty_extensions` cannot be imported by python. in a `.by` file the import works as written. in a
-`.py` file it has to be under `if TYPE_CHECKING:`:
+at run time `get_type_hints` reads the annotation as the range:
 
 ```py
-from __future__ import annotations
+from typing import get_type_hints
 
-from typing import TYPE_CHECKING
+from basedpython_extensions import LiteralRange
 
-if TYPE_CHECKING:
-    from ty_extensions import LiteralRange
+def digit() -> LiteralRange[0, 10]:
+    return 7
 
-def f(a: LiteralRange[3, 10]): ...
+get_type_hints(digit)  # {'return': LiteralRange[0, 10]}
 ```
 
 ## assignability
@@ -57,7 +56,7 @@ a range is a subtype of `int`, and contains the int literals between its ends:
 
 ```py
 from typing import Literal, SupportsIndex
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10]):
     a: int = x  # ok
@@ -78,7 +77,7 @@ cannot be assigned to a range, because it could be one of those. a range can be 
 [`final int`](type-modifiers.md):
 
 ```by
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10], b: bool, i: int):
     a: LiteralRange[0, 10] = True  # error
@@ -93,7 +92,7 @@ in a union, ranges that overlap or touch are merged, and a range absorbs the lit
 
 ```py
 from typing import Literal
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(
     a: LiteralRange[0, 5] | LiteralRange[5, 9],  # LiteralRange[0, 9]
@@ -111,7 +110,7 @@ a union with more than 8192 int literals and ranges is widened to one range that
 int literals or bool literals:
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10], b: LiteralRange[-5, 5], n: LiteralRange[0, None]):
     reveal_type(a + 1)  # LiteralRange[1, 11]
@@ -133,7 +132,7 @@ in a `.by` file the operations also work in types, see
 [symbolic operations in types](symbolic-type-ops.md):
 
 ```by
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10] + 1, b: -LiteralRange[0, 10]):
     reveal_type(a)  # LiteralRange[1, 11]
@@ -146,7 +145,7 @@ a comparison is `Literal[True]` or `Literal[False]` when the result is the same 
 values, and `bool` otherwise:
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(a: LiteralRange[0, 10], b: LiteralRange[10, 20], c: LiteralRange[5, 15]):
     reveal_type(a < 10)  # Literal[True]
@@ -165,7 +164,7 @@ a comparison with a value of another type, such as `int` or `float`, is a `bool`
 `<`, `<=`, `>`, `>=`, `==` and `!=` narrow a range:
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100]):
     if x > 9:
@@ -184,7 +183,7 @@ compared with another range, a branch keeps the values that are possible for at 
 the other range:
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100], y: LiteralRange[10, 20]):
     if x > y:
@@ -200,7 +199,7 @@ def f(x: LiteralRange[0, 100], y: LiteralRange[10, 20]):
 a truthiness check removes 0:
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10]):
     if x:
@@ -212,7 +211,7 @@ def f(x: LiteralRange[0, 10]):
 ### `in range(...)`
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 100], b: bool, n: int):
     if x in range(11):
@@ -262,7 +261,7 @@ not narrowed
 
 ```py
 from collections.abc import Iterable
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def first[T](xs: Iterable[T]) -> T: ...
 
@@ -276,7 +275,7 @@ digits: Iterable[LiteralRange[0, 10]] = range(10)  # ok
 `range` as an annotation means `range[int]`. a type argument limits the values:
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(digits: range[LiteralRange[0, 10]]): ...
 
@@ -300,7 +299,7 @@ an argument can be a range or a union of int literals. an argument whose value i
 removes the end that it determines:
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(n: int, stop: LiteralRange[0, 5], xs: list[str]):
     for i in range(stop):
@@ -316,7 +315,7 @@ def f(n: int, stop: LiteralRange[0, 5], xs: list[str]):
 a loop over a `range(...)` that is never empty is known to run at least once:
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(n: LiteralRange[1, 5]):
     for i in range(n):
@@ -330,7 +329,7 @@ reported as `possibly-unresolved-reference`
 ### `in` and `len`
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(n: int, inside: LiteralRange[0, 5]):
     reveal_type(10 in range(11))  # Literal[True]
@@ -415,7 +414,7 @@ a range becomes `int` in the same places as an [int literal](literal-types.md), 
 type of a list. a range from an annotation does not:
 
 ```py
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(x: LiteralRange[0, 10]):
     reveal_type([x])  # list[LiteralRange[0, 10]]
@@ -430,7 +429,7 @@ in a [template literal type](template-literal-types.md), a range matches the dec
 ints:
 
 ```by
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 a: f"v{LiteralRange[0, 10]}" = "v5"  # ok
 b: f"v{LiteralRange[0, 10]}" = "v50"  # error
@@ -453,7 +452,7 @@ a type argument that is a range is [recorded](types-at-runtime.md#recorded-type-
 [parametric type test](types-at-runtime.md#type-tests) can check it:
 
 ```by
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 class Box[T]:
     def __init__(self, value: T):
@@ -489,7 +488,8 @@ in an annotation, `get_type_hints` returns the range
 
     ```py
     from typing import Literal
-    from ty_extensions import Intersection, LiteralRange, Not
+    from basedpython_extensions import LiteralRange
+    from ty_extensions import Intersection, Not
 
     def f(x: Intersection[int, Not[LiteralRange[-3, 0]], Not[LiteralRange[1, 4]]]):
         y: Intersection[int, Not[LiteralRange[-2, 3]]] | Literal[0] = x  # error

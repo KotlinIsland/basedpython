@@ -15,7 +15,7 @@ def ignore_type_errors() -> Generator[None][ raises Yield[Suppresses=TypeError]]
 
 ---------------------------------------------
 info[inlay-hint-location]: Inlay Hint Target
-  --> stdlib/ty_extensions/__init__.pyi:LL:7
+  --> stdlib/_basedpython_extensions/__init__.pyi:LL:7
    |
 LL | class Yield(Generic[Suppresses, MaySuppress]):
    |       ^^^^^

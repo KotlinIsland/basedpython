@@ -222,12 +222,12 @@ pub enum KnownClass {
     /// `sys._version_info`
     VersionInfo,
 
-    /// `ty_extensions.Character`
+    /// `basedpython_extensions.Character`
     Character,
-    /// basedpython: `ty_extensions.CallSite`, the identity of a call expression, which a
+    /// basedpython: `basedpython_extensions.CallSite`, the identity of a call expression, which a
     /// `context` parameter of its type is filled with
     CallSite,
-    /// basedpython: `ty_extensions.Yield`, the fate of an exception thrown in at a `yield`, in a
+    /// basedpython: `basedpython_extensions.Yield`, the fate of an exception thrown in at a `yield`, in a
     /// `raises` clause
     Yield,
 
@@ -1530,7 +1530,9 @@ impl KnownClass {
             | Self::OrderedDict => KnownModule::Collections,
             Self::Field | Self::KwOnly => KnownModule::Dataclasses,
             Self::NamedTupleFallback | Self::TypedDictFallback => KnownModule::TypeCheckerInternals,
-            Self::Character | Self::CallSite | Self::Yield => KnownModule::TyExtensions,
+            Self::Character | Self::CallSite | Self::Yield => {
+                KnownModule::BasedpythonExtensionsCore
+            }
             Self::NamedTupleLike
             | Self::ConstraintSet
             | Self::ConstraintSetSolution

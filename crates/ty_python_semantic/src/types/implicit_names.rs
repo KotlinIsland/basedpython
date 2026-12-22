@@ -155,7 +155,7 @@ pub(crate) fn implicit_name(name: &str) -> Option<ImplicitName> {
         .copied()
     {
         return Some(ImplicitName {
-            modules: &[KnownModule::TyExtensions],
+            modules: &[KnownModule::BasedpythonExtensionsCore],
             member,
             position: ImplicitNamePosition::ValueExpression,
             is_keyword: false,
@@ -165,7 +165,7 @@ pub(crate) fn implicit_name(name: &str) -> Option<ImplicitName> {
     // code constructs one with (`CallSite.here()`), so it means the member wherever it is written
     if name == "CallSite" {
         return Some(ImplicitName {
-            modules: &[KnownModule::TyExtensions],
+            modules: &[KnownModule::BasedpythonExtensionsCore],
             member: "CallSite",
             position: ImplicitNamePosition::Anywhere,
             is_keyword: false,
@@ -175,10 +175,18 @@ pub(crate) fn implicit_name(name: &str) -> Option<ImplicitName> {
         // basedpython's own word for `typing.Any`
         "dynamic" => (TYPING_MODULES, "Any", true),
         // the single-character string type
-        "Character" => (&[KnownModule::TyExtensions][..], "Character", false),
-        // a `ty_extensions` special form the vendored typeshed writes
+        "Character" => (
+            &[KnownModule::BasedpythonExtensionsCore][..],
+            "Character",
+            false,
+        ),
+        // a special form of the bundled core the vendored typeshed writes
         // unqualified (`Container.__contains__` and friends)
-        "Overlapping" => (&[KnownModule::TyExtensions][..], "Overlapping", false),
+        "Overlapping" => (
+            &[KnownModule::BasedpythonExtensionsCore][..],
+            "Overlapping",
+            false,
+        ),
         _ => return None,
     };
     Some(ImplicitName {

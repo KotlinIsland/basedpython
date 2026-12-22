@@ -11,7 +11,7 @@ Anything the plain union accepts is accepted, so every element is assignable to 
 of the elements:
 
 ```py
-from ty_extensions import UnsafeUnion
+from _basedpython_extensions import UnsafeUnion
 
 def f(a: UnsafeUnion[int, str]): ...
 
@@ -28,7 +28,7 @@ def g(x: int | str, y: bool):
 Unlike `Any`, the menu of materializations is finite:
 
 ```py
-from ty_extensions import UnsafeUnion
+from _basedpython_extensions import UnsafeUnion
 
 def f(a: UnsafeUnion[int, str]): ...
 
@@ -43,7 +43,7 @@ f(None)
 The value is one of its materializations, so it goes wherever any single materialization can go:
 
 ```py
-from ty_extensions import UnsafeUnion
+from _basedpython_extensions import UnsafeUnion
 
 def takes_int(x: int): ...
 def takes_str(x: str): ...
@@ -70,7 +70,7 @@ def f(a: UnsafeUnion[int, str]):
 This is the intersection face:
 
 ```py
-from ty_extensions import UnsafeUnion
+from _basedpython_extensions import UnsafeUnion
 
 def f(a: UnsafeUnion[int, str]):
     reveal_type(a.imag)  # revealed: Literal[0]
@@ -81,7 +81,7 @@ def f(a: UnsafeUnion[int, str]):
 ### A member no materialization has is an error
 
 ```py
-from ty_extensions import UnsafeUnion
+from _basedpython_extensions import UnsafeUnion
 
 def f(a: UnsafeUnion[int, str]):
     # error: [missing-attribute]
@@ -93,7 +93,7 @@ def f(a: UnsafeUnion[int, str]):
 When several materializations have the member, the result is itself an unsafe union:
 
 ```py
-from ty_extensions import UnsafeUnion
+from _basedpython_extensions import UnsafeUnion
 
 class A:
     x: int
@@ -110,7 +110,8 @@ def f(a: UnsafeUnion[A, B]):
 ### A single materialization is not a choice
 
 ```py
-from ty_extensions import UnsafeUnion, static_assert
+from _basedpython_extensions import UnsafeUnion
+from ty_extensions import static_assert
 from ty_extensions._internal import is_equivalent_to
 
 static_assert(is_equivalent_to(UnsafeUnion[int, int], int))
@@ -120,7 +121,8 @@ static_assert(is_equivalent_to(UnsafeUnion[int, UnsafeUnion[str, bytes]], Unsafe
 ### The order of the menu does not matter
 
 ```py
-from ty_extensions import UnsafeUnion, static_assert
+from _basedpython_extensions import UnsafeUnion
+from ty_extensions import static_assert
 from ty_extensions._internal import is_equivalent_to
 
 static_assert(is_equivalent_to(UnsafeUnion[int, str], UnsafeUnion[str, int]))
@@ -135,7 +137,8 @@ from typing import Any
 
 from typing_extensions import Never
 
-from ty_extensions import UnsafeUnion, static_assert
+from _basedpython_extensions import UnsafeUnion
+from ty_extensions import static_assert
 from ty_extensions._internal import is_equivalent_to
 
 static_assert(is_equivalent_to(UnsafeUnion[int, Any], Any))
@@ -154,7 +157,8 @@ The entry is widened to its top materialization instead. Everything the entry ad
 assignable to it; what is given up is the intersection face of that one arm.
 
 ```py
-from ty_extensions import UnsafeUnion, static_assert
+from _basedpython_extensions import UnsafeUnion
+from ty_extensions import static_assert
 from ty_extensions._internal import is_equivalent_to
 
 static_assert(
@@ -227,7 +231,7 @@ Only what inference derived is given up on. A written annotation is finite becau
 typing it, and is reported as written however deeply it nests.
 
 ```py
-from ty_extensions import UnsafeUnion
+from _basedpython_extensions import UnsafeUnion
 
 def f(a: UnsafeUnion[int, list[UnsafeUnion[bytes, str]]]):
     reveal_type(a)  # revealed: UnsafeUnion[int, list[UnsafeUnion[bytes, str]]]
@@ -240,7 +244,8 @@ def f(a: UnsafeUnion[int, list[UnsafeUnion[bytes, str]]]):
 An unsafe union is not a fully static type: it is a subtype only of `object`.
 
 ```py
-from ty_extensions import UnsafeUnion, static_assert
+from _basedpython_extensions import UnsafeUnion
+from ty_extensions import static_assert
 from ty_extensions._internal import is_subtype_of, is_assignable_to
 
 static_assert(not is_subtype_of(UnsafeUnion[int, str], int))
@@ -258,7 +263,8 @@ static_assert(not is_assignable_to(bytes, UnsafeUnion[int, str]))
 The top and bottom materializations are the union and the intersection of the elements:
 
 ```py
-from ty_extensions import Bottom, Intersection, Top, UnsafeUnion, static_assert
+from _basedpython_extensions import UnsafeUnion
+from ty_extensions import Bottom, Intersection, Top, static_assert
 from ty_extensions._internal import is_equivalent_to
 
 static_assert(is_equivalent_to(Top[UnsafeUnion[int, str]], int | str))
@@ -271,7 +277,8 @@ It overlaps whatever any of its materializations overlaps, so it is disjoint fro
 every materialization is:
 
 ```py
-from ty_extensions import UnsafeUnion, static_assert
+from _basedpython_extensions import UnsafeUnion
+from ty_extensions import static_assert
 from ty_extensions._internal import is_disjoint_from
 
 static_assert(not is_disjoint_from(UnsafeUnion[int, str], int))
@@ -283,7 +290,7 @@ static_assert(is_disjoint_from(UnsafeUnion[int, str], None))
 An operator resolves through the materializations that support it:
 
 ```py
-from ty_extensions import UnsafeUnion
+from _basedpython_extensions import UnsafeUnion
 
 def f(a: UnsafeUnion[int, str]):
     reveal_type(a + 1)  # revealed: int
@@ -391,7 +398,7 @@ def _(a: Any):
 ## Invalid forms
 
 ```py
-from ty_extensions import UnsafeUnion
+from _basedpython_extensions import UnsafeUnion
 
 # error: [invalid-type-form]
 def f(a: UnsafeUnion): ...

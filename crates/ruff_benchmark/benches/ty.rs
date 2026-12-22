@@ -2596,7 +2596,7 @@ fn benchmark_int_literal_unions(criterion: &mut Criterion) {
         &format!("ty_micro[int_range_union_descending_{NUM_MEMBERS}]"),
         &format!(
             "
-            from ty_extensions import LiteralRange
+            from _basedpython_extensions import LiteralRange
 
             def f(a: {descending_ranges}): ...
             "

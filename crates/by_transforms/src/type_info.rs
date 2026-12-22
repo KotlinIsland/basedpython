@@ -433,7 +433,7 @@ pub(crate) trait TypeInfo {
 
     /// the typing form a subscript of `value` is, however it is spelled, whose subscript is
     /// written apart from any other's: `typing.Annotated`, `typing.Literal` or
-    /// `ty_extensions.LiteralRange`, or none of them, as
+    /// `basedpython_extensions.LiteralRange`, or none of them, as
     /// every path that reaches `value` reads it — see [`SemanticModel::typing_form_paths`]. a
     /// pass that writes the subscript reports a conflict, which no one spelling is right for
     fn subscript_reading(&self, value: &Expr) -> Reading<Option<SpecialFormType>>;
@@ -493,7 +493,7 @@ pub(crate) trait TypeInfo {
     fn is_checker_marker(&self, name: &ExprName) -> bool;
 
     /// whether `name` resolves to the `required_init` checker marker, from
-    /// `basedpython.markers` or `ty_extensions`, whatever it is bound as
+    /// `basedpython_extensions` or the bundled core, whatever it is bound as
     fn is_required_init_marker(&self, name: &ExprName) -> bool;
 
     /// whether a subscript of `value` specializes a basedpython *reified* generic function (a

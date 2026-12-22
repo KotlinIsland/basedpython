@@ -1789,7 +1789,7 @@ mod tests {
     #[test]
     fn range_rhs_checks_class_and_ends() {
         let out = out(indoc! {"
-            from ty_extensions import LiteralRange
+            from _basedpython_extensions import LiteralRange
 
             def f(x: object) -> None:
                 print(x is LiteralRange[0, 10])

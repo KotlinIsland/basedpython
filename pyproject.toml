@@ -60,8 +60,7 @@ Changelog = "https://github.com/KotlinIsland/basedpython/blob/main/CHANGELOG.md"
 # `python -m basedpython` would be ambiguous between them
 #
 # the python package alongside them is `basedpython.build`, the PEP 517 backend a
-# basedpython project names in its own `[build-system]`, and `basedpython.markers`,
-# the return value markers a python module imports. the backend has to be
+# basedpython project names in its own `[build-system]`. the backend has to be
 # importable from the same distribution as `by`, because building a project means
 # running `by` and a backend that found a different one on `PATH` would be
 # transpiling with a version nobody chose
@@ -446,6 +445,9 @@ ignore = [
     # Allow stub docstrings so IDEs can show them on hover.
     "docstring-in-stub",
 ]
+# the stubs of `_basedpython_extensions` are read for every target version and show their
+# docstrings on hover, as `ty_extensions`'s do
+"crates/ty_vendored/_basedpython_extensions/*.pyi" = ["deprecated-import", "docstring-in-stub"]
 
 # a pygments lexer declares its public api as plain class attributes, and the
 # framework reads `tokens` at class-creation time. `ClassVar` annotations would
@@ -467,6 +469,7 @@ combine-as-imports = true
 [tool.ruff.per-file-target-version]
 "crates/ty_python_semantic/mdtest.py" = "py310"
 "crates/ty_vendored/ty_extensions/*.pyi" = "py312"
+"crates/ty_vendored/_basedpython_extensions/*.pyi" = "py312"
 "scripts/*.py" = "py312"
 
 [tool.ty.project-manager]

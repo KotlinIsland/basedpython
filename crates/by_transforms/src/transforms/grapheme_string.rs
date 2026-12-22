@@ -74,7 +74,7 @@ struct GraphemeString<'src> {
     needs_grapheme_helper: bool,
     /// set when a `Character`-producing accessor (`first` / `last` /
     /// `character_at` / `characters`) fired, so the concrete `Character` class
-    /// is made available (via a `ty_extensions` import the lazy-import phase
+    /// is made available (via a `_basedpython_extensions` import the lazy-import phase
     /// turns into `class Character(str)`)
     needs_character_class: bool,
     /// set when `prefix` / `suffix` are lowered, so their helpers are injected
@@ -336,7 +336,7 @@ impl TypeAwarePass for GraphemeStringPass<'_> {
         // name so the lazy-import phase materialises `class Character(str)`
         if inner.needs_character_class {
             ctx.required_imports
-                .push("from ty_extensions import Character".to_owned());
+                .push(crate::transforms::character_type::CHARACTER_IMPORT.to_owned());
         }
         if inner.needs_prefix_helper {
             ctx.runtime.insert(crate::runtime::PREFIX);
@@ -379,7 +379,7 @@ def _by_graphemes(_text):
     /// the import injected by `Character`-constructing accessors (in test
     /// config the lazy-import phase is off, so it stays a plain import; a real
     /// transpile turns it into `class Character(str)`)
-    const CHAR_IMPORT: &str = "from ty_extensions import Character\n";
+    const CHAR_IMPORT: &str = "from _basedpython_extensions import Character\n";
 
     /// the `_by_prefix` / `_by_suffix` helper preambles as emitted
     const PREFIX_HELPER: &str = "\
@@ -664,7 +664,7 @@ def _by_suffix(_text, _n):
                     return c.character_count
             "},
             &format!(
-                "from ty_extensions import Character\n{HELPER}{}",
+                "from _basedpython_extensions import Character\n{HELPER}{}",
                 indoc! {"
                     def f(c: Character) -> int:
                         return len(_by_graphemes(c))

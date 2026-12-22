@@ -1,7 +1,7 @@
 # basedpython: `Overlapping` — overlap-checked input on a covariant typevar
 
-`ty_extensions.Overlapping[Key]` is a "safe variance" escape hatch for input positions. It lets a
-covariant class take a `Key` argument without giving up covariance:
+`basedpython_extensions.Overlapping[Key]` is a "safe variance" escape hatch for input positions. It
+lets a covariant class take a `Key` argument without giving up covariance:
 
 - at the call site, an argument is accepted iff it is *not disjoint from* `Key` (its type overlaps
     `Key`). so a provably-unrelated argument is rejected, but a could-be-a-`Key` argument is allowed
@@ -16,7 +16,7 @@ python-version = "3.12"
 ## the `__contains__` use case
 
 ```py
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class Mapping[Key, Value]:
     def __contains__(self, key: Overlapping[Key]) -> bool:
@@ -33,7 +33,7 @@ def f(m: Mapping[int, object]):
 ## a direct method call is checked the same way
 
 ```py
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class Mapping[Key, Value]:
     def __contains__(self, key: Overlapping[Key]) -> bool:
@@ -49,7 +49,7 @@ def f(m: Mapping[int, object]):
 ## the body is erased to the bound
 
 ```py
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class Box[Key]:
     def consume(self, key: Overlapping[Key]) -> None:
@@ -59,7 +59,7 @@ class Box[Key]:
 ## a bounded typevar is erased to its bound
 
 ```py
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class Box[Key: int]:
     def consume(self, key: Overlapping[Key]) -> None:
@@ -97,7 +97,7 @@ the body of a method taking `Overlapping[tuple[Key, Value]]` sees `tuple[object,
 accepts any pair that overlaps `tuple[Key, Value]`
 
 ```py
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class Pairs[Key, Value]:
     def __contains__(self, item: Overlapping[tuple[Key, Value]], /) -> bool:
@@ -138,7 +138,7 @@ def g(lists: Lists[int], callbacks: Callbacks[bool], xs: list[int]):
 rejected for a `Box[bool]`:
 
 ```py
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class Box[Key]:
     def consume(self, key: Overlapping[Key]) -> None: ...
@@ -152,7 +152,7 @@ def f(b: Box[bool]):
 ## `Any` always overlaps
 
 ```py
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 from typing import Any
 
 class Mapping[Key, Value]:
@@ -214,7 +214,7 @@ class Lengths(dict[str, int]):
 a marker in a union is read as its key the same way
 
 ```py
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class Lookup[Key]:
     def get(self, key: Overlapping[Key] | None = None) -> None: ...
@@ -241,7 +241,7 @@ def f(m: Mapping[int, object]):
 ## unions overlap if any member does
 
 ```py
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class Mapping[Key, Value]:
     def __contains__(self, key: Overlapping[Key]) -> bool:
@@ -263,7 +263,8 @@ stand in only for it. none of them is equivalent to it: a call checks its argume
 overlap, which a call of the others does not
 
 ```py
-from ty_extensions import Overlapping, static_assert
+from _basedpython_extensions import Overlapping
+from ty_extensions import static_assert
 from ty_extensions._internal import RegularCallableTypeOf, is_equivalent_to, is_subtype_of
 
 def overlapping(x: Overlapping[int], /) -> bool:
@@ -329,7 +330,7 @@ more than the body sees. through the protocol, `"a" in b` is simply `False`
 
 ```py
 from typing import Protocol
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class HasContains(Protocol):
     def __contains__(self, x: object, /) -> bool: ...
@@ -392,7 +393,7 @@ to the type the marker wraps, whether the argument names the protocol or only ma
 
 ```py
 from typing import Protocol
-from ty_extensions import Overlapping
+from _basedpython_extensions import Overlapping
 
 class Container[Element](Protocol):
     def has(self, x: Overlapping[Element], /) -> bool: ...

@@ -1,8 +1,8 @@
-//! basedpython integer range types: `ty_extensions.LiteralRange[start, stop]`, the set of exact
-//! `int` values `v` with `start <= v < stop`
+//! basedpython integer range types: `basedpython_extensions.LiteralRange[start, stop]`, the set of
+//! exact `int` values `v` with `start <= v < stop`
 //!
 //! ```py
-//! from ty_extensions import LiteralRange
+//! from basedpython_extensions import LiteralRange
 //!
 //! def f(x: LiteralRange[0, 10]): ...
 //! ```

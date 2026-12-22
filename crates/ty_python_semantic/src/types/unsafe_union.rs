@@ -1,4 +1,4 @@
-//! `ty_extensions.UnsafeUnion` — a gradual type with a finite set of materializations
+//! `basedpython_extensions.UnsafeUnion` — a gradual type with a finite set of materializations
 //!
 //! `UnsafeUnion[A, B]` fuses a union with an intersection. like `A | B`, both an `A` and
 //! a `B` can be assigned *to* it. like `A & B`, a value *of* it can be used where an `A`

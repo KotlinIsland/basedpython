@@ -141,6 +141,13 @@ def pick(flag: bool) -> CallSite:
 assert pick(True) === pick(True)
 assert pick(True) !== pick(False)
 
+# a class attribute holding a site is annotated with the class it is an instance of
+class Form:
+    total = state(0)
+    asked = CallSite.here()
+
+assert isinstance(Form.total, CallSite) and isinstance(Form.asked, CallSite)
+
 # python's own callers ask for theirs, one site for each place it is asked from
 let asked = [CallSite.here() for _ in range(2)]
 assert asked[0] === asked[1]

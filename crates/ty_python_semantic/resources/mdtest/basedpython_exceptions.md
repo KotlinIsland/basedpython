@@ -698,7 +698,7 @@ anything else passes through. A bare `Yield`, or no `Yield` at all, passes every
 
 ```by
 from collections.abc import Generator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def passes() -> Generator[None] raises Yield:
     yield
@@ -721,7 +721,7 @@ it, which only `MaySuppress` describes:
 
 ```by
 from collections.abc import Generator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def ignore_missing(path: str) -> Generator[None] raises Yield[MaySuppress=FileNotFoundError]:
     try:
@@ -736,7 +736,7 @@ generator that does both names the first in the second as well:
 
 ```by
 from collections.abc import Generator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def both(path: str) -> Generator[None] raises Yield[Suppresses=TypeError, MaySuppress=TypeError | FileNotFoundError]:
     try:
@@ -761,7 +761,7 @@ def unordered() -> Generator[None] raises Yield[Suppresses=TypeError, MaySuppres
 
 ```by
 from collections.abc import Generator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def inner() -> Generator[None]:
     yield
@@ -775,7 +775,7 @@ part of an exception group thrown in:
 
 ```by
 from collections.abc import Generator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def star() -> Generator[None] raises Yield[Suppresses=TypeError, MaySuppress=TypeError | BaseExceptionGroup]:
     try:
@@ -789,7 +789,7 @@ body, a handler or the `else` block:
 
 ```by
 from collections.abc import Generator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def work() -> None: ...
 
@@ -819,7 +819,7 @@ Each `yield` is checked on its own, so a mismatch is reported where it is:
 
 ```by
 from collections.abc import Generator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def second() -> Generator[None] raises Yield[Suppresses=TypeError]:
     try:
@@ -837,7 +837,7 @@ suppresses:
 
 ```by
 from collections.abc import Generator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def swallows(path: str) -> Generator[None] raises Yield:
     try:
@@ -862,7 +862,7 @@ Nothing is thrown in at a `yield` of a function that is not a generator, a conte
 method included:
 
 ```by
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 # error: [invalid-raises-clause] "`f` is not a generator, so nothing is thrown in for `Yield` to describe"
 def f() raises Yield:
@@ -879,7 +879,7 @@ The same holds for a callable type, which is a generator only if what it returns
 
 ```by
 from collections.abc import Iterator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def takes(callback: () -> Iterator[None] raises Yield[Suppresses=TypeError]): ...  # no diagnostic
 
@@ -1231,7 +1231,7 @@ Its body cannot show what the generator it returns does, so it cannot declare th
 
 ```by
 from collections.abc import Generator
-from ty_extensions import Yield
+from _basedpython_extensions import Yield
 
 def swallows_key_errors() -> Generator[None]:
     try:

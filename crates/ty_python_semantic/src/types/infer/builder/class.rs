@@ -620,6 +620,26 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             };
         }
 
+        // basedpython: the `basedpython-extensions` distribution defines `Character`, `CallSite`
+        // and `Yield`, and the checker uses each class on its own too, where nothing is
+        // installed: a `Character` is the element of a `str`. the name the distribution binds is
+        // the class the bundled core declares, so the two are one type and `s.first` is a
+        // `basedpython_extensions.Character`. the class the statement defines stays the class its
+        // body is checked as
+        let core_class = match name.id.as_str() {
+            "Character" => Some(KnownClass::Character),
+            "CallSite" => Some(KnownClass::CallSite),
+            "Yield" => Some(KnownClass::Yield),
+            _ => None,
+        };
+        if let Some(core_class) = core_class
+            && known_module() == Some(KnownModule::BasedpythonExtensions)
+            && self.scope().scope(db).kind().is_module()
+        {
+            self.undecorated_type = Some(original_class_ty);
+            inferred_ty = core_class.to_class_literal(db, env);
+        }
+
         // A decorator can replace a nested class with a writable value, including another class.
         let qualifiers = if self.scope().scope(db).kind().is_class()
             && type_retains_original_class(db, env, original_class_ty, inferred_ty)

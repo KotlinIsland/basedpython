@@ -1559,7 +1559,7 @@ only the `str` to check, and the pattern is assumed.
 ```by
 from typing import Protocol
 from collections.abc import Callable
-from ty_extensions import LiteralRange
+from basedpython_extensions import LiteralRange
 
 def f(x: object):
     a = x cast! list[int]   # warning: only `list` is checked
@@ -2348,7 +2348,7 @@ default. It may not narrow a parameter, require a new one, or drop one.
 
 ```python
 from dataclasses import dataclass, replace
-from basedpython.markers import required_init
+from basedpython_extensions import required_init
 
 @required_init
 @dataclass(frozen=True)
@@ -5987,7 +5987,7 @@ it promises nothing, and the subclasses it was meant to bind aren't held to anyt
 
 
 ```python
-from basedpython.markers import required_init
+from basedpython_extensions import required_init
 
 class A:
     @required_init  # error: not a constructor

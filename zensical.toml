@@ -94,6 +94,7 @@ features = [
   { "runtime compatibility" = [
     { "polyfills" = "features/polyfills.md" },
     { "runtime type-soundness checks" = "features/soundness.md" },
+    { "basedpython-extensions" = "features/basedpython-extensions.md" },
   ] },
   { "project-level" = [
     { "api lockfile" = "features/api-lock.md" },
