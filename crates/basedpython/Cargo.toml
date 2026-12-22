@@ -17,7 +17,7 @@
 # from `by` taking ruff's allocators; keep them in sync if those entrypoints change
 [package]
 name = "basedpython"
-version = "0.0.9"
+version = "0.0.10-b1"
 edition = "2024"
 rust-version = "1.97"
 publish = false

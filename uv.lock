@@ -217,7 +217,7 @@ wheels = [
 
 [[package]]
 name = "basedpython"
-version = "0.0.9"
+version = "0.0.10b1"
 source = { editable = "." }
 
 [package.dev-dependencies]

@@ -2,6 +2,126 @@
 
 ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https://github.com/KotlinIsland/basedpython/tree/main/changelogs)
 
+## 0.0.10-b1
+
+```sh
+uv add --dev "basedpython>=0.0.10b1" --index basedpython=https://kotlinisland.github.io/basedpython/simple/
+```
+
+a pre-release, on [basedpython's own package index](https://kotlinisland.github.io/basedpython/getting-started/#as-a-python-package)
+and not on pypi. uv and pip pass over it unless a pre-release is asked for, as the version above asks
+
+### language
+
+- [generic callable types](https://kotlinisland.github.io/basedpython/features/callable/#generic-callable-types):
+    `f: [T](t: T) -> T` is generic over `T`, which each call of `f` solves afresh
+- a [call in a type position](https://kotlinisland.github.io/basedpython/features/symbolic-type-ops/#call-types)
+    is the type the call returns, so `-> Fn(A)` in
+    `def apply[A, Fn: (A) -> object](fn: Fn, a: A) -> Fn(A)` is what calling `fn` with `a` gives, and
+    `apply(len, "abc")` is `Literal[3]`
+- a `context` parameter of type [`CallSite`](https://kotlinisland.github.io/basedpython/features/call-sites/)
+    is filled at each call with an object that stands for the call as it is written, the same one
+    every time the call runs
+- a callable type declares
+    [`context` parameters](https://kotlinisland.github.io/basedpython/features/context-parameters/#callable-types)
+    as a `def` does, `(int, context level: str) -> str`, and a call through a value of it fills them
+- [`required init`](https://kotlinisland.github.io/basedpython/features/required-init/) promises that
+    every subclass can be built with its class's constructor arguments, so `type(a)(...)` and
+    `dataclasses.replace(a, ...)` are safe. a subclass that breaks it is
+    `incompatible-constructor-override`
+- [`a?!`](https://kotlinisland.github.io/basedpython/features/optional-chaining/#force-unwraps-inside-a-chain)
+    force-unwraps through an optional chain: `None` where `a` is `None`, and otherwise what `a!` gives
+- a [wrapped optional](https://kotlinisland.github.io/basedpython/features/wrapped-results/) is the
+    union of `None` and its present case, so `int??` is `Some[int | None] | None` and `x is None`
+    narrows it, and a value reaching a `T?` or an `int??` is
+    [wrapped in `Some(…)`](https://kotlinisland.github.io/basedpython/features/conversions/#the-present-case-of-a-wrapped-optional)
+    where it is assigned, returned or passed
+- [exception tracking](https://kotlinisland.github.io/basedpython/features/exceptions/#generators-and-context-managers)
+    follows what generators and context managers do with an exception thrown in to them, callable
+    types take a [`raises` clause](https://kotlinisland.github.io/basedpython/features/exceptions/#callable-types),
+    and `python-exception-tracking` tracks python files too
+- a type predicate can say
+    [what each result means](https://kotlinisland.github.io/basedpython/features/type-is/#narrowing-each-outcome-on-its-own),
+    `-> value is OSError else value is not FileNotFoundError`
+
+### type checking
+
+- an [`is` type test](https://kotlinisland.github.io/basedpython/features/parametric-type-tests/)
+    always runs, where one the checker had settled was lowered to `True` or `False`. one that always
+    holds is `redundant-type-test`, and `x is list[int]`, which nothing at runtime can answer, is
+    `erased-type-check`
+- the new `analysis.narrow-unstable` says whether a test or an assignment narrows an attribute, a
+    subscript or a name something else may rebind
+- the new [`non-terminating-function`](https://kotlinisland.github.io/basedpython/features/non-terminating-functions/)
+    warning reports a function that declares a return type but has a `while` loop that is never left
+- `b!` on a value that is never absent is the new `redundant-force-unwrap` warning
+- [fluid specializations](https://kotlinisland.github.io/basedpython/features/fluid-specializations/#class-attributes)
+    reach a collection a class body binds, so `middleware = []` is typed by what the class's methods
+    put in it, and a subclass's rebinding is checked against that type
+- a value stored by a constructor, as `xs` in `Box(xs)`, no longer widens apart from the object that
+    holds it
+- a [type parameter nothing uses](https://kotlinisland.github.io/basedpython/features/variance/#an-unused-type-parameter-is-bivariant)
+    is bivariant, and marked unused in the editor
+- a discarded call that picks which of its arguments to hand back, as `f(a, b)` with
+    `def f[T](t: T, t2: T) -> T`, is `unused-return-value`
+- a `NewType`, `TypeVar`, enum or other functional definition in a class body is named by its
+    classes, `"A.B.N"`, the name pickle finds it by. `analysis.qualified-class-attribute-names` turns
+    this off
+
+### django
+
+- the new `invalid-setting-value` reports a
+    [setting](https://kotlinisland.github.io/basedpython/frameworks/django/#settings) django refuses:
+    `ALLOWED_HOSTS = "*"`, a `STATIC_URL` without its last slash, an `AUTH_USER_MODEL` without its app,
+    and a dotted path, as in `MIDDLEWARE` or `INSTALLED_APPS`, that names nothing python can import
+- a read of `settings.DEBUG` goes to the settings module's assignment and is found as a reference
+    of it, go to declaration goes to django's default, the settings django defines complete in the
+    settings module, and the dotted paths in it complete and go to what they name
+- renaming a django setting is refused, as django and its apps read it by its name
+- a template is checked only where django's own engine renders it, so a jinja template is no longer
+    reported for its tags and filters
+- the [endpoints](https://kotlinisland.github.io/basedpython/features/editor/#endpoints) an editor
+    lists have the routes of rest framework routers, and the http methods each route answers
+- one admin registration that can't be read no longer leaves every `ModelAdmin` of the project
+    without its model
+
+### pytest
+
+- a [fixture method](https://kotlinisland.github.io/basedpython/frameworks/pytest/#fixtures-and-dependency-injection)
+    that overrides a base class's fixture is checked by what it provides, and one of a generic class
+    provides what the class a test is collected under specializes it to
+- a test pytest collects only through a module that imports it is checked against what it is passed
+    there, and the new `untyped-fixture-request`, off by default, reports its unannotated parameters
+- a decorated fixture provides what calling the decorated function gives, and is left untyped where
+    that may be a generator or a coroutine
+- a `staticmethod` or `classmethod` fixture is typed
+- a missing fixture is reported under pytest before 8.4 as it is from 8.4
+- the tests named by a pattern that a `pytest_configure` hook adds to `python_functions`,
+    `python_classes` or `python_files` are collected
+- the lens above a test names the project's own autouse fixtures, and counts each plugin's
+
+### editor
+
+- an editor can name the project's [source roots](https://kotlinisland.github.io/basedpython/features/editor/#source-roots),
+    and the command line takes them as
+    [`--source-root`](https://kotlinisland.github.io/basedpython/cli-reference/#source-roots)
+- attributes complete after `?.`
+
+### transpiling and building
+
+- a cast that checks nothing is lowered to its value, where it was a call of `typing.cast`
+- `uv build` of a src-layout project that has a `.DS_Store` or a `.gitignore` both beside `src/` and
+    in it no longer fails
+
+### other changes
+
+- the wheels are smaller: `buff` runs inside the `by` beside it rather than carrying its own copy
+    of the code they share
+- the wheels and release archives are built with the release profile's link-time optimization, so
+    `by check` takes less time
+- the sdist leaves out the tests
+- includes upstream ruff and ty as of astral-sh/ruff ad3cef08bc34, ruff 0.17.8
+
 ## 0.0.9
 
 ```sh
