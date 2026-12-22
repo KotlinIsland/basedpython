@@ -484,8 +484,9 @@ jobs:
     needs: determine_changes
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-test') && (needs.determine_changes.outputs.code == 'true' || github.ref == 'refs/heads/main') }}
     # a leg took 52 to 70 minutes on 2026-11-30, and two were killed at the previous 75, with every
-    # test they had run passing
-    timeout-minutes: 120
+    # test they had run passing. on 2026-12-22 legs of one commit took 55 to 117 minutes, and one was
+    # killed at 120 with nothing failed
+    timeout-minutes: 180
     strategy:
       # one interpreter failing says nothing about the others, and which ones are green
       # is the whole answer this job exists to give
