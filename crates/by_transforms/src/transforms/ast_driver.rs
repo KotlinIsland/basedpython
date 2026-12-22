@@ -5291,13 +5291,17 @@ mod subsumed_lowerings {
                 .chain([
                     ("HERE", values, values.replacen("[Y,", "[_Y,", 1)),
                     // a class's own names are read in its body, and in nothing nested in it. a
-                    // bound or a default is declared ahead of the class, and reads them through it
+                    // bound, constraint or default is declared ahead of the class, and reads them
+                    // through it
                     (
                         "class K:\n    X = int\n    HERE",
                         "(X, Y)",
                         if writer.contains("\n    OUTER") {
                             "tuple[_X, _Y]".to_owned()
-                        } else if writer.contains("[OUTER: ") || writer.contains("[OUTER = ") {
+                        } else if ["[OUTER: ", "[OUTER in ", "[OUTER = "]
+                            .iter()
+                            .any(|list| writer.contains(list))
+                        {
                             "tuple[K.X, _Y]".to_owned()
                         } else {
                             "tuple[X, _Y]".to_owned()
