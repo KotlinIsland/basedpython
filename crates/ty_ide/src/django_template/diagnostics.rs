@@ -130,7 +130,7 @@ pub(crate) fn diagnostics(
     let project = db.project();
     let loaded = loaded_libraries(db, index);
 
-    let settings_known = project::settings_are_authoritative(db, project);
+    let settings_known = project::apps_and_engines_are_authoritative(db, project);
     let libraries = project::tag_libraries(db, project);
     let libraries_known = settings_known
         && index.loads().iter().all(|load| {
@@ -308,7 +308,7 @@ impl Checker<'_> {
     // ---- 3. a `{% load %}` of a library that is not there -------------------
 
     fn unknown_libraries(&mut self) {
-        if !project::settings_are_authoritative(self.db, self.db.project()) {
+        if !project::apps_and_engines_are_authoritative(self.db, self.db.project()) {
             return;
         }
         self.decides(&[&UNKNOWN_TEMPLATE_LIBRARY]);
@@ -511,7 +511,7 @@ impl Checker<'_> {
     // ---- 8. a static file that is not there --------------------------------
 
     fn unresolved_static_files(&mut self) {
-        if !project::settings_are_authoritative(self.db, self.db.project()) {
+        if !project::static_directories_are_authoritative(self.db, self.db.project()) {
             return;
         }
         self.decides(&[&UNRESOLVED_STATIC_FILE]);
@@ -3105,23 +3105,34 @@ mod tests {
     }
 
     fn compiled_at(settings: &str, path: &str, template: &str) -> TemplateTest {
-        TemplateTest::with_site_packages(
-            &[
-                (
-                    "manage.py",
-                    "
+        compiled_among(settings, &[], &[], path, template)
+    }
+
+    /// [`compiled_at`], with `sources` beside the project's own modules and `installed` beside
+    /// django
+    fn compiled_among(
+        settings: &str,
+        sources: &[(&str, &str)],
+        installed: &[(&str, &str)],
+        path: &str,
+        template: &str,
+    ) -> TemplateTest {
+        let mut project = vec![
+            (
+                "manage.py",
+                "
                     import os
 
                     os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')
                     ",
-                ),
-                ("project/__init__.py", ""),
-                ("project/settings.py", settings),
-                ("shop/__init__.py", ""),
-                ("shop/templatetags/__init__.py", ""),
-                (
-                    "shop/templatetags/shop_tags.py",
-                    "
+            ),
+            ("project/__init__.py", ""),
+            ("project/settings.py", settings),
+            ("shop/__init__.py", ""),
+            ("shop/templatetags/__init__.py", ""),
+            (
+                "shop/templatetags/shop_tags.py",
+                "
                     from django import template
 
                     register = template.Library()
@@ -3139,10 +3150,10 @@ mod tests {
                     @register.tag
                     def swallow(parser, token): ...
                     ",
-                ),
-                (
-                    "shop/templatetags/cards.py",
-                    "
+            ),
+            (
+                "shop/templatetags/cards.py",
+                "
                     from django import template
 
                     register = template.Library()
@@ -3169,10 +3180,10 @@ mod tests {
                     @register.simple_tag(takes_context=True)
                     def broken(label): ...
                     ",
-                ),
-                (
-                    "shop/templatetags/odd.py",
-                    "
+            ),
+            (
+                "shop/templatetags/odd.py",
+                "
                     from django import template
 
                     register = template.Library()
@@ -3180,10 +3191,10 @@ mod tests {
                     for name in ['a', 'b']:
                         register.filter(name, lambda value: value)
                     ",
-                ),
-                (
-                    "shop/templatetags/twice.py",
-                    "
+            ),
+            (
+                "shop/templatetags/twice.py",
+                "
                     from django import template
 
                     def echo(value): ...
@@ -3197,10 +3208,10 @@ mod tests {
                     register = template.Library()
                     register.filter('second', echo)
                     ",
-                ),
-                (
-                    "shop/templatetags/replaced.py",
-                    "
+            ),
+            (
+                "shop/templatetags/replaced.py",
+                "
                     from django import template
 
                     register = template.Library()
@@ -3247,10 +3258,10 @@ mod tests {
                         @register.simple_tag(name='later_tag')
                         def later_tag_last(a): ...
                     ",
-                ),
-                (
-                    "shop/templatetags/aliased.py",
-                    "
+            ),
+            (
+                "shop/templatetags/aliased.py",
+                "
                     from django import template
 
                     def pair(value, arg): ...
@@ -3263,10 +3274,10 @@ mod tests {
 
                     lib.filter('pair', pair)
                     ",
-                ),
-                (
-                    "shop/templatetags/made_as.py",
-                    "
+            ),
+            (
+                "shop/templatetags/made_as.py",
+                "
                     from django import template
 
                     def loud(value): ...
@@ -3276,10 +3287,10 @@ mod tests {
                     register.filter('loud', loud)
                     lib.filter('louder', loud)
                     ",
-                ),
-                (
-                    "shop/templatetags/rebound.py",
-                    "
+            ),
+            (
+                "shop/templatetags/rebound.py",
+                "
                     from django import template
 
                     def shout(value): ...
@@ -3289,10 +3300,10 @@ mod tests {
                     lib.filter('shout', shout)
                     lib = template.Library()
                     ",
-                ),
-                (
-                    "shop/templatetags/too_soon.py",
-                    "
+            ),
+            (
+                "shop/templatetags/too_soon.py",
+                "
                     from django import template
 
                     def shout(value): ...
@@ -3301,10 +3312,10 @@ mod tests {
                     register.filter('shout', shout)
                     register = lib
                     ",
-                ),
-                (
-                    "shop/templatetags/set_up.py",
-                    "
+            ),
+            (
+                "shop/templatetags/set_up.py",
+                "
                     from django import template
 
                     def shout(value): ...
@@ -3315,10 +3326,10 @@ mod tests {
                     register = template.Library()
                     set_up()
                     ",
-                ),
-                (
-                    "shop/templatetags/named.py",
-                    "
+            ),
+            (
+                "shop/templatetags/named.py",
+                "
                     from django import template
 
                     register = template.Library()
@@ -3328,10 +3339,10 @@ mod tests {
                     register.filter(loud.__name__, loud)
                     register.filter('unkept')
                     ",
-                ),
-                (
-                    "shop/templatetags/calls.py",
-                    "
+            ),
+            (
+                "shop/templatetags/calls.py",
+                "
                     from django import template
 
                     register = template.Library()
@@ -3360,15 +3371,17 @@ mod tests {
                     register.simple_block_tag(boxed, name='boxx')
                     register.simple_block_tag(end_name='stop')(boxed)
                     ",
-                ),
-                (
-                    "shop/templates/shop/base.html",
-                    "{% block a %}{% endblock %}",
-                ),
-                (path, template),
-            ],
-            COMPILING_DJANGO,
-        )
+            ),
+            (
+                "shop/templates/shop/base.html",
+                "{% block a %}{% endblock %}",
+            ),
+        ];
+        project.extend_from_slice(sources);
+        project.push((path, template));
+        let mut django = COMPILING_DJANGO.to_vec();
+        django.extend_from_slice(installed);
+        TemplateTest::with_site_packages(&project, &django)
     }
 
     #[test]
@@ -3652,8 +3665,245 @@ mod tests {
 
     #[test]
     fn a_template_is_checked_where_every_engine_is_djangos_whatever_their_directories() {
-        // `os.path.join` is not read, so where the engine loads from is not known, but no
-        // engine of another language is there to load the file instead
+        // a directory out of the environment is not read, so where the engine loads from is not
+        // known, but no engine of another language is there to load the file instead. django's
+        // own compile isn't run where a directory can't be named, and the tag is reported by name
+        let settings = |directory: &str| {
+            format!(
+                "
+                import os
+
+                BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+                INSTALLED_APPS = ['shop']
+
+                TEMPLATES = [
+                    {{
+                        'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                        'DIRS': [{directory}],
+                        'APP_DIRS': True,
+                    }},
+                ]
+                "
+            )
+        };
+        assert_eq!(
+            compiled_at(
+                &settings("os.environ['TEMPLATE_ROOT']"),
+                "templates/page.html",
+                JINJA_TEMPLATE
+            )
+            .diagnostics(),
+            ["unknown-template-tag Error: no template tag named `set` [set]"]
+        );
+        // a directory joined the `os.path` way is read, and holds the file
+        assert_eq!(
+            compiled_at(
+                &settings("os.path.join(BASE_DIR, 'templates')"),
+                "templates/page.html",
+                JINJA_TEMPLATE
+            )
+            .diagnostics(),
+            ["unknown-template-tag Error: no template tag named `set` [{% set total = 3 %}]"]
+        );
+    }
+
+    #[test]
+    fn a_template_no_engine_is_seen_to_load_beside_a_jinja2_engine_is_not_checked() {
+        // where the django engine's directory is not read, and the jinja one's doesn't hold the
+        // file, nothing says django loads it rather than nothing does. where it is read and
+        // doesn't hold the file either, no engine loads it
+        for directory in [
+            "os.environ['TEMPLATE_ROOT']",
+            "os.path.join(BASE_DIR, 'templates', 'django')",
+        ] {
+            let settings = format!(
+                "
+                import os
+
+                BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+                INSTALLED_APPS = ['shop']
+
+                TEMPLATES = [
+                    {{
+                        'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                        'DIRS': [{directory}],
+                    }},
+                    {{'BACKEND': 'django.template.backends.jinja2.Jinja2', 'DIRS': ['/src/jinja']}},
+                ]
+                "
+            );
+            assert_eq!(
+                compiled_at(&settings, "templates/page.html", JINJA_TEMPLATE).diagnostics(),
+                Vec::<String>::new(),
+                "{directory}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_template_is_not_checked_where_a_jinja2_engine_loads_from_a_directory_nothing_reads() {
+        let settings = |directory: &str| {
+            format!(
+                "
+                import os
+
+                BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+                INSTALLED_APPS = ['shop']
+
+                TEMPLATES = [
+                    {{'BACKEND': 'django.template.backends.jinja2.Jinja2', 'DIRS': [{directory}]}},
+                    {{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True}},
+                ]
+                "
+            )
+        };
+        // a directory out of the environment may be any, the app's among them
+        let unread = settings("os.environ['JINJA_ROOT']");
+        assert_eq!(
+            compiled_at(&unread, "templates/page.html", JINJA_TEMPLATE).diagnostics(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            compiled_at(&unread, "shop/templates/shop/page.html", JINJA_TEMPLATE).diagnostics(),
+            Vec::<String>::new()
+        );
+        // one joined the `os.path` way is read: jinja loads `templates`, and the app's
+        // `templates` is django's alone. beside a jinja engine django's own compile isn't run,
+        // and the tag is reported by its name
+        let joined = settings("os.path.join(BASE_DIR, 'templates')");
+        assert_eq!(
+            compiled_at(&joined, "templates/page.html", JINJA_TEMPLATE).diagnostics(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            compiled_at(&joined, "shop/templates/shop/page.html", JINJA_TEMPLATE).diagnostics(),
+            ["unknown-template-tag Error: no template tag named `set` [set]"]
+        );
+    }
+
+    /// the engine every test of a setting bound more than once runs: django's own, loading the
+    /// apps' `templates` directories
+    const APP_DIRS_ENGINE: &str = "TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True}]";
+
+    /// what django reports in [`JINJA_TEMPLATE`] once it compiles it
+    const SET_REPORTED: &str =
+        "unknown-template-tag Error: no template tag named `set` [{% set total = 3 %}]";
+
+    #[test]
+    fn a_setting_assigned_twice_holds_what_was_assigned_last() {
+        for apps in [
+            "INSTALLED_APPS = ['shop']\nINSTALLED_APPS = ['shop']",
+            "INSTALLED_APPS = ['nothing']\nINSTALLED_APPS = ['shop']",
+        ] {
+            let settings = format!("{apps}\n{APP_DIRS_ENGINE}\n");
+            assert_eq!(
+                compiled_at(&settings, "shop/templates/shop/page.html", JINJA_TEMPLATE)
+                    .diagnostics(),
+                [SET_REPORTED],
+                "{apps}"
+            );
+        }
+    }
+
+    #[test]
+    fn engines_assigned_twice_are_the_ones_assigned_last() {
+        let jinja =
+            "TEMPLATES = [{'BACKEND': 'django.template.backends.jinja2.Jinja2', 'APP_DIRS': True}]";
+        let settings = format!("INSTALLED_APPS = ['shop']\n{jinja}\n{APP_DIRS_ENGINE}\n");
+        assert_eq!(
+            compiled_at(&settings, "shop/templates/shop/page.html", JINJA_TEMPLATE).diagnostics(),
+            [SET_REPORTED]
+        );
+    }
+
+    #[test]
+    fn engines_that_each_name_builtins_are_read_in_full() {
+        let settings = "
+            INSTALLED_APPS = ['shop']
+
+            TEMPLATES = [
+                {
+                    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                    'NAME': 'first',
+                    'APP_DIRS': True,
+                    'OPTIONS': {'builtins': ['shop.templatetags.shop_tags']},
+                },
+                {
+                    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                    'NAME': 'second',
+                    'OPTIONS': {'builtins': ['shop.templatetags.shop_tags']},
+                },
+            ]
+            ";
+        assert_eq!(
+            compiled_at(settings, "shop/templates/shop/page.html", JINJA_TEMPLATE).diagnostics(),
+            [SET_REPORTED]
+        );
+    }
+
+    #[test]
+    fn a_settings_module_reads_what_it_star_imports() {
+        // the module `DJANGO_SETTINGS_MODULE` names takes `BASE_DIR` and the apps from its base
+        let base = "
+            from pathlib import Path
+
+            BASE_DIR = Path(__file__).resolve().parent.parent
+
+            INSTALLED_APPS = ['shop']
+            ";
+        let settings = "
+            from project.base import *
+
+            TEMPLATES = [
+                {
+                    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                    'DIRS': [BASE_DIR / 'templates'],
+                    'APP_DIRS': True,
+                },
+            ]
+            ";
+        assert_eq!(
+            compiled_among(
+                settings,
+                &[("project/base.py", base)],
+                &[],
+                "shop/templates/shop/page.html",
+                JINJA_TEMPLATE
+            )
+            .diagnostics(),
+            [SET_REPORTED]
+        );
+    }
+
+    #[test]
+    fn a_template_only_a_star_imported_base_renders_as_django_s_is_not_checked() {
+        // the module django runs under replaces the base's engines with jinja's, which loads from
+        // the apps' `jinja2` directories, so the app's `templates` are no engine's of its. run
+        // under the base, which binds engines of its own, django would compile the template, but
+        // with the apps and libraries of the base, which are not the ones read
+        let base = format!("INSTALLED_APPS = ['shop']\n{APP_DIRS_ENGINE}\n");
+        let settings = "from project.base import *\n\
+                        TEMPLATES = [{'BACKEND': 'django.template.backends.jinja2.Jinja2', \
+                        'APP_DIRS': True}]\n";
+        assert_eq!(
+            compiled_among(
+                settings,
+                &[("project/base.py", &base)],
+                &[],
+                "shop/templates/shop/page.html",
+                JINJA_TEMPLATE,
+            )
+            .diagnostics(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_directory_joined_the_os_path_way_is_one_a_template_name_is_looked_up_in() {
+        // the form `startproject` wrote before django 3.1
         let settings = "
             import os
 
@@ -3670,59 +3920,149 @@ mod tests {
             ]
             ";
         assert_eq!(
-            compiled_at(settings, "templates/page.html", JINJA_TEMPLATE).diagnostics(),
-            ["unknown-template-tag Error: no template tag named `set` [{% set total = 3 %}]"]
+            compiled_among(
+                settings,
+                &[("templates/base.html", "")],
+                &[],
+                "shop/templates/shop/page.html",
+                "{% include 'base.html' %}{% include 'gone.html' %}",
+            )
+            .diagnostics(),
+            ["unresolved-template Error: no template named `gone.html` [gone.html]"]
         );
     }
 
     #[test]
-    fn a_template_no_engine_is_seen_to_load_beside_a_jinja2_engine_is_not_checked() {
-        // the django engine's directory is not read, and the jinja one's doesn't hold the file:
-        // nothing says django loads it rather than nothing does
-        let settings = "
+    fn a_directory_that_cannot_be_told_costs_only_what_is_looked_up_in_it() {
+        // which directory `ROOT` is depends on the environment django is run in: a template of
+        // that name may be in it, and a static file may be in the other, but the tags are told
+        let template = "{% load static %}{% include 'missing.html' %}{% static 'missing.css' %}\
+                        {% set total = 3 %}";
+        for (settings, reported) in [
+            (
+                "
             import os
 
-            BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if os.environ.get('LOCAL'):
+                ROOT = '/src/local'
+            else:
+                ROOT = '/src/shared'
 
             INSTALLED_APPS = ['shop']
 
             TEMPLATES = [
                 {
                     'BACKEND': 'django.template.backends.django.DjangoTemplates',
-                    'DIRS': [os.path.join(BASE_DIR, 'templates', 'django')],
+                    'DIRS': [ROOT],
+                    'APP_DIRS': True,
                 },
-                {'BACKEND': 'django.template.backends.jinja2.Jinja2', 'DIRS': ['/src/jinja']},
             ]
-            ";
-        assert_eq!(
-            compiled_at(settings, "templates/page.html", JINJA_TEMPLATE).diagnostics(),
-            Vec::<String>::new()
-        );
-    }
 
-    #[test]
-    fn a_template_is_not_checked_where_a_jinja2_engine_loads_from_a_directory_nothing_reads() {
-        let settings = "
+            STATICFILES_DIRS = [ROOT]
+            ",
+                SET_REPORTED,
+            ),
+            // where a directory can't be named at all, django's own compile of the template isn't
+            // run, and the tag is reported by its name
+            (
+                "
             import os
-
-            BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
             INSTALLED_APPS = ['shop']
 
             TEMPLATES = [
                 {
-                    'BACKEND': 'django.template.backends.jinja2.Jinja2',
-                    'DIRS': [os.path.join(BASE_DIR, 'templates')],
+                    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                    'DIRS': [os.environ['TEMPLATE_ROOT']],
+                    'APP_DIRS': True,
                 },
-                {'BACKEND': 'django.template.backends.django.DjangoTemplates', 'APP_DIRS': True},
             ]
-            ";
-        assert_eq!(
-            compiled_at(settings, "templates/page.html", JINJA_TEMPLATE).diagnostics(),
-            Vec::<String>::new()
+
+            STATICFILES_DIRS = [os.environ['STATIC_ROOT']]
+            ",
+                "unknown-template-tag Error: no template tag named `set` [set]",
+            ),
+        ] {
+            assert_eq!(
+                compiled_at(settings, "shop/templates/shop/page.html", template).diagnostics(),
+                [reported],
+                "{settings}"
+            );
+        }
+    }
+
+    /// an app with a tag library of its own, installed beside django
+    const WIDGETS_APP: &[(&str, &str)] = &[
+        ("widgets/__init__.py", ""),
+        ("widgets/templatetags/__init__.py", ""),
+        (
+            "widgets/templatetags/widgets.py",
+            "
+            from django import template
+
+            register = template.Library()
+
+            @register.filter
+            def shout(value): ...
+            ",
+        ),
+    ];
+
+    #[test]
+    fn an_app_installed_by_any_statement_django_runs_brings_its_libraries() {
+        for apps in [
+            "INSTALLED_APPS = ['shop']\nINSTALLED_APPS += ['widgets']",
+            "INSTALLED_APPS = ['shop']\nINSTALLED_APPS.append('widgets')",
+            "INSTALLED_APPS: list[str] = ['shop', 'widgets']",
+            "import os\nif os.environ.get('LOCAL'):\n    INSTALLED_APPS = ['shop', 'widgets']\n\
+             else:\n    INSTALLED_APPS = ['shop', 'widgets']",
+            "def apps():\n    return ['shop', 'widgets']\nINSTALLED_APPS = apps()",
+        ] {
+            let settings = format!("{apps}\n{APP_DIRS_ENGINE}\n");
+            let diagnostics = compiled_among(
+                &settings,
+                &[],
+                WIDGETS_APP,
+                "shop/templates/shop/page.html",
+                "{% load widgets %}{{ title|shout }}",
+            )
+            .diagnostics();
+            assert_eq!(diagnostics, Vec::<String>::new(), "{apps}");
+        }
+    }
+
+    #[test]
+    fn a_setting_reassigned_from_its_own_value_holds_the_new_value() {
+        let settings = format!(
+            "INSTALLED_APPS = ['shop']\nINSTALLED_APPS = INSTALLED_APPS + ['widgets']\n\
+             {APP_DIRS_ENGINE}\n"
         );
         assert_eq!(
-            compiled_at(settings, "shop/templates/shop/page.html", JINJA_TEMPLATE).diagnostics(),
+            compiled_among(
+                &settings,
+                &[],
+                WIDGETS_APP,
+                "shop/templates/shop/page.html",
+                "{% load widgets %}{{ title|shout }}{% set total = 3 %}",
+            )
+            .diagnostics(),
+            [SET_REPORTED]
+        );
+    }
+
+    #[test]
+    fn an_app_a_star_imported_base_installs_brings_its_libraries() {
+        let base = "INSTALLED_APPS = ['shop', 'widgets']";
+        let settings = format!("from project.base import *\n{APP_DIRS_ENGINE}\n");
+        assert_eq!(
+            compiled_among(
+                &settings,
+                &[("project/base.py", base)],
+                WIDGETS_APP,
+                "shop/templates/shop/page.html",
+                "{% load widgets %}{{ title|shout }}",
+            )
+            .diagnostics(),
             Vec::<String>::new()
         );
     }

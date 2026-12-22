@@ -24,6 +24,8 @@ use ty_python_core::{ProgramFile, semantic_index};
 
 use ruff_python_ast::{self as ast, Expr, ExprRef};
 
+use crate::semantic_model::HasType;
+use crate::types::Type;
 use crate::types::ide_support::{
     decorated_function, definitions_for_attribute, definitions_for_context_sensitive_name,
     definitions_for_name,
@@ -280,18 +282,32 @@ pub fn single_definition<'db>(
 }
 
 /// the qualified name of what `call` calls, where every definition of its callee declares the
-/// same one
+/// same one, or where they declare several and the checker infers the callee to be the function
+/// one of them declares
+///
+/// the definitions are every one a name may be bound by, whatever the platform or the version
+/// a branch is for, so `os.path.join` has `posixpath`'s and `ntpath`'s. the inferred type is the
+/// one python reaches under the configured platform
 pub fn callee(db: &dyn Db, model: &SemanticModel<'_>, call: &ast::ExprCall) -> Option<String> {
     let definitions = expression_definitions(
         model,
         call.func.as_ref().into(),
         ImportAliasResolution::ResolveAliases,
     )?;
-    let mut names = definitions.iter().map(|resolved| {
-        declaration(db, resolved).and_then(|declaration| declaration.qualified_name)
-    });
-    let first = names.next()??;
-    names
-        .all(|other| other.as_ref() == Some(&first))
-        .then_some(first)
+    let names = definitions
+        .iter()
+        .map(|resolved| {
+            declaration(db, resolved).and_then(|declaration| declaration.qualified_name)
+        })
+        .collect::<Option<Vec<String>>>()?;
+    let (first, rest) = names.split_first()?;
+    if rest.iter().all(|other| other == first) {
+        return Some(first.clone());
+    }
+    let Some(Type::FunctionLiteral(function)) = call.func.inferred_type(model) else {
+        return None;
+    };
+    definition_declaration(db, function.definition(db))
+        .and_then(|declaration| declaration.qualified_name)
+        .filter(|inferred| names.contains(inferred))
 }

@@ -256,6 +256,7 @@ pub fn django_template_diagnostics(db: &dyn Db, file: File) -> Vec<Diagnostic> {
     // `{% set %}` is no error to the engine that renders it
     if !project::has_django(db, db.project())
         || engines::rendering(db, file) != engines::Rendering::Django
+        || !engines::checked_settings_render(db, file)
     {
         return Vec::new();
     }

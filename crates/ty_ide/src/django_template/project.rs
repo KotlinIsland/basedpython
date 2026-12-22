@@ -33,6 +33,8 @@ use ty_project::{Db, Project};
 use ty_python_core::definition::DefinitionKind;
 use ty_python_semantic::ProgramEnvironment;
 use ty_python_semantic::SemanticModel;
+use ty_python_semantic::django_registry::Settings;
+use ty_python_semantic::django_registry::settings::{Entry, Value};
 use ty_python_semantic::django_settings::{self as settings_source, SettingsNaming};
 use ty_python_semantic::types::ide_support::{
     ImportAliasResolution, ResolvedDefinition, definitions_for_attribute, definitions_for_name,
@@ -751,7 +753,7 @@ pub(crate) fn static_files(db: &dyn Db, project: Project) -> Box<[DiscoveredFile
     )
 }
 
-/// whether everything the settings say about the project was worked out
+/// whether everything the settings say about the project's templates was worked out
 ///
 /// what the templates, the static files and the tag libraries are discovered
 /// from is a union of what the convention finds and what the settings name,
@@ -760,8 +762,17 @@ pub(crate) fn static_files(db: &dyn Db, project: Project) -> Box<[DiscoveredFile
 /// nothing is missing, and only a settings module read all the way through gives
 /// it — without one there is no `INSTALLED_APPS`, and without that an installed
 /// app's own templates and libraries are somewhere nothing here will ever look.
-#[salsa::tracked(returns(copy))]
+/// a check that looks nothing up in the template directories reads only
+/// [`apps_and_engines_are_authoritative`]
 pub(crate) fn settings_are_authoritative(db: &dyn Db, project: Project) -> bool {
+    apps_and_engines_are_authoritative(db, project)
+        && django_settings(db, project).template_dirs_read
+}
+
+/// whether the apps the settings install, and the libraries and loaders their
+/// template engines are given, were all worked out
+#[salsa::tracked(returns(copy))]
+pub(crate) fn apps_and_engines_are_authoritative(db: &dyn Db, project: Project) -> bool {
     let Some(importing) = *settings_file(db, project) else {
         return false;
     };
@@ -772,6 +783,12 @@ pub(crate) fn settings_are_authoritative(db: &dyn Db, project: Project) -> bool 
             .installed_apps
             .iter()
             .all(|app| app_package(db, importing, app).is_some())
+}
+
+/// whether every directory a static file may be found in was worked out, on top
+/// of [`apps_and_engines_are_authoritative`]
+pub(crate) fn static_directories_are_authoritative(db: &dyn Db, project: Project) -> bool {
+    apps_and_engines_are_authoritative(db, project) && django_settings(db, project).static_dirs_read
 }
 
 /// the file a template name resolves to
@@ -2099,6 +2116,10 @@ fn app_directories(db: &dyn Db, project: Project, apps: &[CompactString]) -> Box
 
 /// what the project's django settings module says about where its files live
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per part of the settings that may not be read"
+)]
 struct DjangoSettings {
     /// the directories `TEMPLATES[*]["DIRS"]` names
     template_dirs: Box<[SystemPathBuf]>,
@@ -2116,12 +2137,18 @@ struct DjangoSettings {
     /// the functions `TEMPLATES[*]["OPTIONS"]["context_processors"]` names, whose
     /// returned names every template is rendered with
     context_processors: Box<[CompactString]>,
-    /// whether every directory and module the settings name was worked out
+    /// whether `INSTALLED_APPS`, and what `TEMPLATES` says of the libraries and
+    /// loaders of each engine, were worked out in full
     ///
-    /// a `DIRS` entry built from an environment variable, or an engine that
-    /// configures its own `loaders`, leaves django loading from somewhere this
-    /// has no way to look — which is a template set nothing may call complete.
+    /// an app whose entry can't be read, or an engine that configures its own
+    /// `loaders`, leaves django loading from somewhere this has no way to look,
+    /// which is a set of libraries and templates nothing may call complete
     read_in_full: bool,
+    /// whether every directory `TEMPLATES` names, and whether each engine
+    /// searches the apps, were worked out
+    template_dirs_read: bool,
+    /// whether every directory `STATICFILES_DIRS` names was worked out
+    static_dirs_read: bool,
 }
 
 impl Default for DjangoSettings {
@@ -2136,16 +2163,22 @@ impl Default for DjangoSettings {
             context_processors: Box::default(),
             // the settings that were read, all none of them, were read in full
             read_in_full: true,
+            template_dirs_read: true,
+            static_dirs_read: true,
         }
     }
 }
 
-/// what the project's settings module says
+/// what the project's settings module holds once it has run
 ///
-/// only the module `DJANGO_SETTINGS_MODULE` names is read. a settings module
-/// ending in `from .local import *` is a common enough shape, but following it
-/// would mean deciding which of two disagreeing values django ends up with, so
-/// it is not followed and the named module's own answer stands.
+/// each setting is the value the module binds it to once python has run it top
+/// to bottom ([`Settings`]), with django's default for one it leaves alone. a
+/// setting whose value can't be told leaves unread only what depends on it: an
+/// unreadable `STATICFILES_DIRS` costs the static files, not the tag libraries
+///
+/// where that value can't follow a directory, one the module's own text names
+/// is still discovered ([`DirectoryReader`]), but is not one any answer may
+/// count on
 #[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
 fn django_settings(db: &dyn Db, project: Project) -> DjangoSettings {
     let Some(file) = *settings_file(db, project) else {
@@ -2154,20 +2187,226 @@ fn django_settings(db: &dyn Db, project: Project) -> DjangoSettings {
     let Some(path) = file.path(db).as_system_path() else {
         return DjangoSettings::default();
     };
+    let root = project.root(db);
+    let importing = ImportingFile::File(file, db.program_file(file).resolver_environment(db));
+    let held = Settings::new(db, importing, file);
 
-    let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+    let mut settings = DjangoSettings::default();
+    let mut template_dirs = Vec::new();
+    let mut static_dirs = Vec::new();
 
-    let mut reader = SettingsReader {
-        paths: PathEvaluator {
-            file: path.to_path_buf(),
-            root: project.root(db).to_path_buf(),
-            names: FxHashMap::default(),
-        },
-        settings: DjangoSettings::default(),
+    match Held::of(&held, INSTALLED_APPS_SETTING) {
+        Held::Bound(Value::Seq(apps)) => {
+            settings.installed_apps = strings(apps, &mut settings.read_in_full);
+        }
+        // the apps it starts with are installed, and what follows them can't be told
+        Held::Bound(Value::Prefix(apps)) => {
+            settings.installed_apps = strings(apps, &mut settings.read_in_full);
+            settings.read_in_full = false;
+        }
+        Held::Default => {}
+        Held::Bound(_) | Held::Unknown => settings.read_in_full = false,
+    }
+
+    if let Held::Bound(Value::Str(root_urlconf, _)) = Held::of(&held, ROOT_URLCONF_SETTING) {
+        settings.root_urlconf = Some(root_urlconf.clone());
+    }
+
+    match Held::of(&held, TEMPLATES_SETTING) {
+        Held::Bound(Value::Seq(engines)) => {
+            for engine in engines {
+                settings.engine(engine, root, &mut template_dirs);
+            }
+        }
+        Held::Default => {}
+        Held::Bound(_) | Held::Unknown => {
+            settings.read_in_full = false;
+            settings.template_dirs_read = false;
+        }
+    }
+
+    match Held::of(&held, STATICFILES_DIRS_SETTING) {
+        Held::Bound(Value::Seq(directories)) => {
+            for directory in directories {
+                settings.static_dirs_read &= push_directory(directory, root, &mut static_dirs);
+            }
+        }
+        Held::Default => {}
+        Held::Bound(_) | Held::Unknown => settings.static_dirs_read = false,
+    }
+
+    // where the value above can't follow the directories, the ones the module
+    // writes out are discovered all the same, in the order it writes them
+    if !settings.template_dirs_read || !settings.static_dirs_read {
+        let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
+        let mut reader = DirectoryReader {
+            paths: PathEvaluator {
+                file: path.to_path_buf(),
+                root: root.to_path_buf(),
+                names: FxHashMap::default(),
+            },
+            template_dirs: Vec::new(),
+            static_dirs: Vec::new(),
+        };
+        reader.read(parsed.suite());
+        if !settings.template_dirs_read {
+            template_dirs = written_first(reader.template_dirs, template_dirs);
+        }
+        if !settings.static_dirs_read {
+            static_dirs = written_first(reader.static_dirs, static_dirs);
+        }
+    }
+
+    settings.template_dirs = template_dirs.into_boxed_slice();
+    settings.static_dirs = static_dirs.into_boxed_slice();
+    settings
+}
+
+/// the directories `written` names, then those of `held` it doesn't
+fn written_first(mut written: Vec<SystemPathBuf>, held: Vec<SystemPathBuf>) -> Vec<SystemPathBuf> {
+    for directory in held {
+        if !written.contains(&directory) {
+            written.push(directory);
+        }
+    }
+    written
+}
+
+impl DjangoSettings {
+    /// read what one entry of `TEMPLATES` says
+    fn engine(&mut self, engine: &Value, root: &SystemPath, dirs: &mut Vec<SystemPathBuf>) {
+        let Value::Dict(entries) = engine else {
+            self.read_in_full = false;
+            self.template_dirs_read = false;
+            return;
+        };
+
+        match item(entries, DIRS_KEY) {
+            None => {}
+            Some(Value::Seq(directories)) => {
+                for directory in directories {
+                    self.template_dirs_read &= push_directory(directory, root, dirs);
+                }
+            }
+            Some(_) => self.template_dirs_read = false,
+        }
+
+        match item(entries, APP_DIRS_KEY).map_or(Some(false), Value::truthiness) {
+            Some(searched) => self.app_directories |= searched,
+            None => self.template_dirs_read = false,
+        }
+
+        match item(entries, OPTIONS_KEY) {
+            None => {}
+            Some(Value::Dict(options)) => self.options(options),
+            Some(_) => self.read_in_full = false,
+        }
+    }
+
+    /// read the engine options that matter here
+    ///
+    /// `builtins` is one: a module it names is loaded into every template the
+    /// engine renders, so nothing in a template has to `{% load %}` it.
+    /// `context_processors` is the other, and names the functions whose result
+    /// every template is rendered with.
+    fn options(&mut self, options: &[Entry]) {
+        let mut always_loaded: Vec<CompactString> = self.always_loaded.to_vec();
+        let mut context_processors: Vec<CompactString> = self.context_processors.to_vec();
+
+        for Entry { key, value, .. } in options {
+            match key.as_str() {
+                BUILTINS_OPTION => match value {
+                    Value::Seq(modules) => {
+                        always_loaded.extend(strings(modules, &mut self.read_in_full));
+                    }
+                    _ => self.read_in_full = false,
+                },
+                // a processor that can't be read costs a name nothing reports
+                // against, so it leaves the settings authoritative as they were
+                CONTEXT_PROCESSORS_OPTION => {
+                    if let Value::Seq(processors) = value {
+                        let mut read = true;
+                        context_processors.extend(strings(processors, &mut read));
+                    }
+                }
+                // an engine listing its own loaders loads from wherever they say,
+                // which need not be a directory at all
+                LOADERS_OPTION => self.read_in_full = false,
+                _ => {}
+            }
+        }
+
+        self.always_loaded = always_loaded.into_boxed_slice();
+        self.context_processors = context_processors.into_boxed_slice();
+    }
+}
+
+/// what the settings module holds for a setting once it has run
+enum Held<'a> {
+    /// the value it binds the setting to
+    Bound(&'a Value),
+    /// django's default, as the module binds nothing to the setting
+    Default,
+    /// a value that can't be told
+    Unknown,
+}
+
+impl<'a> Held<'a> {
+    fn of<'db: 'a>(settings: &Settings<'a, 'db>, name: &str) -> Self {
+        if let Some(value) = settings.value(name) {
+            return Self::Bound(value);
+        }
+        if settings
+            .undecided
+            .borrow()
+            .iter()
+            .any(|undecided| undecided == name)
+        {
+            Self::Unknown
+        } else {
+            Self::Default
+        }
+    }
+}
+
+/// the strings of `values`, with `read` cleared where one of them isn't a string
+fn strings(values: &[Value], read: &mut bool) -> Box<[CompactString]> {
+    values
+        .iter()
+        .filter_map(|value| match value {
+            Value::Str(text, _) => Some(text.clone()),
+            _ => {
+                *read = false;
+                None
+            }
+        })
+        .collect()
+}
+
+/// the value a dict holds under `key`
+fn item<'a>(entries: &'a [Entry], key: &str) -> Option<&'a Value> {
+    entries
+        .iter()
+        .find(|entry| entry.key == key)
+        .map(|entry| &entry.value)
+}
+
+/// add the directory `value` names to `directories`, and say whether it is the
+/// directory django loads from
+///
+/// a relative one is taken against the project's root to be discovered at all,
+/// but django takes it against the directory it is started in, which nothing
+/// here knows
+fn push_directory(value: &Value, root: &SystemPath, directories: &mut Vec<SystemPathBuf>) -> bool {
+    let (Value::Str(path, _) | Value::Path(path)) = value else {
+        return false;
     };
-    reader.read(parsed.suite());
-
-    reader.settings
+    let path = SystemPath::new(path.as_str());
+    let directory = SystemPath::absolute(path, root);
+    if !directories.contains(&directory) {
+        directories.push(directory);
+    }
+    path.is_absolute()
 }
 
 /// the settings module the project points `DJANGO_SETTINGS_MODULE` at
@@ -2279,23 +2518,19 @@ pub(crate) fn settings_naming(db: &dyn Db, project: Project) -> Box<[SettingsNam
     settings_source::settings_namings(db, &project.source_files(db)).into_boxed_slice()
 }
 
-/// reads a settings module's assignments into the settings that matter here
-struct SettingsReader {
+/// reads the directories a settings module writes out at its top level
+///
+/// only `NAME = value` is followed, the last of each setting standing. this is
+/// for discovery, which a directory too many costs a suggestion: which
+/// directories django loads from is [`django_settings`]'s to say
+struct DirectoryReader {
     paths: PathEvaluator,
-    settings: DjangoSettings,
+    template_dirs: Vec<SystemPathBuf>,
+    static_dirs: Vec<SystemPathBuf>,
 }
 
-impl SettingsReader {
-    /// read every setting the module assigns at its top level
-    ///
-    /// a setting written any other way — built up by a helper, mutated after the
-    /// fact as `TEMPLATES[0]["DIRS"] += …` — is not read, and contributes
-    /// nothing rather than something wrong.
+impl DirectoryReader {
     fn read(&mut self, body: &[Stmt]) {
-        let mut template_dirs = Vec::new();
-        let mut static_dirs = Vec::new();
-        let mut installed_apps = Vec::new();
-
         for statement in body {
             let Stmt::Assign(assign) = statement else {
                 continue;
@@ -2305,109 +2540,45 @@ impl SettingsReader {
             };
 
             match target.id.as_str() {
-                TEMPLATES_SETTING => self.engines(&assign.value, &mut template_dirs),
-                STATICFILES_DIRS_SETTING => static_dirs.extend(self.directories(&assign.value)),
-                INSTALLED_APPS_SETTING => {
-                    let named = elements(&assign.value);
-                    installed_apps.extend(named.iter().filter_map(string_literal));
-                    // an app whose entry isn't written out is an app whose
-                    // templates and libraries are not in the answer
-                    self.settings.read_in_full &= installed_apps.len() == named.len();
-                }
-                ROOT_URLCONF_SETTING => {
-                    self.settings.root_urlconf = string_literal(&assign.value);
-                }
+                TEMPLATES_SETTING => self.template_dirs = self.engines(&assign.value),
+                STATICFILES_DIRS_SETTING => self.static_dirs = self.directories(&assign.value),
                 // any other name may be the `BASE_DIR` the directories above are
                 // written against, so it is worked out in case one of them is
-                _ => {
-                    if let Some(path) = self.paths.path(&assign.value) {
+                _ => match self.paths.path(&assign.value) {
+                    Some(path) => {
                         self.paths.names.insert(target.id.to_compact_string(), path);
                     }
-                }
+                    None => {
+                        self.paths.names.remove(target.id.as_str());
+                    }
+                },
             }
         }
-
-        self.settings.template_dirs = template_dirs.into_boxed_slice();
-        self.settings.static_dirs = static_dirs.into_boxed_slice();
-        self.settings.installed_apps = installed_apps.into_boxed_slice();
     }
 
-    /// read the `DIRS` and `APP_DIRS` of every configured template engine
-    fn engines(&mut self, expr: &Expr, dirs: &mut Vec<SystemPathBuf>) {
+    /// the `DIRS` of every template engine
+    fn engines(&self, expr: &Expr) -> Vec<SystemPathBuf> {
+        let mut dirs = Vec::new();
         for engine in elements(expr) {
             let Expr::Dict(engine) = engine else {
                 continue;
             };
-
             for item in &engine.items {
-                let Some(key) = item.key.as_ref().and_then(string_literal) else {
-                    continue;
-                };
-
-                match key.as_str() {
-                    DIRS_KEY => dirs.extend(self.directories(&item.value)),
-                    APP_DIRS_KEY => {
-                        if matches!(&item.value, Expr::BooleanLiteral(literal) if literal.value) {
-                            self.settings.app_directories = true;
-                        }
-                    }
-                    OPTIONS_KEY => self.options(&item.value),
-                    _ => {}
+                if item.key.as_ref().and_then(string_literal).as_deref() == Some(DIRS_KEY) {
+                    dirs.extend(self.directories(&item.value));
                 }
             }
         }
-    }
-
-    /// read the engine options that matter here
-    ///
-    /// `builtins` is one: a module it names is loaded into every template the
-    /// engine renders, so nothing in a template has to `{% load %}` it.
-    /// `context_processors` is the other, and names the functions whose result
-    /// every template is rendered with.
-    fn options(&mut self, expr: &Expr) {
-        let Expr::Dict(options) = expr else {
-            return;
-        };
-
-        let mut always_loaded: Vec<CompactString> = self.settings.always_loaded.to_vec();
-        let mut context_processors: Vec<CompactString> = self.settings.context_processors.to_vec();
-
-        for item in &options.items {
-            match item.key.as_ref().and_then(string_literal).as_deref() {
-                Some(BUILTINS_OPTION) => {
-                    let named = elements(&item.value);
-                    always_loaded.extend(named.iter().filter_map(string_literal));
-                    self.settings.read_in_full &= always_loaded.len() == named.len();
-                }
-                // a processor that can't be read costs a name nothing reports
-                // against, so it leaves the settings authoritative as they were
-                Some(CONTEXT_PROCESSORS_OPTION) => {
-                    context_processors
-                        .extend(elements(&item.value).iter().filter_map(string_literal));
-                }
-                // an engine listing its own loaders loads from wherever they say,
-                // which need not be a directory at all
-                Some(LOADERS_OPTION) => self.settings.read_in_full = false,
-                _ => {}
-            }
-        }
-
-        self.settings.always_loaded = always_loaded.into_boxed_slice();
-        self.settings.context_processors = context_processors.into_boxed_slice();
+        dirs
     }
 
     /// the directories a list of them names, the ones that can't be worked out dropped
-    fn directories(&mut self, expr: &Expr) -> Vec<SystemPathBuf> {
-        let named = elements(expr);
-        let found: Vec<SystemPathBuf> = named
+    fn directories(&self, expr: &Expr) -> Vec<SystemPathBuf> {
+        elements(expr)
             .iter()
             .filter_map(|element| self.paths.path(element))
-            .collect();
-
-        // a directory django loads from and this cannot name is one whose
-        // templates are missing from every answer below
-        self.settings.read_in_full &= found.len() == named.len();
-        found
+            .map(|directory| SystemPath::absolute(&directory, &self.paths.root))
+            .collect()
     }
 }
 

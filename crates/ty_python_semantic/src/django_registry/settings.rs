@@ -1491,6 +1491,9 @@ impl<'db> Runner<'_, 'db> {
                     .map_or(Slot::Unknown, Slot::Tuple);
             }
             Expr::Dict(dict) => return self.dict(state, dict, depth),
+            Expr::FString(fstring) if is_plain_format(fstring) => {
+                return self.format(state, fstring, depth);
+            }
             Expr::BinOp(binary) => {
                 let left = self.expr(state, &binary.left, depth);
                 let right = self.expr(state, &binary.right, depth);
@@ -1601,6 +1604,49 @@ impl<'db> Runner<'_, 'db> {
         match string_literal_value(self.model, expr) {
             Some(text) => Slot::Str(text.into(), Some(self.origin(expr.range()))),
             None => Slot::Unknown,
+        }
+    }
+
+    /// the string an f-string makes, where each value it interpolates is a string or a path
+    ///
+    /// an interpolation with no conversion but `!s` and no format spec is `format(value, "")`,
+    /// which is `str(value)` for both
+    fn format(&mut self, state: &mut State, fstring: &ast::ExprFString, depth: usize) -> Slot {
+        let mut text = String::new();
+        let mut told = true;
+        for part in &fstring.value {
+            match part {
+                ast::FStringPartRef::Literal(literal) => text.push_str(&literal.value),
+                ast::FStringPartRef::FString(fstring) => {
+                    for element in &fstring.elements {
+                        match element {
+                            ast::InterpolatedStringElement::Literal(literal) => {
+                                text.push_str(&literal.value);
+                            }
+                            ast::InterpolatedStringElement::Interpolation(interpolation) => {
+                                let value = self.expr(state, &interpolation.expression, depth + 1);
+                                match &value {
+                                    Slot::Str(part, _) => text.push_str(part),
+                                    Slot::Path(path) => match path_text(path) {
+                                        Some(part) => text.push_str(part),
+                                        None => told = false,
+                                    },
+                                    // formatting hands the value to its `__format__`
+                                    _ => {
+                                        state.escape(&value);
+                                        told = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if told {
+            Slot::Str(text.into(), Some(self.origin(fstring.range())))
+        } else {
+            Slot::Unknown
         }
     }
 
@@ -2098,6 +2144,28 @@ fn os_path(db: &dyn Db, callee: &str, arguments: &[Slot]) -> Option<Slot> {
         _ => return Some(Slot::Unknown),
     };
     Some(result.map_or(Slot::Unknown, Slot::Path))
+}
+
+/// whether every value an f-string interpolates is formatted as `str(value)`: with no
+/// conversion but `!s`, no format spec, and not as `=`
+fn is_plain_format(fstring: &ast::ExprFString) -> bool {
+    fstring.value.f_strings().all(|fstring| {
+        fstring.elements.interpolations().all(|interpolation| {
+            interpolation.debug_text.is_none()
+                && interpolation.format_spec.is_none()
+                && matches!(
+                    interpolation.conversion,
+                    ast::ConversionFlag::None | ast::ConversionFlag::Str
+                )
+        })
+    })
+}
+
+/// the text `str()` gives a path, where pathlib and `os.path` write the same one: pathlib drops a
+/// trailing separator, a doubled one and a `.` segment, which `os.path` keeps
+fn path_text(path: &SystemPath) -> Option<&str> {
+    let folded: SystemPathBuf = path.components().collect();
+    (folded.as_str() == path.as_str()).then(|| path.as_str())
 }
 
 /// `slot` of `from`, a module run separately, as a value of `to`'s

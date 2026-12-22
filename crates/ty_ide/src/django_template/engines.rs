@@ -59,6 +59,22 @@ pub(crate) fn rendering(db: &dyn Db, file: File) -> Rendering {
             modules.push(*module);
         }
     }
+    rendering_under(db, file, &modules)
+}
+
+/// whether the settings module the template checks read renders `file` in django's language
+///
+/// a check reports what django would under that module's apps and libraries, so a template that
+/// only another module the project may run under renders as django's is none of the checks'
+#[salsa::tracked(returns(copy))]
+pub(crate) fn checked_settings_render(db: &dyn Db, file: File) -> bool {
+    project::settings_file(db, db.project())
+        .is_some_and(|settings| rendering_under(db, file, &[settings]) == Rendering::Django)
+}
+
+/// what renders `file` where django may run under any of `modules`
+fn rendering_under(db: &dyn Db, file: File, modules: &[File]) -> Rendering {
+    let project = db.project();
     let Some(path) = file.path(db).as_system_path() else {
         return Rendering::Other;
     };
@@ -77,13 +93,13 @@ pub(crate) fn rendering(db: &dyn Db, file: File) -> Rendering {
     // which leaves it to the others
     let mut django = false;
     // a django engine loading from somewhere nothing here can name, such as an
-    // `os.path.join(BASE_DIR, 'templates')`, may load any template the discovery finds. it is
+    // `os.environ['TEMPLATE_ROOT']`, may load any template the discovery finds. it is
     // taken to load one only where every engine renders django's language: beside an engine of
     // another language, a template no engine is seen to load is left alone
     let mut django_anywhere = false;
     let mut other_language = false;
     for settings in modules {
-        let Some(engines) = template_engines(db, settings) else {
+        let Some(engines) = template_engines(db, *settings) else {
             return Rendering::Other;
         };
         for engine in engines {
