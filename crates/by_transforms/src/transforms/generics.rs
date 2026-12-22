@@ -1395,6 +1395,11 @@ impl PolyfilledTypeParams {
             ) {
                 decider.bound.extend(bound_names(stmt));
             }
+            if let Stmt::Delete(delete) = stmt {
+                for name in delete.targets.iter().flat_map(names_read) {
+                    decider.bound.remove(name.id.as_str());
+                }
+            }
         }
         let source_names = decider
             .lists
@@ -1561,8 +1566,8 @@ impl Decider<'_> {
 
     /// `expr` with the type parameters it reads written as they are declared, which is what tells
     /// apart two bounds that name different variables with the same spelling. a name read as a
-    /// forward reference is quoted, as a declaration holding a string is another than one holding
-    /// the class
+    /// forward reference is marked with a NUL, which no source spells, as a declaration holding a
+    /// string is another than one holding the class, or than one holding a string literal type
     fn spelled(&self, expr: &Expr, reads: &DeclaredReads) -> String {
         let edits: Vec<(TextRange, String)> = names_read(expr)
             .into_iter()
@@ -1572,10 +1577,10 @@ impl Decider<'_> {
                     .iter()
                     .find(|(range, _)| *range == name.range)
                 {
-                    return Some((name.range, format!("\"{path}\"")));
+                    return Some((name.range, format!("\0{path}")));
                 }
                 if self.unbound.contains(&name.range) {
-                    return Some((name.range, format!("\"{}\"", name.id)));
+                    return Some((name.range, format!("\0{}", name.id)));
                 }
                 let list = self.types.type_parameter_list(name)?;
                 let declared = if list == reads.list {
@@ -1780,11 +1785,14 @@ impl Decider<'_> {
     }
 
     /// decide `type_params`, the list of the statement starting at `start`
+    ///
+    /// each bound and default of one `written_quoted` is a string, whatever it reads
     fn decide(
         &mut self,
         type_params: &ruff_python_ast::TypeParams,
         start: TextSize,
         kept_native: bool,
+        written_quoted: bool,
     ) {
         if kept_native {
             return;
@@ -1833,7 +1841,10 @@ impl Decider<'_> {
                     self.unbound.insert(name.range);
                 }
             }
-            let signature = self.signature(param, &reads);
+            let mut signature = self.signature(param, &reads);
+            if written_quoted && (bound.is_some() || param.default().is_some()) {
+                signature.push('\0');
+            }
             let source_name = param.name().id.as_str();
             let name = self.name(source_name, signature, suite);
             reads.written.insert(source_name.to_owned(), name.clone());
@@ -1879,7 +1890,7 @@ impl<'ast> Visitor<'ast> for Decider<'_> {
                     if native {
                         self.record_native(tp, &class.name, &class.decorator_list);
                     }
-                    self.decide(tp, class.start(), native);
+                    self.decide(tp, class.start(), native, false);
                 }
             }
             // a `type def` is erased by its own pass, so none of its parameters is declared
@@ -1891,7 +1902,7 @@ impl<'ast> Visitor<'ast> for Decider<'_> {
                     if native {
                         self.record_native(tp, &func.name, &func.decorator_list);
                     }
-                    self.decide(tp, func.start(), native);
+                    self.decide(tp, func.start(), native, false);
                 }
             }
             // an alias writes its declarations into its own replacement
@@ -1899,7 +1910,7 @@ impl<'ast> Visitor<'ast> for Decider<'_> {
                 if let Some(tp) = alias.type_params.as_deref() {
                     let native = is_native(self.config, &tp.type_params);
                     let module_statement = self.module_statement.take();
-                    self.decide(tp, alias.start(), native);
+                    self.decide(tp, alias.start(), native, false);
                     self.module_statement = module_statement;
                 }
                 // a generic callable type in the value declares its list ahead of the alias,
@@ -1966,6 +1977,7 @@ impl<'ast> Visitor<'ast> for Decider<'_> {
                 tp,
                 callable.start(),
                 is_native(self.config, &tp.type_params),
+                true,
             );
         }
         walk_expr(self, expr);
@@ -3170,6 +3182,62 @@ mod tests {
             "},
             PythonVersion::PY311,
         );
+    }
+
+    /// a string literal type that spells a class's name is no reference to the class, and a generic
+    /// callable type's bound is always a string, so neither shares the declaration of a bound that
+    /// is spelled like it
+    #[test]
+    fn declarations_spelled_alike_that_hold_different_bounds_are_declared_apart() {
+        let out = transpile(
+            indoc! {"
+                class A:
+                    def m[T: A](self, t: T) -> T: ...
+                def f[T: \"A\"](t: T) -> T: ...
+                def g[T: A](t: T) -> T: ...
+                def h(f: [T: A](t: T) -> T) -> None: ...
+            "},
+            &Config {
+                min_version: PythonVersion::PY311,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        let declared: Vec<&str> = out
+            .lines()
+            .filter(|line| line.contains("TypeVar(") && line.contains("bound="))
+            .collect();
+        assert_eq!(
+            declared,
+            [
+                "_T = TypeVar(\"_T\", bound=\"A\")",
+                "_T_1 = TypeVar(\"_T_1\", bound=Literal[\"A\"])",
+                "_T_2 = TypeVar(\"_T_2\", bound=A)",
+                "_T_3 = TypeVar(\"_T_3\", bound=\"A\")",
+            ],
+            "{out}"
+        );
+    }
+
+    /// a name the module deletes is not bound for a declaration after it, though the function that
+    /// reads it finds the later binding
+    #[test]
+    fn a_bound_in_a_function_is_a_string_where_the_module_deleted_the_name() {
+        let out = transpile(
+            indoc! {"
+                class X: ...
+                del X
+                def m() -> None:
+                    def n[T: X](t: T) -> T: ...
+                class X: ...
+            "},
+            &Config {
+                min_version: PythonVersion::PY311,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(out.contains("bound=\"X\""), "{out}");
     }
 
     /// in a class nested in another, the name is read through both
