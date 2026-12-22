@@ -95,13 +95,6 @@ assert y! == 5
 assert repr(take(Some(1))) == "Some(1)", repr(take(Some(1)))
 assert repr(take(None)) == "None", repr(take(None))
 
-# a reified callee is given the type argument solved from the present case
-def kind[T](t: T?) -> str:
-    return repr(T)
-
-assert kind(1) == kind(Some(1)), (kind(1), kind(Some(1)))
-assert kind(t=1) == kind(Some(1)), kind(t=1)
-
 # equality follows what is wrapped
 zs: list[int??] = [1, 2]
 assert zs.count(1) == 1, zs
@@ -158,24 +151,54 @@ assert o.v + 1 == 2, repr(o.v)
 print("ok")
 "#;
 
+/// the one site that needs python 3.12, which a function that reads its type parameter does
+const REIFIED: &str = r#"
+# a reified callee is given the type argument solved from the present case
+def kind[T](t: T?) -> str:
+    return repr(T)
+
+assert kind(1) == kind(Some(1)), (kind(1), kind(Some(1)))
+assert kind(t=1) == kind(Some(1)), kind(t=1)
+
+print("ok")
+"#;
+
 #[test]
 fn promoted_values_run_correctly() {
-    let Some(python) = common::python(PythonVersion::PY39) else {
+    runs_correctly(
+        PROGRAM,
+        PythonVersion::PY39,
+        &[
+            "g = Optional(4)",
+            "o.p = 1",
+            "w.value if w is not None else -1",
+        ],
+    );
+}
+
+#[test]
+fn a_promoted_value_solves_a_reified_type_argument() {
+    runs_correctly(
+        REIFIED,
+        PythonVersion::PY312,
+        &["kind[_by_lit(1)](Optional(1))"],
+    );
+}
+
+/// transpile `program` for the interpreter it then runs on, `at_least` or later, with each of
+/// `conversions` in the output
+fn runs_correctly(program: &str, at_least: PythonVersion, conversions: &[&str]) {
+    let Some(python) = common::python(at_least) else {
         return;
     };
     let config = Config {
         min_version: python.version,
         ..Config::default()
     };
-    let transpiled = transpile(PROGRAM, &config).expect("transpile should succeed");
+    let transpiled = transpile(program, &config).expect("transpile should succeed");
     // a section the checker took to be unreachable would be left unconverted and could still
     // pass, `!` of a bare value being the value: the last sites have to be converted
-    for converted in [
-        "kind[_by_lit(1)](Optional(1))",
-        "g = Optional(4)",
-        "o.p = 1",
-        "w.value if w is not None else -1",
-    ] {
+    for converted in conversions {
         assert!(
             transpiled.contains(converted),
             "expected `{converted}` in:\n{transpiled}"

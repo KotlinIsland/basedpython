@@ -550,13 +550,6 @@ impl<'src> GenericPolyfill<'src> {
         qualified: &[(TextRange, String)],
         quoted: bool,
     ) -> ProcessedTypeParams {
-        let quote = |quotes: &WrittenQuotes, spelled: String| {
-            if quoted {
-                quotes.quote(&spelled)
-            } else {
-                spelled
-            }
-        };
         let mut generic_args: Vec<String> = Vec::new();
         let mut param_names: Vec<String> = Vec::new();
         let mut defs: Vec<String> = Vec::new();
@@ -593,22 +586,22 @@ impl<'src> GenericPolyfill<'src> {
                                 Expr::Tuple(t) if t.parenthesized => t
                                     .elts
                                     .iter()
-                                    .map(|member| self.lowered_type(member))
+                                    .map(|member| self.evaluated_ahead(member, qualified, quoted))
                                     .collect(),
-                                other => vec![self.lowered_type(other)],
+                                other => vec![self.evaluated_ahead(other, qualified, quoted)],
                             };
                             let inner = members.join(", ");
                             if !inner.is_empty() {
                                 extra_args.push(inner);
                             }
                         } else {
-                            let bound = quote(self.quotes, self.through_classes(bound, qualified));
+                            let bound = self.evaluated_ahead(bound, qualified, quoted);
                             extra_args.push(format!("bound={bound}"));
                         }
                     }
 
                     if let Some(default) = &tv.default {
-                        let default = quote(self.quotes, self.through_classes(default, qualified));
+                        let default = self.evaluated_ahead(default, qualified, quoted);
                         extra_args.push(format!("default={default}"));
                     }
 
@@ -700,20 +693,32 @@ impl<'src> GenericPolyfill<'src> {
         }
     }
 
-    /// `expr`, a bound or default written ahead of the classes it stands in, reading each class's
-    /// name of `qualified` through the class. the class does not exist yet there, so what reads
-    /// one is a string, which `TypeVar` keeps as a forward reference
-    fn through_classes(&mut self, expr: &Expr, qualified: &[(TextRange, String)]) -> String {
+    /// `expr`, a bound, constraint or default, as the declaration written ahead of the generic
+    /// passes it, reading each class-level name of `qualified` through its class. it is a string,
+    /// which `TypeVar` keeps as a forward reference, where `quoted`, and where it reads a name
+    /// python has not bound there: one of `qualified`, as the class does not exist yet, or a
+    /// forward reference, as `A` in `class A: def f[T: A](self, t: T): ...`, which python 3.12
+    /// evaluates only when it is asked for
+    fn evaluated_ahead(
+        &mut self,
+        expr: &Expr,
+        qualified: &[(TextRange, String)],
+        quoted: bool,
+    ) -> String {
         let reads: Vec<(TextRange, String)> = qualified
             .iter()
             .filter(|(range, _)| expr.range().contains_range(*range))
             .cloned()
             .collect();
         let lowered = self.lowered_type_reading(expr, &reads);
-        if reads.is_empty() {
-            lowered
-        } else {
+        let unbound = !reads.is_empty()
+            || names_read(expr)
+                .into_iter()
+                .any(|name| self.decided.unbound.contains(&name.range));
+        if quoted || unbound {
             self.quotes.quote(&lowered)
+        } else {
+            lowered
         }
     }
 
@@ -1308,6 +1313,8 @@ pub(crate) struct PolyfilledTypeParams {
     source_names: HashSet<String>,
     /// which kinds of declaration a lowered list gives a default
     defaults: Defaults,
+    /// see [`Decider::unbound`]
+    unbound: HashSet<TextRange>,
 }
 
 /// each read of a class-level name, with the path that reaches it from module scope
@@ -1371,9 +1378,23 @@ impl PolyfilledTypeParams {
             scopes: Vec::new(),
             local_lists: Vec::new(),
             module_statement: None,
+            bound: HashSet::new(),
+            unbound: HashSet::new(),
         };
         for stmt in stmts {
             decider.visit_stmt(stmt);
+            // what a compound statement binds, it may not have bound on every path
+            if !matches!(
+                stmt,
+                Stmt::If(_)
+                    | Stmt::For(_)
+                    | Stmt::While(_)
+                    | Stmt::With(_)
+                    | Stmt::Try(_)
+                    | Stmt::Match(_)
+            ) {
+                decider.bound.extend(bound_names(stmt));
+            }
         }
         let source_names = decider
             .lists
@@ -1387,6 +1408,7 @@ impl PolyfilledTypeParams {
             native: decider.native,
             source_names,
             defaults: decider.defaults,
+            unbound: decider.unbound,
         }
     }
 
@@ -1493,9 +1515,30 @@ struct Decider<'a> {
     /// the start of the outermost statement around the one being visited that stands at
     /// module scope, and the suite it stands in
     module_statement: Option<(TextSize, Suite)>,
+    /// the names the module's statements so far have bound
+    bound: HashSet<String>,
+    /// each read in a bound, constraint or default of a name python has not bound where the
+    /// declaration is written, which may be ahead of the function the generic stands in
+    unbound: HashSet<TextRange>,
 }
 
 impl Decider<'_> {
+    /// whether python has not bound `name`, read by a list declared in the function around it
+    /// when `local`, and otherwise ahead of the module's statement around it, where the
+    /// declaration is written
+    fn is_unbound(&self, name: &ExprName, local: bool) -> bool {
+        // the function runs after the declaration does, so what the module has bound by then
+        // says nothing of the declaration
+        let hoisted = !local && self.scopes.iter().any(|scope| scope.class.is_none());
+        self.types.is_forward_reference(name) == Some(true)
+            || hoisted
+                && matches!(
+                    self.types.name_resolution(name),
+                    Some(NameResolution::Module | NameResolution::DeclaredGlobal)
+                )
+                && !self.bound.contains(name.id.as_str())
+    }
+
     /// what `class`, declared in the scope being visited, is read as
     fn class_written_as(&self, class: &StmtClassDef) -> String {
         let place = match self.scopes.last() {
@@ -1517,7 +1560,9 @@ impl Decider<'_> {
     }
 
     /// `expr` with the type parameters it reads written as they are declared, which is what tells
-    /// apart two bounds that name different variables with the same spelling
+    /// apart two bounds that name different variables with the same spelling. a name read as a
+    /// forward reference is quoted, as a declaration holding a string is another than one holding
+    /// the class
     fn spelled(&self, expr: &Expr, reads: &DeclaredReads) -> String {
         let edits: Vec<(TextRange, String)> = names_read(expr)
             .into_iter()
@@ -1527,7 +1572,10 @@ impl Decider<'_> {
                     .iter()
                     .find(|(range, _)| *range == name.range)
                 {
-                    return Some((name.range, path.clone()));
+                    return Some((name.range, format!("\"{path}\"")));
+                }
+                if self.unbound.contains(&name.range) {
+                    return Some((name.range, format!("\"{}\"", name.id)));
                 }
                 let list = self.types.type_parameter_list(name)?;
                 let declared = if list == reads.list {
@@ -1771,6 +1819,19 @@ impl Decider<'_> {
                     TypeParam::TypeVarTuple(_) => &mut self.defaults.type_var_tuple,
                 };
                 *kind = true;
+            }
+            let bound = match param {
+                TypeParam::TypeVar(tv) => tv.bound.as_deref(),
+                _ => None,
+            };
+            for name in [bound, param.default()]
+                .into_iter()
+                .flatten()
+                .flat_map(names_read)
+            {
+                if self.is_unbound(name, local) {
+                    self.unbound.insert(name.range);
+                }
             }
             let signature = self.signature(param, &reads);
             let source_name = param.name().id.as_str();
@@ -3020,6 +3081,92 @@ mod tests {
                     class Inner: ...
                     def m(self, x: _T, y: _U) -> _T: ...
                     def n(self, v: _V) -> _V: ...
+            "},
+            PythonVersion::PY311,
+        );
+    }
+
+    /// a bound, constraint or default may name a class python has not bound where the declaration
+    /// is written: the class whose method it is of, or one further down. python 3.12 evaluates it
+    /// only when it is asked for, so the declaration holds a string
+    #[test]
+    fn a_forward_reference_is_declared_as_a_string() {
+        check_at(
+            indoc! {"
+                class A:
+                    def m[T: A](self, t: T) -> T: ...
+                    def n[U in (list[A], int)](self, u: U) -> U: ...
+                def f[V: Later](v: V) -> V: ...
+                class Later: ...
+                def g[W: Later](w: W) -> W: ...
+            "},
+            indoc! {"
+                from typing import TypeVar
+                _T = TypeVar(\"_T\", bound=\"A\")
+                _U = TypeVar(\"_U\", \"list[A]\", int)
+                class A:
+                    def m(self, t: _T) -> _T: ...
+                    def n(self, u: _U) -> _U: ...
+                _V = TypeVar(\"_V\", bound=\"Later\")
+                def f(v: _V) -> _V: ...
+                class Later: ...
+                _W = TypeVar(\"_W\", bound=Later)
+                def g(w: _W) -> _W: ...
+            "},
+            PythonVersion::PY311,
+        );
+    }
+
+    /// a generic inside a function is declared ahead of the module's statement around it, where
+    /// a class the function finds bound when it runs may not be
+    #[test]
+    fn a_bound_in_a_function_is_a_string_when_the_module_binds_it_later() {
+        check_at(
+            indoc! {"
+                class Early: ...
+                class A:
+                    def m(self) -> None:
+                        def f[T: A](t: T) -> T: ...
+                        def g[U in (Later, int)](u: U) -> U: ...
+                        def h[V: Early](v: V) -> V: ...
+                class Later: ...
+            "},
+            indoc! {"
+                from typing import TypeVar
+                class Early: ...
+                _T = TypeVar(\"_T\", bound=\"A\")
+                _U = TypeVar(\"_U\", \"Later\", int)
+                _V = TypeVar(\"_V\", bound=Early)
+                class A:
+                    def m(self) -> None:
+                        def f(t: _T) -> _T: ...
+                        def g(u: _U) -> _U: ...
+                        def h(v: _V) -> _V: ...
+                class Later: ...
+            "},
+            PythonVersion::PY311,
+        );
+    }
+
+    /// a declaration holding a string is not the one holding the class, so the two are named
+    /// apart, and what reads the first by name goes on finding it
+    #[test]
+    fn a_forward_reference_and_the_class_it_names_are_declared_apart() {
+        check_at(
+            indoc! {"
+                class A:
+                    def m[T: A](self, t: T) -> T: ...
+                    def n[T: A](self, t: T) -> T: ...
+                def f[T: A](t: T) -> T: ...
+            "},
+            indoc! {"
+                from typing import TypeVar
+                _T = TypeVar(\"_T\", bound=\"A\")
+                class A:
+                    def m(self, t: _T) -> _T: ...
+                    def n(self, t: _T) -> _T: ...
+                _T_1 = TypeVar(\"_T_1\", bound=A)
+                def f(t: _T_1) -> _T_1: ...
             "},
             PythonVersion::PY311,
         );

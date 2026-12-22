@@ -5339,7 +5339,7 @@ mod subsumed_lowerings {
         );
     }
 
-    /// a polyfilled bound or default of a generic in a class body is declared ahead of the class,
+    /// a polyfilled bound, constraint or default of a generic in a class body is declared ahead of the class,
     /// and reads a name of the class through it, in whatever holds it
     #[test]
     fn a_class_level_name_in_a_polyfilled_bound_is_read_through_its_class() {
@@ -5369,12 +5369,7 @@ mod subsumed_lowerings {
                         _ => held,
                     };
                     let number = nested.len();
-                    // constraints are declared in the class body, which reads its names itself
-                    let read = if writer.contains(" in (") {
-                        "In".to_owned()
-                    } else {
-                        format!("K{number}.In")
-                    };
+                    let read = format!("K{number}.In");
                     let statement = writer
                         .replace("HERE", &container.replace("HERE", "In"))
                         .replace("OUTER", &format!("o{number}"));

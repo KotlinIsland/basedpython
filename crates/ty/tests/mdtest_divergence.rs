@@ -461,7 +461,13 @@ const REQUIRES: &[(&str, Option<&str>, u8, &str)] = &[
     ),
     (
         "basedpython_parametric_is.md",
-        Some("a parameter no member mentions"),
+        Some("a parameter nothing mentions"),
+        12,
+        "a reified generic keeps its native pep 695 type-parameter list",
+    ),
+    (
+        "basedpython_parametric_is.md",
+        Some("a parameter only a constructor mentions"),
         12,
         "a reified generic keeps its native pep 695 type-parameter list",
     ),

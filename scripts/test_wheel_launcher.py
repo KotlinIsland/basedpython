@@ -39,7 +39,9 @@ def expect(result: subprocess.CompletedProcess[str], code: int, text: str) -> No
 
 
 def main() -> None:
-    (scripts,) = sys.argv[1:]
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    scripts = sys.argv[1]
     suffix = ".exe" if WINDOWS else ""
     by = str(Path(scripts, f"by{suffix}"))
     buff = str(Path(scripts, f"buff{suffix}"))
@@ -99,6 +101,8 @@ def killing_the_launcher_ends_by(buff: str, project: Path) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
+    assert server.stdin is not None
+    assert server.stdout is not None
     # an answer to `initialize` shows `by` is running before the launcher is killed
     request = json.dumps(
         {

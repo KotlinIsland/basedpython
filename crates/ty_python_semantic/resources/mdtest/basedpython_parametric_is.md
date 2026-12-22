@@ -1495,9 +1495,14 @@ assert not in_place(int) and not cell[type[A]](int)
 assert not in_place(A()) and not cell[type[A]](A())
 ```
 
-### a parameter no member mentions
+### a parameter nothing mentions
 
-the typing spec has it be covariant, and a test agrees
+it is bivariant, so each specialization is assignable to the other, and a test agrees
+
+```toml
+[analysis]
+bivariant-unused-type-parameters = true
+```
 
 ```by
 class P[T]: pass
@@ -1505,13 +1510,31 @@ class P[T]: pass
 def chk[T](x: object) -> bool:
     return x is T
 
-a: P[object] = P[bool]()  # no diagnostic
+a: P[object] = P[bool]()  # ok
+b: P[bool] = P[object]()  # ok
+assert chk[P[object]](P[bool]())
+assert chk[P[bool]](P[object]())
+```
+
+### a parameter only a constructor mentions
+
+it is covariant, and a test agrees
+
+```by
+class P[T]:
+    def __init__(self, *values: T): ...
+
+def chk[T](x: object) -> bool:
+    return x is T
+
+a: P[object] = P[bool]()  # ok
 assert chk[P[object]](P[bool]())
 assert not chk[P[bool]](P[object]())
 ```
 
 ```by
-class P[T]: pass
+class P[T]:
+    def __init__(self, *values: T): ...
 
 def a(x: P[object]) -> P[bool]:
     return x  # error: [invalid-explicit-return]
@@ -1522,7 +1545,9 @@ def a(x: P[object]) -> P[bool]:
 ```by
 from typing import LiteralString, Self
 
-class V[*Ts]: pass
+class V[*Ts]:
+    def values(self) -> tuple[*Ts]:
+        raise NotImplementedError
 class Out[out T]: pass
 
 def chk[T](x: object) -> bool:

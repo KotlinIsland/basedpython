@@ -405,6 +405,37 @@ mod tests {
         );
     }
 
+    /// below python 3.12 a type parameter is read under the polyfill's name, which a guard
+    /// replaced whole has no read of to rename
+    #[test]
+    fn a_replaced_guard_may_name_a_type_parameter() {
+        for (signature, lowered) in [
+            (
+                "def f[T](x: object, t: type[T]) -> x is T else False: ...\n",
+                "def f(x: object, t: type[_T]) -> bool: ...\n",
+            ),
+            (
+                "def f[T](x: object, t: type[T]) -> x is T else x is not T: ...\n",
+                "def f(x: object, t: type[_T]) -> bool: ...\n",
+            ),
+            (
+                "def f[T](x: object, t: type[T]) -> asserts x is T: ...\n",
+                "def f(x: object, t: type[_T]) -> None: ...\n",
+            ),
+            (
+                "class C[T]:\n    data: object\n    def f(self) -> self.data is T: ...\n",
+                "    def f(self) -> bool: ...\n",
+            ),
+            (
+                "def f[T](x: object, t: type[T]) -> x is T: ...\n",
+                "def f(x: object, t: type[_T]) -> TypeIs[_T]: ...\n",
+            ),
+        ] {
+            let out = transpile(signature, &Config::test_default()).unwrap();
+            assert!(out.contains(lowered), "{signature}{out}");
+        }
+    }
+
     #[test]
     fn other_param_name() {
         check(

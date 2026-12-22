@@ -38,6 +38,7 @@ use super::ast_driver::{Lowering, PassContext, TypeAwarePass};
 use super::generics::{PolyfilledTypeParams, keeps_its_name, some_hole};
 use super::modifiers::{ClassPlace, renamed_class};
 use super::repeated_underscore::WrittenNames;
+use super::type_is::replaced_guard;
 use crate::type_info::TypeInfo;
 
 /// what each name a lowering renames is written as
@@ -77,6 +78,7 @@ impl NameRewrites {
             scopes: Vec::new(),
             variants_of: None,
             holes: Vec::new(),
+            replaced: HashSet::new(),
             generics: HashMap::new(),
             in_place: HashMap::new(),
             hoisted: HashMap::new(),
@@ -155,6 +157,9 @@ struct Reads<'a> {
     /// in. the parameter's annotation, a read of that type parameter, stands there too, and is
     /// the polyfill's to write
     holes: Vec<(TextRange, TextRange)>,
+    /// each return annotation that is a guard replaced whole, `-> asserts x is T` by `-> None`,
+    /// whose names the output doesn't hold
+    replaced: HashSet<TextRange>,
     /// the type-parameter list of each generic class
     generics: HashMap<String, TextRange>,
     in_place: HashMap<TextRange, String>,
@@ -271,6 +276,12 @@ impl Reads<'_> {
 impl<'ast: 'a, 'a> Visitor<'ast> for Reads<'a> {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         if let Stmt::FunctionDef(function) = stmt
+            && let Some(returns) = &function.returns
+            && replaced_guard(function).is_some()
+        {
+            self.replaced.insert(returns.range());
+        }
+        if let Stmt::FunctionDef(function) = stmt
             && let Some(type_params) = &function.type_params
         {
             self.holes.extend(
@@ -305,6 +316,9 @@ impl<'ast: 'a, 'a> Visitor<'ast> for Reads<'a> {
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
+        if self.replaced.contains(&expr.range()) {
+            return;
+        }
         if let Expr::Name(name) = expr {
             self.read(name);
             self.read_class_level(name);
