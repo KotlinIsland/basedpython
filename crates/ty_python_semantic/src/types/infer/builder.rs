@@ -8892,6 +8892,20 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             });
         }
 
+        // The candidates that have to accept the call whatever the other candidates do: the only
+        // signature of a member of a union.
+        let mut required = SmallVec::<[usize; 2]>::new();
+        bindings.visit_required_callables(&mut |required_binding| {
+            if let Ok((index, _)) = overloads_with_binding
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, binding, _))| std::ptr::eq(*binding, required_binding))
+                .exactly_one()
+            {
+                required.push(index);
+            }
+        });
+
         // Collect the type context of each argument from each matching overload.
         ast_arguments
             .enumerate()
@@ -8933,12 +8947,62 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         {
                             MatchingArgumentTypeContext::Unique(None)
                         } else {
-                            MatchingArgumentTypeContext::Many(contexts)
+                            let shared = Self::shared_argument_context(
+                                db,
+                                env,
+                                required.iter().filter_map(|&index| contexts[index]),
+                            );
+                            MatchingArgumentTypeContext::Many { contexts, shared }
                         }
                     }
                 })
             })
             .collect()
+    }
+
+    /// The context of an argument that has to be accepted under each of `contexts`: what it is
+    /// expected to be is the intersection of what they expect.
+    ///
+    /// No value is a `Never`, so contexts no value satisfies together say nothing of the argument.
+    /// An intersection of many unions can be too large to build, and then nothing is said either:
+    /// the argument is still checked against each of `contexts`.
+    ///
+    /// A `TypeForm` says how an argument is read as well as what it is expected to be. Where one
+    /// callable reads it as a type and another as a value, as `cast` and `assert_type` do their
+    /// first argument, there is no one way to read it that both share.
+    fn shared_argument_context(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        contexts: impl Iterator<Item = ArgumentTypeContext<'db>>,
+    ) -> TypeContext<'db> {
+        let contexts: SmallVec<[_; 2]> = contexts.map(ArgumentTypeContext::type_context).collect();
+        if !contexts
+            .iter()
+            .map(|context| {
+                context
+                    .expected_type()
+                    .is_some_and(|expected| Self::accepts_type_form(db, expected))
+            })
+            .all_equal()
+        {
+            return TypeContext::default();
+        }
+        let contexts: SmallVec<[_; 2]> = contexts
+            .into_iter()
+            .filter_map(|context| Some((context, context.expected_type()?)))
+            .collect();
+        let Some((first, _)) = contexts.first() else {
+            return TypeContext::default();
+        };
+        IntersectionType::bounded_from_elements(
+            db,
+            env,
+            contexts.iter().map(|(_, expected)| *expected),
+        )
+        .filter(|expected| !expected.is_never())
+        .map_or_else(TypeContext::default, |expected| {
+            first.with_expected_type(Some(expected))
+        })
     }
 
     /// Infer each argument under the given contexts. When tracking direct candidates,
@@ -9013,7 +9077,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                 }
 
-                MatchingArgumentTypeContext::Many(argument_tcx) => {
+                MatchingArgumentTypeContext::Many {
+                    contexts: argument_tcx,
+                    shared,
+                } => {
                     // TODO: Preserve failed-call information for each inferred argument type so
                     // union narrowing and overload resolution can reject candidates that depend
                     // on error recovery.
@@ -9021,13 +9088,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     let mut inferred_by_cache_key = FxHashMap::default();
 
                     // If there are multiple applicable type contexts and we are not in
-                    // speculative mode, infer the argument without type context as the
-                    // default inference.
+                    // speculative mode, infer the argument under what they all ask of it as
+                    // the default inference, which is no type context unless the callee is
+                    // a union.
                     if mode.requires_default_inference() {
-                        let inferred_ty = infer_argument_ty(
-                            self,
-                            (argument_index, ast_argument, TypeContext::default()),
-                        );
+                        let inferred_ty =
+                            infer_argument_ty(self, (argument_index, ast_argument, *shared));
 
                         argument_types.insert_type(
                             argument_index,
@@ -11886,12 +11952,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         // TODO: We could perform multi-inference here if there are multiple `Callable` annotations
         // in the union/intersection.
-        let callable_tcx = if let Some(tcx) = tcx.expected_type()
-            && let Some(callable) = tcx
+        let expected_callable = tcx.expected_type().and_then(|tcx| {
+            match tcx
                 .filter_union(db, env, Type::is_callable_type)
                 .resolve_type_alias(db)
-                .as_callable()
-        {
+            {
+                // `((int) -> int) & Hashable` expects a callable that is also something else
+                Type::Intersection(intersection) => intersection
+                    .iter_positive(db)
+                    .filter_map(|element| element.resolve_type_alias(db).as_callable())
+                    .exactly_one()
+                    .ok(),
+                expected => expected.as_callable(),
+            }
+        });
+        let callable_tcx = if let Some(callable) = expected_callable {
             match callable.signatures(self.db()).overloads.as_slice() {
                 [signature] => Some(signature),
                 // TODO: We could similarly perform multi-inference here if there are multiple overloads.
@@ -20218,8 +20293,8 @@ enum CallArgumentInferenceMode {
     /// Infer against every candidate type context entirely speculatively.
     Speculate,
 
-    /// Commit a default inference without type context, if there are multiple
-    /// applicable type contexts.
+    /// Commit a default inference under the context the applicable type contexts share,
+    /// if there are multiple of them.
     Commit,
 
     /// Commit arguments for a call with exactly one candidate signature.
@@ -20244,7 +20319,12 @@ impl CallArgumentInferenceMode {
 #[derive(Debug, PartialEq, Eq)]
 enum MatchingArgumentTypeContext<'db> {
     Unique(Option<ArgumentTypeContext<'db>>),
-    Many(Vec<Option<ArgumentTypeContext<'db>>>),
+    Many {
+        contexts: Vec<Option<ArgumentTypeContext<'db>>>,
+        /// What the argument is expected to be whichever of `contexts` applies, see
+        /// [`TypeInferenceBuilder::shared_argument_context`].
+        shared: TypeContext<'db>,
+    },
 }
 
 impl MatchingArgumentTypeContext<'_> {
@@ -20256,7 +20336,7 @@ impl MatchingArgumentTypeContext<'_> {
         };
         match self {
             Self::Unique(tcx) => is_pending(tcx),
-            Self::Many(tcxs) => tcxs.iter().any(is_pending),
+            Self::Many { contexts, .. } => contexts.iter().any(is_pending),
         }
     }
 }

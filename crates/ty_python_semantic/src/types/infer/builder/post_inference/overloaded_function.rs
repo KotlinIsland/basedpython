@@ -6,10 +6,10 @@ use ruff_text_size::Ranged;
 use rustc_hash::FxHashSet;
 
 use crate::{
-    Db,
+    Db, ProgramEnvironment,
     place::{DefinedPlace, Definedness, Place, place_from_bindings},
     types::{
-        CallableType, KnownClass, Type,
+        CallableType, KnownClass, Type, UnionType,
         context::InferContext,
         diagnostic::{
             INCONSISTENT_OVERLOAD_DECORATOR, INCONSISTENT_OVERLOAD_IMPLEMENTATION,
@@ -17,7 +17,7 @@ use crate::{
         },
         function::{FunctionDecorators, FunctionType, KnownFunction, OverloadLiteral},
         infer::original_class_type,
-        signatures::{ParameterConsistency, ReturnTypeConsistency},
+        signatures::{ParameterConsistency, ReturnTypeConsistency, Signature},
     },
 };
 use ty_python_core::{
@@ -422,12 +422,44 @@ fn check_overload_set<'db>(
     }
 }
 
+/// The return types of the signatures that take the arguments of `overload`, of every alternative
+/// of an implementation but the one at `index`.
+///
+/// Calling the implementation calls any one of its alternatives, so it can return any of these. A
+/// generic signature is not compared, as the check below does not compare one, so what it returns
+/// is unknown.
+fn other_return_types<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    alternatives: &[CallableType<'db>],
+    index: usize,
+    overload: &Signature<'db>,
+) -> impl Iterator<Item = Type<'db>> {
+    alternatives
+        .iter()
+        .enumerate()
+        .filter(move |(other, _)| *other != index)
+        .flat_map(|(_, callable)| &callable.signatures(db).overloads)
+        .filter_map(move |signature| {
+            let Some(signature) = signature.without_inferred_parameter_holes(db) else {
+                return Some(Type::unknown());
+            };
+            matches!(
+                signature.non_generic_implementation_parameters_consistency_with(db, env, overload),
+                ParameterConsistency::Consistent
+            )
+            .then_some(signature.return_ty)
+        })
+}
+
 /// Check non-generic overload signatures against their implementation.
 ///
 /// This is the first, deliberately narrow pass at overload implementation consistency. Signature
 /// compatibility is checked only when the overloads and implementation are all non-generic;
 /// generic signatures require careful treatment of type-variable domains. Each callable
-/// alternative of the implementation must contain a signature consistent with each overload.
+/// alternative of the implementation must contain a signature consistent with each overload. What
+/// that overload returns only has to be something one of the alternatives returns, as the type of
+/// calling the implementation is the union of what they do.
 fn check_non_generic_overload_implementation_consistency<'db>(
     context: &InferContext<'db, '_>,
     overloads: &'db [OverloadLiteral<'db>],
@@ -485,47 +517,65 @@ fn check_non_generic_overload_implementation_consistency<'db>(
     for (overload, overload_signature) in overload_signatures {
         let function_node = overload.node(db, context.file(), context.module());
         let Some((implementation_signature, parameter_consistency, return_type_consistency)) =
-            implementation_callables.iter().find_map(|callable| {
-                let mut inconsistency = None;
-                for implementation_signature in &callable.signatures(db).overloads {
-                    // basedpython: erase an unannotated parameter's hole before comparing —
-                    // it makes the signature generic without there being any type-variable
-                    // domain to reason about, and skipping on it would silently retire this
-                    // check for every unannotated implementation
-                    let Some(implementation_signature) =
-                        implementation_signature.without_inferred_parameter_holes(db)
-                    else {
-                        continue;
-                    };
-                    let parameter_consistency = implementation_signature
-                        .non_generic_implementation_parameters_consistency_with(
+            implementation_callables
+                .iter()
+                .enumerate()
+                .find_map(|(index, callable)| {
+                    let mut inconsistency = None;
+                    for implementation_signature in &callable.signatures(db).overloads {
+                        // basedpython: erase an unannotated parameter's hole before comparing —
+                        // it makes the signature generic without there being any type-variable
+                        // domain to reason about, and skipping on it would silently retire this
+                        // check for every unannotated implementation
+                        let Some(implementation_signature) =
+                            implementation_signature.without_inferred_parameter_holes(db)
+                        else {
+                            continue;
+                        };
+                        let parameter_consistency = implementation_signature
+                            .non_generic_implementation_parameters_consistency_with(
+                                db,
+                                env,
+                                &overload_signature,
+                            );
+                        let return_ty = UnionType::from_elements(
                             db,
                             env,
-                            &overload_signature,
+                            std::iter::once(implementation_signature.return_ty).chain(
+                                other_return_types(
+                                    db,
+                                    env,
+                                    implementation_callables,
+                                    index,
+                                    &overload_signature,
+                                ),
+                            ),
                         );
-                    let return_type_consistency = implementation_signature
-                        .non_generic_implementation_return_type_consistency_with(
-                            db,
-                            env,
-                            &overload_signature,
-                        );
-                    if matches!(
-                        (&parameter_consistency, &return_type_consistency),
-                        (
-                            ParameterConsistency::Consistent,
-                            ReturnTypeConsistency::Consistent
-                        )
-                    ) {
-                        return None;
+                        let implementation_signature =
+                            implementation_signature.with_return_type(return_ty);
+                        let return_type_consistency = implementation_signature
+                            .non_generic_implementation_return_type_consistency_with(
+                                db,
+                                env,
+                                &overload_signature,
+                            );
+                        if matches!(
+                            (&parameter_consistency, &return_type_consistency),
+                            (
+                                ParameterConsistency::Consistent,
+                                ReturnTypeConsistency::Consistent
+                            )
+                        ) {
+                            return None;
+                        }
+                        inconsistency = Some((
+                            implementation_signature,
+                            parameter_consistency,
+                            return_type_consistency,
+                        ));
                     }
-                    inconsistency = Some((
-                        implementation_signature,
-                        parameter_consistency,
-                        return_type_consistency,
-                    ));
-                }
-                inconsistency
-            })
+                    inconsistency
+                })
         else {
             continue;
         };

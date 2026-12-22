@@ -985,6 +985,24 @@ fn benchmark_integer_literal_arithmetic(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[integer_literal_arithmetic]", &code);
 }
 
+/// A call of a union has to be accepted by every member, so an argument is expected to be the
+/// intersection of what the members take. Each parameter here is a union, and expanding their
+/// intersection grows exponentially with the number of members.
+fn benchmark_call_of_callable_union(criterion: &mut Criterion) {
+    const NUM_MEMBERS: usize = 16;
+
+    let mut code = "from typing import Callable\n".to_string();
+    for index in 0..NUM_MEMBERS {
+        writeln!(&mut code, "class A{index}: ...\nclass B{index}: ...").ok();
+    }
+    let members = (0..NUM_MEMBERS)
+        .map(|index| format!("Callable[[A{index} | B{index} | list[int]], A{index}]"))
+        .join(" | ");
+    writeln!(&mut code, "def f(u: {members}):\n    result = u([1])").ok();
+
+    benchmark_micro_case(criterion, "ty_micro[call_of_callable_union]", &code);
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/4924>.
 fn benchmark_string_literal_union_comparison(criterion: &mut Criterion) {
     const NUM_MEMBERS: usize = 400;
@@ -4507,6 +4525,7 @@ criterion_group!(
     benchmark_string_literal_concatenation,
     benchmark_integer_literal_arithmetic,
     benchmark_string_literal_union_comparison,
+    benchmark_call_of_callable_union,
     benchmark_many_enum_members_2,
     benchmark_many_protocol_members_mismatch,
     benchmark_typed_dict_copy_with_overrides,

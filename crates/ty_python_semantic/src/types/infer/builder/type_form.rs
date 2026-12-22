@@ -1,10 +1,23 @@
 use ruff_python_ast::{self as ast};
 
 use super::TypeInferenceBuilder;
+use crate::Db;
 use crate::types::diagnostic::INVALID_TYPE_FORM;
 use crate::types::{CycleDetector, KnownClass, Type, TypeContext, TypeFormType};
 
 impl<'db> TypeInferenceBuilder<'db, '_> {
+    /// Whether an expression expected to be a `target` can be read as a type expression.
+    pub(super) fn accepts_type_form(db: &'db dyn Db, target: Type<'db>) -> bool {
+        match target.resolve_type_alias(db) {
+            Type::TypeForm(_) => true,
+            Type::Union(union) => union
+                .elements(db)
+                .iter()
+                .any(|element| matches!(element.resolve_type_alias(db), Type::TypeForm(_))),
+            _ => false,
+        }
+    }
+
     /// In a `TypeForm` context, keep the ordinary value interpretation if it is
     /// already acceptable.
     ///
@@ -20,19 +33,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     ) -> Option<Type<'db>> {
         let db = self.db();
         let env = self.program_environment();
+        if !Self::accepts_type_form(db, target) {
+            return None;
+        }
         let non_type_form_fallback = match target.resolve_type_alias(db) {
-            Type::TypeForm(_) => None,
-            Type::Union(union)
-                if union
-                    .elements(self.db())
-                    .iter()
-                    .any(|element| matches!(element.resolve_type_alias(db), Type::TypeForm(_))) =>
-            {
-                Some(target.filter_union(db, env, |element| {
-                    !matches!(element.resolve_type_alias(db), Type::TypeForm(_))
-                }))
-            }
-            _ => return None,
+            Type::Union(_) => Some(target.filter_union(db, env, |element| {
+                !matches!(element.resolve_type_alias(db), Type::TypeForm(_))
+            })),
+            _ => None,
         };
 
         // Suppress contextual `TypeForm` evaluation only if ordinary inference already

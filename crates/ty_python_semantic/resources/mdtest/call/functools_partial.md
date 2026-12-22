@@ -681,6 +681,27 @@ def test_union_partial(flag: bool) -> None:
     bad: Callable[[bytes, bytes], int] = p  # error: [invalid-assignment]
 ```
 
+### Callable object whose `__call__` is a union
+
+calling the object calls whichever member of the union its `__call__` is, so every member has to
+accept the arguments, both the bound ones and the ones a call of the `partial` adds:
+
+```py
+from functools import partial
+from typing import Callable
+
+class Either:
+    @property
+    def __call__(self) -> Callable[[int, str], int] | Callable[[int, bytes | str], str]:
+        raise NotImplementedError
+
+p = partial(Either(), 1)
+reveal_type(p)  # revealed: partial[(str, /) -> int] | partial[(bytes | str, /) -> str]
+reveal_type(p("a"))  # revealed: int | str
+p(b"a")  # error: [invalid-argument-type]
+partial(Either(), "a")  # error: [invalid-argument-type]
+```
+
 ### Union of partials with different wrapped functions
 
 The boolean-returning `partial` instance in the below example can be selected when `flag` is true.

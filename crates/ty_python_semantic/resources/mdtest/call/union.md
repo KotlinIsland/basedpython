@@ -1034,6 +1034,42 @@ def _(flag: bool):
     f({"y": 1})
 ```
 
+## A lambda passed to a union of callables
+
+every member of the union has to accept the argument, so what it is expected to be is the
+intersection of what the members take. a member that takes any `Hashable` leaves the parameters of a
+lambda to the other member:
+
+```py
+from typing import Callable, Hashable
+
+def f(
+    keyed: Callable[[Callable[[int], int]], int] | Callable[[Hashable], str],
+    same: Callable[[Callable[[int], int]], int] | Callable[[Callable[[int], int]], str],
+):
+    # revealed: int
+    keyed(lambda x: reveal_type(x))
+    # error: [missing-attribute]
+    keyed(lambda x: x.nope)
+    # revealed: int
+    same(lambda x: reveal_type(x))
+```
+
+an overload is one of several ways to make the call, so what it takes is not expected of every call:
+
+```py
+from typing import Callable, overload
+
+@overload
+def g(x: Callable[[int], int]) -> int: ...
+@overload
+def g(x: Callable[[str], str]) -> str: ...
+def g(x: object) -> object:
+    return x
+
+g(lambda x: x)
+```
+
 ## Union of intersections with failing bindings
 
 When calling a union where one element is an intersection of callables, and all bindings in that

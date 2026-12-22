@@ -1505,6 +1505,29 @@ impl<'db> Bindings<'db> {
         }
     }
 
+    /// Visits each callable that every call of a union has to be accepted by.
+    ///
+    /// The elements of a union all have to accept a call, so one that is a single callable has to.
+    /// An element made of several is left out, as is a constructor with a further method to call:
+    /// what it asks of an argument isn't one signature's parameter type.
+    pub(crate) fn visit_required_callables<'a>(
+        &'a self,
+        visit: &mut impl FnMut(&'a CallableBinding<'db>),
+    ) {
+        if self.elements.len() < 2 {
+            return;
+        }
+        for element in &self.elements {
+            if let [item] = element.items.as_slice()
+                && item
+                    .as_constructor()
+                    .is_none_or(|constructor| constructor.downstream_constructor.is_none())
+            {
+                visit(item.callable());
+            }
+        }
+    }
+
     /// Visits the given set of overload candidates, invoking the provided callback for each
     /// binding.
     pub(crate) fn visit_overload_set<'a>(
@@ -1618,7 +1641,7 @@ impl<'db> Bindings<'db> {
     /// Maps each `CallableItem` to a type and combines results while preserving
     /// the union-of-intersections structure:
     ///
-    /// - callable items inside an element are intersected
+    /// - callable items inside an element are recombined as the element combines them
     /// - elements are unioned
     fn map_item_types(
         &self,
@@ -1636,7 +1659,7 @@ impl<'db> Bindings<'db> {
             }
 
             if !item_types.is_empty() {
-                element_types.push(IntersectionType::from_elements(db, env, item_types));
+                element_types.push(element.combination.combine(db, env, item_types));
             }
         }
 
@@ -1694,8 +1717,10 @@ impl<'db> Bindings<'db> {
         let mut reduce = |item: &CallableItem<'db>| {
             item.functools_partial_callables(db, env, partial_overload, bound_call_arguments)
         };
-        if wrapped_callable_ty.is_union()
-            || wrapped_callable_ty.is_intersection()
+        // The bindings decide this rather than the wrapped type, since an object whose `__call__`
+        // is a union is called as that union is: every member has to accept the call
+        if self.elements.len() > 1
+            || self.elements.iter().any(|element| element.items.len() > 1)
             || self
                 .iter_flat()
                 .any(|binding| binding.partial_keyword_cases().is_some())

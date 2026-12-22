@@ -1593,7 +1593,7 @@ def union_valid(x: int | str) -> int | str:
 @overload
 def union_narrowed(x: int, /) -> int: ...
 @overload
-# error: [inconsistent-overload-implementation] "Overload signature is not consistent with implementation"
+# error: [inconsistent-overload-implementation] "Implementation does not accept all arguments of this overload"
 def union_narrowed(x: str, /) -> str: ...
 @narrow_union
 def union_narrowed(x: int | str) -> int | str:
@@ -1613,6 +1613,74 @@ reveal_type(callback_narrowed)  # revealed: Overload[(x: int, /) -> int, (x: str
 reveal_type(union_valid)  # revealed: Overload[(x: int, /) -> int, (x: str, /) -> str]
 reveal_type(union_narrowed)  # revealed: Overload[(x: int, /) -> int, (x: str, /) -> str]
 reveal_type(not_callable)  # revealed: Overload[(x: int, /) -> int, (x: str, /) -> str]
+```
+
+### Decorated implementation that is a union with separate returns
+
+a call of a union returns what any of its members does, so an overload's return type has to be one
+of theirs, not one of each. every member still has to accept the overload's arguments. a member that
+returns `Never` adds nothing to what the call returns:
+
+```py
+from typing import Callable, Never, overload
+
+def split(func: object) -> Callable[[int | str], int] | Callable[[int | str], str]:
+    raise NotImplementedError
+
+def checked(func: object) -> Callable[[int | str], int | str] | Callable[[object], Never]:
+    raise NotImplementedError
+
+@overload
+def separate(x: int, /) -> int: ...
+@overload
+def separate(x: str, /) -> str: ...
+@split
+def separate(x: int | str) -> int | str:
+    return x
+
+@overload
+def never(x: int, /) -> int: ...
+@overload
+def never(x: str, /) -> str: ...
+@checked
+def never(x: int | str) -> int | str:
+    return x
+
+@overload
+def wrong_return(x: int, /) -> int: ...
+@overload
+# error: [inconsistent-overload-implementation]
+def wrong_return(x: str, /) -> bytes: ...
+@checked
+def wrong_return(x: int | str) -> int | str:
+    return x
+
+@overload
+def wrong_parameter(x: int, /) -> int: ...
+@overload
+# error: [inconsistent-overload-implementation]
+def wrong_parameter(x: bytes, /) -> int: ...
+@checked
+def wrong_parameter(x: int | str) -> int | str:
+    return 1
+```
+
+a member that only rejects the arguments is reported for them, not for what it returns:
+
+```py
+def narrow(
+    func: object,
+) -> Callable[[int | str], int] | Callable[[int | str], str] | Callable[[int], bytes]:
+    raise NotImplementedError
+
+@overload
+def parameters(x: int, /) -> int: ...
+@overload
+# error: [inconsistent-overload-implementation] "Implementation does not accept all arguments of this overload"
+def parameters(x: str, /) -> str: ...
+@narrow
+def parameters(x: int | str) -> int | str:
+    return x
 ```
 
 ### Classmethod implementations returning unions of wrappers
@@ -1669,7 +1737,7 @@ class Invalid:
     def identity(cls, value: int) -> int: ...
     @overload
     @classmethod
-    # error: [inconsistent-overload-implementation] "Overload signature is not consistent with implementation"
+    # error: [inconsistent-overload-implementation] "Implementation does not accept all arguments of this overload"
     def identity(cls, value: str) -> str: ...
     @classmethod
     @narrow_wrap
