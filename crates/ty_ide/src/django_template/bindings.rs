@@ -5,7 +5,10 @@
 //! `urlpatterns`. nothing here decides which of two statements wins. every
 //! statement that gives the name a value is kept, a statement in an `if` beside
 //! one outside it, so what a reader builds from them is everything the name may
-//! hold: a superset, which is what saying "django has no such template" needs
+//! hold: a superset, which is what saying "django has no such template" needs.
+//! the one statement that is known to win is a `name = value` the module's top
+//! level runs whatever happens, whose value doesn't read the name: nothing bound
+//! before it is held once it has run
 //!
 //! the other half is knowing that nothing else touched the name. a read of it in
 //! a position none of the kept statements accounts for (an argument, a subscript,
@@ -43,8 +46,14 @@ type Named<V> = (CompactString, Box<[Binding<V>]>);
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub(super) struct ModuleBindings<V> {
     names: Box<[Named<V>]>,
+    /// the bindings a later `name = value` replaced, which the name no longer holds but which
+    /// may still hold the value of another name, or be held by one
+    replaced: Box<[Named<V>]>,
     /// the modules a `from module import *` names, `None` for one that can't be found
     star_imports: Box<[Option<File>]>,
+    /// the names a `name = value` binds after every star import, which none of those modules
+    /// gives its value, sorted
+    bound_after_star_imports: Box<[CompactString]>,
     /// the names read where no binding accounts for the read, sorted
     loose: Box<[CompactString]>,
 }
@@ -53,7 +62,9 @@ impl<V> Default for ModuleBindings<V> {
     fn default() -> Self {
         Self {
             names: Box::default(),
+            replaced: Box::default(),
             star_imports: Box::default(),
+            bound_after_star_imports: Box::default(),
             loose: Box::default(),
         }
     }
@@ -67,7 +78,15 @@ impl<V> ModuleBindings<V> {
             .map_or(&[], |(_, bindings)| bindings)
     }
 
-    fn star_imports(&self) -> &[Option<File>] {
+    /// the modules whose star import may give `name` the value it holds
+    fn star_imports(&self, name: &str) -> &[Option<File>] {
+        if self
+            .bound_after_star_imports
+            .binary_search_by(|bound| bound.as_str().cmp(name))
+            .is_ok()
+        {
+            return &[];
+        }
         &self.star_imports
     }
 
@@ -103,13 +122,14 @@ impl<V> ModuleBindings<V> {
                 .any(|holder| self.is_loose(holder))
     }
 
-    /// the names one of whose bindings `matches`
+    /// the names one of whose bindings `matches`, a replaced one among them
     fn bound<'a>(
         &'a self,
         mut matches: impl FnMut(&Binding<V>) -> bool + 'a,
     ) -> impl Iterator<Item = &'a str> + 'a {
         self.names
             .iter()
+            .chain(&self.replaced)
             .filter(move |(_, bindings)| bindings.iter().any(&mut matches))
             .map(|(name, _)| name.as_str())
     }
@@ -177,7 +197,7 @@ fn followed<'db, V: Read>(
         found.extend(V::added_outside(db, file, name)?);
     }
 
-    for imported in module.star_imports() {
+    for imported in module.star_imports(name) {
         found.extend(followed(
             db,
             (*imported)?,
@@ -224,14 +244,18 @@ pub(super) fn module_bindings<V>(
         model: SemanticModel::new(db, db.program_file(file)),
         convert,
         names: Vec::new(),
+        replaced: Vec::new(),
         star_imports: Vec::new(),
+        bound_after_star_imports: FxHashSet::default(),
         accounted: Reads::default(),
     };
-    collector.statements(body);
+    collector.statements(body, true);
 
     let Collector {
         mut names,
+        replaced,
         star_imports,
+        bound_after_star_imports,
         accounted,
         ..
     } = collector;
@@ -249,13 +273,21 @@ pub(super) fn module_bindings<V>(
 
     let mut loose: Vec<CompactString> = stray.loose.into_iter().collect();
     loose.sort_unstable();
+    let mut bound_after_star_imports: Vec<CompactString> =
+        bound_after_star_imports.into_iter().collect();
+    bound_after_star_imports.sort_unstable();
 
     ModuleBindings {
         names: names
             .into_iter()
             .map(|(name, bindings)| (name, bindings.into_boxed_slice()))
             .collect(),
+        replaced: replaced
+            .into_iter()
+            .map(|(name, bindings)| (name, bindings.into_boxed_slice()))
+            .collect(),
         star_imports: star_imports.into_boxed_slice(),
+        bound_after_star_imports: bound_after_star_imports.into_boxed_slice(),
         loose: loose.into_boxed_slice(),
     }
 }
@@ -275,7 +307,9 @@ struct Collector<'a, 'db, V> {
     model: SemanticModel<'db>,
     convert: &'a mut dyn FnMut(&Expr, &mut Reads) -> V,
     names: Vec<(CompactString, Vec<Binding<V>>)>,
+    replaced: Vec<(CompactString, Vec<Binding<V>>)>,
     star_imports: Vec<Option<File>>,
+    bound_after_star_imports: FxHashSet<CompactString>,
     accounted: Reads,
 }
 
@@ -295,19 +329,52 @@ impl<V> Collector<'_, '_, V> {
         );
     }
 
-    /// every statement the module runs at its top level, whichever branch it is in
-    fn statements(&mut self, body: &[Stmt]) {
+    /// forget what `target` was bound to before `value`, which the module's top level gives it
+    /// whatever happens: once that has run, the name holds nothing bound before it, unless
+    /// `value` reads the name
+    fn replace(&mut self, target: &ast::ExprName, value: &Expr) {
+        let mut reads = ReadsName {
+            name: &target.id,
+            found: false,
+        };
+        reads.visit_expr(value);
+        if reads.found {
+            return;
+        }
+        if let Some(index) = self
+            .names
+            .iter()
+            .position(|(bound, _)| *bound == target.id.as_str())
+        {
+            let earlier = self.names.remove(index);
+            self.replaced.push(earlier);
+        }
+        self.bound_after_star_imports
+            .insert(target.id.to_compact_string());
+    }
+
+    /// every statement the module runs at its top level, whichever branch it is in. `top` says
+    /// the statements are the module's own top level, which runs each of them in turn
+    fn statements(&mut self, body: &[Stmt], top: bool) {
         for statement in body {
             match statement {
                 Stmt::Assign(assign) => {
                     if let [Expr::Name(target)] = assign.targets.as_slice() {
+                        if top {
+                            self.replace(target, &assign.value);
+                        }
                         self.bind(target, Binding::Value, &assign.value);
                     }
                 }
                 Stmt::AnnAssign(assign) => {
                     if let Expr::Name(target) = &*assign.target {
                         match assign.value.as_deref() {
-                            Some(value) => self.bind(target, Binding::Value, value),
+                            Some(value) => {
+                                if top {
+                                    self.replace(target, value);
+                                }
+                                self.bind(target, Binding::Value, value);
+                            }
                             // a bare annotation binds nothing
                             None => {
                                 self.accounted.insert(target.range());
@@ -348,32 +415,32 @@ impl<V> Collector<'_, '_, V> {
                     );
                 }
                 Stmt::If(conditional) => {
-                    self.statements(&conditional.body);
+                    self.statements(&conditional.body, false);
                     for clause in &conditional.elif_else_clauses {
-                        self.statements(&clause.body);
+                        self.statements(&clause.body, false);
                     }
                 }
                 Stmt::Try(attempt) => {
-                    self.statements(&attempt.body);
+                    self.statements(&attempt.body, false);
                     for handler in &attempt.handlers {
                         let ast::ExceptHandler::ExceptHandler(handler) = handler;
-                        self.statements(&handler.body);
+                        self.statements(&handler.body, false);
                     }
-                    self.statements(&attempt.orelse);
-                    self.statements(&attempt.finalbody);
+                    self.statements(&attempt.orelse, false);
+                    self.statements(&attempt.finalbody, false);
                 }
-                Stmt::With(with) => self.statements(&with.body),
+                Stmt::With(with) => self.statements(&with.body, false),
                 Stmt::For(repeat) => {
-                    self.statements(&repeat.body);
-                    self.statements(&repeat.orelse);
+                    self.statements(&repeat.body, false);
+                    self.statements(&repeat.orelse, false);
                 }
                 Stmt::While(repeat) => {
-                    self.statements(&repeat.body);
-                    self.statements(&repeat.orelse);
+                    self.statements(&repeat.body, false);
+                    self.statements(&repeat.orelse, false);
                 }
                 Stmt::Match(matched) => {
                     for case in &matched.cases {
-                        self.statements(&case.body);
+                        self.statements(&case.body, false);
                     }
                 }
                 _ => {}
@@ -416,6 +483,8 @@ impl<V> Collector<'_, '_, V> {
         for alias in &import.names {
             if &alias.name == "*" {
                 self.star_imports.push(module);
+                // the module may bind any name again
+                self.bound_after_star_imports.clear();
                 continue;
             }
             let bound = alias.asname.as_ref().unwrap_or(&alias.name);
@@ -425,6 +494,23 @@ impl<V> Collector<'_, '_, V> {
                 Binding::Imported(module, alias.name.to_compact_string()),
             );
         }
+    }
+}
+
+/// whether an expression reads the name `name`, anywhere in it
+struct ReadsName<'a> {
+    name: &'a str,
+    found: bool,
+}
+
+impl<'ast> Visitor<'ast> for ReadsName<'_> {
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        if let Expr::Name(name) = expr
+            && name.id == self.name
+        {
+            self.found = true;
+        }
+        walk_expr(self, expr);
     }
 }
 

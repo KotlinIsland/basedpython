@@ -1547,6 +1547,49 @@ INSTALLED_APPS = ['django.contrib.admin', 'blog']
     }
 
     #[test]
+    fn a_setting_assigned_again_holds_only_what_it_was_assigned_last() {
+        let base_dir =
+            "from pathlib import Path\nBASE_DIR = Path(__file__).resolve().parent.parent\n";
+        let django = "TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', \
+                      'DIRS': [BASE_DIR / 'templates'], 'APP_DIRS': True}]\n";
+        let jinja =
+            "TEMPLATES = [{'BACKEND': 'django.template.backends.jinja2.Jinja2', 'DIRS': []}]\n";
+        let views = "
+            from django.shortcuts import render
+
+
+            def view(request):
+                render(request, 'blog/nope.html')
+            ";
+        let base = format!("{base_dir}INSTALLED_APPS = ['nothing']\n");
+        for (case, settings, more) in [
+            (
+                "an app nothing installs, then the apps",
+                format!(
+                    "{base_dir}INSTALLED_APPS = ['nothing']\nINSTALLED_APPS = ['blog']\n{django}"
+                ),
+                vec![],
+            ),
+            (
+                "a jinja engine, then django's",
+                format!("{base_dir}INSTALLED_APPS = ['blog']\n{jinja}{django}"),
+                vec![],
+            ),
+            (
+                "an app nothing installs, star-imported, then the apps",
+                format!("from project.base import *\nINSTALLED_APPS = ['blog']\n{django}"),
+                vec![("project/base.py", base.as_str())],
+            ),
+        ] {
+            assert_eq!(
+                project_with(&settings, views, &more).python_diagnostics("blog/views.py"),
+                ["unresolved-template Error: no template named `blog/nope.html` [blog/nope.html]"],
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn nothing_is_reported_where_a_directory_django_searches_cannot_be_named() {
         let reported: Vec<_> = [
             (
