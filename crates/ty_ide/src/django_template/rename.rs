@@ -544,7 +544,7 @@ fn sort(db: &dyn Db, edits: &mut [FileRange]) {
 
 #[cfg(test)]
 mod tests {
-    use crate::django_template::tests::{DJANGO_URL_CONF, TemplateTest};
+    use crate::django_template::tests::{DJANGO_URL_CONF, TemplateTest, settings_with_jinja};
 
     /// a whole django project, with `sources` written into it
     ///
@@ -688,6 +688,50 @@ mod tests {
             !renamed.iter().any(|edit| edit.contains("unrelated.html")),
             "a template joined to no chain of this one's is not in the family: got {renamed:?}"
         );
+    }
+
+    #[test]
+    fn a_block_rename_leaves_a_jinja_template_declaring_the_block_alone() {
+        // jinja looks `blog/base.html` up among its own templates, so its page is not in the family
+        let settings = settings_with_jinja();
+        let test = blog(&[
+            ("project/settings.py", &settings),
+            (
+                "blog/templates/blog/post.html",
+                "{% extends 'blog/base.html' %}{% block co<CURSOR>ntent %}a{% endblock %}",
+            ),
+            (
+                "jinja/blog/page.html",
+                "{% extends 'blog/base.html' %}{% block content %}j{% endblock %}",
+            ),
+        ]);
+
+        assert_eq!(
+            test.rename("body"),
+            [
+                "/src/blog/templates/blog/base.html:1 content -> body",
+                "/src/blog/templates/blog/base.html:1 content -> body",
+                "/src/blog/templates/blog/post.html:1 content -> body",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_block_rename_is_refused_where_a_jinja_template_shadows_the_parent() {
+        // the jinja engine's directory comes first, so its `blog/base.html` is what the name finds,
+        // and which of django's templates is the parent is left unread
+        let settings = settings_with_jinja();
+        let test = blog(&[
+            ("project/settings.py", &settings),
+            ("jinja/blog/base.html", "{% block content %}{% endblock %}"),
+            (
+                "blog/templates/blog/post.html",
+                "{% extends 'blog/base.html' %}{% block co<CURSOR>ntent %}a{% endblock %}",
+            ),
+        ]);
+
+        let refusal = test.prepare_rename();
+        assert!(refusal.starts_with("refused:"), "got {refusal}");
     }
 
     #[test]
@@ -1276,6 +1320,22 @@ mod tests {
     }
 
     #[test]
+    fn a_route_rename_is_refused_where_a_jinja_template_may_reverse_it() {
+        let settings = settings_with_jinja();
+        let test = blog(&[
+            ("project/settings.py", &settings),
+            ("jinja/blog/nav.html", "{{ url(route) }}"),
+            (
+                "blog/templates/blog/post.html",
+                "{% url 'blog:de<CURSOR>tail' %}",
+            ),
+        ]);
+
+        let refusal = test.prepare_rename();
+        assert!(refusal.contains("nav.html"), "got {refusal}");
+    }
+
+    #[test]
     fn a_route_cannot_be_renamed_to_a_qualified_name() {
         let test = blog(&[(
             "blog/templates/blog/post.html",
@@ -1542,6 +1602,26 @@ mod tests {
             refusing.prepare_rename().contains("worked out at run time"),
             "got {}",
             refusing.prepare_rename()
+        );
+    }
+
+    #[test]
+    fn a_template_only_jinja_renders_is_not_renamed() {
+        // a jinja template loads it in a language nothing here reads
+        let settings = settings_with_jinja();
+        let test = blog(&[
+            ("project/settings.py", &settings),
+            ("jinja/blog/widget.html", ""),
+            (
+                "blog/templates/blog/post.html",
+                "{% include 'blog/wid<CURSOR>get.html' %}",
+            ),
+        ]);
+
+        let refusal = test.prepare_rename();
+        assert!(
+            refusal.starts_with("refused:") && refusal.contains("blog/widget.html"),
+            "got {refusal}"
         );
     }
 

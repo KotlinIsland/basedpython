@@ -103,7 +103,7 @@ fn targets(db: &dyn Db, mut found: Vec<Use>, include_declaration: bool) -> Vec<R
 
 #[cfg(test)]
 mod tests {
-    use crate::django_template::tests::{DJANGO_URL_CONF, TemplateTest};
+    use crate::django_template::tests::{DJANGO_URL_CONF, TemplateTest, settings_with_jinja};
 
     /// a whole django project, with `sources` written into it
     fn project(sources: &[(&str, &str)]) -> TemplateTest {
@@ -184,6 +184,31 @@ mod tests {
         all.extend_from_slice(cursor);
 
         project(&all)
+    }
+
+    #[test]
+    fn a_block_is_not_found_in_a_jinja_template_declaring_it() {
+        let settings = settings_with_jinja();
+        let test = family(
+            "{% block co<CURSOR>ntent %}{% endblock %}{% block footer %}{% endblock %}",
+            &[
+                ("project/settings.py", &settings),
+                (
+                    "jinja/blog/page.html",
+                    "{% extends 'blog/base.html' %}{% block content %}j{% endblock %}",
+                ),
+            ],
+        );
+
+        assert_eq!(
+            test.references(),
+            [
+                "declaration /src/blog/templates/blog/base.html:1 content",
+                "/src/blog/templates/blog/list.html:1 content",
+                "/src/blog/templates/blog/post.html:1 content",
+                "/src/blog/templates/blog/post.html:1 content",
+            ]
+        );
     }
 
     #[test]

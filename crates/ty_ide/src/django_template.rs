@@ -232,7 +232,9 @@ fn ancestors<'db>(
         let Some(parent_file) = project::resolve_template(db, &name) else {
             break;
         };
-        if seen.contains(&parent_file) {
+        // django finds the parent among the templates the child's engine loads, and another
+        // engine's template of the name is not one of them: which of django's is can't be told
+        if seen.contains(&parent_file) || !served(db, parent_file) {
             break;
         }
         seen.push(parent_file);
@@ -697,6 +699,31 @@ pub(crate) mod tests {
     }
 
     /// where django defines what a url configuration is written with, for a site-packages
+    /// a settings module whose second engine is jinja's, loading from [`JINJA_DIRECTORY`], and
+    /// whose first is django's, loading from the apps
+    pub(crate) fn settings_with_jinja() -> String {
+        format!(
+            "
+            INSTALLED_APPS = ['blog']
+
+            TEMPLATES = [
+                {{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {{}}}},
+                {{'BACKEND': 'django.template.backends.jinja2.Jinja2', 'DIRS': ['{JINJA_DIRECTORY}']}},
+            ]
+
+            ROOT_URLCONF = 'project.urls'
+            "
+        )
+    }
+
+    /// a directory of a jinja engine, spelled as an absolute path of the platform: on windows a path
+    /// without a drive is relative to the current one, so where such an engine loads from is unknown
+    pub(crate) const JINJA_DIRECTORY: &str = if cfg!(windows) {
+        "C:/src/jinja"
+    } else {
+        "/src/jinja"
+    };
+
     pub(crate) const DJANGO_URL_CONF: &[(&str, &str)] = &[
         (
             "django/urls/__init__.py",

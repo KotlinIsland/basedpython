@@ -1693,7 +1693,7 @@ mod tests {
 
     use ty_python_semantic::lint::Level;
 
-    use crate::django_template::tests::{DJANGO_BUILTINS, TemplateTest};
+    use crate::django_template::tests::{DJANGO_BUILTINS, JINJA_DIRECTORY, TemplateTest};
 
     /// a whole django project: a settings module the convention finds, an app
     /// with a tag library, models, a view, a url tree and a base template
@@ -3538,14 +3538,6 @@ mod tests {
     /// a jinja template: correct code to django's `Jinja2`, and two errors to `DjangoTemplates`
     const JINJA_TEMPLATE: &str = "{% set total = 3 %}{{ total }}";
 
-    /// a directory of a jinja engine, spelled as an absolute path of the platform: on windows a path
-    /// without a drive is relative to the current one, so where such an engine loads from is unknown
-    const JINJA_DIRECTORY: &str = if cfg!(windows) {
-        "C:/src/jinja"
-    } else {
-        "/src/jinja"
-    };
-
     #[test]
     fn a_template_a_jinja2_engine_loads_is_not_checked() {
         let settings = &format!(
@@ -3572,6 +3564,45 @@ mod tests {
         assert_eq!(
             compiled_at(settings, "shop/templates/shop/page.html", JINJA_TEMPLATE).diagnostics(),
             ["unknown-template-tag Error: no template tag named `set` [set]"]
+        );
+    }
+
+    #[test]
+    fn a_block_is_not_checked_against_a_jinja_template_the_parent_name_finds() {
+        // django looks `shop/base.html` up among its own engine's templates, the app's, and the
+        // jinja one of that name that the jinja engine's directory puts first is not among them
+        let settings = &format!(
+            "
+            INSTALLED_APPS = ['shop']
+
+            TEMPLATES = [
+                {{
+                    'BACKEND': 'django.template.backends.django.DjangoTemplates',
+                    'APP_DIRS': True,
+                }},
+                {{
+                    'BACKEND': 'django.template.backends.jinja2.Jinja2',
+                    'DIRS': ['{JINJA_DIRECTORY}'],
+                }},
+            ]
+            "
+        );
+        assert_eq!(
+            compiled_among(
+                settings,
+                &[
+                    (
+                        "shop/templates/shop/base.html",
+                        "{% block content %}{% endblock %}"
+                    ),
+                    ("jinja/shop/base.html", "{% block other %}{% endblock %}"),
+                ],
+                &[],
+                "shop/templates/shop/page.html",
+                "{% extends 'shop/base.html' %}{% block content %}x{% endblock %}",
+            )
+            .diagnostics(),
+            Vec::<String>::new()
         );
     }
 

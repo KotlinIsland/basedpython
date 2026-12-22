@@ -34,7 +34,7 @@ use ty_project::Db;
 use super::index::{Definition, TemplateIndex};
 use super::lexer::{Construct, ConstructKind, Token, TokenKind, string_contents};
 use super::project::{self, DiscoveredFile, RegistrationKind};
-use super::{MAX_INHERITANCE_DEPTH, template_index};
+use super::{MAX_INHERITANCE_DEPTH, served, template_index};
 
 /// the tag that reverses a route
 pub(super) const URL_TAG: &str = "url";
@@ -354,10 +354,14 @@ impl Inheritance {
                 foreign.insert(file);
             }
 
+            // django finds the parent among the templates the child's engine loads. where the
+            // template the name finds first is another engine's, which of django's is the
+            // parent can't be told
             let parent = template
                 .index
                 .extends()
-                .and_then(|reference| project::resolve_template(db, &reference.name));
+                .and_then(|reference| project::resolve_template(db, &reference.name))
+                .filter(|parent| served(db, *parent));
 
             // an `{% extends %}` written as a variable, and one naming a template
             // that isn't there, both leave this template's place in the tree unknown
@@ -624,6 +628,16 @@ pub(super) fn route(db: &dyn Db, anchor: &Anchor) -> Route {
         })
         .collect();
 
+    if let Some(unserved) = unserved_template(db) {
+        incomplete.get_or_insert_with(|| {
+            format!(
+                "`{}` is not rendered as a django template, so where it reverses a route is not \
+                 read",
+                path_of(db, unserved)
+            )
+        });
+    }
+
     let listed: Vec<&str> = names.iter().map(CompactString::as_str).collect();
     found.extend(bindings(db, &listed));
     found.extend(python_uses(project::route_uses(db, project), &listed));
@@ -668,7 +682,21 @@ pub(super) fn template<'db>(db: &'db dyn Db, name: &str) -> Loaded<'db> {
     candidates.dedup_by(|left, right| left.path == right.path);
 
     let discovered = match candidates.as_slice() {
-        [only] => Some(*only),
+        [only] => {
+            // the engine that renders it may load it from a template of its own, written in a
+            // language nothing here reads
+            if let Ok(file) = system_path_to_file(db, &only.path)
+                && !served(db, file)
+            {
+                incomplete.get_or_insert_with(|| {
+                    format!(
+                        "`{name}` is not rendered as a django template, so the templates that \
+                         load it are not all read"
+                    )
+                });
+            }
+            Some(*only)
+        }
         [] => {
             incomplete.get_or_insert_with(|| {
                 format!("no template of the project is loadable as `{name}`")
@@ -925,7 +953,12 @@ struct Template<'db> {
     source: SourceText,
 }
 
-/// every template django could load, the project's own and its installed apps'
+/// every template django renders in its own language, the project's own and its installed apps'
+///
+/// django looks the template an `{% extends %}` or an `{% include %}` names up in the engine
+/// rendering the template that writes it, and a library a `{% load %}` names too, so a template
+/// only another engine renders, jinja's above all, is in no django template's inheritance and
+/// writes no django name ([`served`])
 fn templates(db: &dyn Db) -> Vec<Template<'_>> {
     let mut seen = FxHashSet::default();
 
@@ -933,7 +966,7 @@ fn templates(db: &dyn Db) -> Vec<Template<'_>> {
         .iter()
         .filter_map(|discovered| {
             let file = system_path_to_file(db, &discovered.path).ok()?;
-            seen.insert(file).then(|| Template {
+            (seen.insert(file) && served(db, file)).then(|| Template {
                 file,
                 own: discovered.own,
                 index: template_index(db, file),
@@ -941,6 +974,18 @@ fn templates(db: &dyn Db) -> Vec<Template<'_>> {
             })
         })
         .collect()
+}
+
+/// the first template the project's discovery finds that is not rendered as a django template,
+/// where there is one
+///
+/// such a template may reverse a route, or load a template by name, in a language nothing here
+/// reads
+fn unserved_template(db: &dyn Db) -> Option<File> {
+    project::template_files(db, db.project())
+        .iter()
+        .filter_map(|discovered| system_path_to_file(db, &discovered.path).ok())
+        .find(|file| !served(db, *file))
 }
 
 /// the value and contents range of the python string literal spanning `range`

@@ -22,7 +22,7 @@ use crate::{SymbolInfo, SymbolKind};
 
 use super::index::{Definition, TemplateIndex};
 use super::project::{self, DjangoClassKind, RegistrationKind, TargetKind};
-use super::template_index;
+use super::{served, template_index};
 
 /// one entry of a template's outline
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +232,11 @@ pub(crate) fn workspace_symbols(db: &dyn Db, query: &QueryPattern) -> Vec<Django
         let Ok(file) = system_path_to_file(db, &template.path) else {
             continue;
         };
+        // a template another engine renders is no django template, and its partials no
+        // django partials
+        if !served(db, file) {
+            continue;
+        }
 
         if query.is_match_symbol_name(&template.name) {
             found.push(DjangoSymbol::new(
@@ -272,7 +277,9 @@ fn attach(symbol: TemplateSymbol, open: &mut [TemplateSymbol], roots: &mut Vec<T
 
 #[cfg(test)]
 mod tests {
-    use crate::django_template::tests::{DJANGO_ADMIN, DJANGO_URL_CONF, TemplateTest};
+    use crate::django_template::tests::{
+        DJANGO_ADMIN, DJANGO_URL_CONF, TemplateTest, settings_with_jinja,
+    };
 
     fn template(source: &str) -> TemplateTest {
         TemplateTest::new(&[("blog/templates/blog/post.html", source)])
@@ -343,7 +350,7 @@ mod tests {
                     "
                     INSTALLED_APPS = ['blog']
 
-                    TEMPLATES = [{'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
+                    TEMPLATES = [{'BACKEND': 'django.template.backends.django.DjangoTemplates', 'DIRS': [], 'APP_DIRS': True, 'OPTIONS': {}}]
 
                     ROOT_URLCONF = 'project.urls'
                     ",
@@ -486,6 +493,45 @@ mod tests {
         assert_eq!(
             workspace().workspace_symbols("blog/post"),
             ["django template blog/post.html [/src/blog/templates/blog/post.html]"]
+        );
+    }
+
+    #[test]
+    fn a_template_only_jinja_renders_is_not_found() {
+        let settings = settings_with_jinja();
+        let test = TemplateTest::with_site_packages(
+            &[
+                (
+                    "manage.py",
+                    "
+                    import os
+
+                    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'project.settings')
+                    ",
+                ),
+                ("project/__init__.py", ""),
+                ("project/settings.py", &settings),
+                ("project/urls.py", "urlpatterns = []"),
+                ("blog/__init__.py", ""),
+                (
+                    "blog/templates/blog/post.html",
+                    "{% partialdef card %}a{% endpartialdef %}",
+                ),
+                (
+                    "jinja/blog/page.html",
+                    "{% partialdef card %}j{% endpartialdef %}",
+                ),
+            ],
+            DJANGO_URL_CONF,
+        );
+
+        assert_eq!(
+            test.workspace_symbols("blog/p"),
+            ["django template blog/post.html [/src/blog/templates/blog/post.html]"]
+        );
+        assert_eq!(
+            test.workspace_symbols("card"),
+            ["django partial card [/src/blog/templates/blog/post.html]"]
         );
     }
 
