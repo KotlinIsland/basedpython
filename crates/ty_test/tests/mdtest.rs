@@ -84,6 +84,8 @@ fn run(
     let workspace_relative_fixture_path =
         Utf8Path::new("crates/ty_python_semantic").join(fixture_path);
 
+    // as `by check` does, so that the body of a `type def` can be written in basedpython
+    by_transforms::install_type_function_lowering();
     RAYON_POOL.with(|pool| {
         pool.install(|| {
             ty_test::run(

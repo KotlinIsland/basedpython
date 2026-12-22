@@ -25,7 +25,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use ruff_python_ast::visitor::transformer::{Transformer, walk_expr};
 use ruff_python_ast::visitor::{self, Visitor};
-use ruff_python_ast::{Expr, ModModule, Operator, Stmt};
+use ruff_python_ast::{Expr, ModModule, Operator, Stmt, UnaryOp};
 use ruff_python_parser::parse_expression;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -188,6 +188,15 @@ impl TypeExprVisitor for FoldCollector<'_> {
                 {
                     spelled.text = floats;
                 }
+                if let Ok(parsed) = parse_expression(&spelled.text) {
+                    let text = spell_operators(
+                        &spelled.text,
+                        parsed.expr(),
+                        self.written,
+                        &mut self.imports,
+                    );
+                    spelled.text = text;
+                }
                 self.imports.extend(spelled.imports_in(self.written));
                 (
                     spelled.text_in(self.written),
@@ -257,6 +266,63 @@ fn uses_name(expr: &Expr, name: &str) -> bool {
     let mut uses = Uses { name, found: false };
     uses.visit_expr(expr);
     uses.found
+}
+
+/// `rendered`, whose parse is `parsed`, with each `A & B` in it as `Intersection[A, B]` and each
+/// `~A` as `Not[A]`. python has neither operator for classes
+fn spell_operators(
+    rendered: &str,
+    parsed: &Expr,
+    written: WrittenNames,
+    imports: &mut BTreeSet<String>,
+) -> String {
+    struct Outermost<'a>(Vec<&'a Expr>);
+    impl<'a> Visitor<'a> for Outermost<'a> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::BinOp(operation) if operation.op == Operator::BitAnd => self.0.push(expr),
+                Expr::UnaryOp(operation) if operation.op == UnaryOp::Invert => self.0.push(expr),
+                _ => visitor::walk_expr(self, expr),
+            }
+        }
+    }
+    fn arms<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
+        match expr {
+            Expr::BinOp(operation) if operation.op == Operator::BitAnd => {
+                arms(&operation.left, found);
+                arms(&operation.right, found);
+            }
+            _ => found.push(expr),
+        }
+    }
+
+    let mut outermost = Outermost(Vec::new());
+    outermost.visit_expr(parsed);
+    let mut text = String::new();
+    let mut copied = parsed.start();
+    for expr in outermost.0 {
+        let (form, operands) = match expr {
+            Expr::UnaryOp(operation) => ("Not", vec![operation.operand.as_ref()]),
+            _ => {
+                let mut found = Vec::new();
+                arms(expr, &mut found);
+                ("Intersection", found)
+            }
+        };
+        let operands: Vec<String> = operands
+            .into_iter()
+            .map(|operand| spell_operators(rendered, operand, written, imports))
+            .collect();
+        imports.insert(written.import_from("ty_extensions", &[form]));
+        text.push_str(&rendered[TextRange::new(copied, expr.start())]);
+        text.push_str(&written.imported("ty_extensions", form));
+        text.push('[');
+        text.push_str(&operands.join(", "));
+        text.push(']');
+        copied = expr.end();
+    }
+    text.push_str(&rendered[TextRange::new(copied, parsed.end())]);
+    text
 }
 
 /// `range` of `rendered` with the parentheses written around it

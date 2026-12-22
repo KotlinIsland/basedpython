@@ -6,12 +6,48 @@
 //! both sides read the decision off the display's inferred type, so the checker
 //! never accepts field access on a value the emitted python leaves a plain tuple
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use ruff_python_ast::name::Name;
 use salsa::plumbing::AsId;
+use ty_python_core::{ProgramFile, global_scope};
 
 use crate::Db;
-use crate::types::class::{ClassLiteral, DynamicNamedTupleLiteral, NamedTupleSpec};
+use crate::types::class::{
+    ClassLiteral, DynamicNamedTupleAnchor, DynamicNamedTupleLiteral, NamedTupleField,
+    NamedTupleSpec,
+};
 use crate::types::{ProgramEnvironment, Type, UnionType};
+
+/// the class of the anonymous named tuple with `fields`, as one written in `file` has it.
+///
+/// two with the same fields are the same class: the name is made from the fields, and the class is
+/// anchored at the module's scope rather than where the form is written
+pub(crate) fn anon_named_tuple_of_fields<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    file: ProgramFile<'db>,
+    fields: Box<[NamedTupleField<'db>]>,
+) -> DynamicNamedTupleLiteral<'db> {
+    let spec = NamedTupleSpec::known(db, fields);
+    let mut hasher = DefaultHasher::new();
+    for field in spec.fields(db) {
+        field.name.as_str().hash(&mut hasher);
+        field.ty.display(db, env).to_string().hash(&mut hasher);
+    }
+    #[expect(clippy::cast_possible_truncation)]
+    let truncated = hasher.finish() as u32;
+    let anchor = DynamicNamedTupleAnchor::Anonymous {
+        scope: global_scope(db, file),
+        spec,
+    };
+    DynamicNamedTupleLiteral::new(
+        db,
+        Name::new(format!("_AnonNamedTuple_{truncated:08x}")),
+        anchor,
+    )
+}
 
 /// the class and field specification of an anonymous named tuple `ty` is an instance
 /// of, or (for a type form in a value position) the class itself

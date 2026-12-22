@@ -14432,6 +14432,20 @@ impl<'db> VarianceInferable<'db> for Type<'db> {
             Type::TypeForm(typeform_type) => typeform_type.build_variance_term(context),
             Type::Overlapping(overlapping_type) => overlapping_type.build_variance_term(context),
             Type::Restricted(restricted_type) => restricted_type.build_variance_term(context),
+            // what a `type def` makes of its arguments follows no rule, so `F[A]` and `F[B]` are
+            // only known to be related where `A` and `B` are the same
+            Type::Deferred(deferred)
+                if matches!(deferred.operation(db), DeferredOperation::TypeFn) =>
+            {
+                VarianceTerm::join(
+                    db,
+                    deferred.operands(db).iter().map(|operand| {
+                        operand
+                            .with_polarity(TypeVarVariance::Invariant)
+                            .build_variance_term(context)
+                    }),
+                )
+            }
             Type::Deferred(deferred) => deferred.reduced(db, env).build_variance_term(context),
             Type::KnownInstance(known_instance) => known_instance.build_variance_term(context),
             Type::TypeAlias(alias) => alias.build_variance_term(context),

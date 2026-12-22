@@ -1182,6 +1182,9 @@ impl TypeInfo for LoweringModel<'_> {
     }
 
     fn subscript_is_type_context(&self, value: &Expr) -> bool {
+        if self.subscripts_are_values() {
+            return false;
+        }
         if SemanticModel::subscript_specializes_reified_function(self, value) {
             return true;
         }
@@ -1194,12 +1197,14 @@ impl TypeInfo for LoweringModel<'_> {
     }
 
     fn subscript_specializes(&self, value: &Expr) -> bool {
-        SemanticModel::subscript_specializes(self, value)
-            || SemanticModel::subscript_specializes_reified_function(self, value)
+        !self.subscripts_are_values()
+            && (SemanticModel::subscript_specializes(self, value)
+                || SemanticModel::subscript_specializes_reified_function(self, value))
     }
 
     fn subscript_specializes_reified_function(&self, value: &Expr) -> bool {
-        SemanticModel::subscript_specializes_reified_function(self, value)
+        !self.subscripts_are_values()
+            && SemanticModel::subscript_specializes_reified_function(self, value)
     }
 
     fn subscript_calls_the_class(&self, value: &Expr) -> bool {

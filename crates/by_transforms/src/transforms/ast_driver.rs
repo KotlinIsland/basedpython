@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ruff_python_ast::str::Quote;
 use ruff_python_ast::visitor::transformer::Transformer;
-use ruff_python_ast::{Expr, ModModule, PySourceType, Stmt};
+use ruff_python_ast::{Expr, ModModule, PySourceType, Stmt, Suite};
 use ruff_python_codegen::{Generator, Indentation, Mode};
 use ruff_python_parser::parse_unchecked_source;
 use ruff_source_file::LineEnding;
@@ -1716,7 +1716,8 @@ pub(crate) fn run_against_source<'a>(
         ruff_db::parsed::parsed_module(sem_db, sem_db.program_file(sem_file).python_file(sem_db))
             .load(sem_db);
     let semantic_model =
-        ty_python_semantic::LoweringModel::new(sem_db, sem_db.program_file(sem_file));
+        ty_python_semantic::LoweringModel::new(sem_db, sem_db.program_file(sem_file))
+            .with_subscripts_as_values(config.subscripts_are_values);
 
     // identity line table for the no-change early returns: stripping variance
     // is within-line, so every line still maps to itself
@@ -1769,6 +1770,10 @@ pub(crate) fn run_against_source<'a>(
     // its comments among them
     let tokens = parsed.tokens().clone();
     let mut module = parsed.into_syntax();
+    // a `type def` is erased with all that it holds, so no pass finds anything in one to lower
+    let suite = type_fn::suite_without_type_functions(parsed_handle.suite());
+    let suite: &Suite = &suite;
+    type_fn::empty_type_functions(&mut module.body);
     // what each statement was before any pass rewrote it, which is what says which
     // of its nodes a pass rewrote
     let parsed_body = module.body.clone();
@@ -1783,7 +1788,7 @@ pub(crate) fn run_against_source<'a>(
         .collect();
     let mut ctx = PassContext {
         annotations_evaluated: crate::annotations_evaluated(&module.body, config),
-        fstring_fields: FStringFields::collect(parsed_handle.suite(), config.min_version),
+        fstring_fields: FStringFields::collect(suite, config.min_version),
         ..PassContext::default()
     };
 
@@ -1791,15 +1796,14 @@ pub(crate) fn run_against_source<'a>(
     // that names a parameter reads through `written` — the ones walking a tree of their own
     // too, so it is read off the db's parse now, by range
     let underscore_lowerings = repeated_underscore::collect(
-        parsed_handle.suite(),
+        suite,
         &semantic_model,
         config.min_version >= ruff_python_ast::PythonVersion::PY38,
     );
     let written = written.with_lowerings(&underscore_lowerings);
     // how each type-parameter list is declared, and what each name that a lowering of names
     // renames is written as, which every lowering printing a type whole asks
-    let visibility_rewrites =
-        visibility_rename::collect(parsed_handle.suite(), &semantic_model, written);
+    let visibility_rewrites = visibility_rename::collect(suite, &semantic_model, written);
     written.bind_all(
         visibility_rewrites
             .names
@@ -1807,7 +1811,7 @@ pub(crate) fn run_against_source<'a>(
             .map(|(_, name)| name.as_str()),
     );
     written.bind_all(
-        visibility_rename::member_names(parsed_handle.suite(), source_ref)
+        visibility_rename::member_names(suite, source_ref)
             .iter()
             .map(String::as_str),
     );
@@ -1815,7 +1819,7 @@ pub(crate) fn run_against_source<'a>(
         source_ref,
         written,
         &semantic_model,
-        parsed_handle.suite(),
+        suite,
         config,
         &visibility_rewrites.names,
     ));
@@ -1823,11 +1827,11 @@ pub(crate) fn run_against_source<'a>(
     let qualified_names = qualified_name::QualifiedNames::collect(
         source_ref,
         written,
-        parsed_handle.suite(),
+        suite,
         &visibility_rewrites.names,
     );
     let name_rewrites = name_rewrites::NameRewrites::collect(
-        parsed_handle.suite(),
+        suite,
         &semantic_model,
         source_ref,
         &polyfilled,
@@ -1837,10 +1841,8 @@ pub(crate) fn run_against_source<'a>(
     let written = written.with_rewrites(&name_rewrites);
     // the constant each call given a site passes, named as the passes writing the call ask
     let call_sites = call_site::CallSites::new(written);
-    ctx.errors.extend(repeated_underscore::refused_reads(
-        parsed_handle.suite(),
-        &semantic_model,
-    ));
+    ctx.errors
+        .extend(repeated_underscore::refused_reads(suite, &semantic_model));
 
     // resolve symbolic operations in type positions (`1 + 1` → `Literal[2]`)
     // up front, from the original parse where `typeof` operands are still
@@ -1850,19 +1852,18 @@ pub(crate) fn run_against_source<'a>(
     // to `LiteralString` rather than being erased with the other markers. it has
     // to be collected from the db's own (marker-bearing) parse, since the
     // blanked copy the passes walk no longer has a `literal` keyword in it
-    let literal_string_rewrites =
-        literal_string::collect(parsed_handle.suite(), &semantic_model, written);
+    let literal_string_rewrites = literal_string::collect(suite, &semantic_model, written);
 
     // a static resource import has no python spelling at all, so the document it
     // names is read now — from the db's own parse, which is the one the checker
     // answered about — and written into the module in the import's place
     let static_resource_pass = static_resource::StaticResource::new(
-        static_resource::collect(parsed_handle.suite(), &semantic_model),
+        static_resource::collect(suite, &semantic_model),
         source_ref,
     );
 
     let mut symbolic_folds = symbolic_type_op::collect_symbolic_folds(
-        parsed_handle.suite(),
+        suite,
         &semantic_model,
         written,
         config.float_literals,
@@ -1880,7 +1881,7 @@ pub(crate) fn run_against_source<'a>(
     // an f-string in a type position is written as the python spelling of the type ty resolved
     // it to, wherever it stands, a type some lowering writes whole included
     let template_types = template_type::collect(
-        parsed_handle.suite(),
+        suite,
         &semantic_model,
         &ctx.claimed_type_op_ranges,
         written,
@@ -1902,7 +1903,7 @@ pub(crate) fn run_against_source<'a>(
         quotes,
         &semantic_model,
         config,
-        parsed_handle.suite(),
+        suite,
         &hoisted_substitutions,
         &ctx.claimed_type_op_ranges,
     );
@@ -1925,7 +1926,7 @@ pub(crate) fn run_against_source<'a>(
     // arrow) belongs to the type-expression lowerer's wide edit; the fold
     // skips those so its statement re-render doesn't drop that edit
     let typeof_skip = typeof_keyword::collect_structural_typeof_ranges(
-        parsed_handle.suite(),
+        suite,
         &semantic_model,
         &ctx.claimed_type_op_ranges,
     );
@@ -2011,7 +2012,7 @@ pub(crate) fn run_against_source<'a>(
     let raises_strip_pass = raises_clause::RaisesStripPass::new(source_ref);
     let checker_markers_pass = checker_markers::CheckerMarkersPass::new(
         source_ref,
-        checker_markers::collect(parsed_handle.suite(), &semantic_model),
+        checker_markers::collect(suite, &semantic_model),
     );
     let raises_guard_pass =
         raises_clause::RaisesGuardPass::new(source_ref, written, config.runtime_raises_checks);
@@ -2020,7 +2021,7 @@ pub(crate) fn run_against_source<'a>(
     let modifiers_pass = modifiers::ModifiersPass::new(
         source_ref,
         written,
-        modifiers::collect_sealed_listings(parsed_handle.suite(), &semantic_model),
+        modifiers::collect_sealed_listings(suite, &semantic_model),
         &qualified_names,
         config,
     );
@@ -2052,16 +2053,9 @@ pub(crate) fn run_against_source<'a>(
         source_ref,
         written,
         config.is_stub,
-        decorator_keyword::collect_return_types(
-            parsed_handle.suite(),
-            &semantic_model,
-            config.min_version,
-        ),
+        decorator_keyword::collect_return_types(suite, &semantic_model, config.min_version),
     );
-    let type_subscripts = std::rc::Rc::new(unpack::collect_type_subscripts(
-        parsed_handle.suite(),
-        &semantic_model,
-    ));
+    let type_subscripts = std::rc::Rc::new(unpack::collect_type_subscripts(suite, &semantic_model));
     let starred_index_pass = unpack::StarredIndex {
         min_version: config.min_version,
         type_subscripts: std::rc::Rc::clone(&type_subscripts),
@@ -2482,12 +2476,12 @@ pub(crate) fn run_against_source<'a>(
         // anon-NT spans generics polyfill leaked verbatim into class headers
         &anon_named_tuple_pass,
     ];
-    ctx.walrus_regions = super::walrus_scope::WalrusRegions::collect(parsed_handle.suite());
+    ctx.walrus_regions = super::walrus_scope::WalrusRegions::collect(suite);
     for pass in type_aware {
         if config.is_stub && pass.runtime_only() {
             continue;
         }
-        pass.run(parsed_handle.suite(), &semantic_model, &mut ctx);
+        pass.run(suite, &semantic_model, &mut ctx);
         authorship.finished(
             Author {
                 name: pass.name(),
@@ -2616,7 +2610,7 @@ pub(crate) fn run_against_source<'a>(
     let template_wraps = template_expression::claim(
         source_ref,
         &comments,
-        parsed_handle.suite(),
+        suite,
         &rewriting,
         &fields_replaced_in_tree,
         config.min_version >= ruff_python_ast::PythonVersion::PY314,
@@ -2769,7 +2763,7 @@ pub(crate) fn run_against_source<'a>(
     // printed beside the value rather than in place of it. it comes last because it is
     // the finished edit list that says which fields those are
     let (debug_field_edits, debug_field_errors) =
-        debug_field::claim_lowered(parsed_handle.suite(), &rewriting, &debug_fields_claimed);
+        debug_field::claim_lowered(suite, &rewriting, &debug_fields_claimed);
     ctx.errors.extend(debug_field_errors);
     edited.extend(debug_field_edits.iter().map(|(range, _)| *range));
     ctx.template_edits.extend(debug_field_edits);
@@ -2947,12 +2941,9 @@ pub(crate) fn run_against_source<'a>(
             Some(module) => ctx
                 .required_imports
                 .push(crate::runtime::import_line(module, helpers, written)),
-            None => ctx.required_imports.extend(crate::runtime::inline(
-                helpers,
-                parsed_handle.suite(),
-                written,
-                written,
-            )),
+            None => ctx
+                .required_imports
+                .extend(crate::runtime::inline(helpers, suite, written, written)),
         }
     }
     ctx.required_imports.extend(definitions);

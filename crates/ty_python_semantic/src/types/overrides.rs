@@ -1207,6 +1207,11 @@ fn check_class_declaration<'db>(
         return;
     }
 
+    // basedpython: a `type def` is not in the class that runs
+    if member.ty.is_type_fn(db) {
+        return;
+    }
+
     // A write such as `self.values += (item,)` also reads the member. Start inference from
     // the member lookup, as before, so the write sees the same type during cycle recovery.
     if override_class

@@ -23,8 +23,12 @@
 //!
 //! [`TypeInfo::is_type_fn_application`]: crate::type_info::TypeInfo::is_type_fn_application
 
+use std::borrow::Cow;
+
 use ruff_python_ast::helpers::is_type_def;
-use ruff_python_ast::{ModModule, Stmt, StmtFunctionDef};
+use ruff_python_ast::visitor::transformer::{self, Transformer};
+use ruff_python_ast::visitor::{Visitor, walk_stmt};
+use ruff_python_ast::{AtomicNodeIndex, Expr, ModModule, Stmt, StmtFunctionDef, StmtPass, Suite};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{AstPass, PassContext};
@@ -41,36 +45,111 @@ impl<'a> TypeFnPass<'a> {
 
 impl AstPass for TypeFnPass<'_> {
     fn run(&self, module: &mut ModModule, ctx: &mut PassContext) {
-        // a `type def` is only valid at statement level, and nesting it inside a
-        // function would give it a closure the evaluator cannot reproduce, so only
-        // module and class bodies are walked
-        collect(&module.body, self.source, ctx);
+        let mut erased = Erased {
+            source: self.source,
+            edits: Vec::new(),
+        };
+        erased.visit_body(&module.body);
+        ctx.text_edits.extend(erased.edits);
     }
 }
 
-fn collect(body: &[Stmt], source: &str, ctx: &mut PassContext) {
-    // erasing every member of a class body would leave `class A:` with nothing
-    // under it, which does not parse — the first erasure keeps the block alive by
-    // leaving a `pass` behind instead of deleting outright
-    let mut keep_block_alive = body_would_be_emptied(body);
+/// the edits that erase each `type def`, in whatever block it is declared
+struct Erased<'a> {
+    source: &'a str,
+    edits: Vec<(TextRange, String)>,
+}
 
-    for stmt in body {
-        match stmt {
-            Stmt::FunctionDef(function) if is_type_def(function) => {
-                let range = erased_range(function, source);
-                let replacement = if keep_block_alive {
-                    keep_block_alive = false;
-                    let indent = usize::from(function.range().start() - range.start());
-                    format!("{}pass\n", " ".repeat(indent))
-                } else {
-                    String::new()
-                };
-                ctx.text_edits.push((range, replacement));
+impl<'a> Visitor<'a> for Erased<'_> {
+    fn visit_body(&mut self, body: &'a [Stmt]) {
+        // erasing every member of a class body would leave `class A:` with nothing
+        // under it, which does not parse — the first erasure keeps the block alive by
+        // leaving a `pass` behind instead of deleting outright
+        let mut keep_block_alive = body_would_be_emptied(body);
+
+        for stmt in body {
+            let Stmt::FunctionDef(function) = stmt else {
+                self.visit_stmt(stmt);
+                continue;
+            };
+            if !is_type_def(function) {
+                self.visit_stmt(stmt);
+                continue;
             }
-            Stmt::ClassDef(class) => collect(&class.body, source, ctx),
-            _ => {}
+            let range = erased_range(function, self.source);
+            let replacement = if keep_block_alive {
+                keep_block_alive = false;
+                let indent = usize::from(function.range().start() - range.start());
+                format!("{}pass\n", " ".repeat(indent))
+            } else {
+                String::new()
+            };
+            self.edits.push((range, replacement));
         }
     }
+
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        walk_stmt(self, stmt);
+    }
+
+    // no expression has a block in it
+    fn visit_expr(&mut self, _: &'a Expr) {}
+}
+
+/// `suite` with nothing in its `type def`s, which python is not given.
+pub(crate) fn suite_without_type_functions(suite: &Suite) -> Cow<'_, Suite> {
+    struct Finder(bool);
+
+    impl<'a> Visitor<'a> for Finder {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            self.0 = self.0 || matches!(stmt, Stmt::FunctionDef(function) if is_type_def(function));
+            if !self.0 {
+                walk_stmt(self, stmt);
+            }
+        }
+
+        fn visit_expr(&mut self, _: &'a Expr) {}
+    }
+
+    let mut finder = Finder(false);
+    finder.visit_body(suite);
+    if !finder.0 {
+        return Cow::Borrowed(suite);
+    }
+    let mut suite = suite.clone();
+    empty_type_functions(&mut suite);
+    Cow::Owned(suite)
+}
+
+/// Leaves of each `type def` in `body` a function that does nothing, which is what says where it is.
+pub(crate) fn empty_type_functions(body: &mut [Stmt]) {
+    struct Emptier;
+
+    impl Transformer for Emptier {
+        fn visit_stmt(&self, stmt: &mut Stmt) {
+            match stmt {
+                Stmt::FunctionDef(function) if is_type_def(function) => {
+                    function.type_params = None;
+                    function.returns = None;
+                    // a `def` with no body at all is a declaration that other passes complete
+                    let range = function
+                        .body
+                        .first()
+                        .map_or_else(|| TextRange::empty(function.end()), Ranged::range);
+                    function.body = vec![Stmt::Pass(StmtPass {
+                        node_index: AtomicNodeIndex::NONE,
+                        range,
+                    })]
+                    .into();
+                }
+                _ => transformer::walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&self, _: &mut Expr) {}
+    }
+
+    Emptier.visit_body(body);
 }
 
 /// Whether erasing this body's `type def`s would leave it with no statements.
@@ -177,6 +256,100 @@ mod tests {
     }
 
     #[test]
+    fn module_of_nothing_but_type_functions() {
+        check(
+            indoc! {"
+                type def F[X]:
+                    return int
+
+                type def G[X]:
+                    return str
+            "},
+            "pass\n",
+        );
+        check("type def F[X]:\n    return int", "pass\n");
+    }
+
+    #[test]
+    fn declaration_in_a_nested_block_is_erased() {
+        check(
+            indoc! {"
+                import sys
+
+                if sys.platform == \"win32\":
+                    type def F[X]:
+                        return int
+                else:
+                    type def F[X]:
+                        return int
+
+                def f():
+                    type def G[X: literal str]:
+                        return X?
+                    let a: G[\"a\"] = None
+                    return a
+            "},
+            indoc! {"
+                from typing import Final, Literal
+                import sys
+
+                if sys.platform == \"win32\":
+                    pass
+                else:
+                    pass
+
+                def f():
+                    a: Final[Literal[\"a\"] | None] = None
+                    return a
+            "},
+        );
+    }
+
+    #[test]
+    fn anonymous_forms_in_a_body() {
+        check(
+            indoc! {"
+                type def Row[X]:
+                    return (id: int, value: X)
+
+                type def Handler[*Xs]:
+                    return (*Xs, flag: bool) -> None
+
+                def f(a: Row[str]):
+                    return a.value
+            "},
+            indoc! {"
+                from typing import Any
+                def f(a: Any):
+                    return a.value
+            "},
+        );
+    }
+
+    #[test]
+    fn intersection_result_is_written_for_python() {
+        check(
+            indoc! {"
+                class A: ...
+
+                type def Both[X]:
+                    return X & A
+
+                type def Without[X]:
+                    return ~X
+
+                def f(a: Both[list[int]], b: Without[int]): ...
+            "},
+            indoc! {"
+                from ty_extensions import Intersection, Not
+                class A: ...
+
+                def f(a: Intersection[list[int], A], b: Not[int]): ...
+            "},
+        );
+    }
+
+    #[test]
     fn erasing_one_of_several_class_members_leaves_no_pass() {
         check(
             indoc! {"
@@ -189,6 +362,56 @@ mod tests {
             indoc! {"
                 class A:
                     def m(self) -> None: ...
+            "},
+        );
+    }
+
+    #[test]
+    fn body_in_basedpython_is_lowered_before_it_runs() {
+        check(
+            indoc! {"
+                type def Entry[X]:
+                    let kind = str
+                    return (kind, X?)
+
+                def f(a: Entry[int]): ...
+            "},
+            indoc! {"
+                def f(a: tuple[str, int | None]): ...
+            "},
+        );
+    }
+
+    #[test]
+    fn nothing_a_declaration_holds_reaches_the_output() {
+        check(
+            indoc! {"
+                class A:
+                    type def F[X: literal str = \"a\"] -> int?:
+                        let y = X?
+                        return int
+
+                    a: int = 1
+            "},
+            indoc! {"
+                class A:
+                    a: int = 1
+            "},
+        );
+    }
+
+    #[test]
+    fn subscript_in_a_body_is_evaluated() {
+        check(
+            indoc! {"
+                type def Column[X]:
+                    let kinds = {\"integer\": int}
+                    return dict[str, kinds[X.literal]]
+
+                def f(a: Column[\"integer\"]): ...
+            "},
+            indoc! {"
+                def f(a: dict[str, int]): ...
             "},
         );
     }

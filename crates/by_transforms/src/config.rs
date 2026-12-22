@@ -120,6 +120,10 @@ pub struct Config {
     /// exports. on by default. a `by repl` session turns it off, since its module is never
     /// imported
     pub generate_dunder_all: bool,
+    /// whether a subscript written as a value is one, even of a class: `list[kinds[name]]` looks
+    /// a type up rather than naming one. off by default. the body of a `type def` turns it on,
+    /// since it runs to compute a type
+    pub subscripts_are_values: bool,
 }
 
 /// What a float or complex literal type becomes in the emitted python.
@@ -168,6 +172,7 @@ impl Default for Config {
             class_variance: true,
             told_in_module: false,
             generate_dunder_all: true,
+            subscripts_are_values: false,
         }
     }
 }

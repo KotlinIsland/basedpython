@@ -74,9 +74,9 @@ use crate::types::call::{
 use crate::types::call_type_forms::CallTypeForm;
 use crate::types::callable::CallableTypeKind;
 use crate::types::class::{
-    ClassLiteral, CodeGeneratorKind, DynamicNamedTupleAnchor, DynamicNamedTupleLiteral,
-    DynamicTypedDictAnchor, DynamicTypedDictLiteral, FrozenDataclassDispatch, MethodDecorator,
-    NamedTupleField, NamedTupleSpec, StaticClassLiteral, TypedDictGetOverloads,
+    ClassLiteral, CodeGeneratorKind, DynamicNamedTupleLiteral, DynamicTypedDictAnchor,
+    DynamicTypedDictLiteral, FrozenDataclassDispatch, MethodDecorator, NamedTupleField,
+    NamedTupleSpec, StaticClassLiteral, TypedDictGetOverloads,
 };
 use crate::types::constraints::{ConstraintSetBuilder, Solutions};
 use crate::types::context::{InferContext, InferContextResult};
@@ -10546,18 +10546,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     /// the class of the anonymous named tuple form `tuple`, which the parser flagged as one —
-    /// `is_anon_named_tuple` for a type, `is_anon_named_tuple_value` for a value. it is the only
-    /// way the checker makes an anonymous named tuple class, so whether a type is one is read
-    /// off its [`DynamicNamedTupleAnchor::Anonymous`] anchor
+    /// `is_anon_named_tuple` for a type, `is_anon_named_tuple_value` for a value. a `type def`
+    /// that returns one makes it the same way, so whether a type is one is read off its anchor, a
+    /// [`DynamicNamedTupleAnchor::Anonymous`](crate::types::class::DynamicNamedTupleAnchor::Anonymous)
     fn synthesize_anon_named_tuple_class(
         &mut self,
         tuple: &ast::ExprTuple,
         is_type_form: bool,
     ) -> Type<'db> {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        use ty_python_core::global_scope;
         let env = self.program_environment();
 
         let db = self.db();
@@ -10597,35 +10593,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             });
         }
 
-        let spec = NamedTupleSpec::known(db, fields.into_boxed_slice());
-
-        // Shape-based identity: hash the field-name + display-string of the
-        // field type to derive the synthesized class name. Two anonymous
-        // named tuples with the same shape produce the same name and the
-        // same anchor (which itself is keyed off the salsa-interned spec
-        // plus a constant scope+offset), so they resolve to the same
-        // `DynamicNamedTupleLiteral`.
-        let mut hasher = DefaultHasher::new();
-        for field in spec.fields(db) {
-            field.name.as_str().hash(&mut hasher);
-            field.ty.display(db, env).to_string().hash(&mut hasher);
-        }
-        #[expect(clippy::cast_possible_truncation)]
-        let truncated = hasher.finish() as u32;
-        let class_name =
-            ruff_python_ast::name::Name::new(format!("_AnonNamedTuple_{truncated:08x}"));
-
-        // Anchor at the module-scope so structural identity (driven entirely
-        // by `spec`) determines the synthesized class. Different shapes produce
-        // different specs; identical shapes unify across the file.
-        let module_scope = global_scope(db, self.program_file());
-        let anchor = DynamicNamedTupleAnchor::Anonymous {
-            scope: module_scope,
-            spec,
-        };
-
-        let nt = DynamicNamedTupleLiteral::new(db, class_name, anchor);
-        Type::ClassLiteral(ClassLiteral::DynamicNamedTuple(nt))
+        Type::ClassLiteral(ClassLiteral::DynamicNamedTuple(
+            anon_named_tuple::anon_named_tuple_of_fields(
+                db,
+                env,
+                self.program_file(),
+                fields.into_boxed_slice(),
+            ),
+        ))
     }
 
     /// every plain tuple literal in `value` this builder has read as an anonymous named

@@ -57,8 +57,8 @@ use crate::types::template::{
 };
 use crate::types::tuple::{TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::type_fn::{
-    TypeFnArguments, TypeFnOutcome, arity_mismatch, declared_return_type, evaluate_type_fn,
-    first_bound_violation,
+    TypeFnArguments, TypeFnOutcome, bind_type_arguments, evaluate_type_fn, not_evaluated,
+    unevaluated_type,
 };
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{NodeWithScopeRef, ScopeKind};
@@ -3461,11 +3461,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         }
     }
 
-    /// basedpython: evaluates an application of a `type def`.
-    ///
-    /// Proof of concept — the arguments are inferred as ordinary type
-    /// expressions and the function's body is executed once per application.
-    /// See [`crate::types::type_fn`] for what is deliberately missing.
+    /// basedpython: evaluates an application of a `type def`, whose arguments are type
+    /// expressions.
     fn infer_type_fn_application(
         &mut self,
         subscript: &ast::ExprSubscript,
@@ -3474,81 +3471,70 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     ) -> Type<'db> {
         let env = self.program_environment();
         let db = self.db();
-        let arguments: Vec<Type<'db>> = match slice {
-            ast::Expr::Tuple(tuple) if !tuple.parenthesized => tuple
-                .elts
-                .iter()
-                .map(|element| self.infer_type_expression(element))
-                .collect(),
-            single => vec![self.infer_type_expression(single)],
+        let elements = match slice {
+            ast::Expr::Tuple(tuple) if !tuple.parenthesized => &*tuple.elts,
+            single => std::slice::from_ref(single),
+        };
+        let mut given = TupleSpecBuilder::with_capacity(elements.len());
+        let previously_in_valid_unpack_context = self
+            .context
+            .inference_flags
+            .replace(InferenceFlags::IN_VALID_UNPACK_CONTEXT, true);
+        for element in elements {
+            let argument = self.infer_type_expression(element);
+            let is_unpack = self
+                .type_expression_flags(element)
+                .contains(TypeExpressionFlags::UNPACK);
+            // `F[*tuple[int, str]]` is `F[int, str]`
+            if is_unpack && let Some(unpacked) = argument.exact_tuple_instance_spec(db) {
+                given = given.concat(db, env, &unpacked);
+            } else if is_unpack
+                && let Type::TypeVar(typevar) = argument
+                && typevar.is_typevartuple(db)
+            {
+                given = given.concat_variadic_typevar(db, env, typevar);
+            } else {
+                given.push(argument);
+            }
+        }
+        self.context.inference_flags.set(
+            InferenceFlags::IN_VALID_UNPACK_CONTEXT,
+            previously_in_valid_unpack_context,
+        );
+
+        // arguments that do not fit are reported without running the body, and can be before they
+        // are known: an argument that is a type parameter has a bound of its own
+        let arguments = match bind_type_arguments(db, env, function, &given.build()) {
+            Ok(arguments) => arguments,
+            Err(message) => {
+                if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
+                    builder.into_diagnostic(message);
+                }
+                return Type::unknown();
+            }
         };
 
-        // arity is checked before bounds (and before execution): passing the wrong
-        // number of arguments would otherwise reach the interpreter and come back
-        // as a python traceback rather than a diagnostic
-        if let Some((expected, actual)) = arity_mismatch(db, function, &arguments)
-            && let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript)
-        {
-            builder.into_diagnostic(format_args!(
-                "`{}` takes {expected} type argument{}, but {actual} {} given",
-                function.name(db),
-                if expected == 1 { "" } else { "s" },
-                if actual == 1 { "was" } else { "were" },
-            ));
-            return Type::unknown();
-        }
-
-        // a bound is a precondition: it is checked before the function runs, so an
-        // impossible argument costs no interpreter. it is also the only check that
-        // works on a symbolic argument, so it happens before the deferral below
-        if let Some((index, argument, bound)) = first_bound_violation(db, env, function, &arguments)
-            && let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript)
-        {
-            builder.into_diagnostic(format_args!(
-                "argument {} to `{}` is `{}`, which is not assignable to its bound `{}`",
-                index + 1,
-                function.name(db),
-                argument.display(db, env),
-                bound.display(db, env),
-            ));
-            return Type::unknown();
-        }
-
-        // an argument that still mentions a type parameter cannot be evaluated —
-        // `F[T]` inside a generic function is only knowable once `T` is
-        // substituted. keep the application symbolic; `DeferredType` re-runs it on
-        // specialization, and until then it behaves as the declared return type
+        // `F[T]` in a generic function is only known once `T` is. it is evaluated where the
+        // function is specialized
         if DeferredType::is_deferred(db, env, &arguments) {
-            let mut operands = Vec::with_capacity(arguments.len() + 1);
-            operands.push(Type::FunctionLiteral(function));
-            operands.extend_from_slice(&arguments);
-            return DeferredType::build(
-                db,
-                env,
-                &DeferredOperation::TypeFn,
-                operands.into_boxed_slice(),
-            );
+            let operands = std::iter::once(Type::FunctionLiteral(function))
+                .chain(arguments)
+                .collect();
+            return DeferredType::build(db, env, &DeferredOperation::TypeFn, operands);
         }
 
-        let interned = TypeFnArguments::new(db, arguments.into_boxed_slice());
-        match evaluate_type_fn(db, function, interned) {
-            TypeFnOutcome::Type(ty) => *ty,
-            TypeFnOutcome::TypeError(message) => {
-                if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                    builder.into_diagnostic(message.clone());
-                }
-                declared_return_type(db, function).unwrap_or_else(Type::unknown)
+        let interned = TypeFnArguments::new(db, arguments.clone());
+        let message = match evaluate_type_fn(db, function, interned) {
+            TypeFnOutcome::Type(ty) => return *ty,
+            TypeFnOutcome::TypeError(message) => message.clone(),
+            TypeFnOutcome::Failed(message) | TypeFnOutcome::Refused(message) => {
+                not_evaluated(db, function, message)
             }
-            TypeFnOutcome::Failed(message) => {
-                if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
-                    builder.into_diagnostic(format_args!(
-                        "`{}` could not be evaluated: {message}",
-                        function.name(db)
-                    ));
-                }
-                declared_return_type(db, function).unwrap_or_else(Type::unknown)
-            }
+        };
+        if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
+            builder.into_diagnostic(message);
         }
+        unevaluated_type(db, function, &arguments)
     }
 
     /// Infer the type of a string type expression.

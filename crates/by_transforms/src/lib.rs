@@ -6,6 +6,7 @@ pub mod runtime;
 mod semantic_syntax;
 pub(crate) mod source_map;
 mod transforms;
+mod type_fn_lowering;
 pub(crate) mod type_info;
 
 pub use config::{Config, FloatLiteralLowering, PythonVersion, SoundnessPositions};
@@ -14,6 +15,7 @@ pub use transforms::repeated_underscore::{
     repeated_underscore_lowerings,
 };
 pub use transforms::soundness::{SoundnessSites, soundness_sites};
+pub use type_fn_lowering::install_type_function_lowering;
 
 /// A module's `main` as the program's command line — the reading the entry-point
 /// guard and its argument parser are generated from.
@@ -66,6 +68,7 @@ fn make_in_memory_python_db(source: &str) -> (TestDb, File) {
 
 /// [`make_in_memory_db`], analysing the source at `python_version`
 fn make_in_memory_db_at(source: &str, python_version: PythonVersion) -> (TestDb, File) {
+    install_type_function_lowering();
     let mut db = TestDb::new(ProjectMetadata::new(
         ruff_python_ast::name::Name::new_static(""),
         SystemPathBuf::from("/"),
@@ -597,6 +600,7 @@ pub fn transpile_typed_with_report(
     // so is whether its python is written for other tools to read: the setting can differ
     // between the project, an override and a script's own block, and the checker models
     // the module from the file's own
+    install_type_function_lowering();
     let config = &Config {
         is_stub: file.source_type(db).is_stub(),
         compatibility: db.analysis_settings(file).compatibility,

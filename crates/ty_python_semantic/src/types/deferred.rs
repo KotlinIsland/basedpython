@@ -56,9 +56,7 @@ use crate::types::generics::AliasPolicy;
 use crate::types::inferred_signature::RETURN_TYPE_NESTING_LIMIT;
 use crate::types::match_type::{MatchTypeOutcome, evaluate_match_type};
 use crate::types::signatures::CallableSignature;
-use crate::types::type_fn::{
-    TypeFnArguments, TypeFnOutcome, declared_return_type, evaluate_type_fn,
-};
+use crate::types::type_fn::{TypeFnArguments, TypeFnOutcome, evaluate_type_fn, unevaluated_type};
 use crate::types::typevar::{BoundTypeVarInstance, TypeVarSet};
 use crate::types::{KnownClass, KnownInstanceType, TypeContext};
 use crate::{Db, FxOrderMap, Program};
@@ -1059,10 +1057,10 @@ fn reduce<'db>(
     }
 
     if matches!(operation, DeferredOperation::TypeFn) {
-        let [Type::FunctionLiteral(function), ..] = operands else {
+        let [Type::FunctionLiteral(function), arguments @ ..] = operands else {
             return Type::unknown();
         };
-        return declared_return_type(db, *function).unwrap_or_else(Type::unknown);
+        return unevaluated_type(db, *function, arguments);
     }
 
     let operands: Box<[Type<'db>]> = operands
@@ -1196,7 +1194,9 @@ fn evaluate<'db>(
                 // either already reported at a ground application site or belongs to a
                 // specialization that cannot host a diagnostic. degrade to the
                 // declared return rather than reporting nothing and inferring a type
-                TypeFnOutcome::TypeError(_) | TypeFnOutcome::Failed(_) => None,
+                TypeFnOutcome::TypeError(_)
+                | TypeFnOutcome::Failed(_)
+                | TypeFnOutcome::Refused(_) => None,
             }
         }
         DeferredOperation::MatchType => {

@@ -785,6 +785,20 @@ impl SemanticDb for ProjectDatabase {
         Some(project_file_list(self, self.project?))
     }
 
+    fn type_function_interpreter(&self) -> String {
+        self.project
+            .and_then(|project| {
+                project
+                    .program_settings(self)
+                    .python_environment
+                    .as_ref()
+                    .ok()?
+                    .as_ref()?
+                    .interpreter(self.system())
+            })
+            .map_or_else(|| "python3".to_string(), |path| path.to_string())
+    }
+
     fn is_excluded_directory(&self, path: &SystemPath) -> bool {
         self.project
             .is_some_and(|project| !project.settings(self).src().is_directory_included(path))

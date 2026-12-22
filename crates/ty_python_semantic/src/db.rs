@@ -99,6 +99,18 @@ pub trait Db: PythonCoreDb {
         false
     }
 
+    /// basedpython: the python that runs the bodies of type functions.
+    ///
+    /// It is the one of the project's environment where there is one, so that a body can import
+    /// what the project is installed with. Finding the environment belongs to a crate above this
+    /// one, so it is handed down.
+    ///
+    /// The implementation is expected to read the project's settings through Salsa, so that a
+    /// change to them is seen by everything that read this.
+    fn type_function_interpreter(&self) -> String {
+        "python3".to_string()
+    }
+
     /// What the project `file` belongs to declares it depends on.
     ///
     /// Reading `pyproject.toml` — or the PEP 723 block of a script, which is why

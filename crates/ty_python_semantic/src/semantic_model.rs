@@ -2933,6 +2933,7 @@ impl SubscriptTypeArguments<'_, '_> {
 pub struct LoweringModel<'db> {
     model: SemanticModel<'db>,
     in_check_order: OnceLock<InferredInCheckOrder<'db>>,
+    subscripts_are_values: bool,
 }
 
 impl<'db> std::ops::Deref for LoweringModel<'db> {
@@ -2948,7 +2949,21 @@ impl<'db> LoweringModel<'db> {
         Self {
             model: SemanticModel::new(db, file),
             in_check_order: OnceLock::new(),
+            subscripts_are_values: false,
         }
+    }
+
+    /// Sets whether a subscript written as a value is one, even of a class. The code of a type
+    /// function computes its types, so the slice of the `list[kinds[name]]` it runs is an
+    /// expression to evaluate.
+    #[must_use]
+    pub fn with_subscripts_as_values(mut self, subscripts_are_values: bool) -> Self {
+        self.subscripts_are_values = subscripts_are_values;
+        self
+    }
+
+    pub fn subscripts_are_values(&self) -> bool {
+        self.subscripts_are_values
     }
 
     /// infers every scope of the file, each before the scopes inside it, as checking the file

@@ -41,6 +41,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+by_transforms = { workspace = true }
 ruff_python_trivia = { workspace = true }
 test-case = { workspace = true }
 

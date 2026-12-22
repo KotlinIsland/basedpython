@@ -88,7 +88,7 @@ pub use types::runtime_spelling::{RuntimeSpelling, SpellingHelper};
 pub use types::shadowed_modules::suppressed_reports;
 pub use types::static_resource::{ResourceError, render_as, resolve_static_resource};
 pub use types::template::{finite_string_set, is_symbolic_type_operation};
-pub use types::type_fn::type_function_runs;
+pub use types::type_fn::{TypeFunctionLowering, set_type_function_lowering, type_function_runs};
 pub use types::unused_imports::UnreadImport;
 pub use types::visibility::private_symbols;
 pub use types::{

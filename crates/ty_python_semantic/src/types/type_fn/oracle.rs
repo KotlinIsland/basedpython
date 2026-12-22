@@ -1,0 +1,949 @@
+//! Answers what the body of a type function asks about types.
+//!
+//! The answers come from the queries the checker itself uses, run inside the query that evaluates
+//! the application. So an application is evaluated again when something the body asked about
+//! changes, and only then.
+
+use ruff_python_ast::name::Name;
+use rustc_hash::FxHashMap;
+use serde_json::{Value, json};
+use ty_module_resolver::{KnownModule, ModuleName, file_to_module, resolve_module_confident};
+use ty_python_core::ProgramFile;
+use ty_python_core::scope::ScopeId;
+
+use crate::Db;
+use crate::place::{ModuleGlobals, builtins_symbol, imported_symbol, known_module_symbol};
+use crate::types::anon_named_tuple::anon_named_tuple_of_fields;
+use crate::types::callable::CallableType;
+use crate::types::class::NamedTupleField;
+use crate::types::function::FunctionType;
+use crate::types::infer::InferenceFlags;
+use crate::types::list_members::all_members;
+use crate::types::literal::LiteralValueTypeKind;
+use crate::types::signatures::{Parameter, Parameters, Signature};
+use crate::types::tuple::{Tuple, TupleSpec, TupleSpecBuilder, TupleType};
+use crate::types::type_fn::process::Worker;
+use crate::types::type_fn::program::{Named, TypeFnProgram, type_fn_program};
+use crate::types::type_fn::{TypeFnOutcome, bind_type_arguments, execution_is_permitted};
+use crate::types::{
+    ClassBase, ClassLiteral, IntersectionType, KnownClass, KnownInstanceType, ProgramEnvironment,
+    SubclassOfType, Type, UnionType,
+};
+
+/// How many applications may be made inside one another.
+///
+/// The limit applies to one application and what its body makes, whatever has been evaluated
+/// before, so whether an application has a type does not depend on which is evaluated first.
+const MAX_DEPTH: usize = 100;
+
+type Application<'db> = (FunctionType<'db>, Box<[Type<'db>]>);
+
+/// What a class with no type arguments stands for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BareClass {
+    /// `list` is `list[Unknown]`, as it is in an annotation.
+    Unspecialized,
+    /// `list` is every `list`, as it is in `isinstance`: `X <= list` holds for `list[int]`.
+    EverySpecialization,
+}
+
+/// One application of a type function, with those its body makes.
+pub(super) struct Conversation<'db, 'a> {
+    db: &'db dyn Db,
+    env: &'a ProgramEnvironment<'db>,
+    /// The module scope of the type function that was applied first.
+    scope: ScopeId<'db>,
+    worker: &'a mut Worker,
+    /// Everything python holds a reference to, by the number it knows it as.
+    known: Vec<Named<'db>>,
+    running: Vec<Application<'db>>,
+    finished: FxHashMap<Application<'db>, TypeFnOutcome<'db>>,
+    /// Whether a body was told of a type that is still being worked out. What it returns is then
+    /// not what it will return once the type is known.
+    met_divergent: bool,
+}
+
+impl<'db, 'a> Conversation<'db, 'a> {
+    pub(super) fn new(
+        db: &'db dyn Db,
+        env: &'a ProgramEnvironment<'db>,
+        scope: ScopeId<'db>,
+        worker: &'a mut Worker,
+    ) -> Self {
+        Self {
+            db,
+            env,
+            scope,
+            worker,
+            known: Vec::new(),
+            running: Vec::new(),
+            finished: FxHashMap::default(),
+            met_divergent: false,
+        }
+    }
+
+    /// Runs the body of `function` with `arguments`, one for each type parameter.
+    ///
+    /// An error means that the worker cannot be used again.
+    pub(super) fn apply(
+        &mut self,
+        function: FunctionType<'db>,
+        arguments: &[Type<'db>],
+    ) -> Result<TypeFnOutcome<'db>, String> {
+        let application: Application<'db> = (function, arguments.into());
+        if let Some(outcome) = self.finished.get(&application) {
+            return Ok(outcome.clone());
+        }
+        if self.running.contains(&application) {
+            return Ok(TypeFnOutcome::Failed(
+                "it applies itself to the same type arguments".to_string(),
+            ));
+        }
+        if self.running.len() >= MAX_DEPTH {
+            return Ok(TypeFnOutcome::Failed(format!(
+                "it makes more than {MAX_DEPTH} applications inside one another"
+            )));
+        }
+        if let Err(refusal) = execution_is_permitted(self.db, function.file(self.db)) {
+            return Ok(TypeFnOutcome::Refused(refusal));
+        }
+        let program = match type_fn_program(self.db, function, self.worker.version()) {
+            Ok(program) => program,
+            Err(error) => return Ok(TypeFnOutcome::Failed(error.clone())),
+        };
+
+        self.running.push(application.clone());
+        let outcome = self.run(function, arguments, program);
+        self.running.pop();
+        let outcome = match outcome? {
+            _ if self.met_divergent => super::depends_on_itself(),
+            TypeFnOutcome::Type(ty) => self.check_declared_return(function, arguments, ty),
+            outcome => outcome,
+        };
+        self.finished.insert(application, outcome.clone());
+        Ok(outcome)
+    }
+
+    fn run(
+        &mut self,
+        function: FunctionType<'db>,
+        arguments: &[Type<'db>],
+        program: &TypeFnProgram<'db>,
+    ) -> Result<TypeFnOutcome<'db>, String> {
+        super::process::count_run();
+        let names: serde_json::Map<String, Value> = program
+            .names
+            .iter()
+            .map(|(name, named)| (name.to_string(), self.introduce(*named)))
+            .collect();
+        let arguments: Option<Vec<Value>> = super::type_parameters(self.db, function)
+            .zip(arguments)
+            .map(|(parameter, argument)| {
+                if !parameter.is_typevartuple(self.db) {
+                    return Some(self.introduce_type(*argument));
+                }
+                let elements = argument.exact_tuple_instance_spec(self.db)?;
+                let elements: Vec<Type<'db>> =
+                    elements.as_fixed_length()?.iter_all_elements().collect();
+                Some(self.introduce_types(elements))
+            })
+            .collect();
+        let Some(arguments) = arguments else {
+            return Ok(TypeFnOutcome::Failed(
+                "how many type arguments it is applied to is not known".to_string(),
+            ));
+        };
+        self.worker.send(&json!({
+            "op": "eval",
+            "name": function.name(self.db).as_str(),
+            "source": program.source,
+            "file": function.file(self.db).path(self.db).as_str(),
+            "names": names,
+            "arguments": arguments,
+        }))?;
+
+        loop {
+            // the checker may be waiting for this thread to stop so that it can take an edit
+            self.db.unwind_if_revision_cancelled();
+            let message = self.worker.receive()?;
+            match message["op"].as_str() {
+                Some("result") => {
+                    return Ok(
+                        match self.read_type(&message["type"], BareClass::Unspecialized) {
+                            Ok(ty) => TypeFnOutcome::Type(ty),
+                            Err(error) => TypeFnOutcome::Failed(error),
+                        },
+                    );
+                }
+                Some("rejected") => return Ok(TypeFnOutcome::TypeError(text(&message["message"]))),
+                Some("failed") => return Ok(TypeFnOutcome::Failed(text(&message["message"]))),
+                _ => {
+                    let answer = self.answer(&message)?;
+                    self.worker.send(&answer)?;
+                }
+            }
+        }
+    }
+
+    /// The declared return type is what the checker takes an application for until its arguments
+    /// are known, so a result outside it would make code checked against it wrong.
+    fn check_declared_return(
+        &self,
+        function: FunctionType<'db>,
+        arguments: &[Type<'db>],
+        ty: Type<'db>,
+    ) -> TypeFnOutcome<'db> {
+        let (db, env) = (self.db, self.env);
+        match super::annotated_return_type(db, function, arguments) {
+            Some(declared) if !ty.is_assignable_to(db, env, declared) => {
+                TypeFnOutcome::Failed(format!(
+                    "it returned `{}`, which is not assignable to its declared return type `{}`",
+                    ty.display(db, env),
+                    declared.display(db, env)
+                ))
+            }
+            _ => TypeFnOutcome::Type(ty),
+        }
+    }
+
+    fn answer(&mut self, question: &Value) -> Result<Value, String> {
+        let answered = match question["op"].as_str() {
+            Some("describe") => self.subject(question).map(|ty| self.describe(ty)),
+            Some("args") => self
+                .subject(question)
+                .and_then(|ty| self.type_arguments(ty)),
+            Some("mro") => self.subject(question).map(|ty| {
+                let mro = self.mro(ty);
+                self.introduce_types(mro)
+            }),
+            Some("union_members") => self.subject(question).map(|ty| {
+                let members = match ty {
+                    Type::Union(union) => union.elements(self.db).to_vec(),
+                    _ => Vec::new(),
+                };
+                self.introduce_types(members)
+            }),
+            Some("member_names") => self.subject(question).map(|ty| {
+                let mut names: Vec<String> = all_members(self.db, self.env, ty)
+                    .into_iter()
+                    .map(|member| member.name.to_string())
+                    .collect();
+                names.sort_unstable();
+                json!(names)
+            }),
+            Some("member") => self.subject(question).map(|ty| {
+                ty.member(self.db, self.env, &text(&question["name"]))
+                    .ignore_possibly_undefined()
+                    .map_or(Value::Null, |member| self.introduce_type(member))
+            }),
+            Some("attribute") => self.attribute(question),
+            Some("module_member") => self.module_member(question),
+            Some("relation") => self.relation(question).map(Value::from),
+            Some("make") => self
+                .read_type(&question["type"], BareClass::Unspecialized)
+                .map(|ty| self.introduce_type(ty)),
+            Some("apply") => match self.nested_application(question)? {
+                TypeFnOutcome::Type(ty) => Ok(self.introduce_type(ty)),
+                TypeFnOutcome::TypeError(message) => {
+                    return Ok(json!({ "op": "rejected", "message": message }));
+                }
+                TypeFnOutcome::Failed(message) | TypeFnOutcome::Refused(message) => Err(message),
+            },
+            _ => return Err(format!("it asked something unknown: {question}")),
+        };
+        Ok(match answered {
+            Ok(value) => json!({ "op": "answer", "value": value }),
+            Err(message) => json!({ "op": "failed", "message": message }),
+        })
+    }
+
+    fn nested_application(&mut self, question: &Value) -> Result<TypeFnOutcome<'db>, String> {
+        let Some(Named::TypeFunction(function)) = self.lookup(&question["function"]) else {
+            return Ok(TypeFnOutcome::Failed(
+                "it applied something that is not a type def".to_string(),
+            ));
+        };
+        let arguments = self
+            .read_elements(question["arguments"].as_array().into_iter().flatten())
+            .and_then(|given| bind_type_arguments(self.db, self.env, function, &given));
+        Ok(match arguments {
+            Err(error) => TypeFnOutcome::Failed(error),
+            Ok(arguments) => match self.apply(function, &arguments)? {
+                TypeFnOutcome::Failed(error) | TypeFnOutcome::Refused(error) => {
+                    TypeFnOutcome::Failed(super::not_evaluated(self.db, function, &error))
+                }
+                outcome => outcome,
+            },
+        })
+    }
+
+    fn introduce(&mut self, named: Named<'db>) -> Value {
+        if let Named::Type(ty) = named {
+            self.met_divergent |= super::is_divergent(self.db, self.env, ty);
+        }
+        let id = self.known.len();
+        self.known.push(named);
+        match named {
+            Named::Type(Type::LiteralValue(literal))
+                if let LiteralValueTypeKind::Enum(_) = literal.kind() =>
+            {
+                let member = self.literal(literal.kind()).unwrap_or_default();
+                json!({ "k": "member", "id": id, "v": member["v"] })
+            }
+            Named::Class(_) | Named::Type(_) | Named::Alias(_) => json!({ "k": "type", "id": id }),
+            Named::TypeFunction(function) => {
+                json!({ "k": "function", "id": id, "name": function.name(self.db).as_str() })
+            }
+            Named::Module(module) => {
+                let name = match module {
+                    Type::ModuleLiteral(module) => module.module(self.db).name(self.db).to_string(),
+                    _ => String::new(),
+                };
+                json!({ "k": "module", "id": id, "name": name })
+            }
+        }
+    }
+
+    fn introduce_type(&mut self, ty: Type<'db>) -> Value {
+        self.introduce(Named::Type(ty.resolve_type_alias(self.db)))["id"].take()
+    }
+
+    fn introduce_types(&mut self, types: impl IntoIterator<Item = Type<'db>>) -> Value {
+        types
+            .into_iter()
+            .map(|ty| self.introduce_type(ty))
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn lookup(&self, id: &Value) -> Option<Named<'db>> {
+        let id = usize::try_from(id.as_u64()?).ok()?;
+        self.known.get(id).copied()
+    }
+
+    fn subject(&self, question: &Value) -> Result<Type<'db>, String> {
+        self.known_type(&question["type"], BareClass::Unspecialized)
+    }
+
+    fn known_type(&self, id: &Value, bare: BareClass) -> Result<Type<'db>, String> {
+        match self.lookup(id) {
+            Some(Named::Type(ty)) => Ok(ty),
+            Some(Named::Class(class)) => self.class_type(class, bare),
+            Some(Named::Alias(alias)) => {
+                let ty =
+                    self.value_type(Type::KnownInstance(KnownInstanceType::TypeAliasType(alias)))?;
+                let is_generic = alias.generic_context(self.db).is_some();
+                Ok(if is_generic && bare == BareClass::EverySpecialization {
+                    ty.top_materialization(self.db, self.env)
+                } else {
+                    ty
+                })
+            }
+            Some(Named::TypeFunction(_) | Named::Module(_)) | None => {
+                Err("it used something that is not a type as one".to_string())
+            }
+        }
+    }
+
+    fn class_type(&self, class: ClassLiteral<'db>, bare: BareClass) -> Result<Type<'db>, String> {
+        let (db, env) = (self.db, self.env);
+        if bare == BareClass::EverySpecialization && class.generic_context(db).is_some() {
+            return Ok(Type::instance(db, env, class.top_materialization(db)));
+        }
+        self.value_type(Type::ClassLiteral(class))
+    }
+
+    /// The type a value denotes where a type is written.
+    fn value_type(&self, value: Type<'db>) -> Result<Type<'db>, String> {
+        let (db, env) = (self.db, self.env);
+        value
+            .in_type_expression(db, self.scope, None, InferenceFlags::empty())
+            .map(|ty| ty.resolve_type_alias(db))
+            .map_err(|_| format!("`{}` is not a type", value.display(db, env)))
+    }
+
+    fn relation(&self, question: &Value) -> Result<bool, String> {
+        let (db, env) = (self.db, self.env);
+        let relation = question["relation"].as_str();
+        let bare = if relation == Some("equivalent") {
+            BareClass::Unspecialized
+        } else {
+            BareClass::EverySpecialization
+        };
+        let left = self.read_type(&question["left"], bare)?;
+        let right = self.read_type(&question["right"], bare)?;
+        Ok(match relation {
+            Some("subtype") => left.is_subtype_of(db, env, right),
+            Some("assignable") => left.is_assignable_to(db, env, right),
+            Some("disjoint") => left.is_disjoint_from(db, env, right),
+            _ => left.is_equivalent_to(db, env, right),
+        })
+    }
+
+    fn module_member(&mut self, question: &Value) -> Result<Value, String> {
+        let (db, env) = (self.db, self.env);
+        let name = text(&question["name"]);
+        let Some(Named::Module(module)) = self.lookup(&question["module"]) else {
+            return Err("it read an attribute of something that is not a module".to_string());
+        };
+        let Some(member) = module.member(db, env, &name).ignore_possibly_undefined() else {
+            return Err(format!("`{}` has no `{name}`", module.display(db, env)));
+        };
+        match Named::from_value(db, self.scope, member) {
+            Some(named) => Ok(self.introduce(named)),
+            None => Err(format!(
+                "`{name}` is a value of another module of the project. a type def can use the \
+                 classes, type aliases and type defs of one, but not its values"
+            )),
+        }
+    }
+
+    /// What reading an attribute of a type in a body gives: `Color.RED`, `Outer.Inner`,
+    /// `Holder.F`.
+    fn attribute(&mut self, question: &Value) -> Result<Value, String> {
+        let (db, env) = (self.db, self.env);
+        let name = text(&question["name"]);
+        let class = match self.lookup(&question["type"]) {
+            Some(Named::Class(class)) => Some(class),
+            _ => self.class_of(self.subject(question)?),
+        };
+        let Some(member) = class.and_then(|class| {
+            Type::ClassLiteral(class)
+                .member(db, env, &name)
+                .ignore_possibly_undefined()
+        }) else {
+            return Ok(Value::Null);
+        };
+        let named = match member {
+            Type::LiteralValue(literal) if let LiteralValueTypeKind::Enum(_) = literal.kind() => {
+                Some(Named::Type(member))
+            }
+            _ => Named::from_value(db, self.scope, member),
+        };
+        named.map(|named| self.introduce(named)).ok_or_else(|| {
+            format!(
+                "`{name}` is a value of a class. a type def can use the classes, enum members \
+                 and type defs in one, but not its other values"
+            )
+        })
+    }
+
+    fn describe(&self, ty: Type<'db>) -> Value {
+        let (db, env) = (self.db, self.env);
+        let kind = match ty {
+            Type::Dynamic(_) | Type::Divergent(_) => "dynamic",
+            Type::Never => "never",
+            Type::Union(_) => "union",
+            Type::Intersection(_) | Type::EnumComplement(_) => "intersection",
+            Type::LiteralValue(literal) if self.literal(literal.kind()).is_some() => "literal",
+            Type::Callable(_) => "callable",
+            Type::SubclassOf(_) | Type::ClassLiteral(_) | Type::GenericAlias(_) => "class_of",
+            _ if self.class_of(ty).is_some() => "class",
+            Type::ProtocolInstance(_) => "protocol",
+            Type::TypedDict(_) => "typed_dict",
+            _ => "other",
+        };
+        let literal = match ty {
+            Type::LiteralValue(literal) => self.literal(literal.kind()),
+            _ => None,
+        };
+        let class = match ty {
+            Type::NewTypeInstance(_) => None,
+            _ => self.class_of(ty),
+        };
+        let (name, module, qualname) = match class {
+            // the class of `None` is in `types`, but is named after nothing a program writes
+            Some(class) if class.is_known(db, KnownClass::NoneType) => (
+                Some("NoneType".to_string()),
+                Some("builtins".to_string()),
+                Some("NoneType".to_string()),
+            ),
+            Some(class) => {
+                let mut path = class.qualified_name(db).components_within_file();
+                path.push(class.name(db).to_string());
+                (
+                    Some(class.name(db).to_string()),
+                    file_to_module(db, class.program_file(db).resolver_file(db))
+                        .map(|module| module.name(db).to_string()),
+                    Some(path.join(".")),
+                )
+            }
+            None => match ty {
+                Type::NewTypeInstance(newtype) => (Some(newtype.name(db).to_string()), None, None),
+                _ => (None, None, None),
+            },
+        };
+        json!({
+            "kind": kind,
+            "name": name,
+            "module": module,
+            "qualname": qualname,
+            "literal": literal,
+            "display": ty.display(db, env).to_string(),
+        })
+    }
+
+    fn class_of(&self, ty: Type<'db>) -> Option<ClassLiteral<'db>> {
+        match ty {
+            Type::TypedDict(typed_dict) => {
+                Some(typed_dict.defining_class()?.class_literal(self.db))
+            }
+            Type::TypeVar(_) => None,
+            _ => Some(ty.nominal_class(self.db, self.env)?.class_literal(self.db)),
+        }
+    }
+
+    /// The single value of a literal type, or `None` for one that has several.
+    fn literal(&self, literal: LiteralValueTypeKind<'db>) -> Option<Value> {
+        let db = self.db;
+        Some(match literal {
+            LiteralValueTypeKind::Int(value) => {
+                json!({ "k": "int", "v": value.as_i64().to_string() })
+            }
+            LiteralValueTypeKind::Bool(value) => json!({ "k": "bool", "v": value }),
+            LiteralValueTypeKind::String(value) => json!({ "k": "str", "v": value.value(db) }),
+            LiteralValueTypeKind::Bytes(value) => {
+                json!({ "k": "bytes", "v": value.value(db) })
+            }
+            LiteralValueTypeKind::Float(value) => {
+                json!({ "k": "float", "v": value.as_f64().to_string() })
+            }
+            LiteralValueTypeKind::Complex(value) => json!({
+                "k": "complex",
+                "v": [value.re(db).to_string(), value.im(db).to_string()],
+            }),
+            LiteralValueTypeKind::Enum(value) => {
+                let class = value.enum_class(db);
+                let mut path = class.qualified_name(db).components_within_file();
+                path.push(class.name(db).to_string());
+                let module = file_to_module(db, class.program_file(db).resolver_file(db))
+                    .map(|module| module.name(db).to_string());
+                json!({ "k": "enum", "v": [module, path.join("."), value.name(db).as_str()] })
+            }
+            LiteralValueTypeKind::LiteralString
+            | LiteralValueTypeKind::Template(_)
+            | LiteralValueTypeKind::IntRange(_) => return None,
+        })
+    }
+
+    fn type_arguments(&mut self, ty: Type<'db>) -> Result<Value, String> {
+        let db = self.db;
+        if let Some(tuple) = ty.exact_tuple_instance_spec(db) {
+            // python's `tuple[int, ...]` has the arguments `int` and `...`
+            return Ok(match &*tuple {
+                Tuple::Variable(variable)
+                    if variable.prefix_elements().is_empty()
+                        && variable.suffix_elements().is_empty() =>
+                {
+                    let element = tuple.homogeneous_element_type(db, self.env);
+                    json!([self.introduce_type(element), null])
+                }
+                _ => self.introduce_elements(&tuple).into(),
+            });
+        }
+        match ty {
+            Type::SubclassOf(subclass_of) => {
+                let instance = subclass_of.to_instance(db, self.env);
+                return Ok(self.introduce_types([instance]));
+            }
+            Type::Callable(callable) => return self.callable_arguments(callable),
+            _ => {}
+        }
+        let Some((class, specialization)) = ty.class_specialization(db, self.env) else {
+            return Ok(json!([]));
+        };
+        let parameters = class
+            .generic_context(db)
+            .into_iter()
+            .flat_map(|context| context.variables(db));
+        let mut arguments = Vec::new();
+        for (parameter, argument) in parameters.zip(specialization.types(db)) {
+            match argument.exact_tuple_instance_spec(db) {
+                Some(pack) if parameter.is_typevartuple(db) => {
+                    arguments.extend(self.introduce_elements(&pack));
+                }
+                _ => arguments.push(self.introduce_type(*argument)),
+            }
+        }
+        Ok(arguments.into())
+    }
+
+    /// The elements of a tuple as `tuple[...]` is written with them: `*tuple[str, ...]` for the
+    /// ones there are any number of.
+    fn introduce_elements(&mut self, tuple: &TupleSpec<'db>) -> Vec<Value> {
+        let (db, env) = (self.db, self.env);
+        match tuple {
+            Tuple::Fixed(tuple) => tuple
+                .iter_all_elements()
+                .map(|element| self.introduce_type(element))
+                .collect(),
+            Tuple::Variable(tuple) => {
+                let mut elements: Vec<Value> = tuple
+                    .prefix_elements()
+                    .iter()
+                    .map(|element| self.introduce_type(*element))
+                    .collect();
+                let unpacked = Type::tuple(TupleType::mixed_with_segment(
+                    db,
+                    env,
+                    [],
+                    tuple.variable(),
+                    [],
+                ));
+                elements.push(json!({ "unpack": self.introduce_type(unpacked) }));
+                for element in tuple.suffix_elements() {
+                    elements.push(self.introduce_type(*element));
+                }
+                elements
+            }
+        }
+    }
+
+    /// What `typing.get_args` gives for a `Callable`: the types of the parameters, and the type
+    /// returned.
+    fn callable_arguments(&mut self, callable: CallableType<'db>) -> Result<Value, String> {
+        let (db, env) = (self.db, self.env);
+        let ty = Type::Callable(callable);
+        let [signature] = callable.signatures(db).overloads.as_slice() else {
+            return Err(format!(
+                "`{}` has several signatures, so its `args` are not one list of parameters",
+                ty.display(db, env)
+            ));
+        };
+        let parameters = if signature.parameters().is_gradual() {
+            Value::Null
+        } else {
+            let mut parameters = Vec::new();
+            for parameter in signature.parameters() {
+                let annotated = parameter.annotated_type();
+                if parameter.is_positional() {
+                    parameters.push(self.introduce_type(annotated));
+                } else if parameter.is_variadic() {
+                    let unpacked = if parameter.has_starred_annotation() {
+                        annotated
+                    } else {
+                        Type::homogeneous_tuple(db, env, annotated)
+                    };
+                    parameters.push(json!({ "unpack": self.introduce_type(unpacked) }));
+                } else {
+                    return Err(format!(
+                        "`{}` has a parameter that is passed by name, which `args` cannot give",
+                        ty.display(db, env)
+                    ));
+                }
+            }
+            parameters.into()
+        };
+        let returns = self.introduce_type(signature.return_ty);
+        Ok(json!({ "parameters": parameters, "returns": returns }))
+    }
+
+    fn mro(&self, ty: Type<'db>) -> Vec<Type<'db>> {
+        let (db, env) = (self.db, self.env);
+        let class = match ty {
+            Type::TypedDict(typed_dict) => typed_dict.defining_class(),
+            _ => ty.nominal_class(db, env),
+        };
+        class
+            .into_iter()
+            .flat_map(|class| class.iter_mro(db))
+            .filter_map(|base| match base {
+                ClassBase::Class(class) => Some(Type::instance(db, env, class)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Reads a type python wrote, which is a tree of the forms `_encode` in `worker.py` makes.
+    fn read_type(&self, written: &Value, bare: BareClass) -> Result<Type<'db>, String> {
+        let (db, env) = (self.db, self.env);
+        let value = &written["v"];
+        let read = |written: &Value| self.read_type(written, BareClass::Unspecialized);
+        let read_all = |written: &Value, bare: BareClass| {
+            written
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|element| self.read_type(element, bare))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(match written["k"].as_str().unwrap_or_default() {
+            "type" => self.known_type(value, bare)?,
+            "none" => Type::none(db, env),
+            "bool" => Type::bool_literal(value == true),
+            // an integer the checker has no literal type for is an `int`
+            "int" => text(value)
+                .parse::<i64>()
+                .map_or_else(|_| KnownClass::Int.to_instance(db, env), Type::int_literal),
+            "str" => Type::string_literal(db, text(value).as_str()),
+            "bytes" => Type::bytes_literal(db, &bytes(value)),
+            "float" => Type::float_literal(float(value)?),
+            "complex" => Type::complex_literal(db, float(&value[0])?, float(&value[1])?),
+            "enum" => {
+                let class = self.named_value(&value[0], &value[1])?;
+                class
+                    .member(db, env, &text(&value[2]))
+                    .ignore_possibly_undefined()
+                    .ok_or_else(|| {
+                        format!("`{}` has no `{}`", class.display(db, env), text(&value[2]))
+                    })?
+            }
+            "class" => match self.named_value(&value[0], &value[1])? {
+                Type::ClassLiteral(class) => self.class_type(class, bare)?,
+                other => self.value_type(other)?,
+            },
+            "form" => {
+                let name = text(&value[1]);
+                let form = known_module_symbol(db, env, KnownModule::Typing, &name)
+                    .place
+                    .ignore_possibly_undefined()
+                    .ok_or_else(|| format!("`typing.{name}` is not a type"))?;
+                self.value_type(form)?
+            }
+            "union" => UnionType::from_elements(db, env, read_all(value, bare)?),
+            "intersection" => IntersectionType::from_elements(db, env, read_all(value, bare)?),
+            "not" => self.read_type(value, bare)?.negate(db, env),
+            "tuple" => Type::tuple(TupleType::new(
+                db,
+                env.program(db),
+                self.read_elements(value.as_array().into_iter().flatten())?,
+            )),
+            "tuple_of" => Type::homogeneous_tuple(db, env, read(value)?),
+            "class_of" => {
+                let instance = read(value)?;
+                SubclassOfType::try_from_instance(db, env, instance)
+                    .map_err(|_| format!("`{}` has no class", instance.display(db, env)))?
+            }
+            "callable" => {
+                let parameters = match &written["parameters"] {
+                    Value::Null => Parameters::gradual_form(),
+                    parameters => Parameters::standard(
+                        parameters
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|parameter| self.read_parameter(parameter))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    ),
+                };
+                let returns = read(&written["returns"])?;
+                Type::Callable(CallableType::single(
+                    db,
+                    Signature::new(parameters, returns),
+                ))
+            }
+            "fields" => {
+                let fields = value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|field| {
+                        Ok(NamedTupleField {
+                            name: text(&field[0]).into(),
+                            ty: read(&field[1])?,
+                            default: None,
+                            definition: None,
+                        })
+                    })
+                    .collect::<Result<Box<[_]>, String>>()?;
+                let file = self.scope.program_file(db);
+                let class = anon_named_tuple_of_fields(db, env, file, fields);
+                self.value_type(Type::ClassLiteral(ClassLiteral::DynamicNamedTuple(class)))?
+            }
+            "generic" => {
+                let Some((origin, arguments)) =
+                    value.as_array().and_then(|forms| forms.split_first())
+                else {
+                    return Err("it returned something that is not a type".to_string());
+                };
+                self.specialize(origin, self.read_elements(arguments)?)?
+            }
+            _ => return Err("it returned something that is not a type".to_string()),
+        })
+    }
+
+    /// Reads the elements of a tuple or the arguments of a subscript, any of which may be unpacked.
+    fn read_elements<'v>(
+        &self,
+        written: impl IntoIterator<Item = &'v Value>,
+    ) -> Result<TupleSpec<'db>, String> {
+        let (db, env) = (self.db, self.env);
+        let mut elements = TupleSpecBuilder::with_capacity(0);
+        for element in written {
+            if element["k"] != "unpack" {
+                elements.push(self.read_type(element, BareClass::Unspecialized)?);
+                continue;
+            }
+            let unpacked = self.read_type(&element["v"], BareClass::Unspecialized)?;
+            let Some(tuple) = unpacked.exact_tuple_instance_spec(db) else {
+                return Err(format!(
+                    "`{}` is unpacked, but is not a tuple",
+                    unpacked.display(db, env)
+                ));
+            };
+            elements = elements.concat(db, env, &tuple);
+        }
+        Ok(elements.build())
+    }
+
+    /// Reads a parameter of a callable: its kind, its name if it has one, and its type.
+    ///
+    /// The kinds are the ones a basedpython callable type can be written with, see
+    /// `infer_parameter_spec_elements`.
+    fn read_parameter(&self, written: &Value) -> Result<Parameter<'db>, String> {
+        let (db, env) = (self.db, self.env);
+        let name = written[1].as_str().map(Name::new);
+        let ty = &written[2];
+        let read = |ty: &Value| self.read_type(ty, BareClass::Unspecialized);
+        let parameter = match (written[0].as_str().unwrap_or_default(), name) {
+            ("variadic", name) => {
+                let parameter =
+                    Parameter::variadic(name.unwrap_or_else(|| Name::new_static("args")));
+                if ty["k"] == "unpack" {
+                    return Ok(parameter
+                        .with_annotated_type(read(&ty["v"])?)
+                        .with_starred_annotation());
+                }
+                parameter
+            }
+            (kind @ ("keywords" | "unpacked_keywords"), name) => {
+                let parameter =
+                    Parameter::keyword_variadic(name.unwrap_or_else(|| Name::new_static("kwargs")))
+                        .with_annotated_type(read(ty)?);
+                return Ok(if kind == "unpacked_keywords" {
+                    parameter.with_unpacked_kwargs(db, env)
+                } else {
+                    parameter
+                });
+            }
+            ("keyword", Some(name)) => Parameter::keyword_only(name),
+            ("either", Some(name)) => Parameter::positional_or_keyword(name),
+            (_, name) => {
+                if ty["k"] == "unpack" {
+                    return Ok(Parameter::variadic(Name::new_static("args"))
+                        .with_annotated_type(read(&ty["v"])?)
+                        .with_starred_annotation());
+                }
+                Parameter::positional_only(name)
+            }
+        };
+        Ok(parameter.with_annotated_type(read(ty)?))
+    }
+
+    /// Gives type arguments to a generic class or alias, as a subscript in a type expression does.
+    fn specialize(&self, origin: &Value, arguments: TupleSpec<'db>) -> Result<Type<'db>, String> {
+        let (db, env) = (self.db, self.env);
+        let class = match origin["k"].as_str() {
+            Some("type") => match self.lookup(&origin["v"]) {
+                Some(Named::Class(class)) => Some(class),
+                Some(Named::Alias(alias)) if let Some(context) = alias.generic_context(db) => {
+                    let arguments =
+                        super::fit_arguments(db, env, alias.name(db), context, &arguments)?;
+                    let specialized = alias.apply_specialization(db, |context| {
+                        context.specialize(db, arguments.into_vec())
+                    });
+                    return Ok(Type::TypeAlias(specialized).resolve_type_alias(db));
+                }
+                // `list` passed as an argument is `list[Unknown]`, which can still be given one
+                Some(Named::Type(ty)) if self.has_no_arguments(ty) => self.class_of(ty),
+                _ => None,
+            },
+            Some("class") => match self.named_value(&origin["v"][0], &origin["v"][1])? {
+                Type::ClassLiteral(class) => Some(class),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(class) = class else {
+            let written = self
+                .read_type(origin, BareClass::Unspecialized)
+                .map_or_else(|error| error, |ty| ty.display(db, env).to_string());
+            return Err(format!("`{written}` takes no type arguments"));
+        };
+        if class.is_known(db, KnownClass::Tuple) {
+            return Ok(Type::tuple(TupleType::new(db, env.program(db), arguments)));
+        }
+        let Some(generic_context) = class.generic_context(db) else {
+            return Err(format!("`{}` takes no type arguments", class.name(db)));
+        };
+        let arguments = super::fit_arguments(db, env, class.name(db), generic_context, &arguments)?;
+        let specialized = class.apply_specialization(db, |generic_context| {
+            generic_context.specialize(db, arguments.into_vec())
+        });
+        Ok(Type::instance(db, env, specialized))
+    }
+
+    /// Whether `ty` is a generic class whose type arguments have not been given.
+    fn has_no_arguments(&self, ty: Type<'db>) -> bool {
+        let db = self.db;
+        if let Some(tuple) = ty.exact_tuple_instance_spec(db) {
+            return tuple
+                .variable_element_type(db)
+                .is_some_and(|element| element.is_unknown());
+        }
+        ty.class_specialization(db, self.env)
+            .is_some_and(|(_, specialization)| {
+                specialization.types(db).iter().all(Type::is_unknown)
+            })
+    }
+
+    /// Looks up `qualname` in `module` as python names a class: `Outer.Inner` in `package.module`.
+    /// The first of `modules` that has it is the one it is read from.
+    fn named_value(&self, modules: &Value, qualname: &Value) -> Result<Type<'db>, String> {
+        let qualname = text(qualname);
+        let mut found = Err(format!("the checker cannot find `{qualname}`"));
+        for module in modules.as_array().into_iter().flatten().rev() {
+            found = self.member_of_module(&text(module), &qualname);
+            if found.is_ok() {
+                break;
+            }
+        }
+        found
+    }
+
+    fn member_of_module(&self, module: &str, qualname: &str) -> Result<Type<'db>, String> {
+        let (db, env) = (self.db, self.env);
+        let missing = || format!("the checker cannot find `{qualname}` in `{module}`");
+        let mut path = qualname.split('.');
+        let first = path.next().unwrap_or_default();
+        let place = if module == "builtins" {
+            builtins_symbol(db, env, first).place
+        } else {
+            let file = ModuleName::new(module)
+                .and_then(|name| resolve_module_confident(db, env.resolver_environment(db), &name))
+                .and_then(|module| module.file(db))
+                .ok_or_else(missing)?;
+            let globals = ModuleGlobals::File(ProgramFile::new(db, file, env.program(db)));
+            imported_symbol(db, env, globals, first, None).place
+        };
+        let mut found = place.ignore_possibly_undefined().ok_or_else(missing)?;
+        for part in path {
+            found = found
+                .member(db, env, part)
+                .ignore_possibly_undefined()
+                .ok_or_else(missing)?;
+        }
+        Ok(found)
+    }
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_string()
+}
+
+fn float(value: &Value) -> Result<f64, String> {
+    let written = text(value);
+    written
+        .parse()
+        .map_err(|_| format!("`{written}` is not a number"))
+}
+
+/// Bytes are sent as a list of integers, since json has no form for them.
+fn bytes(value: &Value) -> Vec<u8> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|byte| u8::try_from(byte.as_u64()?).ok())
+        .collect()
+}

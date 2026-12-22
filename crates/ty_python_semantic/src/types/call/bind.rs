@@ -79,6 +79,7 @@ use crate::types::signatures::{
 };
 use crate::types::tuple::{TupleLength, TupleSpec, TupleSpecBuilder, TupleType, VariableSegment};
 use crate::types::type_alias::walk_type_alias_arguments;
+use crate::types::type_fn::{rejected_application, signature_applies_type_fn};
 use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictOpenness, TypedDictSchema};
 use crate::types::typevar::ParamSpecAttrKind;
 
@@ -12781,6 +12782,16 @@ impl<'db> Binding<'db> {
         // Inference can substitute a class type parameter whose default is `Self`, so a `Self`
         // that was not there when the receiver was bound can appear here.
         self.rebind_self_in_return_type(db, env);
+
+        // a call whose arguments do not fit has a specialization that means nothing
+        if self.errors.is_empty()
+            && signature_applies_type_fn(db, self.signature_type)
+            && let Some(specialization) = self.merged_specialization(db, env)
+            && let Some(message) = rejected_application(db, env, &self.signature, specialization)
+        {
+            self.errors
+                .push(BindingError::TypeFunctionRejected { message });
+        }
     }
 
     fn check_keyword_unpack_key_types(
@@ -13857,6 +13868,11 @@ pub(crate) enum BindingError<'db> {
         expected_ty: Type<'db>,
         default_ty: Type<'db>,
     },
+    /// basedpython: the signature applies a `type def`, which has no result for the type arguments
+    /// the call settled on.
+    TypeFunctionRejected {
+        message: String,
+    },
     /// Multiple arguments were provided for a single parameter.
     ParameterAlreadyAssigned {
         argument_index: Option<usize>,
@@ -13929,6 +13945,7 @@ impl BindingError<'_> {
             self,
             Self::InvalidArgumentType { .. }
                 | Self::InvalidDefaultArgument { .. }
+                | Self::TypeFunctionRejected { .. }
                 | Self::InvalidKeyType { .. }
                 | Self::UnknownArgument { .. }
                 | Self::UnknownKeywordVariadicArgument { .. }
@@ -13994,6 +14011,7 @@ impl BindingError<'_> {
             | BindingError::InvalidDataclassArgument(..)
             | BindingError::MissingArguments { .. }
             | BindingError::InvalidDefaultArgument { .. }
+            | BindingError::TypeFunctionRejected { .. }
             | BindingError::NoContextArgument { .. }
             | BindingError::AmbiguousContextArgument { .. }
             | BindingError::RepeatedUnderscoreContextArgument { .. }
@@ -14111,6 +14129,7 @@ impl<'db> BindingError<'db> {
             // Matching errors: the overload doesn't apply to these arguments
             Self::InvalidArgumentType { .. }
             | Self::InvalidDefaultArgument { .. }
+            | Self::TypeFunctionRejected { .. }
             | Self::InvalidKeyType { .. }
             | Self::MissingArguments { .. }
             | Self::NoContextArgument { .. }
@@ -14554,6 +14573,16 @@ impl<'db> BindingError<'db> {
                         );
                         sub.annotate(Annotation::primary(parameter_span));
                         diag.sub(sub);
+                    }
+                }
+            }
+
+            Self::TypeFunctionRejected { message } => {
+                let range = all_arguments_range(node);
+                if let Some(builder) = context.report_lint(&INVALID_ARGUMENT_TYPE, range) {
+                    let mut diag = builder.into_diagnostic(message);
+                    if let Some(compound_diag) = compound_diag {
+                        compound_diag.add_context(db, env, &mut diag);
                     }
                 }
             }

@@ -17,6 +17,10 @@ type def Annotated[X] -> int | str:
     return int
 
 
+type def Parameters[X:literal int=1,*Xs] -> (int,str?):
+    return ( X?,*Xs )
+
+
 class Holder:
     type def Nested[X]:
         return X
@@ -39,6 +43,10 @@ type def OneLine[X]:
 
 type def Annotated[X] -> int | str:
     return int
+
+
+type def Parameters[X: literal int = 1, *Xs] -> (int, str?):
+    return (X?, *Xs)
 
 
 class Holder:

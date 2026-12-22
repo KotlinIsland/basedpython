@@ -82,6 +82,7 @@ where
     // before anything else can run long enough for a rebuild to replace the executable, so that
     // a build tree this process writes or reloads into names the binary it is actually running
     by_stage::record::pin_executable();
+    by_transforms::install_type_function_lowering();
     setup_rayon();
     ruff_db::set_program_version(crate::version::version().to_string()).unwrap();
 

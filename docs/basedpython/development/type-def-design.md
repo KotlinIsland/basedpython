@@ -773,40 +773,54 @@ type functions:
     `type_fn` marker decorator, like `extension`/`enum`. every consumer agrees on
     the spelling through one predicate (`ruff_python_ast::helpers::is_type_def`)
     rather than matching the string itself
-- **application.** `F[bool]` in a type expression applies the type function. the
-    body is executed by `python3`, with each argument described *eagerly* as a
-    self-contained python object: name, mro, literal value, union members. so
-    `X <= int`, `X.name`, `X.literal`, `X | None` and `return TypeError(...)` all
-    work
-- **results are exact, and compose.** the answer is a small graph of nodes rather
-    than a name, so a composed form survives whole: `list[X]` is a generic node
-    whose argument is the *handle* of the application's own argument, which means
-    the specialization is exact rather than reconstructed from a spelling that
-    would have lost it. a returned class object is resolved by qualified name
-    through ty's module resolver, without importing anything
-- **any type form may be returned.** classes, `Literal[...]`, generic aliases
-    (`list[int]`, `tuple[int, str]`), unions (`X | None`, `Union[...]`,
-    `Optional[X]`), and the type function's own arguments. a **bare value is its
-    literal type** — `return 1` is `Literal[1]`, matching how `1` reads in an
-    ordinary type position, so the explicit `Literal[...]` is never required
+- **application.** `F[bool]` in a type expression applies the type function. its
+    body runs in a python process that asks the checker about the types it was
+    given: a relation, the type arguments, a member. each question is answered on
+    the thread that made the application, inside the query that evaluates it
+- **workers.** a python process is kept and used again for later applications. a
+    thread takes an idle one or starts one, and never waits for another thread's:
+    the threads that hold them may be waiting for a query that the waiting thread
+    has started. the process runs no body itself. it forks one for each
+    application, so nothing a body changes, in a module, a cache of `typing` or a
+    thread, is there for the next. where python has no `fork`, a worker is started
+    for each application instead
+- **the body is basedpython.** it is transpiled for the python that runs it,
+    with what it reads from its module. a class, a type alias, a `type def` or a
+    module of the project is handed to it as the checker reads it, and for
+    anything else the statements that bind it are run ahead of the body
+- **recursion.** a type function can apply another or itself. an application that
+    comes up again inside itself is an error, and so are more than 100 inside one
+    another. the limits count from the outermost application, so that the result
+    of one does not depend on what was evaluated before it
+- **any type form may be returned.** classes, generic aliases, unions,
+    intersections, tuples, callables, special forms such as `Any` and `Never`, a
+    `NamedTuple` as its fields, and the type function's own arguments, which come
+    back exactly. a **bare value is its literal type** — `return 1` is
+    `Literal[1]`, matching how `1` reads in an ordinary type position. an
+    anonymous named tuple or a callable written in the body is handed to the
+    checker as its fields or parameters, since what the transpiler writes for one
+    in a program says less than was written
 - **memoization.** evaluation is a Salsa query keyed on the function and its
-    interned arguments. because the argument description is built *inside* the
-    query, editing a class a type function looked at invalidates the result the
-    ordinary way
+    interned arguments. the body's questions are answered *inside* the query, so
+    editing a class it asked about invalidates the result the ordinary way
 - **deferral.** an application whose arguments still mention a type parameter
     stays symbolic as a `DeferredOperation::TypeFn`, behaves as the declared
     return type meanwhile, and re-runs when a specialization substitutes the
-    argument
+    argument. without a declared one it behaves as the types the body can be seen
+    to return. a call whose solved type arguments are turned away is reported. a
+    class is invariant in a parameter it applies a type function to
 - **preconditions.** arity is checked first, then type-parameter bounds — both
     before any interpreter starts, so a mistake is a diagnostic rather than a
-    python traceback
+    python traceback. `X: literal int` is checked as far as `int` against an
+    argument that mentions a type parameter, and in full once it is known
 - **errors.** a returned type; `TypeError` (the author's message verbatim); a
-    crash (the python traceback). a failed application degrades to the declared
+    crash (the python traceback); a result outside the declared return type. a
+    failed application degrades to the declared
     return type, so one bad application does not cascade
-- **isolation.** the body's own stdout is redirected to stderr and the result
-    travels on a sentinel-prefixed line, so a `print` in a type function is a
-    usable debugging tool rather than protocol corruption. at most four
-    interpreters run at once, each killed after 10s
+- **isolation.** the protocol has file descriptors of its own. what the body
+    prints goes to the worker's stderr, and it reads an empty stdin. python may
+    take 10s over an application and those inside it, not counting the time the
+    checker spends on its questions, before the worker is killed
 - **lowering.** a ground application is *inlined* to the type it evaluated to and
     the declaration is erased, leaving no trace in the emitted python. an
     application that stayed deferred lowers to its declared return, or to `Any`
@@ -831,15 +845,6 @@ per-package allowlist and a real CLI flag are still to come.
 
 ### what is not done
 
-- **the lazy oracle.** arguments are described eagerly instead of proxying back
-    into ty, so relations are **nominal only**: protocols and structural
-    subtyping are invisible to `X <= ...`, and `members`/`args` are empty. this is
-    the largest remaining gap and the reason for the [transport](#transport)
-    section
-- **the body executes on its own.** it is reconstructed from the source text of
-    the `type def` alone, so it sees builtins and nothing else — a name from the
-    enclosing module must be imported *inside* the body. the design's worker
-    imports the defining module instead, which is what would close this
 - **the body is not type-checked.** two things must be modelled first, and they
     are the same knot: a type function's parameters are the type arguments of an
     application rather than the `TypeInfo` values its body receives, and the arrow
@@ -853,21 +858,29 @@ per-package allowlist and a real CLI flag are still to come.
     reads the network or a file has its result frozen for the revision. the design's
     per-function cache policies (`cache="never"`/`"session"`) do not exist yet, and
     the trust gate above is what currently bounds the damage
-- **a re-fold reports nothing.** when a deferred application re-runs on
-    specialization there is no diagnostic sink, so a `TypeError` raised only for a
-    particular specialization degrades silently to the declared return
-- **`python3` must be on `PATH`** — including for the mdtest suite. there is no
-    interpreter discovery and no graceful skip
-- **worker pool, `by explain`, per-package trust, and the runtime-object
+- **a re-fold outside a call reports nothing.** an attribute of a specialized
+    class, `Holder[str].x` with `x: F[T]`, degrades silently to the declared return
+    when the type function turns `str` away
+- **a parameter list is not an argument.** `type def F[**P]` is reported where it
+    is applied
+- **a cycle can settle without a report.** an application that asks about a type
+    it is itself part of, `x: F[A]` in `class A` where the body reads
+    `X.members["x"]`, is reported only when it is the application that the cycle
+    is entered through. otherwise its type is `Unknown`, or the union of what the
+    body returned on the way
+- **observation traces, `by explain`, per-package trust, and the runtime-object
     lowering** for non-ground applications (which currently lower to the declared
     return rather than staying live)
 
-files: `crates/ty_python_semantic/src/types/type_fn.rs` (evaluation, the
-python-side `TypeInfo`, trust, arity and bounds), `types/deferred.rs`
+files: `crates/ty_python_semantic/src/types/type_fn/` (`mod.rs` for application,
+trust, arity and bounds, `process.rs` for the workers, `worker.py` for the
+python side with its `TypeInfo`, `program.rs` for what the body can name,
+`oracle.rs` for the questions and results), `types/deferred.rs`
 (`DeferredOperation::TypeFn`), the marker in `ruff_python_ast/src/helpers.rs` and
 `ruff_python_parser/src/parser/statement.rs`, the application hook in
 `types/infer/builder/type_expression.rs`, the value-position rejection in
 `types/infer/builder/subscript.rs`, `ruff_python_formatter/src/statement/stmt_function_def.rs`,
+`crates/by_transforms/src/type_fn_lowering.rs` (the body),
 `crates/by_transforms/src/transforms/type_fn.rs` (erasure) with the inlining in
 `transforms/symbolic_type_op.rs`, and `resources/mdtest/basedpython_type_def.md`
 
