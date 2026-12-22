@@ -11,6 +11,9 @@ uv add --dev "basedpython>=0.0.10b1" --index basedpython=https://kotlinisland.gi
 a pre-release, on [basedpython's own package index](https://kotlinisland.github.io/basedpython/getting-started/#as-a-python-package)
 and not on pypi. uv and pip pass over it unless a pre-release is asked for, as the version above asks
 
+it is released without its macos builds, whose wheels may be added to the index later. until they
+are, it installs on macos from the sdist, which takes a rust toolchain, a lot of memory and a long time
+
 ### language
 
 - [generic callable types](https://kotlinisland.github.io/basedpython/features/callable/#generic-callable-types):
