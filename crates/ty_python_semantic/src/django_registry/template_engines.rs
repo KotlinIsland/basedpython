@@ -180,7 +180,7 @@ fn engine<'db>(
             Some(_) => complete = false,
         }
 
-        match truthy(item(entries, APP_DIRS_KEY).unwrap_or(&Value::Bool(false))) {
+        match item(entries, APP_DIRS_KEY).map_or(Some(false), Value::truthiness) {
             Some(false) => {}
             None => complete = false,
             Some(true) => {
@@ -219,20 +219,6 @@ fn item<'a>(entries: &'a [Entry], key: &str) -> Option<&'a Value> {
         .iter()
         .find(|entry| entry.key == key)
         .map(|entry| &entry.value)
-}
-
-/// what python's `bool` makes of `value`, where it can be told
-fn truthy(value: &Value) -> Option<bool> {
-    match value {
-        Value::Bool(value) => Some(*value),
-        Value::Int(value) => Some(*value != 0),
-        Value::None => Some(false),
-        Value::Str(text, _) => Some(!text.is_empty()),
-        Value::Seq(items) => Some(!items.is_empty()),
-        Value::Dict(entries) => Some(!entries.is_empty()),
-        Value::Prefix(items) if !items.is_empty() => Some(true),
-        _ => None,
-    }
 }
 
 /// the directory a `DIRS` entry names, its `..` folded away as `safe_join` folds it. a relative

@@ -118,6 +118,22 @@ pub enum Value {
     Unknown,
 }
 
+impl Value {
+    /// what python's `bool` makes of the value, where it can be told
+    pub fn truthiness(&self) -> Option<bool> {
+        match self {
+            Value::Bool(value) => Some(*value),
+            Value::Int(value) => Some(*value != 0),
+            Value::None => Some(false),
+            Value::Str(text, _) => Some(!text.is_empty()),
+            Value::Seq(items) => Some(!items.is_empty()),
+            Value::Dict(entries) => Some(!entries.is_empty()),
+            Value::Prefix(items) if !items.is_empty() => Some(true),
+            _ => None,
+        }
+    }
+}
+
 /// an item of a dict, with where it is written
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub struct Entry {
