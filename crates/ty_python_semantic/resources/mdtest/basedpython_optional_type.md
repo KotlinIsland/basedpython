@@ -540,7 +540,9 @@ any other value is read as it is. a type variable or an `object` that holds a wr
 and so does a union with another arm, which is not known to be the wrapper
 
 ```by
-def f[T, Z: A??](t: T, z: Z, o: object, e: (int??) | str):
+class B: ...
+
+def f[T, Z: B??](t: T, z: Z, o: object, e: (int??) | str):
     reveal_type(t!)  # revealed: T & not None
     reveal_type(t ?? 1)  # revealed: (T & not None) | 1
     reveal_type(t?.__class__)  # revealed: type[T] | None

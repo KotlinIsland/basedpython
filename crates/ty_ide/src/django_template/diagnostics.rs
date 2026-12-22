@@ -3525,22 +3525,32 @@ mod tests {
     /// a jinja template: correct code to django's `Jinja2`, and two errors to `DjangoTemplates`
     const JINJA_TEMPLATE: &str = "{% set total = 3 %}{{ total }}";
 
+    /// a directory of a jinja engine, spelled as an absolute path of the platform: on windows a path
+    /// without a drive is relative to the current one, so where such an engine loads from is unknown
+    const JINJA_DIRECTORY: &str = if cfg!(windows) {
+        "C:/src/jinja"
+    } else {
+        "/src/jinja"
+    };
+
     #[test]
     fn a_template_a_jinja2_engine_loads_is_not_checked() {
-        let settings = "
+        let settings = &format!(
+            "
             INSTALLED_APPS = ['shop']
 
             TEMPLATES = [
-                {
+                {{
                     'BACKEND': 'django.template.backends.django.DjangoTemplates',
                     'APP_DIRS': True,
-                },
-                {
+                }},
+                {{
                     'BACKEND': 'django.template.backends.jinja2.Jinja2',
-                    'DIRS': ['/src/jinja'],
-                },
+                    'DIRS': ['{JINJA_DIRECTORY}'],
+                }},
             ]
-            ";
+            "
+        );
         assert_eq!(
             compiled_at(settings, "jinja/page.html", JINJA_TEMPLATE).diagnostics(),
             Vec::<String>::new()
@@ -3584,7 +3594,7 @@ mod tests {
 
                 TEMPLATES = [
                     {{'BACKEND': 'project.backends.{backend}', 'APP_DIRS': True}},
-                    {{'BACKEND': 'django.template.backends.jinja2.Jinja2', 'DIRS': ['/src/jinja']}},
+                    {{'BACKEND': 'django.template.backends.jinja2.Jinja2', 'DIRS': ['{JINJA_DIRECTORY}']}},
                 ]
                 "
             )

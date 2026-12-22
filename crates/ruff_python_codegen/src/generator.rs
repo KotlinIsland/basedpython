@@ -2397,7 +2397,10 @@ mod tests {
     #[test_case::test_case("def f(x: int, *, context level: str):\n    ..." ; "context parameter")]
     #[test_case::test_case("def f(context once body: F):\n    ..." ; "context and once")]
     fn basedpython_def_parameter_modifiers_round_trip(contents: &str) {
-        assert_eq!(based_round_trip(contents), contents);
+        assert_eq!(
+            based_round_trip(contents),
+            contents.replace('\n', LineEnding::default().as_str())
+        );
     }
 
     /// a parameter list given as a type argument keeps its modifiers

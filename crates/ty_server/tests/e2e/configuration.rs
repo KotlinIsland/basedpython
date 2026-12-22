@@ -370,7 +370,9 @@ import missing
 
     server.open_text_document(main, content, 1);
     let diagnostics = server.document_diagnostic_request(main, None);
-    insta::assert_snapshot!(condensed_document_diagnostic_snapshot(diagnostics), @"
+    // windows separates what follows the temp directory with `\`
+    let diagnostics = condensed_document_diagnostic_snapshot(diagnostics).replace('\\', "/");
+    insta::assert_snapshot!(diagnostics, @"
     3:0..3:25[ERROR]: Module `shared` resolves to another module once the project is built
 
     info: `by check` resolves `shared` to `<temp_dir>/shared/shared.py`
@@ -425,7 +427,9 @@ from top import top
 
     server.open_text_document(main, content, 1);
     let diagnostics = server.document_diagnostic_request(main, None);
-    insta::assert_snapshot!(condensed_document_diagnostic_snapshot(diagnostics), @"
+    // windows separates what follows the temp directory with `\`
+    let diagnostics = condensed_document_diagnostic_snapshot(diagnostics).replace('\\', "/");
+    insta::assert_snapshot!(diagnostics, @"
     2:5..2:8[ERROR]: Cannot resolve imported module `top`
 
     info: Searched in the following paths during module resolution:

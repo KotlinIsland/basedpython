@@ -7,6 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
+use test_case::test_case;
 use ty_static::EnvVars;
 
 pub mod common;
@@ -5745,13 +5746,14 @@ fn run_in_place_a_child_that_closed_its_hold_is_told_its_run_directory_was_colle
 #[cfg(unix)]
 #[test]
 fn run_in_place_a_program_holds_its_run_directory_across_exec() {
+    // each program waits for `go`, and ends as well where the directory is deleted first
     for (program, held) in [
         (
-            "[sys.executable, sys.executable, '-c', 'import os, time\\nopen(\"ready\", \"w\").close()\\nwhile not os.path.exists(\"go\"):\\n    time.sleep(0.05)']",
+            "[sys.executable, sys.executable, '-c', 'import os, time\\nopen(\"ready\", \"w\").close()\\nwhile os.path.exists(\"ready\") and not os.path.exists(\"go\"):\\n    time.sleep(0.05)']",
             true,
         ),
         (
-            "['/bin/sh', 'sh', '-c', 'touch ready; while [ ! -f go ]; do sleep 0.05; done']",
+            "['/bin/sh', 'sh', '-c', 'touch ready; while [ -f ready ] && [ ! -f go ]; do sleep 0.05; done']",
             false,
         ),
     ] {
@@ -24176,119 +24178,125 @@ fn check_reads_the_python_beside_a_source_an_ignore_file_hides() {
 /// nothing of a package an ignore file hides, whatever the build carries over beside it, nor of a
 /// module of an extra search path outside the project, is reported anywhere where the program
 /// imports none of it, and an import of either is reported and refused
-#[test]
-fn check_and_the_build_agree_on_a_module_no_file_of_the_project_is() {
-    let layouts: [(&str, &str, ProjectFiles<'_>, &str); 6] = [
-        (
-            "a hidden package beside data",
-            "",
-            &[
-                (".ignore", "gen/\n"),
-                ("src/gen/__init__.by", "G: int = 1\n"),
-                ("src/gen/data.json", "{}\n"),
-            ],
-            "gen",
-        ),
-        (
-            "a hidden package",
-            "",
-            &[
-                (".ignore", "gen/\n"),
-                ("src/gen/__init__.by", "G: int = 1\n"),
-            ],
-            "gen",
-        ),
-        (
-            "a hidden package beside hidden python",
-            "",
-            &[
-                (".ignore", "gen/\n"),
-                ("src/gen/__init__.by", "G: int = 1\n"),
-                ("src/gen/plain.py", "P = 1\n"),
-            ],
-            "gen",
-        ),
-        (
-            "a directory of nothing but a hidden module",
-            "",
-            &[
-                (".ignore", "mod.by\n"),
-                ("src/gen/mod.by", "G: int = 1\n"),
-                ("src/gen/data.json", "{}\n"),
-            ],
-            "gen.mod",
-        ),
-        (
-            "an ignore file of the package's own",
-            "",
-            &[
-                ("src/gen/.ignore", "*\n"),
-                ("src/gen/__init__.by", "G: int = 1\n"),
-                ("src/gen/mod.by", "G: int = 1\n"),
-            ],
-            "gen.mod",
-        ),
-        (
-            "an extra search path outside the project",
-            "[tool.ty.environment]\nextra-paths = [\"../extra\"]\n",
-            &[("../extra/gen.py", "G = 1\n")],
-            "gen",
-        ),
-    ];
-    for (index, (name, configuration, files, module)) in layouts.into_iter().enumerate() {
-        let scratch = Scratch::new(format_args!("by_cli_check_and_build_agree_{index}"));
-        let project = scratch.join("project");
-        write_project(&project, files);
-        let pyproject = format!("{PACKAGED}{configuration}");
-        write_project(
-            &project,
-            &[("pyproject.toml", &pyproject), ("src/app/__init__.by", "")],
+#[test_case(
+    "a_hidden_package_beside_data",
+    "",
+    &[
+        (".ignore", "gen/\n"),
+        ("src/gen/__init__.by", "G: int = 1\n"),
+        ("src/gen/data.json", "{}\n"),
+    ],
+    "gen"
+    ; "a hidden package beside data"
+)]
+#[test_case(
+    "a_hidden_package",
+    "",
+    &[
+        (".ignore", "gen/\n"),
+        ("src/gen/__init__.by", "G: int = 1\n"),
+    ],
+    "gen"
+    ; "a hidden package"
+)]
+#[test_case(
+    "a_hidden_package_beside_hidden_python",
+    "",
+    &[
+        (".ignore", "gen/\n"),
+        ("src/gen/__init__.by", "G: int = 1\n"),
+        ("src/gen/plain.py", "P = 1\n"),
+    ],
+    "gen"
+    ; "a hidden package beside hidden python"
+)]
+#[test_case(
+    "a_directory_of_nothing_but_a_hidden_module",
+    "",
+    &[
+        (".ignore", "mod.by\n"),
+        ("src/gen/mod.by", "G: int = 1\n"),
+        ("src/gen/data.json", "{}\n"),
+    ],
+    "gen.mod"
+    ; "a directory of nothing but a hidden module"
+)]
+#[test_case(
+    "an_ignore_file_of_its_own",
+    "",
+    &[
+        ("src/gen/.ignore", "*\n"),
+        ("src/gen/__init__.by", "G: int = 1\n"),
+        ("src/gen/mod.by", "G: int = 1\n"),
+    ],
+    "gen.mod"
+    ; "an ignore file of the package's own"
+)]
+#[test_case(
+    "an_extra_search_path_outside_the_project",
+    "[tool.ty.environment]\nextra-paths = [\"../extra\"]\n",
+    &[("../extra/gen.py", "G = 1\n")],
+    "gen"
+    ; "an extra search path outside the project"
+)]
+fn check_and_the_build_agree_on_a_module_no_file_of_the_project_is(
+    layout: &str,
+    configuration: &str,
+    files: ProjectFiles<'_>,
+    module: &str,
+) {
+    let scratch = Scratch::new(format_args!("by_cli_check_and_build_agree_{layout}"));
+    let project = scratch.join("project");
+    write_project(&project, files);
+    let pyproject = format!("{PACKAGED}{configuration}");
+    write_project(
+        &project,
+        &[("pyproject.toml", &pyproject), ("src/app/__init__.by", "")],
+    );
+    for (program, accepted) in [
+        ("print(\"ran\")\n".to_owned(), true),
+        (format!("import {module}\n\nprint({module})\n"), false),
+    ] {
+        write_project(&project, &[("src/app/main.by", &program)]);
+        let by = |args: &[&str]| {
+            by_command()
+                .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+                .args(args)
+                .current_dir(&project)
+                .output()
+                .expect("failed to spawn by")
+        };
+        let checked = by(&["check"]);
+        assert_eq!(
+            checked.status.success(),
+            accepted,
+            "check of {program}{checked:?}"
         );
-        for (program, accepted) in [
-            ("print(\"ran\")\n".to_owned(), true),
-            (format!("import {module}\n\nprint({module})\n"), false),
+        let wheel = scratch.join("wheel");
+        for args in [
+            &["build"][..],
+            &[
+                "build",
+                "--layout",
+                "wheel",
+                "--out",
+                wheel.to_str().unwrap(),
+            ],
         ] {
-            write_project(&project, &[("src/app/main.by", &program)]);
-            let by = |args: &[&str]| {
-                by_command()
-                    .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-                    .args(args)
-                    .current_dir(&project)
-                    .output()
-                    .expect("failed to spawn by")
-            };
-            let checked = by(&["check"]);
+            let built = by(args);
             assert_eq!(
-                checked.status.success(),
+                built.status.success(),
                 accepted,
-                "{name}: check of {program}{checked:?}"
+                "{args:?} of {program}{built:?}"
             );
-            let wheel = scratch.join("wheel");
-            for args in [
-                &["build"][..],
-                &[
-                    "build",
-                    "--layout",
-                    "wheel",
-                    "--out",
-                    wheel.to_str().unwrap(),
-                ],
-            ] {
-                let built = by(args);
-                assert_eq!(
-                    built.status.success(),
-                    accepted,
-                    "{name}: {args:?} of {program}{built:?}"
-                );
-            }
-            let ran = by(&["run", "app.main"]);
-            assert_eq!(
-                output_text(&ran.stdout),
-                if accepted { "ran\n" } else { "" },
-                "{name}: run of {program}{ran:?}"
-            );
-            assert_eq!(ran.status.success(), accepted, "{name}: {ran:?}");
         }
+        let ran = by(&["run", "app.main"]);
+        assert_eq!(
+            output_text(&ran.stdout),
+            if accepted { "ran\n" } else { "" },
+            "run of {program}{ran:?}"
+        );
+        assert_eq!(ran.status.success(), accepted, "{ran:?}");
     }
 }
 

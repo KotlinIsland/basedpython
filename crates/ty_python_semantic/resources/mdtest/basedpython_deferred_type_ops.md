@@ -448,9 +448,13 @@ a narrowed value joined with another is assignable to a union that takes both
 ```by
 from pathlib import Path
 
+class B:
+    def f(self) -> str?:
+        return "b"
+
 def save(x: str | Path): ...
 
-def joined[T: A](t: T, i: int):
+def joined[T: B](t: T, i: int):
     x = t.f()
     if x is None:
         x = str(i)
