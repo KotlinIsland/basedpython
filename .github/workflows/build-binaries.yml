@@ -28,6 +28,7 @@ on:
       - scripts/build_ruff_pgo.py
       # and when the archives change, or the set of targets they are built for
       - scripts/archive_release_binaries.sh
+      - scripts/add_build_swap.sh
       - dist-workspace.toml
       # and when the crate the wheel is built from changes, or the test of its launcher
       - crates/basedpython/**
@@ -72,6 +73,8 @@ jobs:
           maturin-version: v1.16.0
           command: sdist
           args: --out dist
+      - name: "Add swap"
+        run: scripts/add_build_swap.sh
       # basedpython: pypi has only the sdist for most architectures, so a release checks that it
       # installs: pip builds `by` and `buff` from it with the pinned toolchain
       - name: "Test sdist"
@@ -351,6 +354,8 @@ jobs:
           echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${{ github.workspace }}/target/ruff-pgo/ruff.profdata" >> "$GITHUB_ENV"
       - name: "Prep README.md"
         run: python scripts/transform_readme.py --target pypi
+      - name: "Add swap"
+        run: scripts/add_build_swap.sh
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -413,6 +418,8 @@ jobs:
           echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-Cprofile-use=${{ github.workspace }}/target/ruff-pgo/ruff.profdata" >> "$GITHUB_ENV"
       - name: "Prep README.md"
         run: python scripts/transform_readme.py --target pypi
+      - name: "Add swap"
+        run: scripts/add_build_swap.sh
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -484,6 +491,8 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: "Prep README.md"
         run: python scripts/transform_readme.py --target pypi
+      - name: "Add swap"
+        run: scripts/add_build_swap.sh
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -534,6 +543,8 @@ jobs:
           architecture: x64
       - name: "Prep README.md"
         run: python scripts/transform_readme.py --target pypi
+      - name: "Add swap"
+        run: scripts/add_build_swap.sh
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -586,6 +597,8 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: "Prep README.md"
         run: python scripts/transform_readme.py --target pypi
+      - name: "Add swap"
+        run: scripts/add_build_swap.sh
       - name: "Build wheels"
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
