@@ -30,6 +30,20 @@ a test that fails in the suite is run again by itself:
 
 `--clean` deletes what the checks built, which is tens of gigabytes, and nothing else
 
+## comparing one program compiled and interpreted
+
+`scripts/native_probe.py` takes a directory holding a `probe.py` and the modules or the project it
+imports. it compiles all of it but the probe, runs the probe over the compiled modules and over
+their python, and compares standard output and exit status:
+
+```sh
+uv run scripts/native_probe.py DIRECTORY --by target/debug/by --python python3.13 --python python3.14
+```
+
+`--by` can be repeated too, to compare a change with the build before it. the output names the
+modules that answered from an extension, and a probe that reached none fails, as does one that was
+killed or ran out of time on either side. what a failure ran is kept, and its path printed
+
 ## sweeping the standard library
 
 each script in `scripts/native-sweeps/` compiles every module of the standard library with a `by`,
