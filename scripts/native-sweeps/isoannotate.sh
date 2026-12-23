@@ -11,7 +11,7 @@ SP="$1"; BY="$2"; PY="$3"; OUT="$4"; MODULE="$5"
 # shellcheck source=scripts/native-sweeps/sweeplib.sh
 . "$(dirname "$0")/sweeplib.sh"
 LIB=$(sweep_lib "$PY")
-sweep_begin isoannotate || exit 1
+sweep_begin isoannotate "$BY" || exit 1
 printf '1\n' > "$OUT.walked"
 
 d="$SWEEP_ROOT/w"; sweep_stage "$d" "$LIB" "$MODULE"

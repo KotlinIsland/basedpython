@@ -20,7 +20,7 @@ SP="$1"; BY="$2"; PY="$3"; OUT="$4"; shift 4
 # shellcheck source=scripts/native-sweeps/sweeplib.sh
 . "$(dirname "$0")/sweeplib.sh"
 LIB=$(sweep_lib "$PY")
-sweep_begin propcensus || exit 1
+sweep_begin propcensus "$BY" || exit 1
 
 cat > "$SWEEP_ROOT/propprobe.py" <<'PYEOF'
 """report every `@property` a compiled module's classes publish, and what each half is"""

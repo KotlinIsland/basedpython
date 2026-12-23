@@ -61,7 +61,7 @@ SP="$1"; BY="$2"; PY="$3"; OUT="$4"; shift 4
 # shellcheck source=scripts/native-sweeps/sweeplib.sh
 . "$(dirname "$0")/sweeplib.sh"
 LIB=$(sweep_lib "$PY")
-sweep_begin isomutate || exit 1
+sweep_begin isomutate "$BY" || exit 1
 
 # how long one construction or one step of one probe is given. the same two seconds
 # `isoconstruct` allows a constructor, for the same reason: a member that blocks must not

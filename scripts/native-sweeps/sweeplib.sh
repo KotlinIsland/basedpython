@@ -64,17 +64,45 @@ sweep_lock_live() {
   return 0
 }
 
+# true when a program answers, and can from any directory, since a rung runs both of the ones
+# it is given from directories of its own. a path that names nothing, a file that is not a
+# program and a path relative to the caller all fail here
+sweep_runnable() {
+  local what="$1" program="$2"; shift 2
+  case "$program" in
+    /*) "$program" "$@" > /dev/null 2>&1 && return 0 ;;
+    */*) ;;
+    # a bare name is looked up on the PATH, wherever it is run from
+    ?*) (cd / && "$program" "$@") > /dev/null 2>&1 && return 0 ;;
+  esac
+  printf 'sweep: %s cannot be run: %s — give an absolute path to a working one\n' \
+    "$what" "$program" >&2
+  return 1
+}
+
 # claim $OUT, clear it, and give the rung a working root of its own
+#
+# takes the rung's tag and every compiler it was given, each of which has to run, as
+# $PY does: a rung whose compiler is not there writes a full set of rows saying so, once
+# per module, and is a finished walk by every other measure
 #
 # a rung calls this once, in place of the `root=$SP/tag.$$; rm -rf; trap` it used to
 # write for itself. the working roots never collided — they carry `$$` — but the output
 # files did, and only the output file is what anybody reads
 sweep_begin() {
-  local tag="$1" lock owner="(unrecorded)"
+  local tag="$1" lock owner="(unrecorded)" by; shift
   if [ -z "${OUT:-}" ] || [ -z "${SP:-}" ]; then
     printf 'sweep: SP and OUT must be set — a rung takes SP BY PY OUT\n' >&2
     return 1
   fi
+  if [ "$#" -eq 0 ]; then
+    printf 'sweep: %s names no compiler to check\n' "$tag" >&2
+    return 1
+  fi
+  for by in "$@"; do
+    sweep_runnable "the compiler" "$by" --version || return 1
+  done
+  sweep_runnable "the interpreter" "${PY:-}" -c '' || return 1
   lock=$(sweep_lock "$OUT")
   if ! mkdir "$lock" 2>/dev/null; then
     if owner=$(sweep_lock_live "$OUT"); then
@@ -178,6 +206,18 @@ sweep_summary() {
   done
 }
 
+# the verdicts that mean a module was exercised: the rung put its question to what the
+# compiler wrote for the module, and got an answer
+#
+# a crash and a panic are answers, and the ones a rung most wants. a leg that ran out of
+# time is not, nor is a module nothing was built for, one that will not import, or one
+# holding nothing the rung asks about. in `cdiff` a module only one compiler wrote C for
+# was compared with nothing
+#
+# these are the ones that count rather than the ones that do not, so a verdict missing
+# from the list stops its rung completing instead of passing unnoticed
+SWEEP_EXERCISED='same differs DIFFERS header built PANIC DIED CRASHED both-died compiled-import-failed ok counts finishes annotated'
+
 # refuse to mark a run complete unless it is one, then mark it by content
 #
 # these are the same questions of every rung, so they are asked once here and a rung
@@ -186,6 +226,9 @@ sweep_summary() {
 #   did every module the walk handed out get a row? a run that stopped at 480 of 550 is
 #   not a smaller corpus, it is an unfinished one, and read as a corpus figure it invents
 #   a change for each of the seventy it never reached
+#
+#   was any module exercised at all? a compiler that fails on everything leaves a row for
+#   every module, and a full set of rows is all the first question asks for
 #
 #   did any module score `same` after one of its legs was killed? that is agreement with
 #   a leg that answered nothing
@@ -206,6 +249,16 @@ sweep_end() {
   if [ "$seen" -ne "$walked" ]; then
     printf 'sweep: %s walked %s modules and wrote rows for %s — %s is not marked complete\n' \
       "${SWEEP_TAG:-?}" "$walked" "$seen" "$OUT" >&2
+    return 1
+  fi
+  if ! awk -F'\t' -v verdicts="$SWEEP_EXERCISED" '
+    BEGIN { split(verdicts, list, " "); for (at in list) counts[list[at]] = 1 }
+    !/^#/ && ($2 in counts) { found = 1; exit }
+    END { exit !found }' "$OUT"; then
+    printf 'sweep: %s exercised none of the %s modules it walked — %s is not marked complete\n' \
+      "${SWEEP_TAG:-?}" "$walked" "$OUT" >&2
+    printf '  what it wrote instead: %s\n' \
+      "$(grep -v '^#' "$OUT" | cut -f2 | LC_ALL=C sort | uniq -c | awk '{ print $2 " " $1 }' | paste -sd, -)" >&2
     return 1
   fi
   if [ -f "$OUT.deaths" ]; then

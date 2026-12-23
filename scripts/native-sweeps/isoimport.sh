@@ -11,7 +11,7 @@ SP="$1"; BY="$2"; PY="$3"; OUT="$4"; shift 4
 # shellcheck source=scripts/native-sweeps/sweeplib.sh
 . "$(dirname "$0")/sweeplib.sh"
 LIB=$(sweep_lib "$PY")
-sweep_begin isoimp || exit 1
+sweep_begin isoimp "$BY" || exit 1
 
 # an import that never returns would stall the whole sweep, and a package member is far
 # likelier to start something than a top-level module. the alarm is left at its default
@@ -60,9 +60,12 @@ for b in $(sweep_modules "$LIB" "$@"); do
     # killed by something else: a leg that died mid-import has not answered, and the
     # empty text it leaves behind must not be read as agreement
     printf '%s\tDIED\tinterpreted[%s]\tcompiled[%s]\n' "$b" "$istat" "$cstat"
+  # the interpreter could not import the module either, which is the harness rather than
+  # the compiler: the legs agree and nothing was exercised
+  elif [ "$i" = "$c" ] && [ "$istat" != 0 ]; then printf '%s\timport-failed\t%s\n' "$b" "$i"
   elif [ "$i" = "$c" ]; then printf '%s\tsame\t%s\n' "$b" "$i"
   else printf '%s\tDIFFERS\tinterpreted[%s]\tcompiled[%s]\n' "$b" "$i" "$c"
   fi >> "$OUT"
 done
 sweep_end || exit 1
-echo "walked: $(wc -l < "$OUT")   exercised: $(grep -c $'\tsame\t$' "$OUT")   differing: $(grep -c $'\tDIFFERS' "$OUT")   died: $(grep -c $'\tDIED' "$OUT")   timed-out: $(grep -c $'\ttimed-out' "$OUT")   import-failed: $(grep -cE $'\tsame\t.' "$OUT")   no-artifact: $(grep -c $'\tno-artifact' "$OUT")"
+echo "walked: $(wc -l < "$OUT")   exercised: $(grep -c $'\tsame\t' "$OUT")   differing: $(grep -c $'\tDIFFERS' "$OUT")   died: $(grep -c $'\tDIED' "$OUT")   timed-out: $(grep -c $'\ttimed-out' "$OUT")   import-failed: $(grep -c $'\timport-failed\t' "$OUT")   no-artifact: $(grep -c $'\tno-artifact' "$OUT")"

@@ -36,7 +36,7 @@ LIB=$(sweep_lib "$PY")
 header_state=unknown
 header_scope=""
 header_line="header: never compared"
-sweep_begin cdiff || exit 1
+sweep_begin cdiff "$BY_A" "$BY_B" || exit 1
 for b in $(sweep_modules "$LIB" "$@"); do
   f="$LIB/$b"
   [ -f "$f" ] || continue

@@ -31,7 +31,7 @@ SP="$1"; BY="$2"; PY="$3"; OUT="$4"; shift 4
 # shellcheck source=scripts/native-sweeps/sweeplib.sh
 . "$(dirname "$0")/sweeplib.sh"
 LIB=$(sweep_lib "$PY")
-sweep_begin instcensus || exit 1
+sweep_begin instcensus "$BY" || exit 1
 
 # the import writes the census itself, through the environment variable the emitted
 # module reads. the bound is the one every rung imports under

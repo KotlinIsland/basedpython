@@ -22,7 +22,7 @@ SP="$1"; BY="$2"; PY="$3"; OUT="$4"; shift 4
 # shellcheck source=scripts/native-sweeps/sweeplib.sh
 . "$(dirname "$0")/sweeplib.sh"
 LIB=$(sweep_lib "$PY")
-sweep_begin isosub || exit 1
+sweep_begin isosub "$BY" || exit 1
 
 cat > "$SWEEP_ROOT/drive.py" <<'PYEOF'
 # every class the module itself defines, derived from. `signal.alarm` bounds a

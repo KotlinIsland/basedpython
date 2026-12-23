@@ -20,7 +20,7 @@ SP="$1"; BY="$2"; PY="$3"; OUT="$4"; shift 4
 # shellcheck source=scripts/native-sweeps/sweeplib.sh
 . "$(dirname "$0")/sweeplib.sh"
 LIB=$(sweep_lib "$PY")
-sweep_begin instances || exit 1
+sweep_begin instances "$BY" || exit 1
 
 cat > "$SWEEP_ROOT/probe.py" <<'PYEOF'
 import importlib
@@ -133,6 +133,9 @@ for b in $(sweep_modules "$LIB" "$@"); do
   case "$out" in
     IMPORT-FAILED*) printf '%s\timport-failed\temitted=%s\n' "$b" "$emitted" >> "$OUT"; continue ;;
   esac
+  if [ "$SWEEP_CAPTURE_STATUS" != 0 ]; then
+    printf '%s\tfailed[%s]\temitted=%s\n' "$b" "$SWEEP_CAPTURE_STATUS" "$emitted" >> "$OUT"; continue
+  fi
   printf '%s\tok\temitted=%s\tinstalled=%s\tshallow=%s\tdeep=%s\tvalues=%s\n' "$b" "$emitted" \
     "$(echo "$out" | sed -n 's/^INSTALLED //p')" \
     "$(echo "$out" | sed -n 's/^FLIP-SHALLOW //p')" \
@@ -271,10 +274,9 @@ for row in rows:
         if node is not None and not (node.decorator_list or node.bases or name in used_as_base):
             sealed += 1
 
-built = [row for row in rows if row['status'] in ('ok', 'import-failed')]
 ok = [row for row in rows if row['status'] == 'ok']
 print()
-print('built %d   importable %d' % (len(built), len(ok)))
+print('built %d   importable %d' % (len(rows), len(ok)))
 print('classes the compiler rebinds a name to: %d emitted, %d of them sealed'
       % (emitted_total, sealed))
 print('classes an import actually stands a compiled type under: %d' % installed_total)

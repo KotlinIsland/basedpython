@@ -15,7 +15,7 @@ SP="$1"; BY="$2"; PY="$3"; OUT="$4"; MODULE="$5"; EXPR="$6"
 # shellcheck source=scripts/native-sweeps/sweeplib.sh
 . "$(dirname "$0")/sweeplib.sh"
 LIB=$(sweep_lib "$PY")
-sweep_begin isoprobe || exit 1
+sweep_begin isoprobe "$BY" || exit 1
 
 # PROBE_TRACEBACK=1 reports where a raise came from rather than what it said. it is for
 # reading a difference this has already found — the traceback names file and line, which
@@ -54,6 +54,8 @@ else
   leg "$SWEEP_RUN_C"; cstat=$LEG_STATUS; c=$LEG_TEXT
   if [ "$istat" -gt 128 ] || [ "$cstat" -gt 128 ]; then
     printf '%s\tDIED\tinterpreted[%s]\tcompiled[%s]\n' "$MODULE" "$istat" "$cstat"
+  # the expression's own raise is caught and printed, so a status here is the import's
+  elif [ "$i" = "$c" ] && [ "$istat" != 0 ]; then printf '%s\timport-failed\t%s\n' "$MODULE" "$i"
   elif [ "$i" = "$c" ]; then printf '%s\tsame\t%s\n' "$MODULE" "$i"
   else printf '%s\tDIFFERS\tinterpreted[%s]\tcompiled[%s]\n' "$MODULE" "$i" "$c"
   fi >> "$OUT"
