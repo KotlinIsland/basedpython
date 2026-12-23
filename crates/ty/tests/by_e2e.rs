@@ -4126,6 +4126,22 @@ fn files_below(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
         .collect()
 }
 
+/// every file below the build output `tree`, relative to it and `/`-separated, but a `.DS_Store` its
+/// manifest does not name: finder writes one into any directory it shows, a test's among them, as
+/// the test runs, where one the build laid out is in the manifest
+fn laid_out_below(tree: &Path) -> BTreeSet<String> {
+    let manifest = fs::read_to_string(tree.join(".by-manifest")).expect("a finished build");
+    let written: BTreeSet<&str> = manifest.lines().collect();
+    files_below(tree)
+        .iter()
+        .map(|path| path.display().to_string().replace('\\', "/"))
+        .filter(|path| {
+            Path::new(path).file_name() != Some(".DS_Store".as_ref())
+                || written.contains(path.as_str())
+        })
+        .collect()
+}
+
 /// every file below `dir`, relative to it, but the bytecode python writes beside a `.py` it imports
 fn sources_below(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
     files_below(dir)
@@ -24107,9 +24123,10 @@ fn a_source_an_ignore_file_hides_is_shipped_nowhere() {
 /// top-level modules of the roots a wheel ships packages from: any other file, in the project root
 /// or at the top of `src/`, is read, and so is in the source distribution, but is laid out nowhere,
 /// and two of the same name no longer collide. a package is laid out whole, whatever an ignore
-/// file says of what is no basedpython source, the readme and license files the metadata names are
-/// packaged from the project root, and the mirror `by build` writes holds every file where the
-/// project does
+/// file says of what is no basedpython source, but for the files an operating system's file manager
+/// writes, which are no part of the project wherever they are, the readme and license files the
+/// metadata names are packaged from the project root, and the mirror `by build` writes holds every
+/// file of the project where the project does
 #[test]
 fn a_wheel_is_laid_out_from_what_its_packaging_roots_hold() {
     let scratch = Scratch::new("by_cli_wheel_packaging_roots");
@@ -24134,29 +24151,26 @@ fn a_wheel_is_laid_out_from_what_its_packaging_roots_hold() {
             ("src/app/__init__.by", "A: int = 1\n"),
             ("src/app/native.abi3.so", "\n"),
             ("src/app/data.json", "{}\n"),
+            ("src/app/.DS_Store", "app\n"),
+            ("src/app/Thumbs.db", "app\n"),
+            ("src/app/template/.DS_Store", "template\n"),
+            ("src/app/template/.gitignore", "dist\n"),
             ("src/app/_vendor/LICENSE.txt", "BSD\n"),
             ("src/loose.by", "L: int = 1\n"),
         ],
     );
-    let paths = |directory: &Path| -> BTreeSet<String> {
-        files_below(directory)
-            .iter()
-            .map(|path| path.display().to_string().replace('\\', "/"))
-            .collect()
-    };
     let project_files = [
-        ".DS_Store",
         ".gitignore",
         "LICENSE",
         "README.md",
         "notes.txt",
         "pyproject.toml",
-        "src/.DS_Store",
         "src/.gitignore",
         "src/app/__init__.by",
         "src/app/_vendor/LICENSE.txt",
         "src/app/data.json",
         "src/app/native.abi3.so",
+        "src/app/template/.gitignore",
         "src/loose.by",
         "tests/__init__.py",
         "tests/test_app.by",
@@ -24178,7 +24192,7 @@ fn a_wheel_is_laid_out_from_what_its_packaging_roots_hold() {
         .collect();
     assert_eq!(inputs, BTreeSet::from(project_files.map(str::to_owned)));
     assert_eq!(
-        paths(&staging),
+        laid_out_below(&staging),
         BTreeSet::from(
             [
                 ".by-manifest",
@@ -24191,6 +24205,7 @@ fn a_wheel_is_laid_out_from_what_its_packaging_roots_hold() {
                 "app/by.typed",
                 "app/data.json",
                 "app/native.abi3.so",
+                "app/template/.gitignore",
                 "loose.by",
                 "loose.py",
             ]
@@ -24217,13 +24232,18 @@ fn a_wheel_is_laid_out_from_what_its_packaging_roots_hold() {
         ]
         .map(str::to_owned),
     );
-    assert_eq!(paths(&mirror), expected);
+    assert_eq!(laid_out_below(&mirror), expected);
 
     let Some(wheel) = Packaging::new(&scratch.join("wheel")) else {
         return;
     };
     let names = wheel.names(&wheel.built(&project, "build_wheel"));
-    for path in ["app/__init__.py", "app/data.json", "app/native.abi3.so"] {
+    for path in [
+        "app/__init__.py",
+        "app/data.json",
+        "app/native.abi3.so",
+        "app/template/.gitignore",
+    ] {
         assert!(names.contains(path), "{path}: {names:?}");
     }
     // the license files are those the patterns match in the project, whatever the staged tree
@@ -24239,7 +24259,8 @@ fn a_wheel_is_laid_out_from_what_its_packaging_roots_hold() {
     // the backend packages the packages alone, as `by check` reads a wheel to install them
     assert!(
         !names.iter().any(|path| path.ends_with(".DS_Store")
-            || path.ends_with(".gitignore")
+            || path.ends_with("Thumbs.db")
+            || (path.ends_with(".gitignore") && path != "app/template/.gitignore")
             || path.starts_with("loose.")),
         "{names:?}"
     );
@@ -24251,6 +24272,12 @@ fn a_wheel_is_laid_out_from_what_its_packaging_roots_hold() {
             "{path}: {sources:?}"
         );
     }
+    assert!(
+        !sources
+            .iter()
+            .any(|path| path.ends_with(".DS_Store") || path.ends_with("Thumbs.db")),
+        "{sources:?}"
+    );
     let unpacked = scratch.join("unpacked");
     wheel.extract(&source, &unpacked);
     let rebuilt = wheel.built(&unpacked.join("s-0"), "build_wheel");
@@ -24259,6 +24286,30 @@ fn a_wheel_is_laid_out_from_what_its_packaging_roots_hold() {
         names,
         "the wheel of the source distribution"
     );
+}
+
+/// the files of an operating system's file manager are left out by `src.exclude`'s defaults, so a
+/// negation there takes one back, as it does a directory, and the others stay out
+#[test]
+fn a_file_managers_file_is_taken_back_by_a_negation() {
+    let scratch = Scratch::new("by_cli_file_manager_files");
+    let project = scratch.join("project");
+    let pyproject = format!("{PACKAGED}\n[tool.basedpython.src]\nexclude = [\"!**/.DS_Store\"]\n");
+    write_project(
+        &project,
+        &[
+            ("pyproject.toml", &pyproject),
+            ("src/app/__init__.py", ""),
+            ("src/app/.DS_Store", "app\n"),
+            ("src/app/Thumbs.db", "app\n"),
+        ],
+    );
+    let out = scratch.join("out");
+    let built = build_out_into(&project, &out);
+    assert!(built.status.success(), "{built:?}");
+    let laid_out = laid_out_below(&out);
+    assert!(laid_out.contains("src/app/.DS_Store"), "{laid_out:?}");
+    assert!(!laid_out.contains("src/app/Thumbs.db"), "{laid_out:?}");
 }
 
 /// two roots a wheel ships packages from are laid out in one directory: a file at the top of each
@@ -24301,12 +24352,8 @@ fn a_wheel_lays_two_roots_out_in_one_directory() {
         inputs.contains("src/.gitignore") && inputs.contains("lib/.gitignore"),
         "{inputs:?}"
     );
-    let laid_out: BTreeSet<String> = files_below(&staging)
-        .iter()
-        .map(|path| path.display().to_string().replace('\\', "/"))
-        .collect();
     assert_eq!(
-        laid_out,
+        laid_out_below(&staging),
         BTreeSet::from(
             [
                 ".by-manifest",

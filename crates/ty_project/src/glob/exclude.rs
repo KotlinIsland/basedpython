@@ -9,7 +9,7 @@
 use std::fmt::Formatter;
 use std::sync::Arc;
 
-use globset::{Candidate, GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Candidate, Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use regex_automata::util::pool::Pool;
 use ruff_db::system::SystemPath;
 
@@ -117,10 +117,16 @@ impl ExcludeFilterBuilder {
 /// including the same files don't compare equal.
 #[derive(Clone, get_size2::GetSize)]
 struct Gitignore {
-    #[get_size(ignore)]
-    set: GlobSet,
     globs: Vec<IgnoreGlob>,
-    scope: MatchScope,
+
+    /// What a directory is matched against: every glob.
+    directories: IgnoreSet,
+
+    /// What a file is matched against: the globs that can match one. Most projects only have the
+    /// default excludes, nearly all of which name directories, and a walk meets far more files than
+    /// directories, so matching each file against every glob would be a waste.
+    files: IgnoreSet,
+
     #[get_size(ignore)]
     matches: Arc<Pool<Vec<usize>>>,
 }
@@ -134,29 +140,24 @@ impl Gitignore {
     ///
     /// The path must be absolute or it will only match prefix-wildcard patterns.
     fn matched(&self, path: &SystemPath, is_dir: bool) -> Match {
-        let can_match = match self.scope {
-            MatchScope::Empty => false,
-            MatchScope::DirectoriesOnly => is_dir,
-            MatchScope::FilesAndDirectories => true,
+        let set = if is_dir {
+            &self.directories
+        } else {
+            &self.files
         };
-        if !can_match {
+        if set.globs.is_empty() {
             return Match::None;
         }
 
         let mut matches = self.matches.get();
-        let candidate = Candidate::new(path);
-        self.set.matches_candidate_into(&candidate, &mut matches);
-        for &i in matches.iter().rev() {
-            let glob = &self.globs[i];
-            if !glob.is_only_dir || is_dir {
-                return if glob.is_ignore() {
-                    Match::Ignore
-                } else {
-                    Match::Allow
-                };
-            }
+        set.globs
+            .matches_candidate_into(&Candidate::new(path), &mut matches);
+        // The last matching glob wins.
+        match matches.last() {
+            Some(&index) if set.is_allow[index] => Match::Allow,
+            Some(_) => Match::Ignore,
+            None => Match::None,
         }
-        Match::None
     }
 }
 
@@ -176,12 +177,32 @@ impl PartialEq for Gitignore {
 
 impl Eq for Gitignore {}
 
-/// The kinds of paths the glob set can match.
-#[derive(Copy, Clone, Debug, get_size2::GetSize)]
-enum MatchScope {
-    Empty,
-    DirectoriesOnly,
-    FilesAndDirectories,
+/// The globs of a [`Gitignore`] that apply to one kind of path.
+#[derive(Clone, get_size2::GetSize)]
+struct IgnoreSet {
+    #[get_size(ignore)]
+    globs: GlobSet,
+
+    /// Whether each glob of `globs` allows the paths it matches rather than ignoring them.
+    is_allow: Box<[bool]>,
+}
+
+impl IgnoreSet {
+    fn new<'a>(
+        globs: impl Iterator<Item = (&'a Glob, &'a IgnoreGlob)>,
+    ) -> Result<Self, globset::Error> {
+        let mut builder = GlobSetBuilder::new();
+        let mut is_allow = Vec::new();
+        for (glob, ignore) in globs {
+            builder.add(glob.clone());
+            is_allow.push(ignore.is_allow);
+        }
+
+        Ok(Self {
+            globs: builder.build()?,
+            is_allow: is_allow.into_boxed_slice(),
+        })
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -216,18 +237,13 @@ struct IgnoreGlob {
     is_only_dir: bool,
 }
 
-impl IgnoreGlob {
-    const fn is_ignore(&self) -> bool {
-        !self.is_allow
-    }
-}
-
 /// Builds a matcher for git-ignore like globs.
 ///
 /// All globs need to use absolute paths, unless they're unanchored (contain no `/`).
 #[derive(Clone, Debug)]
 struct GitignoreBuilder {
-    builder: GlobSetBuilder,
+    /// The glob each entry of `globs` was parsed into.
+    parsed: Vec<Glob>,
     globs: Vec<IgnoreGlob>,
 }
 
@@ -235,7 +251,7 @@ impl GitignoreBuilder {
     /// Create a new builder for a gitignore file.
     fn new() -> GitignoreBuilder {
         GitignoreBuilder {
-            builder: GlobSetBuilder::new(),
+            parsed: vec![],
             globs: vec![],
         }
     }
@@ -244,19 +260,12 @@ impl GitignoreBuilder {
     ///
     /// Once a matcher is built, no new globs can be added to it.
     fn build(&self) -> Result<Gitignore, globset::Error> {
-        let set = self.builder.build()?;
-        let scope = if self.globs.is_empty() {
-            MatchScope::Empty
-        } else if self.globs.iter().all(|glob| glob.is_only_dir) {
-            MatchScope::DirectoriesOnly
-        } else {
-            MatchScope::FilesAndDirectories
-        };
+        let globs = || self.parsed.iter().zip(&self.globs);
 
         Ok(Gitignore {
-            set,
+            directories: IgnoreSet::new(globs())?,
+            files: IgnoreSet::new(globs().filter(|(_, glob)| !glob.is_only_dir))?,
             globs: self.globs.clone(),
-            scope,
             matches: Arc::new(Pool::new(Vec::new)),
         })
     }
@@ -307,7 +316,7 @@ impl GitignoreBuilder {
             .backslash_escape(true)
             .build()?;
 
-        self.builder.add(parsed);
+        self.parsed.push(parsed);
         self.globs.push(glob);
 
         Ok(self)
@@ -369,6 +378,29 @@ mod tests {
             !filter.match_directory(SystemPath::new(path), GlobFilterCheckMode::TopDown),
             "`{path}` should not be excluded"
         );
+    }
+
+    /// The default excludes that name a file match one, and those that name a directory do not. As
+    /// for a directory, the last pattern that matches decides, and a pattern that only matches
+    /// directories, whether it excludes or negates, has no say about a file.
+    #[test]
+    fn a_file_is_matched_by_the_patterns_that_can_name_one() {
+        let excluded = |patterns: &[&'static str], path: &str| {
+            filter_with_defaults(patterns.iter().copied())
+                .match_file(SystemPath::new(path), GlobFilterCheckMode::TopDown)
+        };
+
+        assert!(excluded(&[], "/project/.DS_Store"));
+        assert!(excluded(&[], "/project/src/pkg/.DS_Store"));
+        assert!(excluded(&[], "/project/src/pkg/Thumbs.db"));
+        assert!(!excluded(&[], "/project/src/pkg/.gitignore"));
+        assert!(!excluded(&[], "/project/dist"));
+
+        assert!(!excluded(&["!**/.DS_Store"], "/project/src/.DS_Store"));
+        assert!(excluded(&["!**/.DS_Store"], "/project/src/Thumbs.db"));
+        assert!(excluded(&["!**/.DS_Store/"], "/project/src/.DS_Store"));
+        assert!(excluded(&["!dist/", "dist"], "/project/dist"));
+        assert!(!excluded(&["dist", "!dist", "dist/"], "/project/dist"));
     }
 
     /// A negation that names the directory itself re-includes it, whichever way it's spelled.

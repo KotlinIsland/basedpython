@@ -4354,9 +4354,16 @@ By default, ty excludes commonly ignored directories:
 - `**/node_modules/`
 - `**/venv/`
 
+and the files Finder and Windows Explorer write into the directories they show, so that
+`by build` ships none:
+
+- `**/.DS_Store`
+- `**/Thumbs.db`
+
 You can override any default exclude by using a negated pattern. For example,
 to re-include `dist` use `exclude = ["!dist"]`, or `exclude = ["!**/dist/"]` to
-re-include every `dist` directory rather than only the one at the project root.
+re-include every `dist` directory rather than only the one at the project root, and
+`exclude = ["!**/.DS_Store"]` to re-include every `.DS_Store`.
 
 A negated pattern can only re-include something that is still walked, so it cannot
 reach into a directory that is itself excluded. `exclude = ["!dist/generated.py"]`

@@ -179,6 +179,23 @@ there takes them back for the build too:
 exclude = ["!dist"]
 ```
 
+`.DS_Store` and `Thumbs.db`, which finder and windows explorer write into the
+directories they show, are excluded the same way. neither the wheel nor the source
+distribution holds one, whether or not an ignore file names it, unless a negation
+takes it back:
+
+```toml
+[tool.basedpython.src]
+exclude = ["!**/.DS_Store"]
+```
+
+other litter, an editor's backup or swap file say, is named in `build.exclude`:
+
+```toml
+[tool.basedpython.build]
+exclude = ["**/*.swp"]
+```
+
 ## a wheel for each python
 
 one wheel, lowered to the oldest python the project supports, runs everywhere —

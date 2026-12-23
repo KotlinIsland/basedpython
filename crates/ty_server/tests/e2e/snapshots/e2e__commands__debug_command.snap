@@ -191,6 +191,16 @@ Settings: Settings {
                             is_allow: false,
                             is_only_dir: true,
                         },
+                        IgnoreGlob {
+                            original: "<temp_dir>/**/.DS_Store",
+                            is_allow: false,
+                            is_only_dir: false,
+                        },
+                        IgnoreGlob {
+                            original: "<temp_dir>/**/Thumbs.db",
+                            is_allow: false,
+                            is_only_dir: false,
+                        },
                     ],
                     ..
                 ),
