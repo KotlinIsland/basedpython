@@ -80,7 +80,7 @@ class A:
         return self._A__a
 ```
 
-see [modifiers](modifiers.md#private-and-protected). a visibility modifier without `let` or
+see [modifiers](visibility.md). a visibility modifier without `let` or
 `var` is an error, and so is any other modifier on a parameter
 
 ## defaults

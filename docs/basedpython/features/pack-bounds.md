@@ -112,4 +112,4 @@ class A[*Shape, **Kwargs]: ...
 - [generics](generics.md)
 - [keyword-variadic packs](keyword-variadic.md)
 - [type parameter bound ranges](bound-ranges.md): `T: Lower..Upper` on an ordinary type parameter
-- [type mappings](type-mappings.md): `T in (int, str)`
+- [type parameter constraints](type-constraints.md): `T in (int, str)`

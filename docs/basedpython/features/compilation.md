@@ -240,7 +240,7 @@ by failed
   Cause: a native build needs python 3.11 or later, and `python3.10` is python 3.10
 ```
 
-the interpreter is the one `by run` would use, [chosen the same way](../cli-reference.md#by-run):
+the interpreter is the one `by run` would use, [chosen the same way](../by-run.md):
 the project's environment first, and `PYTHON` only where the project has none. its development
 headers have to be available, as does the C compiler it reports it was built with, which is the one
 `by compile` uses

@@ -1,7 +1,7 @@
 # result types design
 
 the full design of wrapped optional and result types, including `T ? E`, `Result`, `Ok` and `Err`, which are
-not implemented. the [feature page](../basedpython/features/wrapped-results.md) documents what is
+not implemented. the [feature page](../basedpython/features/optional-types.md) documents what is
 
 basedpython provides first-class wrapped types for absence (`Optional`) and
 fallibility (`Result`) with auto-wrap at return sites and a symmetric set of

@@ -136,7 +136,7 @@ def bounded[T: (int, str)](x: T) -> T:
     reveal_type(x[0])  # int
 ```
 
-constraints are written with `in`, and are called a type mapping:
+constraints are written with `in`:
 
 ```by
 def constrained[T in (int, str)](x: T) -> T: ...
@@ -144,7 +144,7 @@ def constrained[T in (int, str)](x: T) -> T: ...
 
 when porting python, rewrite `[T: (int, str)]` to `[T in (int, str)]`.
 [`by transpile --reverse`](../getting-started.md#converting-python-to-basedpython)
-does this for you. see [type mappings](type-mappings.md)
+does this for you. see [type parameter constraints](type-constraints.md)
 
 ### `class A[**Kwargs]` is keyword type arguments, not a parameter specification
 

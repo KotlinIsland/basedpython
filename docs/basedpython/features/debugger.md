@@ -128,7 +128,7 @@ code has no debugger
 
 `by run --launcher PATH` starts the program through another program, such as a debugger. the launcher is
 run as `PATH <interpreter> <runner> MODULE [ARGS...]` (see
-[debuggers](../cli-reference.md#debuggers)). with this as `debug.sh`, and the `breakpoint()` removed
+[debuggers](../by-run.md#debuggers)). with this as `debug.sh`, and the `breakpoint()` removed
 from `main.by`:
 
 ```sh

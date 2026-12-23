@@ -36,7 +36,7 @@ a shorter form in basedpython:
 
 these rules have a fix, with some exceptions:
 
-- the fix of `BY020` is always unsafe. it writes `cast!`, which is [checked](checked-cast.md)
+- the fix of `BY020` is always unsafe. it writes `cast!`, which is [checked](cast.md#cast-raise-on-a-mismatch)
     when the program runs, and `typing.cast` is not
 - the fix of `BY003` is always unsafe. an `is` test that the type checker can already decide may
     not run a check. there is no fix for an `isinstance` call with a tuple of classes
@@ -78,7 +78,7 @@ some rules of ruff behave differently in a `.by` file:
 
 | rule                         | in a `.by` file                                                                                                                                                                                     |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SIM222`, `SIM223`, `RUF021` | do not report `or` and `and` [in a type](or-and-types.md)                                                                                                                                           |
+| `SIM222`, `SIM223`, `RUF021` | do not report `or` and `and` [in a type](type-operators.md#or-and-and)                                                                                                                              |
 | `UP037`                      | does not remove the quotes of a [string literal type](literal-types.md)                                                                                                                             |
 | `F632`                       | reports `===` and `!==` with a literal. `is` is a [type test](identity-swap.md), and is not reported                                                                                                |
 | `E721`                       | suggests the operators of basedpython                                                                                                                                                               |

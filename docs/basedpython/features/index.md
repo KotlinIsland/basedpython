@@ -8,6 +8,9 @@ what is checked, and the python it transpiles to
     [getting started](../getting-started.md) installs `by` and walks a `.by`
     file through to running python
 
+features marked *experimental* are off until a project
+[turns them on](../configuration.md#experimental-features), and may change or be removed
+
 ## python compatibility
 
 some python source means something different in a `.by` file
@@ -41,6 +44,7 @@ features that apply to a project rather than to a file
     `pyproject.toml`, and a quick fix that declares them
 - [editor support](editor.md): postfix templates, completions, inlay hints
     and the outline
+- [refactorings](refactorings.md): inline, extract, move and others
 - [the intellij plugin](intellij-plugin.md): `.by` support in PyCharm and
     IntelliJ IDEA
 - [debugging](debugger.md): breakpoints and stepping at `.by` lines, and `bpd`
@@ -114,9 +118,7 @@ type syntax, and how types are interpreted
 - [tuple type literals](tuple-types.md)
 - [callable arrow syntax](callable.md)
 - [implicit receivers (`int.() -> str`)](implicit-receivers.md)
-- [intersection types](intersection.md)
-- [`or` / `and` type operators](or-and-types.md)
-- [negation types (`not T`)](not-type.md)
+- [intersection, union and negation types](type-operators.md): `A & B`, `A or B` and `not T`
 - [unsafe unions](unsafe-union.md)
 - [`dynamic` type](dynamic.md)
 - [`typeof` keyword](typeof.md)
@@ -134,7 +136,7 @@ type syntax, and how types are interpreted
 - [typed dict literals](typed-dict-literal.md)
 - [anonymous named tuple types](anonymous-named-tuple.md)
 - [inline protocol types](inline-protocol.md)
-- [optional types (`T?`)](wrapped-results.md)
+- [optional types (`T?`)](optional-types.md)
 - [automatic forward references](forward-references.md)
 - [implicit typing imports](implicit-typing.md)
 - [typed lambda](typed-lambda.md)
@@ -151,7 +153,7 @@ type parameters, their bounds and variance, and their values at runtime
 
 - [generics](generics.md)
 - [`some` parameters](some-parameters.md)
-- [type mappings](type-mappings.md)
+- [type parameter constraints](type-constraints.md): `T in (int, str)`
 - [type parameter bound ranges](bound-ranges.md)
 - [bounds on a variadic pack](pack-bounds.md)
 - [attribute types (`T.a`)](attribute-types.md)
@@ -163,10 +165,8 @@ type parameters, their bounds and variance, and their values at runtime
 - [overlapping](overlapping.md)
 - [explicit generic call sites](generic-calls.md)
 - [defaults that initialise type parameters](parameter-defaults.md)
-- [reified type parameters](reified-generics.md)
-- [reified class type parameters](reified-class-generics.md)
-- [type reification](type-reification.md)
-- [parametric type tests](parametric-type-tests.md)
+- [types at runtime](types-at-runtime.md): recorded type arguments, `x is Box[int]`, and type
+    parameters used as values
 
 </div>
 
@@ -176,17 +176,18 @@ the forms a class, function or binding can take
 
 <div class="by-index" markdown>
 
-- [modifiers and visibility](modifiers.md)
+- [modifiers](modifiers.md)
+- [visibility](visibility.md): `private` and `protected`
 - [block scoping](block-scoping.md)
 - [based enums (`enum class`)](enums.md)
 - [sealed classes](sealed-classes.md)
-- [module api enforcement (`implements`)](module-api.md)
+- [module api enforcement (`implements`)](module-api.md) *experimental*
 - [init method shorthand](init-method.md)
 - [required init](required-init.md)
 - [properties](properties.md)
 - [empty declarations](empty-declarations.md)
 - [main function](main-function.md)
-- [build stamps](build-stamps.md)
+- [build stamps](build-stamps.md) *experimental*
 - [`sentinel` declarations](sentinel.md)
 - [decorator keyword](decorator-keyword.md)
 - [decorated function parameters](decorated-parameters.md)
@@ -208,8 +209,7 @@ syntax inside a function body
 - [optional chaining (`?.`)](optional-chaining.md)
 - [none-coalesce operator (`??`)](none-coalesce.md)
 - [postfix await (`.await`)](await-attribute.md)
-- [`cast` keyword](cast.md)
-- [checked & safe casts (`cast!` / `cast?`)](checked-cast.md)
+- [casts (`cast` / `cast!` / `cast?`)](cast.md)
 - [`super` keyword](super.md)
 - [tuple member access (`expr.N`)](tuple-index.md)
 - [keyword arguments in subscripts](kw-subscript.md)

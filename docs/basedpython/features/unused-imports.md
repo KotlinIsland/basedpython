@@ -50,9 +50,9 @@ all used in that case. an import inside a function counts for the whole file
 an import is used when the generated python needs the name, although the source does not mention it. examples are:
 
 - the enum of a bare `Red` or `case Red:`
-- the classes in a type that is tested, by a [type test](parametric-type-tests.md), a [checked cast](checked-cast.md),
+- the classes in a type that is tested, by a [type test](types-at-runtime.md#type-tests), a [checked cast](cast.md#cast-raise-on-a-mismatch),
     [`raises`](exceptions.md) or a [soundness check](soundness.md)
-- the type arguments of a [reified](reified-generics.md) call
+- the type arguments of a [reified](types-at-runtime.md#reified-type-parameters-of-a-function) call
 
 for `type AB = A | B`, the test `x is AB` uses `A` and `B`
 

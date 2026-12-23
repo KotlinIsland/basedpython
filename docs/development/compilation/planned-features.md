@@ -222,7 +222,7 @@ the instance immutable in its `T` slot, which feeds
 
 this is the sharpest single win available anywhere in this design
 
-[parametric type tests](../../basedpython/features/parametric-type-tests.md) fall back, for
+[parametric type tests](../../basedpython/features/types-at-runtime.md#type-tests) fall back, for
 an undecidable user-generic target, to reading the value's `__orig_class__` — an
 attribute lookup, a tuple index, and a type comparison. under `single`, the same
 question is answered by the witness:
@@ -237,7 +237,7 @@ CPyTagged_CheckShort(((BoxObject *)x)->witness)     /* one load, one test */
 ```
 
 and the win compounds backwards into construction. `__orig_class__` is stamped by
-routing the call through `A[int](…)`, which [type reification](../../basedpython/features/type-reification.md)
+routing the call through `A[int](…)`, which [type reification](../../basedpython/features/types-at-runtime.md#recorded-type-arguments)
 emits for every inferred specialization. if no test needs the stamp, the
 construction does not need to pay for it
 

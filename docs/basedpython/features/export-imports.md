@@ -39,7 +39,7 @@ so is a name it re-exports: `from x export y`, and python's spellings of a re-ex
 these are not exported:
 
 - a `private` name, which is renamed with a leading underscore (see
-    [modifiers and visibility](modifiers.md#private-and-protected))
+    [visibility](visibility.md))
 - a name that starts with `_`
 - a name the module only imports: `import x`, `from x import y`, `from x import y as z`, and
     every name a plain `from x import *` binds
@@ -178,6 +178,6 @@ a re-exported name is not reported as an unused import
 
 ## related
 
-- [modifiers and visibility](modifiers.md): `public`, and the `private` modifier that keeps a
+- [visibility](visibility.md): `public`, and the `private` modifier that keeps a
     name out of the module's exports
 - [lazy imports](lazy-imports.md): `lazy from x export y` is a lazy re-export

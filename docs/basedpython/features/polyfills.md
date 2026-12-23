@@ -29,27 +29,40 @@ error[invalid-syntax]: Cannot use `except*` on Python 3.10 (syntax was added in 
 
 ## summary
 
-| feature                                                       | added in | output for an older target        | oldest target |
-| ------------------------------------------------------------- | -------- | --------------------------------- | ------------- |
-| [`except A, B:`](#except-without-parentheses)                 | 3.14     | `except (A, B):`                  | 3.7           |
-| [type parameter defaults](#generic-classes-and-functions)     | 3.13     | `typing_extensions.TypeVar`       | 3.7           |
-| [`class A[T]` and `def f[T]`](#generic-classes-and-functions) | 3.12     | `TypeVar` and `Generic`           | 3.7           |
-| [`type` statements](#type-aliases)                            | 3.12     | `TypeAliasType`                   | 3.7           |
-| [`match`](#match-statements)                                  | 3.10     | `if` and `elif`                   | 3.8           |
-| [`X \| Y` at runtime](#unions)                                | 3.10     | `Union[X, Y]`                     | 3.7           |
-| [names from `typing`](#names-from-typing)                     | various  | imported from `typing_extensions` | 3.7           |
-| [three standard library functions](#standard-library)         | 3.11     | an equivalent expression          | 3.7           |
+<!-- begin generated: summary -->
 
-these have no polyfill:
+| feature                                                       | added in | output for an older target  | oldest target |
+| ------------------------------------------------------------- | -------- | --------------------------- | ------------- |
+| [`except A, B:`](#except-without-parentheses)                 | 3.14     | `except (A, B):`            | 3.7           |
+| [type parameter defaults](#generic-classes-and-functions)     | 3.13     | `typing_extensions.TypeVar` | 3.7           |
+| [`class A[T]` and `def f[T]`](#generic-classes-and-functions) | 3.12     | `TypeVar` and `Generic`     | 3.7           |
+| [`type` statements](#type-aliases)                            | 3.12     | `TypeAliasType`             | 3.7           |
+| [`match`](#match-statements)                                  | 3.10     | `if` and `elif`             | 3.8           |
+| [`X \| Y` at runtime](#unions)                                | 3.10     | `Union[X, Y]`               | 3.7           |
 
-- `except*`, below python 3.11
-- t-strings, below python 3.14. a [custom string tag](string-tags.md) works on every version
-- quotes that are reused inside an f-string, below python 3.12
-- [reified type parameters](reified-generics.md), below python 3.12, or below 3.13 when one of them
-    has a default
-- [destructuring](destructuring.md) and [`if let`](if-let.md), below python 3.10
-- `list[int]` and other subscripted builtin classes that are evaluated at runtime, below python 3.9.
-    this is not reported as an error
+<!-- end generated -->
+
+[names from `typing`](#names-from-typing) and [three functions of the standard library](#standard-library)
+are replaced too
+
+these have no polyfill, and are an error for an older target:
+
+<!-- begin generated: not polyfilled -->
+
+| feature                                                                              | oldest target |
+| ------------------------------------------------------------------------------------ | ------------- |
+| `except*`                                                                            | 3.11          |
+| t-strings. a [custom string tag](string-tags.md) works on every version              | 3.14          |
+| quotes that are reused inside an f-string                                            | 3.12          |
+| [reified type parameters](types-at-runtime.md#reified-type-parameters-of-a-function) | 3.12          |
+| reified type parameters with a default                                               | 3.13          |
+| [destructuring](destructuring.md)                                                    | 3.10          |
+| [`if let`](if-let.md)                                                                | 3.10          |
+
+<!-- end generated -->
+
+`list[int]` and other subscripted builtin classes that are evaluated at runtime fail below python 3.9.
+this is not reported as an error
 
 ## `except` without parentheses
 
@@ -73,17 +86,17 @@ the same goes for `except*`
 
 ## generic classes and functions
 
-| source                                                 | output                                        |
-| ------------------------------------------------------ | --------------------------------------------- |
-| `class A[T]: ...`                                      | `class A(Generic[_T]): ...`                   |
-| `class A[K, V](dict[K, V]): ...`                       | `class A(dict[_K, _V], Generic[_K, _V]): ...` |
-| `def f[T](x: T) -> T: ...`                             | `def f(x: _T) -> _T: ...`                     |
-| `[T: int]`                                             | `_T = TypeVar("_T", bound=int)`               |
-| `[T in (int, str)]` ([type mapping](type-mappings.md)) | `_T = TypeVar("_T", int, str)`                |
-| `[out T]` ([variance](variance.md))                    | `_T = TypeVar("_T", covariant=True)`          |
-| `[T = int]`                                            | `_T = TypeVar("_T", default=int)`             |
-| `[*Ts]`                                                | `_Ts = TypeVarTuple("_Ts")`                   |
-| `[**P]`                                                | `_P = ParamSpec("_P")`                        |
+| source                                                                 | output                                        |
+| ---------------------------------------------------------------------- | --------------------------------------------- |
+| `class A[T]: ...`                                                      | `class A(Generic[_T]): ...`                   |
+| `class A[K, V](dict[K, V]): ...`                                       | `class A(dict[_K, _V], Generic[_K, _V]): ...` |
+| `def f[T](x: T) -> T: ...`                                             | `def f(x: _T) -> _T: ...`                     |
+| `[T: int]`                                                             | `_T = TypeVar("_T", bound=int)`               |
+| `[T in (int, str)]` ([type parameter constraint](type-constraints.md)) | `_T = TypeVar("_T", int, str)`                |
+| `[out T]` ([variance](variance.md))                                    | `_T = TypeVar("_T", covariant=True)`          |
+| `[T = int]`                                                            | `_T = TypeVar("_T", default=int)`             |
+| `[*Ts]`                                                                | `_Ts = TypeVarTuple("_Ts")`                   |
+| `[**P]`                                                                | `_P = ParamSpec("_P")`                        |
 
 `default=` needs python 3.13, so with a default, `TypeVar`, `TypeVarTuple` and `ParamSpec` are
 imported from `typing_extensions`:
@@ -198,7 +211,7 @@ class Items(list[Union[int, str]]): ...
 - the bound, default and constraints of a type parameter are rewritten too
 - a `|` in an annotation is not changed. the output starts with
     `from __future__ import annotations`, so annotations are not evaluated
-- [`T?`](wrapped-results.md) and `A or B` become `Union[T, None]` and `Union[A, B]`, in annotations
+- [`T?`](optional-types.md) and `A or B` become `Union[T, None]` and `Union[A, B]`, in annotations
     too
 - `|` between values that are not types is not changed
 
@@ -221,12 +234,16 @@ from typing import TypeVar
 from typing_extensions import Self
 ```
 
+<!-- begin generated: typing names -->
+
 | added in | names                                                                                                                                                                                          |
 | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 3.10     | `Concatenate`, `ParamSpec`, `ParamSpecArgs`, `ParamSpecKwargs`, `TypeAlias`, `TypeGuard`, `is_typeddict`                                                                                       |
 | 3.11     | `LiteralString`, `Never`, `NotRequired`, `Required`, `Self`, `TypeVarTuple`, `Unpack`, `assert_never`, `assert_type`, `clear_overloads`, `dataclass_transform`, `get_overloads`, `reveal_type` |
 | 3.12     | `TypeAliasType`, `override`                                                                                                                                                                    |
-| 3.13     | `NoDefault`, `ReadOnly`, `TypeIs`, `get_protocol_members`, `is_protocol`, and `deprecated` from `warnings`                                                                                     |
+| 3.13     | `NoDefault`, `ReadOnly`, `TypeIs`, `get_protocol_members`, `is_protocol`, `deprecated` from `warnings`                                                                                         |
+
+<!-- end generated -->
 
 this only applies to `from typing import ...`. with `import typing`, `typing.Never` is an error on
 an older version
@@ -236,13 +253,18 @@ the project then needs `typing_extensions` at runtime. a build adds the
 
 ## standard library
 
-below python 3.11, these are rewritten when written exactly like this, with the name of the module:
+for a target without them, these are rewritten when written exactly like this, with the name of the
+module:
 
-| source            | output                  |
-| ----------------- | ----------------------- |
-| `datetime.UTC`    | `datetime.timezone.utc` |
-| `sys.exception()` | `sys.exc_info()[1]`     |
-| `math.exp2(x)`    | `2 ** (x)`              |
+<!-- begin generated: standard library -->
+
+| source            | added in | output                  |
+| ----------------- | -------- | ----------------------- |
+| `datetime.UTC`    | 3.11     | `datetime.timezone.utc` |
+| `sys.exception()` | 3.11     | `sys.exc_info()[1]`     |
+| `math.exp2(x)`    | 3.11     | `2 ** (x)`              |
+
+<!-- end generated -->
 
 the type checker still reports them as a `missing-attribute`
 

@@ -68,7 +68,7 @@ expression is then `None` where it raised an error before
 
 ## `?!` force-unwraps inside a chain
 
-`a?!` is `None` when `a` is `None`, and [unwraps](wrapped-results.md) `a` otherwise. the rest of
+`a?!` is `None` when `a` is `None`, and [unwraps](optional-types.md) `a` otherwise. the rest of
 the chain follows it:
 
 ```by

@@ -259,7 +259,7 @@ is worth designing the sealed representation to be reusable now
 ## monomorphization
 
 standard python erases type parameters, so mypyc compiles one boxed body per
-generic function. [reified generics](../../basedpython/features/reified-generics.md) make the
+generic function. [reified generics](../../basedpython/features/types-at-runtime.md#reified-type-parameters-of-a-function) make the
 type argument a real runtime value, and — more usefully for a compiler — make
 the instantiation **syntactically explicit at the call site**:
 
@@ -286,7 +286,7 @@ policy, because monomorphization is how compilers get slow:
 - the erased body is **always** emitted, so cross-unit and interpreted callers
     have something to call, and so the cap is never a correctness cliff
 
-[type mappings](../../basedpython/features/type-mappings.md) are the ideal case: `T in (int, float)`
+[type parameter constraints](../../basedpython/features/type-constraints.md) are the ideal case: `T in (int, float)`
 bounds the instantiation set to two, statically, with no call-site analysis needed at
 all
 
@@ -394,8 +394,8 @@ keyword and we can derive it from `local` / `once`
 
 ## narrowing is a proof
 
-ty's narrowing already produces [intersections](../../basedpython/features/intersection.md)
-and [negations](../../basedpython/features/not-type.md). a compiler reads them as removed
+ty's narrowing already produces [intersections](../../basedpython/features/type-operators.md#intersections)
+and [negations](../../basedpython/features/type-operators.md#negations). a compiler reads them as removed
 checks:
 
 | after narrowing       | what the compiler drops                        |
@@ -405,7 +405,7 @@ checks:
 | `A & B` on a protocol | the structural lookup — both members are known |
 | a `sealed` match arm  | the discriminant is a constant in the arm      |
 
-[parametric type tests](../../basedpython/features/parametric-type-tests.md) go further: an
+[parametric type tests](../../basedpython/features/types-at-runtime.md#type-tests) go further: an
 `is list[int]` check that ty accepts as reifying `T` gives the branch a concrete
 element representation, so the container read inside it is unboxed
 

@@ -80,7 +80,7 @@ under `ty-compatible`: naming it in `rules` is reported as an unknown rule, and
 | `rules`       | the severity of each diagnostic: `ignore`, `warn` or `error`                     |
 | `analysis`    | how types are inferred, including the basedpython-only strictness switches       |
 | `terminal`    | diagnostic output format, and whether warnings fail the run                      |
-| `run`         | the project entry point for [`by run`](cli-reference.md#by-run)                  |
+| `run`         | the project entry point for [`by run`](by-run.md)                                |
 | `build`       | what a build and a wheel hold (see [packaging](packaging.md))                    |
 | `lowering`    | how the transpiler writes some constructs as python                              |
 | `compile`     | what [native compilation](features/compilation.md) may assume                    |

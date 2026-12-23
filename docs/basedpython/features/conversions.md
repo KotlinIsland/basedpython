@@ -205,7 +205,7 @@ a `list[() -> int]` is not a `list[() -> None]`, see
 
 ## the present case of a wrapped optional
 
-a [wrapped optional](wrapped-results.md#over-a-type-variable-is-the-wrapped-form) is `None`
+a [wrapped optional](optional-types.md#over-a-type-variable-is-the-wrapped-form) is `None`
 or `Some(…)`. a value assigned to one is wrapped in `Some(…)`:
 
 ```by

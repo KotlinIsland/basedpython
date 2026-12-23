@@ -260,7 +260,7 @@ by run --coverage coverage.lcov pytest
 ```
 
 `.by` tests are named by their `.by` path, assertions are rewritten, and failures are reported at the `.by` line. see
-[`by run`](../cli-reference.md#tests) for pytest-xdist and other details
+[`by run`](../by-run.md#tests) for pytest-xdist and other details
 
 tests can also run from a build, where they are named by their `.py` paths:
 

@@ -76,7 +76,7 @@ if v is Movie: ...              # error: a `TypedDict` instance is a plain dict
 if v is list[int]: ...          # error: the type arguments are not recorded on the value
 ```
 
-see [parametric type tests](parametric-type-tests.md) for tests of your own generic classes
+see [parametric type tests](types-at-runtime.md#type-tests) for tests of your own generic classes
 
 a protocol can be tested. each member is compared with the annotations of the value's class. a
 protocol with `@runtime_checkable` is tested with `isinstance` instead, which only looks at the

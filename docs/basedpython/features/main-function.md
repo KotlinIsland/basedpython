@@ -130,7 +130,7 @@ only a function at module level counts. when there are several, the last one run
 main = "app.cli"
 ```
 
-see the [cli reference](../cli-reference.md#by-run)
+see the [cli reference](../by-run.md)
 
 ## the guard's line
 

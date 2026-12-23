@@ -114,7 +114,7 @@ def g(m: dict[str, in int]):
 
 when the type parameter is already declared as `in` or `out`, using the same one has no effect
 
-a [parametric type test](parametric-type-tests.md) uses the variance too, so `a is A[out int]` is true for an `A[bool]`
+a [parametric type test](types-at-runtime.md#type-tests) uses the variance too, so `a is A[out int]` is true for an `A[bool]`
 
 ## transpilation
 

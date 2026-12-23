@@ -1625,8 +1625,8 @@ type mapping `T in (int, str)` declares constraints.
 
 the bound / constraints are observed through `T` in _annotation_ position. a value-position
 reference to `T` would instead make the function a
-[reified generic](../../../../../../docs/basedpython/features/reified-generics.md), typing the
-reference as `type[T]` rather than as the `TypeVar` object.
+[reified generic](../../../../../../docs/basedpython/features/types-at-runtime.md#reified-type-parameters-of-a-function),
+typing the reference as `type[T]` rather than as the `TypeVar` object.
 
 ### `T: (int, str)` is an upper bound
 

@@ -16,7 +16,7 @@ this the [gradual guarantee]
 - the default of a type parameter, as in `def f[T = str]()`, is used instead when there is one
 - `ParamSpec`, `TypeVarTuple` and [keyword-variadic packs](keyword-variadic.md) are not affected
 - when there are too many combinations of argument types to infer, the type variable is `Unknown`
-- an unsolved [reified](reified-generics.md) type parameter is always an error
+- an unsolved [reified](types-at-runtime.md#reified-type-parameters-of-a-function) type parameter is always an error
     (`unspecialized-reified-generic`)
 
 ## functions

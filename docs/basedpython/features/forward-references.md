@@ -91,7 +91,7 @@ error there (`unresolved-reference`):
 
 - a base class: `class A(A)`, or `class Bar(Plugin)` above `Plugin`
 - a class keyword such as `metaclass=Meta`, except for the `extra_items=` of a `TypedDict`
-- a type argument of a class with [reified](reified-class-generics.md) type parameters,
+- a type argument of a class with [reified](types-at-runtime.md#reified-type-parameters-of-a-class) type parameters,
     including inside another type, as in `list[Box[Plugin]]`
 - the type in an `is`, `cast`, `cast!` or `cast?`
 - a value inside a type: an argument of `Literal[…]`, or the metadata of `Annotated[…]`

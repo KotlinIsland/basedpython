@@ -29,7 +29,7 @@ e: Literal[3]
 ```
 
 this works for every operator except `|` and `&`, which make a [union][pep604] and an
-[intersection](intersection.md). the operands can be ints, strings, floats, complex numbers, type
+[intersection](type-operators.md#intersections). the operands can be ints, strings, floats, complex numbers, type
 aliases and [`typeof`](typeof.md):
 
 ```by
@@ -96,7 +96,7 @@ def wrong[S: str](s: S) -> S.startswith("foo"):
 for a comparison or an [attribute type](attribute-types.md), only the general type is checked. any
 `bool` is accepted for `I < 3`
 
-use a [`cast!`](checked-cast.md) when the type checker cannot prove that the value is right:
+use a [`cast!`](cast.md#cast-raise-on-a-mismatch) when the type checker cannot prove that the value is right:
 
 ```by
 def from_len[I: int](i: I, xs: list[int]) -> I + 1:

@@ -33,7 +33,7 @@ none of this changes what the program does at runtime. like
 they are erased in the lowered python, and everything they promise is enforced
 by ty's diagnostics before a line runs. `once` optionally emits a runtime guard,
 in the same spirit as [soundness checks](../basedpython/features/soundness.md) and
-[checked casts](../basedpython/features/checked-cast.md)
+[checked casts](../basedpython/features/cast.md#cast-raise-on-a-mismatch)
 
 ## `local` parameters
 
@@ -418,7 +418,7 @@ for a zero-overhead static-only build. the type is identical either way
     `escaping-local` fire on `result = it`
 - with the [callable arrow](../basedpython/features/callable.md) — `local` sits inside the arrow's
     parameter list and lowers with it
-- with [soundness checks](../basedpython/features/soundness.md) and [checked casts](../basedpython/features/checked-cast.md) —
+- with [soundness checks](../basedpython/features/soundness.md) and [checked casts](../basedpython/features/cast.md#cast-raise-on-a-mismatch) —
     lifetimes are the static complement to those runtime guards: soundness
     validates *what* a value is, lifetimes validate *how long* it may be used.
     an explicit copy that severs a tie is exactly a runtime materialization the
@@ -457,7 +457,7 @@ idiomatic static equivalent is `try` / `finally`
 - **notation** — `T_{x}` is the leading spelling; a keyword form (`T for x`,
     `T @x`) may read better in nested positions like `Iterator[Line for x]`
 - **`once?`** — an at-most-once (affine) relaxation, following the language's
-    `?`-means-relaxed convention ([`cast?`](../basedpython/features/checked-cast.md),
+    `?`-means-relaxed convention ([`cast?`](../basedpython/features/cast.md#cast-raise-on-a-mismatch),
     [`?.`](../basedpython/features/optional-chaining.md), [`??`](../basedpython/features/none-coalesce.md)): may be skipped,
     never called twice. it is the natural type for a consuming callback that a
     fast path can decline to run

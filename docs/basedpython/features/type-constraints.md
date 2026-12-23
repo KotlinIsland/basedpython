@@ -1,4 +1,4 @@
-# type mappings
+# type parameter constraints
 
 `T in (int, str)` declares a type parameter that is exactly one of the listed types:
 
@@ -17,7 +17,7 @@ def f[T: (int, str)](x: T) -> T:
     return x
 ```
 
-python calls these constraints. `T` is never a subclass of one of the types, or a union of them:
+`T` is never a subclass of one of the types, or a union of them:
 
 ```by
 def g(x: int | str):
@@ -25,7 +25,7 @@ def g(x: int | str):
 ```
 
 it can be used on functions, classes and type aliases, together with [variance](variance.md) and
-[`reified`](reified-generics.md):
+[`reified`](types-at-runtime.md#reified-type-parameters-of-a-function):
 
 ```by
 class Container[in out T in (int, str, bytes)]: ...

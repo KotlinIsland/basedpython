@@ -43,7 +43,7 @@ f[int, B=str]()  # ok
 f[int, str]()    # error: `B` is keyword-only
 ```
 
-when a method with a [reified](reified-generics.md) keyword-only type parameter is overridden, the type parameters
+when a method with a [reified](types-at-runtime.md#reified-type-parameters-of-a-function) keyword-only type parameter is overridden, the type parameters
 are matched by name
 
 ## after `*Ts`

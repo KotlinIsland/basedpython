@@ -439,7 +439,7 @@ c: f"v{LiteralRange[0, 10]}" = "v-1"  # error
 
 ## at runtime
 
-in a `.by` file, a [type test](identity-swap.md) or a [cast](checked-cast.md) to a range checks the
+in a `.by` file, a [type test](identity-swap.md) or a [cast](cast.md#cast-raise-on-a-mismatch) to a range checks the
 value:
 
 | basedpython                  | python output                      |
@@ -449,8 +449,8 @@ value:
 
 so do the [soundness checks](soundness.md)
 
-a type argument that is a range is [recorded](type-reification.md), so a
-[parametric type test](parametric-type-tests.md) can check it:
+a type argument that is a range is [recorded](types-at-runtime.md#recorded-type-arguments), so a
+[parametric type test](types-at-runtime.md#type-tests) can check it:
 
 ```by
 from ty_extensions import LiteralRange

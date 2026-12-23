@@ -71,7 +71,7 @@ def f(a: int, b: list[int] = _MISSING, c: int = _MISSING2, d: int = 0):
 - a required parameter after one with a default is shown as `<required>`. passing that marker
     raises a `TypeError`
 - a parameter without an annotation has no type at runtime, so a
-    [protocol test](parametric-type-tests.md#protocols)
+    [protocol test](types-at-runtime.md#protocols)
     against the function raises an error
 
 ## class attributes

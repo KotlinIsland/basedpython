@@ -31,7 +31,7 @@ and not on pypi. uv and pip pass over it unless a pre-release is asked for, as t
     `incompatible-constructor-override`
 - [`a?!`](https://kotlinisland.github.io/basedpython/features/optional-chaining/#force-unwraps-inside-a-chain)
     force-unwraps through an optional chain: `None` where `a` is `None`, and otherwise what `a!` gives
-- a [wrapped optional](https://kotlinisland.github.io/basedpython/features/wrapped-results/) is the
+- a [wrapped optional](https://kotlinisland.github.io/basedpython/features/optional-types/) is the
     union of `None` and its present case, so `int??` is `Some[int | None] | None` and `x is None`
     narrows it, and a value reaching a `T?` or an `int??` is
     [wrapped in `Some(…)`](https://kotlinisland.github.io/basedpython/features/conversions/#the-present-case-of-a-wrapped-optional)
@@ -46,7 +46,7 @@ and not on pypi. uv and pip pass over it unless a pre-release is asked for, as t
 
 ### type checking
 
-- an [`is` type test](https://kotlinisland.github.io/basedpython/features/parametric-type-tests/)
+- an [`is` type test](https://kotlinisland.github.io/basedpython/features/types-at-runtime/#type-tests)
     always runs, where one the checker had settled was lowered to `True` or `False`. one that always
     holds is `redundant-type-test`, and `x is list[int]`, which nothing at runtime can answer, is
     `erased-type-check`
@@ -603,7 +603,7 @@ uv add --dev "basedpython>=0.0.4"
 
 ### `by run` and `by repl`
 
-- [`by run`](https://kotlinisland.github.io/basedpython/cli-reference/#by-run) and `by repl` run
+- [`by run`](https://kotlinisland.github.io/basedpython/by-run/) and `by repl` run
     the program in place, against the project's own directories: each `.by` module is imported
     from its transpile at its `.by` lines, with its `__file__` and `__path__` the project's, and a
     `.py` module from where it is. what the program writes lands where it writes it, so nothing is
@@ -924,7 +924,7 @@ uv add --dev "basedpython>=0.0.3"
 
 ### `by run` and `by repl`
 
-- [`by run`](https://kotlinisland.github.io/basedpython/cli-reference/#by-run) takes the path of
+- [`by run`](https://kotlinisland.github.io/basedpython/by-run/) takes the path of
     a file as well as a module name: `by run app/cli.by` runs `app.cli` inside its package, and
     `by run manage.py check` runs a `.py` file as python runs a script. `by repl --module` takes a
     path with the same meaning
@@ -1055,7 +1055,7 @@ lists every place it does not
     (`x = match y:`), [destructuring](https://kotlinisland.github.io/basedpython/features/destructuring/) and
     [`if let`](https://kotlinisland.github.io/basedpython/features/if-let/),
     [trailing lambda blocks](https://kotlinisland.github.io/basedpython/features/trailing-lambdas/), and
-    [checked casts](https://kotlinisland.github.io/basedpython/features/checked-cast/)
+    [checked casts](https://kotlinisland.github.io/basedpython/features/cast/#cast-raise-on-a-mismatch)
 - **declarations**: [modifiers and visibility](https://kotlinisland.github.io/basedpython/features/modifiers/),
     [block scoping](https://kotlinisland.github.io/basedpython/features/block-scoping/),
     [properties](https://kotlinisland.github.io/basedpython/features/properties/) that read like declarations, an
@@ -1076,8 +1076,8 @@ lists every place it does not
 
 ### the type system
 
-- **types that say more**: [intersections](https://kotlinisland.github.io/basedpython/features/intersection/),
-    [negations](https://kotlinisland.github.io/basedpython/features/not-type/), [tuple](https://kotlinisland.github.io/basedpython/features/tuple-types/)
+- **types that say more**: [intersections](https://kotlinisland.github.io/basedpython/features/type-operators/#intersections),
+    [negations](https://kotlinisland.github.io/basedpython/features/type-operators/#negations), [tuple](https://kotlinisland.github.io/basedpython/features/tuple-types/)
     and [callable](https://kotlinisland.github.io/basedpython/features/callable/) type literals,
     [typed dict literals](https://kotlinisland.github.io/basedpython/features/typed-dict-literal/),
     [template literal types](https://kotlinisland.github.io/basedpython/features/template-literal-types/) and
@@ -1086,9 +1086,9 @@ lists every place it does not
     [`type def` type functions](https://kotlinisland.github.io/basedpython/features/type-def/) and
     [symbolic arithmetic](https://kotlinisland.github.io/basedpython/features/symbolic-type-ops/) in type parameters
 - **generics**: [bound ranges](https://kotlinisland.github.io/basedpython/features/bound-ranges/),
-    [type mappings](https://kotlinisland.github.io/basedpython/features/type-mappings/),
+    [type mappings](https://kotlinisland.github.io/basedpython/features/type-constraints/),
     [safe variance](https://kotlinisland.github.io/basedpython/features/safe-variance/), and type parameters that survive
-    to runtime through [reified generics](https://kotlinisland.github.io/basedpython/features/reified-generics/)
+    to runtime through [reified generics](https://kotlinisland.github.io/basedpython/features/types-at-runtime/#reified-type-parameters-of-a-function)
 - **inference that narrows instead of shrugging**: [sound types](https://kotlinisland.github.io/basedpython/features/sound-types/),
     [precise unsolved type variables](https://kotlinisland.github.io/basedpython/features/precise-unsolved-typevars/),
     [inherited parameter types](https://kotlinisland.github.io/basedpython/features/inherited-parameter-types/) and
@@ -1106,7 +1106,7 @@ lists every place it does not
 ### transpiling and running
 
 - [`by build`](https://kotlinisland.github.io/basedpython/cli-reference/#by-build) transpiles a project to python, and
-    [`by run`](https://kotlinisland.github.io/basedpython/cli-reference/#by-run) transpiles and runs a module in one step
+    [`by run`](https://kotlinisland.github.io/basedpython/by-run/) transpiles and runs a module in one step
 - [runtime soundness checks](https://kotlinisland.github.io/basedpython/features/soundness/) guard each place an unchecked
     value enters a typed slot
 - [`by repl`](https://kotlinisland.github.io/basedpython/features/repl/) is an interactive session in basedpython, and
@@ -1123,7 +1123,7 @@ compile keeps its interpreted definition, and `--verbose` says which and why
 ### editors
 
 - the [language server](https://kotlinisland.github.io/basedpython/features/editor/) gives completions, inlay hints, hover,
-    an outline and [refactorings](https://kotlinisland.github.io/basedpython/features/editor/#refactorings) such as moving a
+    an outline and [refactorings](https://kotlinisland.github.io/basedpython/features/refactorings/) such as moving a
     definition, extracting a superclass and changing a signature
 - the [intellij plugin](https://kotlinisland.github.io/basedpython/features/intellij-plugin/) makes `.by` a first-class
     language in PyCharm and IntelliJ IDEA, with `by`, `buff` and the debugger bundled

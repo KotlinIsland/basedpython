@@ -36,7 +36,7 @@ class Box[T]:
 Box[int](42)  # → Box[int](42)
 ```
 
-a [reified](reified-generics.md) type parameter is also kept at runtime
+a [reified](types-at-runtime.md#reified-type-parameters-of-a-function) type parameter is also kept at runtime
 
 ## inlay hints
 

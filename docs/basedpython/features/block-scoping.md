@@ -144,4 +144,4 @@ these are not reported:
 - an assignment to an attribute, a subscript or the items of an unpacking
 - a `.byi` stub
 
-see [modifiers and visibility](modifiers.md) for what `let` and `var` declare
+see [modifiers](modifiers.md) for what `let` and `var` declare

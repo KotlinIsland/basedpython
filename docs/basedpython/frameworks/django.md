@@ -460,7 +460,7 @@ may not be checked
 
 ## running tests
 
-`by run manage.py test` runs `.by` and `.py` tests (see [`by run`](../cli-reference.md#tests)). an
+`by run manage.py test` runs `.by` and `.py` tests (see [`by run`](../by-run.md#tests)). an
 editor uses it too, or pytest when a plugin such as pytest-django sets django up (see
 [which runner is used](../features/editor.md#which-runner-is-used))
 
@@ -475,7 +475,7 @@ an editor shows code lenses that run `manage.py`:
 the command runs in the background in the directory of `manage.py`, as
 `by run manage.py test blog.tests.BookTest`. files it writes, such as a new migration, are created
 in the project. it uses the python environment selected in the editor, or else the one
-[`by run`](../cli-reference.md#by-run) finds
+[`by run`](../by-run.md) finds
 
 when the command ends, the editor shows whether it succeeded and the last line it wrote. the full
 output is in the language server's log. a command cannot ask for input: when `makemigrations` asks

@@ -251,7 +251,7 @@ class A:
 
 inside the class the property is used by its declared name, and an assignment calls the setter.
 using it from outside is an error (`inaccessible-member`). so is using a `private` property from a
-subclass. see [modifiers](modifiers.md#private-and-protected)
+subclass. see [modifiers](visibility.md)
 
 ## static properties
 

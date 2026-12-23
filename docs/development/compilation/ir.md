@@ -228,15 +228,15 @@ the ops that exist, beyond the arithmetic and control-flow ones above:
 
 the ops that exist because of basedpython:
 
-| op                       | comes from                                                         | does                                                           |
-| ------------------------ | ------------------------------------------------------------------ | -------------------------------------------------------------- |
-| `TagOf` / `SealedSwitch` | `sealed`, `enum class`                                             | read a discriminant; branch on it as a jump table              |
-| `CallInfallible`         | `raises Never`                                                     | a call with **no error check emitted after it**                |
-| `StackAlloc`             | `local`, escape analysis                                           | allocate an instance in the caller's frame                     |
-| `Borrow` / `EndBorrow`   | `local` parameters                                                 | mark a register as non-owning across a call boundary           |
-| `ReifiedArg`             | [reified generics](../../basedpython/features/reified-generics.md) | pass a type as a runtime value                                 |
-| `AssertRange`            | literal types, the range pass                                      | a checked narrowing that later ops may assume                  |
-| `Intrinsic`              | extensions, `Character`, regex                                     | a direct call into `by_rt` in place of a python-level polyfill |
+| op                       | comes from                                                                                               | does                                                           |
+| ------------------------ | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `TagOf` / `SealedSwitch` | `sealed`, `enum class`                                                                                   | read a discriminant; branch on it as a jump table              |
+| `CallInfallible`         | `raises Never`                                                                                           | a call with **no error check emitted after it**                |
+| `StackAlloc`             | `local`, escape analysis                                                                                 | allocate an instance in the caller's frame                     |
+| `Borrow` / `EndBorrow`   | `local` parameters                                                                                       | mark a register as non-owning across a call boundary           |
+| `ReifiedArg`             | [reified generics](../../basedpython/features/types-at-runtime.md#reified-type-parameters-of-a-function) | pass a type as a runtime value                                 |
+| `AssertRange`            | literal types, the range pass                                                                            | a checked narrowing that later ops may assume                  |
+| `Intrinsic`              | extensions, `Character`, regex                                                                           | a direct call into `by_rt` in place of a python-level polyfill |
 
 `CallInfallible` deserves emphasis: in mypyc-style output, roughly one branch
 per call exists solely to propagate errors. removing it where `raises Never`

@@ -93,7 +93,7 @@ the upper end cannot be a parameter list:
 class C[T: int..(*: *, **: *)]: ...   # error: needs a plain upper bound
 ```
 
-a [type mapping](type-mappings.md), `T in (int, str)`, cannot contain a range
+a [type parameter constraint](type-constraints.md), `T in (int, str)`, cannot contain a range
 
 ## empty ranges
 
@@ -139,5 +139,5 @@ or, when the [`Generic[...]` polyfill](generics.md) applies, to
 
 - [generics](generics.md): the type parameter forms
 - [bounds on a variadic pack](pack-bounds.md): what a bound means on a `*Ts` or `**Kwargs`
-- [type mappings](type-mappings.md): `T in (int, str)`
+- [type parameter constraints](type-constraints.md): `T in (int, str)`
 - [variance](variance.md)

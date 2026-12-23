@@ -582,7 +582,7 @@ that can fail. the type function plays the constraint's part
 
 ### the cheaper 80%
 
-[explicit type application](../basedpython/features/reified-generics.md) already exists, and
+[explicit type application](../basedpython/features/types-at-runtime.md#reified-type-parameters-of-a-function) already exists, and
 covers the checkable-contract case with no context plumbing, no cycles and no
 per-call-site signatures:
 

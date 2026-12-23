@@ -2,8 +2,8 @@
 
 <p class="by-tagline" markdown>
 advanced python tooling, and a python-like language that transpiles to pure
-python: sum types, extensions, optional chaining and a type system that knows
-what your code means, lowered to files any python tool can read
+python: sum types, extensions, optional chaining, intersection types and
+tracked exceptions, lowered to files any python tool can read
 </p>
 
 - **a python type checker with [framework support](frameworks/index.md)**:

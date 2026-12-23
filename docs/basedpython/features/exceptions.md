@@ -383,7 +383,7 @@ def rethrow[T: OSError](error: T):
     raise error
 ```
 
-a [reified](reified-generics.md) type parameter is checked by its actual type:
+a [reified](types-at-runtime.md#reified-type-parameters-of-a-function) type parameter is checked by its actual type:
 
 ```by
 def rethrow[reified T: OSError](error: dynamic) raises T:

@@ -93,7 +93,7 @@ class B[T: (A1, A2)]:
     x: T.a      # error: `T` has no attribute `a`
 ```
 
-with a [type mapping](type-mappings.md), `T.a` is looked up on the type each
+with a [type parameter constraint](type-constraints.md), `T.a` is looked up on the type each
 specialization picks:
 
 ```by
@@ -140,6 +140,6 @@ class B[T: A1]:
 type Alias[T: A1] = int
 ```
 
-with a type mapping it is the union of the member's types. a member whose type python
+with constraints it is the union of the member's types. a member whose type python
 cannot spell, such as a method, is written as `Any`. the `.by` file is still checked
 against the precise type

@@ -63,6 +63,13 @@ repos:
         pass_filenames: false
         priority: 0
 
+      - id: no-em-dash-in-docs
+        name: no em dash in the basedpython docs
+        entry: "\u2014"
+        language: pygrep
+        files: '^(README\.md|docs/basedpython/.*\.md)$'
+        priority: 0
+
       - id: check-wheel-profile
         name: check the basedpython crate's release profile
         # `--no-project` avoids building ruff from source; tomllib needs 3.11+

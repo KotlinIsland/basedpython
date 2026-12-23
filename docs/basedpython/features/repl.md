@@ -24,7 +24,7 @@ error[invalid-assignment]: read-only symbol `rate` cannot be reassigned
 ```
 
 the session uses the project of the working directory and its interpreter, like
-[`by run`](../cli-reference.md#by-run). modules of the project can be imported, and an error in one is
+[`by run`](../by-run.md). modules of the project can be imported, and an error in one is
 reported at its `.by` line. `--python` selects another interpreter. the session does not start while
 the project has check errors
 

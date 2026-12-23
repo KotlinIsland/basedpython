@@ -27,7 +27,7 @@ there is nothing to set up: pydantic ships its own type annotations
     subclass can override an inherited one, such as `frozen=False` over a frozen base
 
 basedpython features such as [`?.`](../features/optional-chaining.md) and
-[`cast!`](../features/checked-cast.md) work in models and on their fields. a mutable field
+[`cast!`](../features/cast.md#cast-raise-on-a-mismatch) work in models and on their fields. a mutable field
 default such as `items: list[int] = []` is copied for each instance by pydantic
 
 a generic model:

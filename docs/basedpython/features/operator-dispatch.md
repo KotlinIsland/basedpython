@@ -117,7 +117,7 @@ class A:
         return other + 1
 ```
 
-the test is the same as for [`other is int`](parametric-type-tests.md)
+the test is the same as for [`other is int`](types-at-runtime.md#type-tests)
 
 - an `override` without an annotation uses the type from the method that it overrides
 - an operand of type `object`, or without any type, is not tested
