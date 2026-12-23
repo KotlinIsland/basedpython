@@ -8411,6 +8411,96 @@ enum ReverseRelation<'db> {
     None,
 }
 
+/// the models whose reverse relations [`reverse_relation`] finds for `known_model`: the concrete
+/// models of its mro up to `Model`, itself included, each with the relations the reading knows to
+/// be declared in the modules that may declare one to it. `None` for a model the reading doesn't
+/// know, whose relations can't be told
+fn reverse_relation_holders<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    known_model: Known<'db>,
+) -> Vec<(
+    StaticClassLiteral<'db>,
+    Option<Vec<&'db DeclaredRelation<'db>>>,
+)> {
+    let ordinary = is_ordinary_reading(db, env);
+    let mut holders = Vec::new();
+    for ancestor in known_model
+        .twin
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+    {
+        if ancestor.is_known(db, KnownClass::DjangoModel) {
+            break;
+        }
+        if !is_model(db, ancestor) {
+            continue;
+        }
+        let Some(known_ancestor) = known(db, env, ancestor) else {
+            holders.push((ancestor, None));
+            continue;
+        };
+        if is_abstract_model(db, ancestor) {
+            continue;
+        }
+        let relations = if ordinary {
+            let (own, mut from_project) = project_relations_for(db, ancestor);
+            if !own {
+                from_project.extend(relations_up_to(db, ancestor, known_ancestor.horizon));
+            }
+            from_project
+        } else {
+            relations_up_to(db, ancestor, known_ancestor.horizon)
+        };
+        holders.push((ancestor, Some(relations)));
+    }
+    holders
+}
+
+/// the query names spelled out by the relations [`reverse_relation`] reads for `model`, each
+/// once, in the order the relations are declared. [`reverse_relation`] tells which of them a
+/// lookup spans
+fn reverse_query_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+) -> Vec<Name> {
+    let Some(known_model) = known(db, env, model) else {
+        return Vec::new();
+    };
+    let mut names = FxIndexSet::default();
+    for (ancestor, relations) in reverse_relation_holders(db, env, known_model) {
+        for relation in relations.into_iter().flatten() {
+            if relation.may_point_at(ancestor)
+                && let Some(name) = relation
+                    .query_name
+                    .as_ref()
+                    .and_then(NamePattern::as_literal)
+            {
+                names.insert(Name::new(name));
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// the names a segment of a field path read on `model` may be: the fields it declares or
+/// inherits, the members django adds to it (`pk`, `id`, the attnames, the parent links, the
+/// reverse accessors, the display methods) and the query names of the relations declared to it,
+/// each once. which of them a reading takes is the reading's to say
+fn segment_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+) -> Vec<Name> {
+    let fields = model.fields(db, None, CodeGeneratorKind::Django);
+    let mut names: FxIndexSet<Name> = fields.keys().cloned().collect();
+    names.extend(synthesized_member_names(db, env, model, fields));
+    names.extend(reverse_query_names(db, env, model));
+    names.into_iter().collect()
+}
+
 /// the reverse relation `name` spans in a lookup on `model`. django's
 /// `Options.get_field` finds the relations declared to the model itself and to
 /// the concrete models it inherits from, under each relation's query name
@@ -8435,33 +8525,10 @@ fn reverse_relation<'db>(
     let concrete = concrete_model(db, known_model.twin);
     let ordinary = is_ordinary_reading(db, env);
     let mut undetermined = false;
-    for ancestor in known_model
-        .twin
-        .iter_mro(db, None)
-        .filter_map(ClassBase::into_class)
-        .filter_map(|base| base.class_literal(db).as_static())
-    {
-        if ancestor.is_known(db, KnownClass::DjangoModel) {
-            break;
-        }
-        if !is_model(db, ancestor) {
-            continue;
-        }
-        let Some(known_ancestor) = known(db, env, ancestor) else {
+    for (ancestor, relations) in reverse_relation_holders(db, env, known_model) {
+        let Some(relations) = relations else {
             undetermined = true;
             continue;
-        };
-        if is_abstract_model(db, ancestor) {
-            continue;
-        }
-        let relations = if ordinary {
-            let (own, mut from_project) = project_relations_for(db, ancestor);
-            if !own {
-                from_project.extend(relations_up_to(db, ancestor, known_ancestor.horizon));
-            }
-            from_project
-        } else {
-            relations_up_to(db, ancestor, known_ancestor.horizon)
         };
         for relation in relations {
             let names_it = relation

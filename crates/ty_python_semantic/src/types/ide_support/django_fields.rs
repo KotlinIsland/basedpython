@@ -59,7 +59,8 @@ pub struct DjangoFieldTarget<'db> {
 /// a field a segment of a field string may be completed to
 pub struct DjangoFieldCandidate<'db> {
     pub name: Name,
-    pub ty: Type<'db>,
+    /// the type of what the name names on the model, where it names a field or an attribute
+    pub ty: Option<Type<'db>>,
 }
 
 /// the string naming django model fields at `offset`, where there is one
@@ -119,7 +120,16 @@ fn field_string_reading<'db>(
         }
         if with_candidates && !matches!(names, Some(django::SegmentNames::Lookup)) {
             let taken = if first { &siblings } else { &no_siblings };
-            for (name, ty) in django::field_candidates(db, &env, &string, segment_model, taken) {
+            let found = django::field_candidates(
+                db,
+                &env,
+                &string,
+                read_on,
+                span.start,
+                segment_model,
+                taken,
+            );
+            for (name, ty) in found {
                 if !candidates.iter().any(|candidate| candidate.name == name) {
                     candidates.push(DjangoFieldCandidate { name, ty });
                 }

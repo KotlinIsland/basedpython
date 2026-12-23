@@ -342,6 +342,54 @@ impl<'db> FieldString<'db> {
         ))
     }
 
+    /// whether the reading of the string takes `value`, read against `model`, or a path that goes
+    /// on from it through a relation to a model not among `visited`. a last segment the reading
+    /// lets through only because what its model has can't be told is not taken
+    fn takes(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        model: StaticClassLiteral<'db>,
+        value: &str,
+        visited: &mut FxHashSet<StaticClassLiteral<'db>>,
+    ) -> bool {
+        let with_value = |value: &str| FieldString {
+            value: value.into(),
+            ..self.clone()
+        };
+        let last = value.matches("__").count();
+        let read = with_value(value).read(db, env, model);
+        let names = read
+            .segments
+            .iter()
+            .find(|(_, segment)| segment.index == last)
+            .map(|(_, segment)| &segment.names);
+        if matches!(
+            names,
+            None | Some(SegmentNames::Unknown | SegmentNames::Undetermined)
+        ) {
+            return false;
+        }
+        if read.failure.is_none() {
+            return true;
+        }
+        let next = last + 1;
+        let further = with_value(&format!("{value}__")).read(db, env, model);
+        let Some((_, through)) = further
+            .segments
+            .iter()
+            .find(|(_, segment)| segment.index == next)
+        else {
+            return false;
+        };
+        if through.names == SegmentNames::Lookup || !visited.insert(through.model) {
+            return false;
+        }
+        super::segment_names(db, env, through.model)
+            .iter()
+            .any(|name| self.takes(db, env, model, &format!("{value}__{name}"), visited))
+    }
+
     /// read the string against `model`, as the code reading it does
     pub(in crate::types) fn read(
         &self,
@@ -2548,35 +2596,54 @@ fn is_django_expression(db: &dyn Db, class: StaticClassLiteral<'_>, name: &str) 
 // what the editor offers
 // ---------------------------------------------------------------------------
 
-/// the names a segment of `string` read on `model` may be completed to, each with its field's
-/// type, in the order the model declares them, leaving out `taken`
+/// the names the segment of `string` starting `start` bytes into its value, read on `model`, may
+/// be completed to, each with the type of what it names on the model where that is known, leaving
+/// out `taken`. `read_on` is the model the whole string is read against
+///
+/// a name is one the reading of `string` takes there: the path up to and including it is read as
+/// the code reading the string reads it, and a name it refuses is left out, unless the path may
+/// go on through it to a name it takes, as `dates()` goes on through a relation to a date field
 pub(in crate::types) fn field_candidates<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     string: &FieldString<'db>,
+    read_on: StaticClassLiteral<'db>,
+    start: usize,
     model: StaticClassLiteral<'db>,
     taken: &FxHashSet<&str>,
-) -> Vec<(Name, Type<'db>)> {
-    let fields = model.fields(db, None, CodeGeneratorKind::Django);
-    fields
-        .iter()
-        .filter(|(name, field)| {
-            if taken.contains(name.as_str()) {
-                return false;
-            }
-            match string.reading {
-                // `Model._check_local_fields` refuses a many-to-many field
-                FieldReading::LocalField { .. } | FieldReading::ExpressionReference { .. } => {
-                    !super::is_many_to_many_instance(db, env, field.declared_ty)
-                }
-                FieldReading::FormField { .. } => {
-                    field_is_editable(db, model, name.as_str()) != Some(false)
-                }
-                _ => true,
-            }
+) -> Vec<(Name, Option<Type<'db>>)> {
+    let Some(before) = string.value.get(..start) else {
+        return Vec::new();
+    };
+    super::segment_names(db, env, model)
+        .into_iter()
+        .filter(|name| !taken.contains(name.as_str()))
+        .filter(|name| {
+            let mut visited = FxHashSet::from_iter([model]);
+            string.takes(db, env, read_on, &format!("{before}{name}"), &mut visited)
         })
-        .map(|(name, field)| (name.clone(), field.declared_ty))
+        .map(|name| {
+            let ty = candidate_type(db, env, model, &name);
+            (name, ty)
+        })
         .collect()
+}
+
+/// the type of what `name` names on `model`: the field's declared type, or else the type of the
+/// attribute of its instances. `None` for a name that is neither, a reverse relation's query name
+fn candidate_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> Option<Type<'db>> {
+    if let Some(field) = model.fields(db, None, CodeGeneratorKind::Django).get(name) {
+        return Some(field.declared_ty);
+    }
+    Type::instance(db, env, model.default_specialization(db))
+        .member(db, env, name)
+        .place
+        .ignore_possibly_undefined()
 }
 
 /// the declaration of the field `model` declares, or inherits, as `name`, with its type

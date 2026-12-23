@@ -134,12 +134,13 @@ pub fn completion<'db>(
                 UserQuery::fuzzy(Some(&source[typed]).filter(|typed| !typed.is_empty())),
             );
             for candidate in field.candidates {
-                completions.add(
-                    Completion::builder(candidate.name.as_str())
-                        .ty(candidate.ty)
-                        .kind(CompletionKind::Field)
-                        .context_specific(true),
-                );
+                let mut builder = Completion::builder(candidate.name.as_str())
+                    .kind(CompletionKind::Field)
+                    .context_specific(true);
+                if let Some(ty) = candidate.ty {
+                    builder = builder.ty(ty);
+                }
+                completions.add(builder);
             }
             return replacing(completions.into_completions(), field.range);
         }
@@ -13436,6 +13437,9 @@ def q():
 
         assert_snapshot!(builder.build().snapshot(), @"
         author
+        author_id
+        id
+        pk
         published
         title
         ");
@@ -13453,7 +13457,34 @@ def q():
         )
         .completion_test_builder();
 
-        assert_snapshot!(builder.build().snapshot(), @"name");
+        assert_snapshot!(builder.build().snapshot(), @"
+        book
+        id
+        name
+        pk
+        ");
+    }
+
+    #[test]
+    fn django_field_string_offers_a_reverse_relation_by_its_query_name() {
+        // a lookup spans the relation `Book.author` declares by its query name, `book`, never by
+        // the accessor `book_set`
+        let builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Author
+
+def q():
+    Author.objects.order_by("<CURSOR>")
+"#,
+        )
+        .completion_test_builder();
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        book
+        id
+        name
+        pk
+        ");
     }
 
     #[test]
@@ -13470,6 +13501,9 @@ def q():
 
         assert_snapshot!(builder.build().snapshot(), @"
         author
+        author_id
+        id
+        pk
         published
         ");
     }
@@ -13516,6 +13550,7 @@ class Shelf(models.Model):
             .completion_test_builder();
 
         assert_snapshot!(builder.build().snapshot(), @"
+        id
         place
         row
         ");
@@ -13581,6 +13616,9 @@ def q():
 
         assert_snapshot!(builder.build().snapshot(), @"
         author
+        author_id
+        id
+        pk
         published
         title
         ");
@@ -13598,7 +13636,12 @@ def q():
 "#,
         );
 
-        assert_snapshot!(builder.build().snapshot(), @"name");
+        assert_snapshot!(builder.build().snapshot(), @"
+        book
+        id
+        name
+        pk
+        ");
     }
 
     #[test]
@@ -13661,6 +13704,7 @@ class Item(models.Model):
             );
 
         assert_snapshot!(builder.completion_test_builder().build().snapshot(), @"
+        id
         published
         title
         ");
