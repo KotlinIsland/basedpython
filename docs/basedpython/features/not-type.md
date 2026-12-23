@@ -1,49 +1,41 @@
 # negation types
 
-`not T` in an annotation position is a type that excludes `T`:
+`not T` is the type of every value that is not a `T`:
 
 ```by
 def f(x: not int) -> None: ...
 
-f("a")  # ok
-f(1)    # error
+f("a")
+f(1)  # error: [invalid-argument-type]
 ```
 
 transpiles to:
 
 ```python
-from ty_extensions import Not
-
 def f(x: Not[int]) -> None: ...
 ```
 
-`Not[T]` is the basedpython type-system primitive for negation. it is sourced
-from `ty_extensions` and ty narrows accordingly: a value of type `Not[int]`
-will fail to type-check against `int`-typed positions
+`Not` is defined in the output
 
-## composition
+## precedence
 
-`not` composes with `|` (union) and `&` (intersection) as well as nested
-generics:
+`not` applies to everything after it that is joined with `|` or `&`. `or` and `and` bind looser
+than `not`. use parentheses to negate only one part:
 
-| basedpython        | Python output     |
+| basedpython        | python            |
 | ------------------ | ----------------- |
 | `not int`          | `Not[int]`        |
-| `not (int \| str)` | `Not[int \| str]` |
+| `not int \| str`   | `Not[int \| str]` |
+| `(not int) \| str` | `Not[int] \| str` |
+| `not int or str`   | `Not[int] \| str` |
 | `list[not int]`    | `list[Not[int]]`  |
-| `not int \| str`   | `Not[int] \| str` |
 
-precedence follows the source: parenthesize when the negation should bind
-across a union or intersection
+## where it applies
 
-## scope
+`not` is a negation type in annotations, return types, type aliases, bounds and type arguments.
+in other expressions it is the ordinary `not`
 
-the rewrite fires only in syntactic annotation positions:
+## see also
 
-- function parameter annotations
-- function return annotations
-- variable annotations (`x: not int`)
-- nested type arguments inside an annotation
-
-`not x` in a value context — boolean negation — is never affected. the
-transform is structural, not type-aware
+- [`or` and `and` types](or-and-types.md)
+- [intersection types](intersection.md)

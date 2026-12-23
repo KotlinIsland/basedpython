@@ -1,49 +1,31 @@
 # intersection types
 
-basedpython adds an `&` operator for intersection types in annotation positions,
-mirroring the existing `|` for unions:
+`A & B` is the type of values that are both an `A` and a `B`:
 
 ```by
-def render(x: Drawable & Serializable) -> bytes: ...
+def render(x: Drawable & Serializable): ...
 
 handlers: list[HasName & HasId]
-
-cb: (A & B) | C
 ```
 
 transpiles to:
 
 ```python
-def render(x: Intersection[Drawable, Serializable]) -> bytes: ...
+def render(x: Intersection[Drawable, Serializable]): ...
 
 handlers: list[Intersection[HasName, HasId]]
-
-cb: Intersection[A, B] | C
 ```
 
-## semantics
+`&` binds tighter than `|`, so `A & B | C` is `(A & B) | C`
 
-`A & B` is the type of values that satisfy both `A` *and* `B`. left-associative
-chains are flattened: `A & B & C` becomes `Intersection[A, B, C]` rather than
-nested. intersections compose with unions by precedence: `&` binds tighter than
-`|`, so `A & B | C` parses as `(A & B) | C`
+[`and`](or-and-types.md) can be used in place of `&`
 
-the keywords `and` / `or` are accepted as alternate spellings of `&` / `|` —
-see [`or` / `and` type operators](or-and-types.md)
-
-## scope
-
-the `&` operator is recognized only in syntactic type positions: annotations,
-return types, type aliases, and subscript slices that are themselves type
-contexts. bitwise AND in value expressions is untouched:
+`&` has this meaning in types: annotations, return types, type aliases and type arguments. in
+other expressions it is python's bitwise operator:
 
 ```by
-x = A & B   # bitwise AND — unchanged
-a: A & B    # intersection — rewritten
+x = A & B  # bitwise and
+a: A & B   # an intersection
 ```
 
-## polyfill
-
-`Intersection` is imported from `ty_extensions` (basedpython's type-extension
-module). there is no native runtime equivalent — intersections are a
-type-checker-only construct, evaluated by ty
+`Intersection` is defined in the output, because python has no intersection type

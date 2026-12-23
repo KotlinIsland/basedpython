@@ -1,7 +1,6 @@
-# literal type promotion
+# literal types
 
-basedpython promotes bare literal values to `typing.Literal` in type positions,
-so the `Literal[...]` boilerplate is unnecessary:
+a literal can be used as a type:
 
 ```by
 mode: 1 | 2 | 3
@@ -19,77 +18,62 @@ flag: Literal[True]
 result: Literal[1, 2] | int
 ```
 
-## promoted forms
+this works for integers, strings, bytes, `True`, `False`, floats and complex numbers
 
-the following literal forms are recognized in type contexts:
+## floats and complex numbers
 
-- integer literals: `1`, `-5`, `0xff`
-- string literals: `"ok"`, `b"bytes"`
-- booleans: `True`, `False`
-- float and complex literals: `1.5`, `3.14j`
-
-## float and complex literals
-
-python has no `Literal[...]` for a float or a complex: PEP 586 admits only
-`None`, `int`, `bool`, `str`, `bytes` and enum members, and every checker
-enforces it. So a float literal type is written as the type it is one of, and
-the precision is lost at the boundary:
+python's `Literal` does not allow floats and complex numbers, so they transpile to `float` and
+`complex`:
 
 ```by
 ratio: 1.5
 scale: int | 2.5
 ```
 
-→
+transpiles to:
 
 ```python
 ratio: float
 scale: int | float
 ```
 
-a project that would rather keep the precision than keep the output checkable
-can ask for the literal instead:
+to keep the literal in the output, set `float-literals`:
 
 ```toml
-[tool.ty.lowering]
+[tool.basedpython.lowering]
 float-literals = "literal"
 ```
 
-→
+the example then transpiles to:
 
 ```python
 ratio: Literal[1.5]
 scale: int | Literal[2.5]
 ```
 
-`typing` does not check what it is handed, so this runs — but a checker reading
-the output reports the argument as invalid
+this runs, but other type checkers report an error for it
 
-## scope
+## where it applies
 
-promotion fires only in syntactic type contexts: annotations, return types,
-type aliases, and the type arguments of a generic, written as a value or not.
-`list["a"]()` is a list of the string `"a"`, transpiled to
-`list[Literal["a"]]()`, where python would read `"a"` as a forward reference
-to a name `a`. a forward reference is written as the bare name, which the
-transpiler quotes where python needs it (see
-[forward references](forward-references.md#outside-an-annotation))
+literals are types in annotations, return types, type aliases and type arguments. for example,
+`list["a"]()` is a list of the string `"a"`
 
-value expressions are untouched, and so is a subscript that looks a value up
-rather than naming a generic: `Colour["Red"]` on an enum keeps its string.
-`Annotated[T, metadata]` does not treat its metadata slice as a type context,
-so literal metadata is preserved
+in python, a string there is a forward reference. in a `.by` file a
+[forward reference](forward-references.md#outside-an-annotation) is written without quotes
 
-## polyfill
+literals keep their usual meaning in:
 
-`Literal` is imported from `typing` exactly once per module that uses
-promoted literal types
+- other expressions, including a lookup such as `Colour["Red"]` on an enum
+- the metadata of `Annotated[T, metadata]`
 
 ## inlay hints
 
-an inlay hint is read as source, so types in a `.by` file are spelled the way
-that file is written — a promoted literal shows bare, not wrapped:
+inlay hints in a `.by` file show a literal type without `Literal`:
 
 ```by
 a⟨: 1⟩ = 1
 ```
+
+## see also
+
+- [float literal types](float-literals.md): infinity and not-a-number

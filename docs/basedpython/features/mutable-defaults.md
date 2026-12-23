@@ -1,43 +1,40 @@
 # default argument re-evaluation
 
-a long-standing python footgun is that mutable default values (`[]`, `{}`,
-`set()`, etc.) are evaluated once at function-definition time and shared
-across calls. basedpython removes the footgun: every non-scalar default is
-re-evaluated per call, so each call gets a fresh value:
+in a `.by` file, the default value of a parameter is evaluated on each call:
 
 ```by
-def append_one(items=[]):
+def append_one(items: list[int] = []):
     items.append(1)
     return items
+
+append_one()  # [1]
+append_one()  # [1]
 ```
 
-`append_one()` returns `[1]` every time, never the accumulating list.
+in python, both calls would use the same list, and the second one would return `[1, 1]`
 
-scalar literals — numbers, bools, `None`, strings, `...` — stay as plain
-python defaults (they're immutable, cheap, and carry no hidden state).
-everything else is rewritten so the default expression runs at call time.
-
-a useful side effect: `def g(a, b=a + 1)` becomes valid late-bound default
-syntax, with `b` computed fresh from the actual `a` at each call
-
-a default that names a value is read when the call runs, too, not where the
-`def` stands:
+a name in a default is also read on each call:
 
 ```by
 LIMIT = 2
 
-def cap(n=LIMIT):
+def cap(n: int = LIMIT):
     return n
 
 LIMIT = 3
-cap()   # 3, where python's own default would still be 2
+cap()  # 3
 ```
+
+a number, string, bool, `None` or `...` is the same on each call, so it stays an ordinary python
+default
+
+a default cannot use another parameter. `def g(a: int, b: int = a + 1)` is an
+`unresolved-reference` error
 
 ## what `inspect.signature` shows
 
-a default re-evaluated per call has no value until a call evaluates it, so the
-signature holds a marker in its place, and the marker's `repr` is the default as
-basedpython reads it:
+a default that is evaluated on each call has a marker in the signature. the `repr` of the marker
+shows the default:
 
 ```by
 import inspect
@@ -65,37 +62,21 @@ def f(a: int, b: list[int] = _MISSING, c: int = _MISSING2, d: int = 0):
     ...
 ```
 
-- a scalar default is python's own, so the signature holds its value: `d` above
-    is `0`
-- a marker is not the value. `parameters["c"].default == 2` is `False`, and no
-    value could be honest there: `LIMIT` is whatever it is when the call runs,
-    `[]` is a new list each time, and a default reading an earlier parameter,
-    such as `b=a + 1`, has none without an `a`
-- the text is the default after the rewrites basedpython makes ahead of this one,
-    on one line: `= Red` naming an enum member shows as `<default: Color.Red>`, a
-    `??` stays `??`, the comments written inside a default are dropped, and a line
-    break between two of its tokens becomes a space, or nothing just inside a
-    bracket. a string literal keeps its own text, line breaks and all
-- each default has a marker of its own. handed back as an argument, a marker is
-    the argument not given: calling `f` with the arguments
-    `BoundArguments.apply_defaults()` filled in evaluates each default as leaving
-    the parameter out would, compiled with [`by compile`](../cli-reference.md#by-compile) or
-    not. handed to any other parameter, it is a value like any other. a `.by` call
-    passing one gets the [runtime check](soundness.md) any other value would, and
-    a marker is not an `int`
-- a copy of a marker is the marker, and a pickled one comes back as the marker it
-    was, read from the name the module binds it under
-- a required parameter after a defaulted one, which python cannot declare where
-    it stands, shows as `<required>`. handed back, it raises the `TypeError`
-    leaving it out does
-- a parameter with no annotation and such a default records no type at runtime,
-    so a [structural protocol test](parametric-type-tests.md#a-default-evaluated-per-call-records-no-type)
-    against its method raises rather than answer
+- the marker is not the value. `parameters["c"].default == 2` is `False`
+- the text can differ from the source. `= Red` for an enum member is shown as
+    `<default: Color.Red>`, and comments and line breaks are removed
+- passing a marker to its own parameter is the same as leaving out the argument. this also
+    applies to the arguments from `BoundArguments.apply_defaults()`
+- copying or pickling a marker gives the same marker
+- a required parameter after one with a default is shown as `<required>`. passing that marker
+    raises a `TypeError`
+- a parameter without an annotation has no type at runtime, so a
+    [protocol test](parametric-type-tests.md#a-default-evaluated-per-call-records-no-type)
+    against the function raises an error
 
-## a class body is not a default
+## class attributes
 
-the same reading does not extend to a class-body declaration, because a class
-body is not a call — it runs once, when the class is made:
+a value in a class body is evaluated once, as in python:
 
 ```by
 class Fight:
@@ -103,16 +84,9 @@ class Fight:
     var seen: set[int] = set()
 ```
 
-`last_contact` behaves per instance, because the only way to change a number is
-to rebind it and `fight.last_contact = 5` binds on the instance. `seen` does not:
-`fight.seen.add(1)` reaches through to the one set the class body built, and
-every `Fight` ever made sees it. the two lines look the same and mean different
-things
+every `Fight` has the same `seen` set. the linter reports this as [`RUF012`](linter.md)
 
-this is python's own behaviour and basedpython keeps it. the linter reports it —
-[`RUF012`](linter.md), which reads a `let`/`var` declaration the same way it reads a plain
-annotated assignment. to get a value per instance, declare the field and assign
-it in `init`:
+to have a set for each instance, assign it in `init`:
 
 ```by
 class Fight:

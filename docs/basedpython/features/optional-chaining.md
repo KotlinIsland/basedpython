@@ -1,6 +1,6 @@
 # optional chaining
 
-`a?.b` short-circuits to `None` when `a is None`, otherwise evaluates `a.b`:
+`a?.b` is `None` when `a` is `None`, and `a.b` otherwise:
 
 ```by
 city = user?.address.city
@@ -12,15 +12,24 @@ transpiles to:
 city = (None if user is None else user.address.city)
 ```
 
-the expansion is always parenthesized. a conditional expression binds looser
-than every operator, so without them the chain would swallow whatever followed
-it — `not user?.name` would evaluate to `user.name` rather than to
-`not user.name`
-
 ## chains
 
-each `?.` introduces a new short-circuit guard. multi-step chains share a
-temp variable so each prefix is evaluated only once:
+when the value before `?.` is `None`, the rest of the chain is skipped. the rest of the chain is
+every attribute, call and subscript that follows:
+
+```by
+name = user?.profile.display_name()
+first = user?.orders[0]
+```
+
+transpiles to:
+
+```python
+name = (None if user is None else user.profile.display_name())
+first = (None if user is None else user.orders[0])
+```
+
+a chain can have more than one `?.`. each part is evaluated once:
 
 ```by
 country = user?.address?.country
@@ -32,102 +41,47 @@ transpiles to:
 country = (None if user is None else None if (__by_t_0__ := user.address) is None else __by_t_0__.country)
 ```
 
-mixed chains — `?.` followed by regular `.` — only guard at the explicit
-optional steps:
+the chain ends at the next operator. `user?.age + 1` is an error, because `user?.age` can be
+`None`. write `(user?.age ?? 0) + 1`
 
-```by
-zip = user?.address.zip
-# → (None if user is None else user.address.zip)
-```
+## types
 
-`a.b?.c` works in the obvious way: only the part after `a.b` is short-circuited
-through a temp variable
+the type of a chain is the type of its last part, or `None`. `user?.profile.display_name()` has
+the type `str | None`. when the value before `?.` cannot be `None`, neither can the result
 
-where python refuses the walrus — a comprehension's iterable, a comprehension in
-a class body, an annotation, a generic definition's type parameters — the temp is
-a comprehension variable instead, one clause per guard:
-
-```by
-class Report:
-    let streets: list[list[str]?] = [user.address?.streets for _ in range(2)]
-```
-
-transpiles to:
-
-```python
-class Report:
-    streets: list[list[str] | None] = [(([__by_t_0__.streets for __by_t_0__ in (user.address,) if __by_t_0__ is not None] or [None])[0]) for _ in range(2)]
-```
-
-from a comprehension's first iterable in a class body, that moves the chain's
-calls and subscripts out of the class body's scope, so a chain whose call reads a
-name the class body binds there is refused rather than lowered
-
-## the chain runs to the end of the trailers
-
-a `?.` opens a chain that runs out through every trailer that follows it —
-`.attr`, `(...)` and `[...]`. an absent receiver skips the whole rest of the
-chain, so the `None` belongs to the chain's last link rather than to each link:
-
-```by
-name = user?.profile.display_name()
-# → (None if user is None else user.profile.display_name())
-```
-
-method calls, subscripts and further attribute access all chain, in any
-combination:
-
-```by
-first = user?.orders[0].total()
-# → (None if user is None else user.orders[0].total())
-```
-
-the type of a chain is the type of its last link unioned with `None`, so
-`user?.profile.display_name()` is `str | None`. `?.` only contributes a `None`
-when its receiver can actually be absent — a chain over a non-optional receiver
-stays non-optional
-
-## `?.` guards its own receiver, not the rest of the chain
-
-each `?.` guards the value immediately to its left. an attribute that is
-optional in its *own* right is still reported:
+`?.` only checks the value directly before it. an attribute that can be `None` itself needs its
+own `?.`:
 
 ```by
 class User:
     cb: Callable[[], int] | None
     address: Address | None
 
-user?.cb()          # error: `cb` may be None
-user?.address.city  # error: `address` may be None
+def f(user: User?):
+    user?.cb()           # error: [not-callable]
+    user?.address.city   # error: [missing-union-attribute]
+    user?.address?.city
 ```
 
-add a `?.` at the step that needs guarding — `user?.address?.city` is
-`str | None`
-
-when `None` is the only part of a value's type that lacks the attribute, the
-`unresolved-attribute` error carries a quick fix that writes that `?.`. it is an
-unsafe fix: the read now evaluates to `None` where it used to raise, and
-whatever uses it has to handle that
+`missing-union-attribute` has a quick fix that adds the `?.`. the fix is unsafe, because the
+expression is then `None` where it raised an error before
 
 ## `?!` force-unwraps inside a chain
 
-`a?!` is a link of a chain too: `None` where `a` is `None`, and the
-[force-unwrap](wrapped-results.md) of the `a`
-that is present otherwise. the trailers after it are part of the chain:
+`a?!` is `None` when `a` is `None`, and [unwraps](wrapped-results.md) `a` otherwise. the rest of
+the chain follows it:
 
 ```by
 def f(count: int??):
     bits = count?!.bit_length()
-    # → (None if count is None else _force_unwrap(count.value).bit_length())
 ```
 
-a plain `!` is not a link: `user?.age!` force-unwraps the whole chain, and
-raises when `user` is `None`
+`!` is not part of a chain. `user?.age!` unwraps the whole chain, and raises an error when `user`
+is `None`
 
 ## extension members
 
-an [extension](extensions.md) member read through a chain is read off the
-receiver that is present:
+a member from an [extension](extensions.md) can be used in a chain:
 
 ```by
 extension str:
@@ -136,27 +90,14 @@ extension str:
 
 def f(name: str?):
     loud = name?.shout()
-    # → (None if name is None else _by_ext__str__shout(name))
 ```
 
-## scope
+## limits
 
-`?.` is recognized in attribute-access expressions only. there is no optional
-call (`a?.()`) or optional subscript (`a?.[k]`) — those would guard the
-*callable* or the *container* rather than a receiver, and are a syntax error.
-where you need them, fall back to a guard expression
+- there is no optional call, `a?.()`, and no optional subscript, `a?.[k]`. both are syntax errors
+- in the first iterable of a comprehension in a class body, a chain cannot use a name from the
+    class body
 
-a chain covers the trailers that follow it, and stops there — it does not
-extend over the enclosing expression. `user?.age + 1` is rejected, because the
-chain ends at `user?.age` and `int | None` has no `+`. write
-`(user?.age ?? 0) + 1`
+## see also
 
-## interaction with `??`
-
-see [none-coalesce operator](none-coalesce.md). `?.` composes with `??`
-without re-evaluating the chained prefix, including when the chain ends in a
-call:
-
-```by
-name = user?.profile.display_name() ?? "anonymous"
-```
+- [none-coalesce operator](none-coalesce.md): `user?.name ?? "anonymous"`

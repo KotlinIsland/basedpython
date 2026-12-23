@@ -1,7 +1,7 @@
 # inferred base type arguments
 
-a generic base written without type arguments takes them from the members the
-class overrides:
+when a class inherits from a generic class without type arguments, they are inferred from the
+members that it overrides:
 
 ```by
 class Box[T]:
@@ -13,7 +13,7 @@ class Box[T]:
 class IntBox(Box):
     item = 1
 
-reveal_type(IntBox().get())  # int
+x = IntBox().get()  # int
 ```
 
 transpiles to:
@@ -28,23 +28,20 @@ class Box[T]:
 class IntBox(Box[int]):
     item: int = 1
 
-reveal_type(IntBox().get())
+x = IntBox().get()
 ```
 
-every member a class writes overrides the one its base declares, so it has to
-fit the base's declaration. the type arguments the base is inherited at are the
-ones that make every override fit, solved the way a call solves a generic
-function's type parameters from its arguments
+type arguments that are written in the class header are used as they are. an editor shows the
+inferred ones as an inlay hint after the base class (`ty.inlayHints.inferredBaseTypeArguments`)
 
-## what counts
+this applies to `.by` files
 
-an attribute counts by its annotation, or by the type its value declares —
-`item = 1` declares `item: int`. an attribute that can be assigned through the
-base has to match its declaration exactly, since a write through the base could
-otherwise store a value the subclass rules out
+## what is used
 
-a method counts by the types it writes itself, its annotated parameters and its
-annotated return type:
+an attribute counts by its annotation, or by the type of its value: `item = 1` counts as
+`item: int`
+
+a method counts by the annotations that it writes on its parameters and its return type:
 
 ```by
 class Store[K, V]:
@@ -56,43 +53,36 @@ class Names(Store):  # Store[int, str]
         return ""
 ```
 
-what a method leaves out says nothing about the base: an unannotated parameter
-takes its type from the method it overrides, and a return type it does not
-write is read off its body, which is typed in terms of the base being solved.
-a decorated method, a constructor, a name-mangled `__name` and a member under a
-visibility keyword do not count either
+these do not count:
 
-a type parameter with a default takes what the overrides solve it to, and its
-default when none of them names it
+- a parameter or return type without an annotation
+- a method with a decorator
+- a constructor
+- a private member, or a name that starts with `__`
 
-## when the arguments are not inferred
+the type parameters of the class itself can be used: `class H[U](Box)` with `item: U`
+inherits `Box[U]`
 
-the base needs its type arguments written, and `missing-type-argument` says so,
-when:
+a type parameter with a default gets the default when no override determines it
 
-- a type parameter without a default is named by no override
+## when the arguments cannot be inferred
 
-- no one specialization fits every override:
+the type arguments have to be written in these cases, and leaving them out is an error
+(`missing-type-argument`):
+
+- no override mentions a type parameter that has no default
+
+- the overrides disagree:
 
     ```by
-    class Mixed(Box):  # error: missing type argument
+    class Mixed(Box):  # error: [missing-type-argument]
         item = 1
 
-        override def get(self) -> str:  # `item` asks for `Box[int]`
+        override def get(self) -> str:
             return ""
     ```
 
-- an override is typed by something the class header cannot name — a method's
-    `Self`, a method's own type parameter, an anonymous `some` parameter — or by
-    the class being defined, whose base is what is being solved
+- an override uses a type that cannot be written in the class header: `Self`, a type parameter
+    of the method, a [`some`](some-parameters.md) parameter, or the class itself
 
-- the base cannot be subscripted as the class is made: a stub can call a class
-    generic that is not, like `map`
-
-a class's own type parameters can be named, so `class H[U](Box): item: U`
-inherits `Box[U]`. type arguments written in the header are used as written
-
-## editor support
-
-the inferred arguments are shown as an inlay hint after the base, under the
-`inferredBaseTypeArguments` setting
+- the base class cannot be subscripted at runtime, such as `map`

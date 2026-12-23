@@ -1,8 +1,7 @@
-# implicit overload stubs
+# implicit overloads
 
-a run of two or more consecutive bodyless `def`s with the same name is
-recognized as an overload group. basedpython injects the `@overload`
-decorator and a `: ...` body on each stub:
+two or more functions without a body and with the same name are overloads. the function with the
+body follows them:
 
 ```by
 def parse(s: str) -> int
@@ -24,8 +23,7 @@ def parse(s):
     return int(s)
 ```
 
-## scope
+this works in modules, classes and functions. the function with the body can have
+[modifiers](modifiers.md), such as `final def`
 
-works at module, class body, or nested function scope. modifiers on the
-implementation (e.g. `final def f(...)`) are preserved when the stub group
-above it is decorated
+a single function without a body is an error (`missing-function-body`)

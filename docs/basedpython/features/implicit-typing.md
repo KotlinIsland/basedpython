@@ -1,8 +1,7 @@
 # implicit typing imports
 
-names from the `typing` standard library are implicitly available in `.by`
-source. referencing one inserts a matching `from typing import ...` in the
-transpiled output without an explicit import:
+names from `typing` can be used in a `.by` file without importing them. the import is added to
+the output:
 
 ```by
 a: Sequence[int]
@@ -15,53 +14,33 @@ from typing import Sequence
 a: Sequence[int]
 ```
 
-multiple references collapse into a single sorted import line:
+a name that is too new for the target python version, such as `Self` or `LiteralString`, is
+imported from `typing_extensions`
 
-```by
-def f(x: Optional[int], y: Mapping[str, int]) -> Iterable[int]: ...
-```
-
-```python
-from typing import Iterable, Mapping, Optional
-def f(x: Optional[int], y: Mapping[str, int]) -> Iterable[int]: ...
-```
+if the file imports or defines the name itself, no import is added
 
 ## which names
 
-the implicit set covers `typing` members whose role is to describe a type or
-structural protocol. it includes the ABCs (`Sequence`, `Mapping`,
-`Iterable`, `Iterator`, `MutableMapping`, `MutableSequence`, …), generic
-helpers (`Optional`, `Union`, `Type`, `Annotated`), narrowing
-(`TypeGuard`), version-specific names (`Self`, `LiteralString`, `Never`,
-`Required`, `NotRequired`, `ReadOnly`), and the `Supports*` /
-`AsyncContext*` family. `Callable` is implicit too, though
-[callable arrow syntax](callable.md) is the spelling to reach for
+the names that describe a type are available:
 
-names whose role is covered by dedicated basedpython syntax are **not** in
-the implicit set — referencing them does not auto-import:
+- abstract base classes, such as `Sequence`, `Mapping`, `Iterable` and `Iterator`
+- `Any`, `Self`, `Never`, `LiteralString`, `Optional`, `Union`, `Annotated` and `TypeGuard`
+- `Required`, `NotRequired` and `ReadOnly`
+- `Callable`, which can also be written with the [callable syntax](callable.md)
+- the `Supports*` protocols, such as `SupportsInt`
 
-- `Final`, `ClassVar`, `NewType`, `final`, `override` — use [modifiers](modifiers.md)
-- `Literal` — see [literal types](literal-types.md)
-- `Protocol`, `Generic` — use `protocol class` / [generic class syntax](generics.md)
-- `TypeVar`, `ParamSpec`, `TypeVarTuple` — use [generic syntax](generics.md)
-- `Unpack` — use [unpack syntax](unpack-syntax.md)
-- `NamedTuple` — see [anonymous named tuples](anonymous-named-tuple.md)
-- `TypedDict` — see [typed dict literals](typed-dict-literal.md)
-- `TypeIs` — see [type narrowing predicates](type-is.md)
-- `TypeAlias` — use the `type X = …` statement
+names that basedpython has its own syntax for have to be imported:
 
-runtime helpers (`cast`, `get_type_hints`, `get_args`, `get_origin`,
-`overload`, `assert_type`, `reveal_type`, …) are also excluded — they must
-be imported explicitly
+| name                                                | use instead                                        |
+| --------------------------------------------------- | -------------------------------------------------- |
+| `Final`, `ClassVar`, `NewType`, `final`, `override` | [modifiers](modifiers.md)                          |
+| `Literal`                                           | [literal types](literal-types.md)                  |
+| `Protocol`                                          | [`protocol`](modifiers.md#class-modifiers)         |
+| `Generic`, `TypeVar`, `ParamSpec`, `TypeVarTuple`   | [type parameters](generics.md)                     |
+| `Unpack`                                            | [unpack syntax](unpack-syntax.md)                  |
+| `NamedTuple`                                        | [anonymous named tuples](anonymous-named-tuple.md) |
+| `TypedDict`                                         | [typed dict literals](typed-dict-literal.md)       |
+| `TypeIs`                                            | [type narrowing predicates](type-is.md)            |
+| `TypeAlias`                                         | the `type X = …` statement                         |
 
-## interaction with existing imports
-
-if the name is already bound at module scope (`from typing import Sequence`,
-`from collections.abc import Sequence`, or a user-level `Sequence = …`),
-no implicit import is emitted. existing bindings win
-
-## interaction with `typing_extensions`
-
-implicit names that are too new for the target python (`Self`, `Never`,
-`LiteralString`, `Required`, `NotRequired`, `ReadOnly`, …) come from
-`typing_extensions` automatically. nothing to configure in `.by` source
+functions such as `cast`, `overload`, `get_args` and `assert_type` have to be imported too

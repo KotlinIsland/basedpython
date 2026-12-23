@@ -1117,7 +1117,7 @@ markdown `by explain rule` prints for it:
 
 a removed rule is left out. `by/explainRule`, with a rule's `name`, answers the
 same `documentation` for one rule, and the linter's rules, `F401` among them,
-are `buff`'s, under [`buff/rules`](../basedpython/features/linter.md#rules-and-options-in-an-editor).
+are `buff`'s, under [`buff/rules`](#rules-and-options-in-an-editor).
 rules have no categories
 
 ## options
@@ -1347,7 +1347,7 @@ being another checker's, so there each rule is offered as `ty:` and its name,
 and none is where `respect-type-ignore-comments` is off.
 hovering a rule the comment names shows that documentation. nothing else in a
 comment completes, and the codes of a `# noqa:` are
-[`buff`'s](../basedpython/features/linter.md#rules-and-options-in-an-editor):
+[`buff`'s](#rules-and-options-in-an-editor):
 
 ```python
 x = y  # ty: ignore[unresolved-ref‸
@@ -3820,3 +3820,169 @@ names, `#python:3.10` for one written by
 python a library supports is checked and regenerated for that python; with no
 `api.lock`, or `#python:default`, it is the version the project is checked
 against. it is the same text the command writes for that target, byte for byte
+
+## formatting in an editor
+
+`buff server` formats a `.by` document as it formats python, the whole of it
+with `textDocument/formatting` and a selection with
+`textDocument/rangeFormatting`, which lays out again only the statements the
+range covers. to a client that registers formatting dynamically it registers
+both for the `basedpython` language as well as `python`, so a client that names
+`.by` documents `basedpython` is offered them. the server reports its name as
+`buff` in the `serverInfo` of its `initialize` answer, and `buff` is the source of
+its diagnostics
+
+an editor that shows the project's code style, or draws its right margin
+where `buff` wraps, asks `buff/formatSettings` for a document it has opened:
+
+```json
+{ "textDocument": { "uri": "file:///src/main.by" } }
+```
+
+and is answered with the settings `buff` formats that document with, resolved
+from the configuration that governs it and whatever the editor's own settings
+override in it, spelled as the configuration spells them:
+
+```json
+{
+  "lineLength": 100,
+  "indentWidth": 4,
+  "indentStyle": "space",
+  "quoteStyle": "single",
+  "lineEnding": "auto",
+  "configurationFile": "file:///pyproject.toml"
+}
+```
+
+`indentStyle` is `space` or `tab`, `quoteStyle` is `double`, `single` or
+`preserve`, and `lineEnding` is `auto`, `lf`, `cr-lf` or `native`.
+`configurationFile` is the project's configuration file the settings were read
+from, and `null` when none configures the document; a configuration file the
+editor's own settings name is merged over it without being named here. the
+answer is `null` for a document the editor has not opened
+
+to preview that style, an editor asks `buff/formatSample` to format a sample of
+its own as `buff` would format a document it has opened:
+
+```json
+{
+  "textDocument": { "uri": "file:///src/main.by" },
+  "text": "def f(a):\n    return call(\"first\", \"second\")\n"
+}
+```
+
+and is answered with the sample formatted, parsed as that document is, so as
+basedpython for a `.by` document, and laid out with the settings
+`buff/formatSettings` answers for it. with `line-length = 30`, `indent-width = 2`
+and `quote-style = "single"`:
+
+```json
+"def f(a):\n  return call(\n    'first', 'second'\n  )\n"
+```
+
+the sample stands in for the document's text, which is left as it is, though
+settings in the document's own script metadata still apply to it. a sample for
+a notebook cell keeps the trailing newline it had or lacked, as formatting the
+cell does, and a sample for a markdown document is markdown, whose python code
+blocks are formatted. line endings are the ones `line-ending` names, and with
+`auto` the sample's own. the answer is `null` for a document the editor has not
+opened, that the configuration excludes from formatting or whose script
+metadata is invalid, and for a sample that does not parse
+
+## rules and options in an editor
+
+an editor that gives every rule an inspection of its own asks `buff server`
+for the rules before any diagnostic arrives, and one that completes and
+documents `[tool.ruff]` asks for the options. `buff/explainRule` takes a rule's
+`code`, `F401`, or its name, and the others take no parameters:
+
+| request              | answers                                                        |
+| -------------------- | -------------------------------------------------------------- |
+| `buff/rules`         | every rule `buff` reports under                                |
+| `buff/linters`       | the linters the rules come from, as `buff linter` lists them   |
+| `buff/configOptions` | every option and section of the configuration, `buff config`'s |
+| `buff/explainRule`   | one rule's documentation, by its `code`, `F401`, or its name   |
+
+`buff/rules` answers each rule with the `code` a diagnostic carries, its `name`,
+the `prefix` of its `linter` in `buff/linters`, its one-line `summary`, whether a
+`fix` is offered `always`, `sometimes` or `none`, its `status` (`stable`,
+`preview` or `deprecated`), whether the default selection, the one with no
+`select` in any configuration and preview off, reports it as `defaultSelected`,
+and the `documentation` `buff rule` prints for it. the `summary` is the first
+of the messages the rule reports, with placeholders such as `{name}` left in:
+
+```json
+[
+  {
+    "code": "F401",
+    "name": "unused-import",
+    "linter": "F",
+    "summary": "`{name}` imported but unused; consider using `importlib.util.find_spec` to test for availability",
+    "fix": "sometimes",
+    "status": "stable",
+    "defaultSelected": true,
+    "documentation": "# unused-import (F401)\n\nDerived from the **Pyflakes** linter.\n\n..."
+  }
+]
+```
+
+a removed rule is left out. a rule that has only a name, as the preview rule
+`pytest-fixture-autouse`, has no `code` and no `linter`, and its diagnostics carry
+its name, as every diagnostic does with preview's human-readable names on and
+`output-prefer-rule-codes` off.
+pycodestyle's codes start with `E` or `W` and pylint's with `PLC`, `PLE`, `PLR`
+or `PLW`, so `buff/linters` gives those two their `categories`, and pycodestyle's
+own `prefix` is empty:
+
+```json
+[
+  { "prefix": "F", "name": "Pyflakes", "url": "https://pypi.org/project/pyflakes/" },
+  {
+    "prefix": "",
+    "name": "pycodestyle",
+    "url": "https://pypi.org/project/pycodestyle/",
+    "categories": [{ "prefix": "E", "name": "Error" }, { "prefix": "W", "name": "Warning" }]
+  }
+]
+```
+
+`buff/configOptions` answers a list, each section right before what it holds,
+each entry by its `name` dotted from the top of `[tool.ruff]`, or of a
+`ruff.toml`, and of `kind` `section` or `field`. a section has its `doc`, and a
+field its `doc`, `default`, `valueType` and the `example` TOML written in the
+section's table, with its `scope` where the example is written in a table of its
+own, and `deprecated`, with `since` and `message`, for an option no longer to be
+used:
+
+```json
+[
+  { "name": "lint", "kind": "section", "doc": "Configures how Ruff checks your code.\n\n..." },
+  {
+    "name": "lint.select",
+    "kind": "field",
+    "doc": "A list of rule codes or prefixes to enable. ...",
+    "default": "See https://docs.astral.sh/ruff/default-rules/ or run `ruff check --show-settings --isolated`",
+    "valueType": "list[RuleSelector]",
+    "example": "# On top of the defaults, enable flake8-bugbear (`B`) and flake8-quotes (`Q`).\nextend-select = [\"B\", \"Q\"]"
+  }
+]
+```
+
+writing the codes of a `# noqa:`, or of a file-level `# ruff: noqa:` on a line
+of its own, completion offers each code that starts with what is written of it,
+right after the `:`, a `,` or the space after a code every code, each with the
+rule's name and the documentation `buff rule` prints for it, in a `.by` file as
+in a python one. a code is written in capitals, as it is read: a lowercase word
+starts the reason. hovering a code shows what its rule is. nothing completes
+anywhere else, the reason after the codes and a `# ruff: ignore[...]`,
+`# ruff: disable[...]` or `# ruff: enable[...]` included, so `buff server`
+answers an empty list there, leaving completion to `by server`:
+
+```python
+import os  # noqa: F40‸
+```
+
+offers `F401` to `F407`
+
+in a `# ty: ignore[...]` comment, `by server` completes the type checker's rules (see
+[quick fixes](../basedpython/features/editor.md#quick-fixes))

@@ -1,6 +1,7 @@
 # automatic forward references
 
-an annotation can name a class defined further down, or the class it sits in:
+an annotation can name a class that is defined further down, or the class that it is in,
+without quotes:
 
 ```by
 def root() -> Tree:
@@ -15,10 +16,7 @@ class Tree(list[Tree]):
         return child
 ```
 
-before 3.14, python evaluates these annotations as the `def` or class body
-runs, when `Tree` is not bound yet, and raises `NameError`. the conventional fix
-is to quote the reference. basedpython does the quoting for you, so for a
-target before 3.14 this transpiles to:
+for a target before python 3.14, this transpiles to:
 
 ```python
 def root() -> "Tree":
@@ -33,109 +31,84 @@ class Tree(list["Tree"]):
         return child
 ```
 
-## scope
+## what is quoted
 
-an annotation python evaluates as its definition runs is quoted when it names
-something that is not bound by then: a class defined further down, the class
-the annotation sits in, or a name imported only under `if TYPE_CHECKING:`,
-which never runs at all. that covers parameter and return annotations, and the
-annotations of class-body and module-level variables. the whole annotation is
-quoted, so a basedpython type inside it (`Tree?`, `(Tree) -> None`) is quoted
-in its lowered form (`"Tree | None"`, `"Callable[[Tree], None]"`)
+an annotation is quoted when it uses a name that is not defined at that point:
 
-a name that is already bound is left alone, as is a local variable's
-annotation, which python never evaluates
+- a class defined further down
+- the class that the annotation is in
+- a name imported under `if TYPE_CHECKING:`
 
-method *bodies* are not rewritten: by the time a body runs, the class is bound,
-and quoting would produce a string instead of a value
+this applies to parameters, return types, and variables in a class body or at module level.
+the whole annotation is quoted, in its transpiled form: `Tree?` becomes `"Tree | None"`
+
+annotations are not quoted when python does not evaluate them:
+
+- the target is python 3.14 or later
+- the file has `from __future__ import annotations`. it is added for targets before 3.10
+- the annotation is on a local variable
 
 ## outside an annotation
 
-a type written as a value can name a later class too, wherever python only
-records it as a type: the type arguments of a generic (`list[Tree]()`,
-`Alias = dict[str, Tree]`, a base `Node[Tree]`), and the types a typing
-construct assigned to a name takes as arguments (`TypeVar`, `NewType`, the
-functional `NamedTuple` and `TypedDict`). a type argument that names one is
-quoted whole, as an annotation is, with whatever it lowers to inside the quote:
+these can use a class that is defined later too:
+
+- the type arguments of a generic, such as `dict[str, Plugin]()` or a base class `Node[Tree]`
+- the types passed to `TypeVar`, `NewType`, and the functional forms of `NamedTuple` and
+    `TypedDict`
 
 ```by
-from typing import Callable, TypeVar
+from typing import TypeVar
 
 registry = dict[str, Plugin]()
-Handler = Callable[[Plugin], None]
 P = TypeVar("P", bound=Plugin)
 
+class Items(list[Plugin]): ...
 
 class Plugin: ...
 ```
 
-python evaluates these where they stand, on every version, so the reference is
-quoted where it is written:
+transpiles to:
 
 ```python
-from typing import Callable, TypeVar
+from typing import TypeVar
 
-registry = dict[str, "Plugin"]()
-Handler = Callable[["Plugin"], None]
+registry = _by_forward(dict[str, "Plugin"], __name__)()
 P = TypeVar("P", bound="Plugin")
 
+class Items(list["Plugin"]): ...
 
 class Plugin: ...
 ```
 
-a string there is a [literal type](literal-types.md), as it is in an
-annotation, so you write the forward reference as the bare name and never as a
-string
+`_by_forward` is a helper that makes the reference resolvable at runtime. python evaluates
+these on every version, so they are quoted for every target
 
-some positions python reads as an object rather than as a type, and a quote
-cannot stand in for one. a name not bound by then is an `unresolved-reference`
-there:
+a string in a type is a [literal type](literal-types.md), so write a forward reference as the
+name, without quotes
 
-- a base itself: `class A(A)`, or `class Bar(Plugin)` above `Plugin`. its type
-    arguments are quoted as above (`class Tree(list[Tree])`)
-- a keyword the class is built with, such as `metaclass=Meta`. a `TypedDict`'s
-    `extra_items=` is a type, and is quoted as above
-- the type arguments of a [reified](reified-class-generics.md) class, which keeps
-    them as runtime values, wherever it stands: `list[Box[Plugin]]` too
-- the type an `is`, `cast!` or `cast?` checks for, and the type `cast` reads
-- a value inside a type: the arguments of `Literal[…]` (an enum member) and
-    the metadata of `Annotated[…]`
+in some positions python needs the class itself. using a name before its definition is an
+error there (`unresolved-reference`):
 
-## why automatic
-
-whether a name is bound by the time an annotation runs is a question about
-the program's bindings, which the checker already answers. basedpython reads
-every annotation as deferred, so you write the unquoted form everywhere and the
-transpiler quotes exactly the references that need it
+- a base class: `class A(A)`, or `class Bar(Plugin)` above `Plugin`
+- a class keyword such as `metaclass=Meta`, except for the `extra_items=` of a `TypedDict`
+- a type argument of a class with [reified](reified-class-generics.md) type parameters,
+    including inside another type, as in `list[Box[Plugin]]`
+- the type in an `is`, `cast`, `cast!` or `cast?`
+- a value inside a type: an argument of `Literal[…]`, or the metadata of `Annotated[…]`
 
 ## converting python
 
-in python a string annotation is a forward reference. in basedpython a string
-in an annotation is a [literal type](literal-types.md), so
-`by transpile --reverse` writes each one as the expression it spells:
-`-> "Tree"` becomes `-> Tree`, and `"Tree | None"` becomes `Tree?`. the same
-goes for a string outside an annotation that names a type: `List["Tree"]`
-becomes `List[Tree]`, and `TypeVar("T", bound="Tree")` becomes
-`TypeVar("T", bound=Tree)`. the arguments of `Literal[…]` and the metadata of
-`Annotated[…]` are values, and stay strings, as does a subscript that is a
-lookup rather than a generic (`Colour["Red"]` on an enum)
+`by transpile --reverse` removes the quotes from forward references:
 
-the type `cast` reads is read where it is written, so it has no spelling for a
-class defined further down: `cast("Later", o)` above `class Later` comes back
-as `cast(Later, o)`, which the checker reports as an `unresolved-reference`.
-move the cast below the class
+| python                       | basedpython                |
+| ---------------------------- | -------------------------- |
+| `-> "Tree"`                  | `-> Tree`                  |
+| `"Tree \| None"`             | `Tree?`                    |
+| `List["Tree"]`               | `List[Tree]`               |
+| `TypeVar("T", bound="Tree")` | `TypeVar("T", bound=Tree)` |
 
-## when quoting is skipped
+strings that are values are kept: the arguments of `Literal[…]`, the metadata of
+`Annotated[…]`, and a lookup such as `Colour["Red"]` on an enum
 
-annotation quoting is only emitted when the annotation would otherwise be
-evaluated eagerly. it is skipped when:
-
-- the target is python 3.14 or newer — annotations are deferred natively
-    (PEP 649), so the bare name resolves lazily
-- the file already defers every annotation through
-    `from __future__ import annotations`, whether you wrote it yourself,
-    opted into the blanket injection, or target a version below 3.10, which
-    always gets it
-
-a type outside an annotation evaluates where it stands on every target, so a
-forward reference in one is quoted either way
+`cast("Later", o)` above `class Later` becomes `cast(Later, o)`, which is an
+`unresolved-reference` error. move the call below the class to fix it

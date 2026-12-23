@@ -1,76 +1,43 @@
 # inline protocol types
 
-`protocol(...)` in an annotation position is an anonymous structural protocol.
-members are separated by `;`:
+`protocol(...)` in an annotation is a protocol without a name. its members are separated by
+`;`:
 
 ```by
 def render(x: protocol(name: str; def greet(self, who: str) -> str)) -> str:
     return f"{x.name}: {x.greet('world')}"
 ```
 
-`name: T` declares a data member and `def name(...) -> T` declares a method
-member. `let name: T` declares a read-only data member, which only has to be
-readable — an attribute of any narrower type satisfies it, and so does a
-property, while a plain `name: T` asks for an attribute of exactly `T` that can
-be assigned:
+any class with matching members is accepted. two inline protocols with the same members are the
+same type
+
+## members
+
+| member                | meaning                                                 |
+| --------------------- | ------------------------------------------------------- |
+| `name: T`             | an attribute of exactly type `T`, which can be assigned |
+| `let name: T`         | an attribute or property that can be read as a `T`      |
+| `def name(self) -> T` | a method                                                |
 
 ```by
 class Point:
-    x: bool
+    x: bool = True
 
-def show(p: protocol(let x: int)) -> None: ...
+def show(p: protocol(let x: int)): ...
 
-show(Point())  # ok — a `bool` attribute can be read as an `int`
+show(Point())  # ok, a `bool` can be read as an `int`
 ```
 
-a method member's first parameter is the receiver, so it binds away on
-access — that is what distinguishes it from a data member whose type happens to
-be a callable:
+the first parameter of a method is always the receiver. the ones after it are written as in a
+[callable type](callable.md), so a type without a name is a positional-only parameter:
 
 ```by
 a: protocol(def m(self, n: int) -> str)  # a.m is `(n: int) -> str`
-b: protocol(m: (int) -> str)             # b.m is `(int, /) -> str`
+b: protocol(def m(self, int) -> str)     # b.m is `(int, /) -> str`
+c: protocol(m: (int) -> str)             # an attribute that holds a callable
 ```
 
-every parameter after the receiver keeps the meaning it has in
-[callable arrow syntax](callable.md) — a bare name is a positional-only
-parameter's type, `name: T` is a named parameter, and the `/`, `*`, `*args: T`
-and `**kwargs: T` forms all work
-
-the first position is always the receiver, so a method with no parameters of its
-own still spells it. `def m(int) -> str` declares a receiver *named* `int`, not
-a positional-only `int` parameter — write `def m(self, int) -> str` for that
-
-an inline protocol is structural and has no identity of its own, so two
-occurrences of the same members are the same type wherever they are written,
-and any class with matching members satisfies it without inheriting anything
-
-## a call on a type parameter
-
-a method member binds its receiver away, but it still names *that* receiver's
-method, so a call on a type parameter is the [symbolic](symbolic-type-ops.md)
-`T.m()` rather than the return type the protocol declares. specializing the
-parameter re-resolves the call against whatever it was specialized to:
-
-```by
-class B: ...
-
-class X:
-    def foo(self) -> B:
-        return B()
-
-def f[T: protocol(def foo(self) -> B)](t: T):
-    return t.foo()
-
-reveal_type(f(X()))  # B
-```
-
-a `Protocol` class bound answers the same way, so the two spellings of an
-interface agree
-
-## across several lines
-
-members may be spread over several lines, with an optional trailing `;`:
+members can be spread over several lines. a `;` after the last one is optional:
 
 ```by
 def f(
@@ -78,66 +45,65 @@ def f(
         a: int;
         def m(self) -> str;
     ),
-) -> None: ...
+): ...
 ```
 
-## keyword unpacks
+## as a bound
 
-a [keyword-variadic pack](keyword-variadic.md) splices its whole field list into
-the member list with `**Kwargs`. each field becomes a data member once the pack
-is specialized:
+a method call on a type parameter gives the return type of the actual class, and not only the
+one that the protocol declares. see [symbolic type operations](symbolic-type-ops.md):
+
+```by
+class B
+class C(B)
+
+class X:
+    def foo(self) -> C:
+        return C()
+
+def f[T: protocol(def foo(self) -> B)](t: T):
+    return t.foo()
+
+reveal_type(f(X()))  # C
+```
+
+## keyword packs
+
+`**Kwargs` adds a member for each field of a [keyword-variadic pack](keyword-variadic.md). it
+can be combined with other members, as in `protocol(tag: int; **Kwargs)`:
 
 ```by
 class A[**Kwargs]:
-    def __init__(self, **kwargs: **Kwargs) -> None: ...
+    init(**kwargs: **Kwargs)
+
     def get(self) -> protocol(**Kwargs): ...
 
 a = A(foo=1, bar="x")
 reveal_type(a.get().foo)  # int
 ```
 
-a pack composes with members written out longhand — `protocol(tag: int; **Kwargs)`. an unspecialized pack contributes nothing yet and is carried until it
-is, so a `protocol(**Kwargs)` parameter accepts any argument while the enclosing
-scope is still generic; the requirement materializes at the specialization site
+## `protocol` as a name
 
-## `protocol` is a soft keyword
+`protocol(x)` is still a call of a function named `protocol`. it is a type when the first thing
+in the parentheses is `def`, `let` or `name: T`. in a `.by` file, `protocol(**Pack)` is a type too
 
-`protocol(x)` is still a call to something named `protocol`. only a
-parenthesized list whose first member is unambiguously a member declaration —
-`def`, or `name: T` — reads as an inline protocol, in any file. a leading
-`**Pack` is the exception: `protocol(**kwargs)` is also an ordinary call, so it
-only reads as a member list in a `.by` file
+## transpilation
 
-## display
-
-an inline protocol reads back as the members it declares:
+each inline protocol becomes a class at the top of the module, with the same base class as a
+[`protocol`](modifiers.md#class-modifiers):
 
 ```by
-def f(x: protocol(a: int; def m(self) -> str)):
-    reveal_type(x)  # <Protocol with members 'a', 'm'>
+def f(x: protocol(a: int; def m(self) -> str)): ...
 ```
 
-an unspecialized pack shows as the pending splice — `<Protocol with members **Kwargs@A>`
-
-## lowering
-
-each shape is hoisted to one module-level protocol class, on the same base a
-[`protocol`](modifiers.md#class-modifiers) lowers onto. those classes land
-ahead of everything the module defines, and a member can name a class declared
-later, so member types are emitted as forward references:
+transpiles to:
 
 ```python
-class _Protocol_<hash>(_ByProtocol):
+class _Protocol_66269af6(_ByProtocol):
     a: "int"
     def m(self) -> "str": ...
+
+def f(x: _Protocol_66269af6): ...
 ```
 
-a `**Kwargs` splice has no members to erase to — they are only known at the
-specialization site, and python erases type arguments anyway — so it
-contributes nothing to the generated class
-
-a member naming a type variable is rewritten to the mangled name the
-[generics](generics.md) polyfill gives it below python 3.12, since the hoisted
-class sits outside the scope that declared it. where the type parameters stay
-native syntax, the member reads the parameter off its generic instead —
-`"A.__type_params__[0]"` for the `T` of `class A[T]`
+the members from a `**Kwargs` are left out, because they are not known at runtime

@@ -1,8 +1,7 @@
 # modifiers and visibility
 
-basedpython promotes commonly-used decorators and `typing` annotations into first-class
-keyword modifiers on classes, functions, and assignments. the surface keywords replace
-boilerplate decorator/annotation pairs at transpile time:
+classes, functions and assignments can have modifiers. they replace common decorators and
+annotations:
 
 ```by
 data class Point:
@@ -19,8 +18,7 @@ transpiles to:
 
 ```python
 from dataclasses import dataclass
-from typing import Final
-from typing_extensions import override
+from typing import Final, override
 
 @dataclass(slots=True)
 class Point:
@@ -36,110 +34,89 @@ ORIGIN: Final = Point(0, 0)
 
 ## class modifiers
 
-| basedpython             | Python output                                             |
-| ----------------------- | --------------------------------------------------------- |
-| `final class Foo`       | `@final` + `class Foo`                                    |
-| `abstract class Foo`    | `class Foo` (keyword stripped, no decorator)              |
-| `open class Foo`        | `class Foo` (keyword stripped, no decorator)              |
-| `data class Foo`        | `@dataclass(slots=True)` + `class Foo`                    |
-| `frozen data class Foo` | `@dataclass(frozen=True, slots=True)` + `class Foo`       |
-| `protocol Foo`          | `class Foo` on a protocol base (see below)                |
-| `sealed class Foo`      | `class Foo` + `Foo.__sealed_members__` built per subclass |
+| basedpython             | python                                                |
+| ----------------------- | ----------------------------------------------------- |
+| `final class Foo`       | `@final` and `class Foo`                              |
+| `abstract class Foo`    | `class Foo`                                           |
+| `open class Foo`        | `class Foo`                                           |
+| `data class Foo`        | `@dataclass(slots=True)` and `class Foo`              |
+| `frozen data class Foo` | `@dataclass(frozen=True, slots=True)` and `class Foo` |
+| `protocol Foo`          | `class Foo` with a [protocol base](#protocols)        |
+| `sealed class Foo`      | `class Foo` with a list of its subclasses             |
 
-`dataclass(slots=True)` is new in python 3.10. below it, a `data class` is
-decorated with a runtime helper that makes it slotted the way that option would.
-the option makes a new class, and before 3.13 it leaves a zero-argument `super()`
-in the class's methods pointing at the class it replaced, where it raises a
-`TypeError`. so below 3.13 a `data class` whose body names `super` or `__class__`
-is given the helper too
+- `abstract` marks a class as a base class. a class with an `abstract def` that is not implemented
+    cannot be instantiated (`abstract-class-instantiation`). `abstract` on a class without one does
+    not prevent it
+- `open` marks a class as meant to be subclassed
+- neither `abstract` nor `open` changes the class at runtime
+- a `sealed` class can only be subclassed in the same workspace. see [sealed classes](sealed-classes.md)
+- `enum class` is a declaration of its own. see [enums](enums.md)
 
-`abstract` is a marker for the type checker; it has no runtime decorator.
-`open` is the inverse of `final` — a marker that the class is intended to be
-subclassed. neither emits a runtime artefact
+### data classes
 
-`sealed` declares a closed subclass hierarchy — see
-[sealed classes](sealed-classes.md)
+`dataclass(slots=True)` needs python 3.10. for earlier versions, and for a class that uses
+`super` or `__class__` before python 3.13, the output has a helper that adds the slots
 
-a `protocol` is a base made for the type checker: a value is one by its
-members, which no runtime test can see. so it lowers onto basedpython's own
-runtime base, which marks the class a protocol and records its members, and does
-nothing else: it has no metaclass and takes no part in making an instance. so a
-class implementing a protocol stays an ordinary class, mixed with an ABC or an
-enum as much as anything, and a protocol extends a protocol from another
-basedpython package. `is` tests a value against a protocol member by member.
+the fields of a `frozen data class` are read-only, so the class is
+[covariant](variance.md) in their types:
 
-that base is not `typing.Protocol`, and the two don't mix: a `protocol` can't
-extend a `typing` protocol, which includes every protocol of the standard
-library's stubs, and a `typing` protocol can't extend a `protocol`. another
-checker reading the python doesn't know the base either. for python other tools
-read, or a protocol that has to extend a `typing` one, `lowering.compatibility`
-lowers a `protocol` onto `typing.Protocol` instead:
+```by
+frozen data class D[T]:
+    t: T
+
+d: D[object] = D[int](t=1)
+```
+
+a `data class` that is not frozen is invariant. the rule also applies to
+`@dataclass(frozen=True)`, to a class with a `@dataclass_transform(frozen_default=True)` base,
+to a frozen pydantic model, and to a pydantic field with `Field(frozen=True)`
+
+### protocols
+
+a `protocol` has a base class from basedpython, and not `typing.Protocol`:
+
+- it has no metaclass, so a class that implements it can also have an ABC or an enum as a base
+- `is` tests a value against each member of the protocol
+- a `protocol` cannot extend a `typing` protocol, such as `Sized`, and a `typing` protocol
+    cannot extend a `protocol` (`invalid-protocol`)
+- other type checkers do not know the base
+
+to use `typing.Protocol` in the output:
 
 ```toml
 [tool.basedpython.lowering]
 compatibility = true
 ```
 
-`runtime_checkable` tests a protocol by its member names alone, and is
-reported as a `runtime-checkable` warning. it only takes `typing.Protocol`, so on
-a `protocol` it is also an `invalid-argument-type` error unless
-`lowering.compatibility` is set
-
-`frozen data class` rejects every attribute write after construction, so its
-fields are read-only and the class is inferred [covariant](variance.md) in
-their types:
-
-```by
-frozen data class D[T]:
-    t: T
-
-d: D[object] = D[int](t=1)   # ok — `D` is covariant in `T`
-```
-
-a plain `data class` is mutable, so it stays invariant. the same rule applies
-to any frozen dataclass-like class: `@dataclass(frozen=True)`, a
-`@dataclass_transform(frozen_default=True)` base, a frozen pydantic model, and
-individual pydantic fields marked `Field(frozen=True)`
-
-`enum class` is not a modifier but its own declaration form — see
-[based enums](enums.md)
+`runtime_checkable` makes `isinstance` test a protocol only by the names of its members, and is
+reported as a `runtime-checkable` warning. on a `protocol` it is an `invalid-argument-type`
+error, unless `compatibility` is set
 
 ## function modifiers
 
-| basedpython      | Python output                     |
-| ---------------- | --------------------------------- |
-| `final def m`    | `@final def m`                    |
-| `abstract def m` | `@abstractmethod def m`           |
-| `override def m` | `@override def m`                 |
-| `static def m`   | `@staticmethod def m`             |
-| `class def m`    | `@classmethod def m`              |
-| `required init`  | `def __init__` (keyword stripped) |
+| basedpython      | python                        |
+| ---------------- | ----------------------------- |
+| `final def m`    | `@final` and `def m`          |
+| `abstract def m` | `@abstractmethod` and `def m` |
+| `override def m` | `@override` and `def m`       |
+| `static def m`   | `@staticmethod` and `def m`   |
+| `class def m`    | `@classmethod` and `def m`    |
+| `required init`  | `def __init__`                |
 
-`override` is sourced from `typing` on 3.12+ and `typing_extensions` below.
-`abstract def` with no body is filled in with `: raise NotImplementedError`
-instead of the usual `: ...`
+- `override` is imported from `typing` for python 3.12 and later, and from
+    `typing_extensions` before that
+- an `abstract def` without a body raises `NotImplementedError`
+- `required` can only be used on a constructor. see [required init](required-init.md)
 
-`required` goes on a constructor only, and promises every subclass can be built
-with its arguments — see [required init](required-init.md)
-
-`override`, `static` and `class` are *method* modifiers: they say how a class
-dispatches one of its members, or that the member replaces one it inherits. a
-`def` that no class body owns is not a member of anything, so writing one on it
-is an error:
+`final`, `override`, `static` and `class` can only be used on a method:
 
 ```by
-static def helper()   # error: `static` is only a modifier on a method
+static def helper()  # error: `static` is only a modifier on a method
 ```
 
-`final`, `abstract` and the visibility keywords read on a function wherever it
-is written
+### abstract methods in multiple inheritance
 
-### a class mixed in later implements an abstract method
-
-python looks a method up in the first class of the MRO that defines it, so in
-`class E(D, Impl)` an abstract `D.greet` is found before `Impl.greet`, and `E`
-is abstract. an `abstract def` reads through to the next definition in the MRO
-instead, so `Impl` implements it:
+an `abstract def` can be implemented by a class that comes later in the bases:
 
 ```by
 abstract class D:
@@ -154,10 +131,11 @@ class E(D, Impl)
 E().greet()  # "hi"
 ```
 
-the classes the declaring class inherits from are skipped: an `abstract def`
-that overrides one of their methods declares it abstract again, so their
-definition is not an implementation. that includes what every class inherits
-from `object`:
+with python's `@abstractmethod`, `E` would be abstract. the implementation has to match the
+signature of the abstract method (`incompatible-method-override`)
+
+a method that the abstract class itself inherits is not an implementation. this includes the
+methods of `object`:
 
 ```by
 abstract class Named:
@@ -165,101 +143,94 @@ abstract class Named:
 
 class Anonymous(Named)
 
-Anonymous()  # error: `__str__` is unimplemented
+Anonymous()  # error: [abstract-class-instantiation]
 ```
 
-an implementation found this way is checked against the abstract method's
-signature, which is what calls through `E` are checked against. with nothing
-to read through to, the method's own body runs. a method made abstract with
-`@abstractmethod` is looked up the way python looks it up, and so is one in a
-stub: nothing a stub declares runs, so its `abstract def` is `@abstractmethod`
+a method with `@abstractmethod`, and an `abstract def` in a stub, behave as in python
 
-## let / var / class-var / newtype
+## variables
 
-| basedpython                 | Python output                          |
-| --------------------------- | -------------------------------------- |
-| `let MAX = 100`             | `MAX: Final = 100`                     |
-| `let x: int`                | `x: Final[int]`                        |
-| `let x`                     | `x: Final`                             |
-| `var x = 1`                 | `x = 1`                                |
-| `var x: int = 1`            | `x: int = 1`                           |
-| `var x: int`                | `x: int`                               |
-| `class count = 0`           | `count: ClassVar = 0` (inside a class) |
-| `class var count: int`      | `count: ClassVar[int]`                 |
-| `class let ORIGIN: P = P()` | `ORIGIN: Final[P] = P()`               |
-| `newtype UserId = int`      | `UserId = NewType("UserId", int)`      |
+| basedpython                 | python                            |
+| --------------------------- | --------------------------------- |
+| `let MAX = 100`             | `MAX: Final = 100`                |
+| `let x: int`                | `x: Final[int]`                   |
+| `let x`                     | `x: Final`                        |
+| `var x = 1`                 | `x = 1`                           |
+| `var x: int = 1`            | `x: int = 1`                      |
+| `var x: int`                | `x: int`                          |
+| `class count = 0`           | `count: ClassVar = 0`             |
+| `class var count: int`      | `count: ClassVar[int]`            |
+| `class let ORIGIN: P = P()` | `ORIGIN: Final[P] = P()`          |
+| `newtype UserId = int`      | `UserId = NewType("UserId", int)` |
 
-`let` works at module and class scope. inside a class, `class x = ...` is the
-class-variable form (distinct from the regular `let x = ...` which is `Final`).
-the initializer may be omitted: `let x: int` declares a read-only attribute and
-a bare `let x` an uninitialized `Final`, both bound by a single later assignment.
-`newtype` introduces a distinct `typing.NewType`-backed type at module scope. in a class body
-its name is qualified by the classes it stands in, `NewType("Config.UserId", int)`, which is the
-name pickle finds it by
+a variable that is declared in a block, such as the body of an `if`, only exists in that block.
+see [block scoping](block-scoping.md)
 
-a `let` or `var` written inside a block — an `if` body, a loop body, a `try` clause —
-belongs to that block and is gone after it. see [block scoping](block-scoping.md)
+### let
 
-`class var x: T` is the same class variable with its type *declared* rather than
-read off a value, which is the only form a stub can write. `class let x: T = v`
-is the read-only one — python spells that `Final`, which in a class body cannot
-be reassigned through the class or an instance. a `class let` needs a value:
-`__init__` binds an instance, so there is no later place for one to arrive.
-`class` is a class-body modifier — at module scope there is no class for the
-variable to belong to, and it is an error there
+`let` declares a variable that cannot be assigned again. without a value, it has to be assigned
+once later:
 
-## var
+```by
+let x: int
+x = 1
+x = 2  # error: [invalid-assignment]
+```
 
-`var` is the mutable counterpart of `let`: it marks the declaration site of a
-variable and nothing else. the keyword is stripped at transpile time and the
-statement means exactly what the assignment under it means — no `Final`, and an
-untyped `var` puts no declared type on the name:
+in a class body, a `let` with both a type and a value has no `Final` in the output:
+`let x: int = 1` transpiles to `x: int = 1`. the type checker still reports an assignment to it
+
+### var
+
+`var` declares a variable that can be assigned again:
 
 ```by
 var count = 0
-count = 1        # fine; `let count = 0` would reject this
+count = 1
 
 var name: str = ""
-name = 1         # error: `str` is declared
+name = 1  # error: [invalid-assignment]
 ```
 
-`var` works at module, class, and function scope, and composes with the
-modifier keywords (`private var x = 1`). unlike `let`, it may not be written
-bare: `var x` states neither a type nor a value, so there is nothing to declare
-and it is rejected — write `var x: T` or `let x`
+- without a type, `var` does not restrict what can be assigned later
+- `var x` without a type or a value is an error
+- `var` and `let` on a parameter of `init` declare an attribute. see
+    [init method](init-method.md)
 
-`var` on an `init(...)` parameter is a different feature — the attribute
-shorthand described in [init method](init-method.md)
+### class variables
+
+`class x = 0`, `class var` and `class let` declare a variable of the class. they can only be
+used in a class body. a `class let` cannot be assigned again, and needs a value
+
+### newtype
+
+`newtype` declares a distinct type that is based on another one. in a class body, the name in
+the output includes the class, as in `NewType("Config.UserId", int)`, so that pickle can find it
 
 ## assignment modifiers
 
-`override`, `final override`, and `abstract` may also appear on assignments
-and annotated assignments. the modifier keyword is stripped at transpile time:
+`override`, `final override` and `abstract` can be used on an assignment. they are only used by
+the type checker:
 
-| basedpython            | Python output |
-| ---------------------- | ------------- |
-| `override x = 1`       | `x = 1`       |
-| `final override x = 1` | `x = 1`       |
-| `abstract x: T`        | `x: T`        |
+| basedpython            | python  |
+| ---------------------- | ------- |
+| `override x = 1`       | `x = 1` |
+| `final override x = 1` | `x = 1` |
+| `abstract x: T`        | `x: T`  |
 
-these are compile-time-only markers — they constrain how the symbol is
-checked but emit no runtime artefact
-
-a bare `final x = 1` (with no `override`) is not an assignment modifier: it would
-strip to a plain `x = 1` and declare nothing final. outside a class body ty
-rejects it with `final-on-variable` and points you to `let`, which lowers to
-`Final`. inside a class body it is a plain attribute, matching `let` there, and
-is not flagged
+`final x = 1` outside of a class is an error (`final-on-variable`). use `let`
 
 ## public and module exports
 
-a module exports every module-level name it binds itself, other than a `private` one or one
-that starts with `_`, and `public` spells that default:
+every name that a module defines is exported, unless it is `private` or starts with an
+underscore. `public` can be written, and has no effect:
 
 ```by
 def api(): ...
 public def also_exported(): ...
 private def helper(): ...
+
+helper()
 ```
 
 transpiles to:
@@ -268,41 +239,34 @@ transpiles to:
 def api(): ...
 def also_exported(): ...
 def _helper(): ...
+
+_helper()
 __all__ = ["api", "also_exported"]
 ```
 
-the generated `__all__`, and what else a module exports, is described in
-[module exports](export-imports.md). inside a class body `public` is stripped too: a class
-member is public unless it is `private` or `protected`
+`export` is not a modifier for a declaration. `export def f()` is a syntax error. see
+[module exports](export-imports.md)
 
-`export` is not a declaration modifier, since every name is exported unless it is `private`.
-`export def f()` is a syntax error, and `export` is kept only for imports, `from x export y`
+### private module members
 
-a module-level `private` strips the keyword and gives the symbol a leading
-underscore at the definition site *and* every same-module call site. a name that
-already has one keeps it — a second would make it a `__name`, which python
-name-mangles wherever a class body reads it. when the module already has the
-underscored name — its own `_helper`, or one the lowering binds — the symbol is
-emitted as `_helper2` instead, so it never takes over a name the module has. it
-is left out of the module's exports, and another module that imports it is reported
-by `private-import`
+`private` works on a function, class, type alias or variable of a module. using it from another
+module is an error:
 
-a module-level `private` works on a variable exactly as it does on a function,
-class or type alias — `private count: int = 0` is emitted as `_count`, and so is
-every reference to it in the module. a parameter, local or class attribute that
-merely shares the name is a different binding and keeps it. reaching a private
-symbol as an attribute of its module from another one (`helpers.count`) is
-`inaccessible-member`, for the same reason importing it is `private-import`
+| rule                  | reported for                              |
+| --------------------- | ----------------------------------------- |
+| `private-import`      | `from helpers import count`               |
+| `inaccessible-member` | `helpers.count`                           |
+| `private-export`      | listing `count` in the module's `__all__` |
 
-the rename follows the symbol wherever the module binds it again — a `def` or
-`class` of the same name, an import (`from m import count` becomes `from m import count as _count`), an `except ... as count`, a `match` capture, and a `global count`
-in a function. a dotted `import count.sub` binds its top-level package, which no
-alias can keep under `_count`, so it is an error. a private symbol is left out of
-`from m import *`, and listing one in `__all__` is `private-export`
+the name starts with an underscore in the output, everywhere in the module. a name that already
+starts with an underscore is kept. if the module already has a `_helper`, a private `helper`
+becomes `_helper2`
+
+`import count.sub` in a module with a private `count` is an error (`invalid-visibility`)
 
 ## private and protected
 
-`private` and `protected` say who may reach a class member:
+`private` and `protected` limit where a class member can be used:
 
 ```by
 class Account:
@@ -315,51 +279,29 @@ class Account:
 
 class Savings(Account):
     def bonus(self) -> float:
-        return self.rate * 2        # `protected` — a subclass may
-```
+        return self.rate * 2
 
-- **`private`** — only the declaring class's own body
-- **`protected`** — that, and the body of any subclass
 
-reaching one from anywhere else is `inaccessible-member`:
-
-```by
 def audit(account: Account) -> int:
-    return account.balance  # error: `balance` is private to `Account`
+    return account.balance  # error: [inaccessible-member]
 ```
 
-the keywords work on every kind of member — a `def`, an attribute, a nested
-class, a [property](properties.md), an [`init`](init-method.md) parameter — and
-the member is written by the name it was declared with wherever it may be
-reached. what changes is the name it is *emitted* under, because that is the only
-enforcement python itself offers: `private` becomes `__name`, which python
-name-mangles per class, and `protected` becomes `_name`, the convention python
-uses for the same thing. a member no widened view can reach is also what
-[safe variance](safe-variance.md) rests on
+| modifier    | can be used in               | name in the output |
+| ----------- | ---------------------------- | ------------------ |
+| `private`   | the class                    | `__name`           |
+| `protected` | the class and its subclasses | `_name`            |
 
-the mangled name is spelled out at the access site — `self.helper()` becomes
-`self._A__helper()`. python mangles lexically, so a bare `self.__helper` written
-in a nested scope would name whatever class encloses it, and the full spelling
-names the same attribute from every one of them
+in the source, the member always has the name that it was declared with. python
+[mangles](https://docs.python.org/3/reference/expressions.html#private-name-mangling) a name
+that starts with two underscores, so outside of the declaration `self.balance` transpiles to
+`self._Account__balance`
 
-a visibility keyword on a name python looks up verbatim — a dunder, or `_` — is
-reported as having no effect. mangling applies only to a name with at most one
-trailing underscore, so renaming would change what the member *is* rather than
-who can reach it, and leaving it alone would make the modifier do nothing. the
-one dunder where the keyword says something is
-[`init`](init-method.md#private-constructors), which is checked at the
-construction site instead
+they can be used on:
 
-`protected` needs a class for the "and its subclasses" half to mean anything, so
-it is only a modifier on a class member:
-
-```by
-protected def helper(): ...   # error: `protected` is only a modifier on a class member
-```
-
-a class variable takes one modifier besides its own `class` keyword — a
-visibility keyword, which composes with any declaration. the class reaches it
-through the class object as readily as through an instance:
+- methods, attributes, nested classes and [properties](properties.md)
+- [parameters of `init`](init-method.md), and [`init`](init-method.md#private-constructors)
+    itself
+- class variables:
 
 ```by
 class Counter:
@@ -371,9 +313,7 @@ class Counter:
         return cls.made + cls.LIMIT
 ```
 
-a `type` alias declared in a class body takes `private` too, and is a private
-member like any other: the class's own body and its methods' signatures may name
-it, and nothing else may, a subclass included
+- type aliases:
 
 ```by
 class Shape:
@@ -384,21 +324,20 @@ class Shape:
     def area(self) -> Size:
         return self.width ** 2
 
-def measure(shape: Shape) -> Shape.Size: ...  # error: `Size` is private to `Shape`
+def measure(shape: Shape) -> Shape.Size: ...  # error: [inaccessible-member]
 ```
 
-it is emitted as `type __Size`, and every reference to it as the mangled
-`_Shape__Size`, so an annotation python keeps as a string still names it
+the names in `__slots__`, `__match_args__` and class patterns such as `case Point(x=0)` are also
+changed in the output
+
+`protected` can only be used in a class. neither can be used on a variable in a function
+
+private members are also used by [safe variance](safe-variance.md)
 
 ### visibility and inheritance
 
-a visibility keyword decides the name the member is emitted under, so a member
-emitted under a different name from the one it inherits does not override it.
-it sits beside it, and the inherited member is still what a call finds — which is
-never what the declaration looks like it does, so it is
-`invalid-override-visibility`. that happens in two ways: a keyword declaring the
-member narrower than what it inherits, and a plain declaration over an inherited
-`protected` member
+an override has to have the same visibility as the member that it overrides
+(`invalid-override-visibility`):
 
 ```by
 class A:
@@ -410,17 +349,15 @@ class A:
 
 
 class B(A):
-    private def f(self) -> int:  # error: `f` is public on `A`
+    private def f(self) -> int:  # error: `f` is public in `A`
         return 2
 
-    def g(self) -> int:          # error: `g` is protected on `A`
+    def g(self) -> int:          # error: `g` is protected in `A`
         return 2
 ```
 
-a `private` member is the exception on the other side. two `private` members that
-share a name are mangled apart, so neither overrides the other and neither has to
-match the other's signature, and a subclass is free to declare a public member
-under a name its base kept private:
+a `private` member is not inherited, so a subclass can declare an unrelated member with the same
+name:
 
 ```by
 class Base:
@@ -429,72 +366,48 @@ class Base:
 
 
 class Derived(Base):
-    def step(self) -> str:      # a new member, not a replacement
+    def step(self) -> str:
         return "x"
 ```
 
-a `protected` member keeps one name across the hierarchy, so it overrides like
-any other member and is checked like one
+### where a visibility modifier cannot be used
 
-the emitted name can already belong to another member — the class's own, a base
-class's or a subclass's. at runtime one of the two would replace the other, while
-both still looked distinct, so that is `invalid-visibility`:
+these are errors (`invalid-visibility`):
+
+- a field of a dataclass, named tuple or typed dict
+- an enum member
+- `private` on an abstract method
+- a member whose name in the output is already used:
 
 ```by
 class A:
     def _m(self) -> int:
         return 1
 
-    protected def m(self) -> int:  # error: `m` cannot be `protected` here: `_m` is taken
+    protected def m(self) -> int:  # error: `_m` is taken
         return 2
 ```
 
-the same holds for `private` beside a name python mangles to the same attribute
-(`def __m` in `A` is stored as `_A__m`), and for two `private` members of
-classes that share a name
+on some names a visibility modifier has no effect, which is also an error
+(`ineffective-private`):
 
-### names a member is looked up by
+- a dunder, other than `init`
+- `protected` on a name that starts with two underscores
+- `private` in a class whose name only has underscores
 
-a visibility keyword renames every place a member is named, not only attribute
-accesses: a bare name in the class body (`y = x + 1`, `@size.setter`), a string in
-`__slots__` or `__match_args__`, and a keyword in a class pattern (`case Point(x=0)`). each is spelled the way that position needs — `__slots__` takes the
-class-body spelling python mangles, `__match_args__` and a pattern keyword the one
-`getattr` reaches
+## a leading underscore means unused
 
-### where a visibility keyword cannot go
-
-some names are how the class works at runtime, and renaming them would change what
-the class does rather than who can reach it. a visibility keyword on one is
-`invalid-visibility`:
-
-- a field of a dataclass-like class, a named tuple or a typed dict — the field's
-    name is its constructor's keyword, or its key
-- an enum member — its name is how the enum looks it up
-- an abstract method — a `private` one is renamed per class, so no subclass could
-    ever override it
-
-a keyword that cannot act on its name is `ineffective-private`: a dunder, `protected`
-on a name that already starts with `__` (python mangles it, which makes it private),
-and `private` in a class named only with underscores (python mangles nothing there)
-
-a visibility keyword says who may reach a class member, or marks a module-level
-declaration as the module's own. a declaration inside a function body is a local,
-which nothing outside the function reaches anyway, so a keyword on one is an error
-
-### a leading underscore means unused
-
-privacy is spelled with `private` and `protected`, so in a `.by` file a leading
-underscore says only that a name is unused. using one is `used-underscore-name`, a
-warning:
+in a `.by` file, a name that starts with an underscore is an unused name. using one is a warning
+(`used-underscore-name`):
 
 ```by
 def _parse(text: str) -> int:
     return int(text)
 
-_parse("1")  # warning: `_parse` is used, but its leading underscore marks it unused
+_parse("1")  # warning: [used-underscore-name]
 ```
 
-drop the underscore, or say what the underscore stood for:
+remove the underscore, or use `private`:
 
 ```by
 private def parse(text: str) -> int:
@@ -503,50 +416,33 @@ private def parse(text: str) -> int:
 parse("1")
 ```
 
-on a class member the keyword to reach for is `protected`, not `private`: both draw
-a boundary, but `private` is emitted as `__name`, which python mangles, while
-`protected` is emitted as `_name` — the name python code already reads it by
+for a class member, use `protected`. it keeps the name `_parse` in the output
 
-every use of a name the `.by` source spelled is reported: a variable, a parameter,
-a function or class, a module of a `.by` package, an import from another `.by`
-module, a keyword argument naming a parameter or a dataclass field, the target of a
-`del`, and a member of a `.by` class — whether it is read through `self`,
-`super()`, an instance, the class, a class pattern keyword, an `extension`, an
-[inline protocol](inline-protocol.md), or a [trailing lambda
-block](trailing-lambdas.md)
+the rule applies to variables, parameters, functions, classes, modules, imports, keyword
+arguments and class members. it does not apply to:
 
-a name someone else spelled is left alone, because it is not yours to rename:
+- `_` and dunders
+- a name that is declared in python or in a stub, such as `sys._getframe`
+- an override of such a name, such as `_missing_` in an enum
+- a member of a class that has a base that cannot be resolved
+- a name that basedpython defines, such as `field` in a property, `_0` in an
+    [enum](enums.md) variant, or the assignment of an [`init(let _x: int)`](init-method.md)
 
-- a name declared in python or a stub — a library's `_internal`, a named tuple's
-    `_asdict`, `sys._getframe`
-- an override of a member a python or stub base class declares — `_missing_` on
-    an enum keeps the name `Enum` gave it
-- a member of a class whose bases cannot all be resolved, which may declare it
-- a name basedpython spells for you — a property's `field` storage, the `_0`
-    fields of an [enum](enums.md) variant, the `self._x = _x` an
-    [`init(let _x: int)`](init-method.md) stands for
-- `_` and dunders, which python gives meanings of their own
+an alias counts as a name of its own. `from lib import helper as _helper` is reported where
+`_helper` is used. `from helpers import _parse as parse` is reported at the import
 
-an import alias spells a name of its own: `from lib import helper as _helper` is
-reported where `_helper` is used, and `from helpers import _parse as parse` only
-at the import. a `.py` file keeps python's convention and is never reported
-
-python converted with [`by transpile --reverse`](../cli-reference.md) keeps the
-names it was written with, underscores included, so a converted file reports every
-use of one. that is the question worth answering once per name: rename it, or say
-`protected` or `private` and keep the python spelling the keyword emits
+python files are not checked. a file converted with
+[`by transpile --reverse`](../cli-reference.md) keeps its names, so the names with an underscore
+are reported after the conversion
 
 ## inlay hints
 
-a method that overrides a superclass member without saying so gets an
-`override` inlay hint, written where the modifier would go. the hint navigates
-to the superclass it overrides:
+a method that overrides another one without `override` has an inlay hint. the hint links to the
+class that it overrides:
 
 ```by
 class B(A):
     ⟨override ⟩def f(self): ...
 ```
 
-constructor-like methods (`__init__`, `__new__`, `__post_init__`,
-`__init_subclass__`) and name-mangled private methods are exempt, matching
-`missing-override-decorator`
+`__init__`, `__new__`, `__post_init__`, `__init_subclass__` and private methods have no hint

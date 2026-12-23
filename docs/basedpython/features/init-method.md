@@ -1,13 +1,11 @@
 # init method shorthand
 
-basedpython lets a class declare its constructor with the bare keyword `init`
-instead of `def __init__`. parameters prefixed with `let` are auto-assigned to
-`self.<name>` at the top of the method body, so the constructor and the
-instance-attribute declarations share a single signature
+`init` declares a constructor. a parameter with `let` or `var` is also assigned to an
+attribute:
 
 ```by
 class Point:
-    init(self, let x: int, let y: int)
+    init(let x: int, let y: int)
 ```
 
 transpiles to:
@@ -19,98 +17,56 @@ class Point:
         self.y: int = y
 ```
 
-## scope
+`self` can be written as the first parameter, or left out as here. `init` only has this meaning
+in a class body, so `init(...)` elsewhere is a function call
 
-`init(...)` is only recognised inside a class body. at module scope
-`init(...)` is still an ordinary function call expression. the parser tracks
-class nesting so the keyword does not leak into module-level call sites
+## a body
 
-## bodyless and body forms
-
-both shapes are accepted:
+the body is optional. the attributes are assigned before it runs:
 
 ```by
-class A:
-    init(self, let a: int, b: str)
-```
-
-```by
-class B:
-    init(self, a: int):
-        self.b = str(a)
-```
-
-a bodyless `init(...)` is filled in with `: ...` when no `let` parameter
-produces a body line. body-bearing `init(...)` keeps the user's statements;
-`let` self-assignments are prepended ahead of them
-
-## defaults
-
-a parameter default is lowered exactly as it is on a `def`. a default that is
-constructed rather than a constant is re-evaluated per call rather than shared
-between every instance, and a required parameter may follow a defaulted one:
-
-```by
-class Fight:
-    init(
-        let seen: set[int] = set(),
-        let last: int,
-    )
-```
-
-```python
-class Fight:
-    def __init__(self, seen: set[int] = _MISSING, last: int = _MISSING2):
-        if seen is _MISSING:
-            seen = set()
-        if last is _MISSING2:
-            raise TypeError("__init__() missing required argument: 'last'")
-        self.seen: set[int] = seen
-        self.last: int = last
+class Circle:
+    init(let radius: float):
+        self.area = 3.14 * radius * radius
 ```
 
 ## `let` parameter modifier
 
-`let` may appear on any positional, positional-only, keyword-only, `*args`,
-or `**kwargs` parameter inside `init`. each `let` parameter emits a
-self-assignment using the parameter's annotation (`self.<name>: <ann> = <name>`)
-or, if unannotated, a bare assignment (`self.<name> = <name>`)
-
-a non-`let` parameter is just a parameter — no attribute is created for it
-
-the attribute is read-only, exactly as a class-body `let a: int` is: the
-constructor binds it and nothing else may write it
+`let` creates a read-only attribute. it can only be assigned by the constructor:
 
 ```by
 class A:
     init(let a: int)
 
-A(1).a = 2  # rejected
+A(1).a = 2  # error: [invalid-assignment]
 ```
 
-that is what lets a class be covariant in a type parameter it only stores —
-a widened view cannot corrupt an attribute nothing can write to:
+`var` creates an attribute that can be assigned. a parameter with neither creates no attribute
+
+this affects [variance](variance.md). a generic class that only stores a value in a `let`
+attribute is covariant, and one with a `var` attribute is invariant:
 
 ```by
 class Box[T]:
     init(let t: T)
 
-def _(box: Box[int]):
-    widened: Box[object] = box
+def f(box: Box[int]):
+    widened: Box[object] = box  # an error if `t` is a `var`
 ```
 
-## `var` and visibility modifiers
+`let` and `var` can be used on positional-only and keyword-only parameters too. on `*args` and
+`**kwargs` the attribute is assigned, but the type checker does not know about it
 
-`var` is the mutable counterpart of `let`; on an `init` parameter it
-self-assigns identically, but the attribute stays writable — and a class that
-stores one is invariant in its type. a visibility modifier — `private`,
-`protected` or `public` — may precede `let` / `var`. it decides who may reach the
-attribute, exactly as it does on a class-body declaration, and the parameter
-itself keeps the name it was declared with:
+## visibility
+
+`private`, `protected` or `public` before `let` or `var` sets the visibility of the attribute:
 
 ```by
 class A:
     init(private var a: int)
+
+    def get(self) -> int:
+        return self.a
 ```
 
 transpiles to:
@@ -119,42 +75,53 @@ transpiles to:
 class A:
     def __init__(self, a: int):
         self.__a: int = a
+
+    def get(self) -> int:
+        return self._A__a
 ```
 
-the class's own body reaches the attribute by the name the parameter wrote —
-`self.a` — and the lowering spells out the mangled one. see
-[modifiers](modifiers.md#private-and-protected)
+see [modifiers](modifiers.md#private-and-protected). a visibility modifier without `let` or
+`var` is an error, and so is any other modifier on a parameter
 
-a visibility modifier without `let` / `var` has no attribute to name, and any
-other modifier keyword (`final`, `abstract`, …) is meaningless in this
-position — both are reported as errors
+## defaults
+
+a default that is not a constant is [evaluated on every call](mutable-defaults.md), and a
+required parameter can come after one with a default, as in any other function:
+
+```by
+class Fight:
+    init(
+        let seen: set[int] = set(),
+        let last: int,
+    )
+
+Fight(last=1)
+```
 
 ## modifiers
 
-a modifier chain in front of `init` applies to the constructor exactly as it
-would to the `def __init__` it stands for:
+a modifier before `init` applies to the constructor:
 
 ```by
 class A:
     final init(let a: int)
 ```
 
-```python
-from typing import final
+transpiles to:
 
+```python
 class A:
     @final
     def __init__(self, a: int):
         self.a: int = a
 ```
 
-`static` and the `class def` classmethod modifier say which kind of function a
-`def` is, and a constructor is neither, so they are rejected
+`static` and `class` are not allowed
 
 ## private constructors
 
-`private init` means the class decides how its instances are made: its own body
-may construct it, and nothing else may. that is what a factory method rests on
+a class with a `private init` can only be constructed in its own body, for example by a factory
+method:
 
 ```by
 class Id:
@@ -164,30 +131,13 @@ class Id:
     def parse(cls, text: str) -> Id:
         return Id(text.strip())
 
-Id("x")  # rejected
+Id("x")  # error: [private-constructor]
 ```
 
-a subclass is outside the base's body like any other caller, so it may neither
-construct the base nor — while it inherits the private constructor — be
-constructed itself. declaring an `init` of its own makes it constructible again
+a subclass cannot construct it either. a subclass that inherits the private constructor cannot
+be constructed at all, and one that declares its own `init` can
 
-the guarantee is over the class's own name. a `type[Id]` may hold a subclass,
-and a subclass is free to declare a constructor of its own, so calling one is not
-refused
-
-```by
-def build(cls: type[Id]) -> Id:
-    return cls()  # allowed
-```
-
-unlike an ordinary `private` method, the emitted `__init__` is not renamed:
-python calls a constructor by its exact name, so there is no spelling that would
-hide it and leave the class constructible. a private constructor is a static
-guarantee rather than a runtime one
-
-`protected init` draws the boundary one step wider: the declaring class and the
-classes that inherit it may construct it, and nothing else. that is what a base
-class writes when only its subclasses should build one
+with `protected init`, subclasses can also construct the class:
 
 ```by
 class Shape:
@@ -198,30 +148,16 @@ class Square(Shape):
     def make(cls) -> Square:
         return Square(4)
 
-Shape(3)  # rejected
+Shape(3)  # error: [private-constructor]
 ```
 
-## implicit `self`
-
-`self` may be omitted from the parameter list. it is implied, so it is
-injected into the generated `def __init__` signature and `let` / `var`
-attributes and `self` references in the body resolve against it:
+calling a value of type `type[Id]` is allowed, because it could be a subclass with its own
+constructor:
 
 ```by
-class A:
-    init(let a: int)
+def build(cls: type[Id]) -> Id:
+    return cls("x")  # ok
 ```
 
-transpiles to:
-
-```python
-class A:
-    def __init__(self, a: int):
-        self.a: int = a
-```
-
-## why
-
-constructors with `self.x = x; self.y = y` boilerplate are ubiquitous.
-collapsing the parameter list and the attribute declarations into one line
-removes that duplication without depending on `@dataclass` semantics
+the visibility of a constructor is checked by the type checker, and not at runtime. the method
+is still called `__init__` in the output

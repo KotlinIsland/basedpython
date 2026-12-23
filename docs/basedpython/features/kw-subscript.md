@@ -1,6 +1,6 @@
 # keyword arguments in subscripts
 
-basedpython allows keyword arguments inside subscriptions:
+a subscript can have keyword arguments:
 
 ```by
 result = x[a, z=1]
@@ -12,89 +12,53 @@ transpiles to:
 result = x.__getitem__(a, z=1)
 ```
 
-python's subscript grammar doesn't accept keyword args (PEP 637 was rejected),
-so basedpython lowers the call to the explicit `__getitem__` method. positional
-and keyword args are forwarded in source order
+## type arguments
 
-## type subscripts
-
-when the value is a known generic class or type alias, kw subscripts lower to a
-positional type subscript instead of a `__getitem__` call. unbound typevars fall
-back to their declared defaults:
+type arguments can be given by name. a type parameter that is left out gets its default:
 
 ```by
 class A[T = int, R = str]: ...
 
-a: A[T=bool]    # → a: A[bool, str]
-b: A[R=int]     # → b: A[int, int]
-c: A[R=int, T=bool]    # → c: A[bool, int]
+a: A[T=bool]         # → A[bool, str]
+b: A[R=int]          # → A[int, int]
+c: A[R=int, T=bool]  # → A[bool, int]
 ```
 
-ty's type-checking sees the reordered positional form, so type errors point at
-the declared typevar order
-
-## single-arg form
-
-`A[T=int]` (no surrounding tuple) is also accepted for single- and multi-typevar
-classes. For multi-typevar classes the same defaults rule applies; for
-single-typevar classes the keyword name is dropped:
-
-```by
-class B[T]: ...
-b: B[T=int]     # → b: B[int]
-```
+this works for generic classes and type aliases
 
 ## generic functions
 
-a generic function or method takes its type arguments by name the same way,
-binding each keyword to the type parameter it names. positional arguments fill
-the parameters no keyword named, a parameter given nothing takes its default,
-and one without a default has to be given:
+a call of a generic function or method can give its type arguments by name too. positional type
+arguments fill the type parameters that are not named:
 
 ```by
-def pair[T, U = str]() -> object:
+def pair[reified T, reified U = str]() -> object:
     return (T, U)
 
-pair[U=int, T=bytes]()   # T is bytes, U is int
-pair[T=bytes]()          # T is bytes, U is str
+pair[U=int, T=bytes]()  # T is bytes, U is int
+pair[T=bytes]()         # T is bytes, U is str
 ```
 
-a name binds against the signature the call is checked against. an override
-may rename its type parameters, so through the base class a type argument
-reaches the override at the position it named in the base. a
-[keyword-only](type-param-separators.md) one reaches it by name
+a type parameter that has no default has to be given (`invalid-type-arguments`)
 
-with a [keyword-variadic pack](keyword-variadic.md) in the list, every keyword
-is one of the pack's fields instead
+when an override renames a type parameter, a call through the base class uses the name from the
+base class. a [keyword-only](type-param-separators.md) type parameter is passed to the override by
+name, and has to keep its name
 
-## scope
-
-the rewrite fires for any subscription containing at least one keyword binding.
-all-positional subscripts are untouched
-
-## see also
-
-- [type parameter separators](type-param-separators.md) — `/` and `*` restrict which type
-    parameters may be given by name
-- [tuple member access (`expr.N`)](tuple-index.md) — dot-indexing companion form
+in a list with a [keyword-variadic pack](keyword-variadic.md), every name is a field of the pack
 
 ## inlay hints
 
-a positional type argument of a generic with more than one type parameter gets
-that parameter's name as an inlay hint, in the keyword form the subscript would
-take:
+for a generic with more than one type parameter, an editor shows the names of positional type
+arguments:
 
 ```by
 class Cache[Key, Value]: ...
 
-def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]) -> None: ...
+def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
 ```
 
-a subscript that already binds by keyword is left alone, as is a single-typevar
-generic (whose keyword is dropped anyway) and a variadic one
-
-a specialization a hint *renders* rather than annotates is named the same way,
-so both sides of an assignment read alike:
+types in other hints have the names too:
 
 ```by
 class Pair[Key, Value]:
@@ -103,29 +67,26 @@ class Pair[Key, Value]:
 a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
 ```
 
-this is `.by` only — python's subscript grammar has no keyword form, so a hint
-there would spell something the file cannot be written as
+these are only shown in `.by` files
 
 ## editor support
 
-inside the brackets of a generic class, type alias or function, the editor
-treats its type parameters the way it treats a function's parameters in a call:
+inside the brackets of a generic class, type alias or function:
 
 ```by
 class Cache[Key, /, Value = int]: ...
 
-c: Cache[str, Val]  # completes to `Value=`, signature help shows `Cache[Key, /, Value = int]`
+c: Cache[str, Val]  # completes to `Value=`
 ```
 
-- completion offers each type parameter that may be given by name and isn't yet
-    as a keyword field (`Value=`)
-- signature help shows the type parameter list, with its bounds, defaults and
-    separators, and highlights the parameter the type argument at the cursor
-    binds to, whether it is given by position or by name
-- go-to-definition and hover on the name of a keyword field (`Value` in
-    `Cache[str, Value=int]`) reach the type parameter it names
-- find-references and rename on a type parameter include the keyword fields
-    that name it, in every file
+- completion offers the type parameters that can be given by name (`Value=`)
+- signature help shows the list of type parameters, and highlights the current one
+- go-to-definition and hover on a name go to the type parameter
+- find-references and rename on a type parameter include the places that name it
 
-the keyword fields are `.by` only, so a `.py` file gets signature help but no
-keyword completions
+signature help also works in `.py` files
+
+## see also
+
+- [type parameter separators](type-param-separators.md): `/` and `*` restrict which type
+    parameters can be given by name

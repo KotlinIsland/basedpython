@@ -1,34 +1,30 @@
 # non-terminating functions
 
-a function that declares a return type but can never return, because a `while` loop in its body has
-no way out, is reported as `non-terminating-function`
+a function that has a return type, but never returns because of a `while` loop, is a warning
+(`non-terminating-function`):
 
 ```by
-def f() -> int:  # warning: `f` never returns
+def f() -> int:  # warning: [non-terminating-function]
     while True:
         pass
 ```
 
-a call to `f` never finishes, though its signature promises an `int`. `Never` is the return type of
-a function that is meant to run forever, and with it the code after a call is known to be
-unreachable
+a function that is meant to run forever can be declared with `Never`. the type checker then
+treats the code after a call as unreachable:
 
 ```by
-def serve() -> Never:  # ok
+def serve() -> Never:
     while True:
         handle()
 ```
 
-`-> None` is held to the same: it still says that the call finishes
+## when it is reported
 
-## what counts as a way out
-
-a loop can be left when its condition can be false or a `break` can be reached, and a function whose
-loop can hand back a value through `return` returns. a condition need not be a literal for the loop
-to have no way out — a value whose type is always truthy keeps it going as surely as `True` does
+it is reported when the loop has no `break`, has no `return`, and has a condition that is always
+true. the condition can also be a value whose type is always truthy:
 
 ```by
-def first_line() -> str:  # ok — the loop is left through `return`
+def first_line() -> str:  # ok
     while True:
         if line := input():
             return line
@@ -38,7 +34,7 @@ def f(always: tuple[int]) -> int:  # warning: a `tuple[int]` is never empty
         pass
 ```
 
-a loop that may raise is still reported, since it goes round forever when nothing raises
+a loop that can raise an exception is still reported:
 
 ```by
 def wait() -> int:  # warning
@@ -47,9 +43,10 @@ def wait() -> int:  # warning
             raise TimeoutError
 ```
 
-## what is not reported
+`-> None` is reported in the same way
 
-- a function that never returns because it always raises: only a loop that goes round keeps a
-    function from finishing
-- a generator: its call returns before its body runs, so a generator that yields forever is fine
-- a function with no return annotation, or one that declares `Never`
+## when it is not reported
+
+- a function that always raises, without a loop
+- a generator
+- a function without a return type, or with `Never`

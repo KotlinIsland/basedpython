@@ -1,6 +1,6 @@
 # none-coalesce operator
 
-`a ?? b` evaluates to `a` when `a is not None`, otherwise to `b`:
+`a ?? b` is `a`, or `b` when `a` is `None`:
 
 ```by
 name = user.display_name ?? "anonymous"
@@ -12,15 +12,28 @@ transpiles to:
 name = __by_t_0__ if (__by_t_0__ := user.display_name) is not None else "anonymous"
 ```
 
-a compound left operand is bound to a temp by the walrus so it is evaluated
-exactly once. a bare name needs no temp and is repeated directly — `a ?? b` is
+- only `None` is replaced. an empty string, `0` and an empty list are kept
+- the left side is evaluated once
+- the right side is only evaluated when it is needed
+
+when the left side is a variable, the output has no temporary name. `a ?? b` transpiles to
 `a if a is not None else b`
 
-python refuses the walrus in some places: a comprehension's iterable, a
-comprehension in a class body, an annotation, and a generic definition's type
-parameters, bases and `type` value. there the temp is a comprehension variable
-instead, which still evaluates the left operand once and the right one only when
-it is needed:
+## precedence
+
+`??` has the same precedence as `or`, and they group from left to right. `and`, `not`,
+comparisons and arithmetic bind tighter:
+
+```by
+a ?? b or c   # (a ?? b) or c
+a or b ?? c   # (a or b) ?? c
+a ?? b and c  # a ?? (b and c)
+```
+
+## in a comprehension
+
+python does not allow `:=` in some places, such as the iterable of a comprehension. the output
+then uses a comprehension for the temporary name:
 
 ```by
 names = [n for n in user.nicknames ?? []]
@@ -32,26 +45,6 @@ transpiles to:
 names = [n for n in ([__by_t_0__ for __by_t_0__ in (user.nicknames,) if __by_t_0__ is not None] or [[]])[0]]
 ```
 
-## semantics
+## see also
 
-`??` tests `is not None` (identity) — not falsiness. an empty string, zero,
-or an empty list is *not* coalesced. only `None` triggers the fallback
-
-## precedence
-
-`??` has the same precedence as `or` and groups left to right with it. it binds
-looser than `and`, `not`, comparisons and arithmetic, and tighter than a
-conditional expression:
-
-```by
-a ?? b or c   # (a ?? b) or c
-a or b ?? c   # (a or b) ?? c
-a ?? b and c  # a ?? (b and c)
-```
-
-parenthesize when mixing it with boolean operators
-
-## interaction with `?.`
-
-see [optional chaining](optional-chaining.md). `??` and `?.` compose; complex
-left operands are evaluated at most once even when chained
+- [optional chaining](optional-chaining.md): `a?.b`, which can be combined with `??`

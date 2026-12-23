@@ -1,7 +1,6 @@
 # inherited parameter types
 
-an override accepts every call the method it overrides accepts, so a parameter
-it leaves unannotated has the type of the parameter whose arguments it receives:
+a parameter of an override that has no annotation gets its type from the method it overrides:
 
 ```by
 class A:
@@ -11,21 +10,19 @@ class B(A):
     override def f(self, a):
         reveal_type(a)  # int
 
-B().f("s")  # error: invalid-argument-type
+B().f("s")  # error: [invalid-argument-type]
 ```
 
-the body sees that type, and so does every call. an editor shows it as an inlay
-hint where the annotation would go (`ty.inlayHints.inheritedParameterTypes`; see
-[editor features](editor.md)). the emitted python is left unannotated, as it was
-written
+an editor shows the type as an inlay hint (`ty.inlayHints.inheritedParameterTypes`). the
+transpiled output is not annotated
 
-an annotation the override writes always wins
+this applies in `.by` files, and in `.py` files when the types of unannotated parameters are
+inferred there (`infer-unannotated-signatures`). see [sound types](sound-types.md)
 
-## which methods are overridden
+## which method
 
-every class in the MRO that defines the name, the same ones the override checks
-hold the method to. the parameter has to accept the arguments of each, so it
-takes the union of their types:
+the type comes from every base class that defines the method, whether or not the override is
+marked `override`. when there are several, the type is the union:
 
 ```by
 class A:
@@ -38,31 +35,18 @@ class C(A, B):
     override def f(self, a): ...  # a: str | bytes
 ```
 
-where one of them already overrides another, it accepts everything the other
-does, so the union is its own type. a base whose members cannot be known, such
-as `Any`, declares nothing to hold the method to and is passed over; a class
-whose MRO cannot be built has no MRO to search, and inherits nothing. if one of
-the classes declares the name as something other than a method, such as an
-attribute or a property, what it accepts cannot be lined up with the method's
-parameters, and nothing is inherited
+the type arguments of the base class are applied: with `class B(A[int])`, a parameter of type
+`T` in `A` is an `int` in `B`
 
-which methods are overridden is a fact about the class, so it holds whether or
-not the method says `override` — leaving the keyword out is reported on its
-own, as `missing-override-decorator`
+constructors do not inherit parameter types. this covers `__init__`, `__new__`,
+`__post_init__` and `__init_subclass__`
 
-each method is read as the class sees it, so a base specialized in the class
-header passes its type arguments down: `class B(A[int])` reads `A`'s `T` as
-`int`, and `class C[U](A[U])` as `U`
+## which parameter
 
-a constructor — `__init__`, `__new__`, `__post_init__`, `__init_subclass__` — is
-not held to the signature of the one it overrides, since a subclass's
-constructor takes what that subclass needs, so it inherits nothing
-
-## parameters correspond the way arguments bind
-
-a parameter receives the arguments a call passes to its counterpart in the
-overridden method: a positional-only parameter's by position, a keyword-only
-parameter's by name, and a positional-or-keyword parameter's by both
+- a positional-only parameter corresponds to the one at the same position
+- a keyword-only parameter corresponds to the one with the same name
+- any other parameter has to match both the position and the name
+- `*args` and `**kwargs` correspond to `*args` and `**kwargs`
 
 ```by
 class A:
@@ -72,53 +56,29 @@ class B(A):
     override def f(self, x, /, k): ...  # x: int, k: str
 ```
 
-so a positional-or-keyword parameter the override renames receives the base
-parameter's positional arguments but not its keyword ones, and takes nothing.
-that override is reported as `invalid-method-override` anyway
+## overloads
 
-`*args` and `**kwargs` each stand for a run of arguments, so each takes the
-type of the base's own `*args` or `**kwargs`. an override that gathers what the
-base spells out, as `def f(self, *args, **kwargs)` does to forward everything
-to `super()`, receives those arguments in the run too, and takes nothing
+when the overridden method is overloaded, the type is the union over its overloads. the
+implementation of an overloaded function gets its parameter types from its own overloads in
+the same way
 
-a receiver the call binds is not an argument: `self` and `cls` correspond to
-nothing, and the parameters after them line up whether each side is an instance
-method, a `classmethod` or a `staticmethod`
+## when no type is inherited
 
-## an overloaded base
+the type of the parameter is then inferred from the body, as for any other function. this
+happens when:
 
-an overloaded method accepts the calls of each overload, so the parameter takes
-the union of what the overloads declare for it. an overload with no counterpart
-for it passes it nothing, and has no say
+- the parameter of the base method has no annotation, and does not inherit a type either
+- its type uses a type parameter of the base method, or `Self`
+- it is a `*args` or `**kwargs` whose annotation describes all of the arguments together, such
+    as `*Ts`, `*tuple[int, str]`, `P.args` or `Unpack[TD]`
+- the parameter receives the arguments of more than one parameter of the base method, as in
+    `def f(self, *args, **kwargs)` over a method with ordinary parameters
+- one of the base classes defines the name as something other than a method, such as an
+    attribute
 
-the implementation of an overloaded function takes its parameter types from its
-own overloads by the same rule, before anything it overrides is consulted —
-except that it keeps the overloads' own type variables, which a call through one
-of them solves
+when one of several base classes or overloads has no usable type, no type is inherited from the
+others
 
-## what is not inherited
+## see also
 
-a base parameter has to state a type the override can use, or the parameter
-takes nothing and is left to the rest of
-[type inference](sound-types.md) — in a `.by` file, an anonymous type parameter
-bounded by what the body does with it. that is the case when
-
-- the base parameter has no type of its own either. a type it inherited from
-    further up counts as its own, so a chain of overrides passes a type all the
-    way down
-- its type mentions a type variable of the overridden method, `Self` among
-    them. those are bound to that method, and copying one across would silently
-    rebind it to the override
-- it is a `*args` or `**kwargs` whose annotation describes the whole run rather
-    than each argument: `*Ts`, `*tuple[int, str]`, `P.args`, `P.kwargs` or
-    `Unpack[TD]`
-- it is one of several base parameters that hand the parameter their arguments
-- any one counterpart is like that, of an overload or of one of several bases:
-    a type made of the others would reject arguments that one accepts
-
-## where it applies
-
-everywhere unannotated parameters are inferred: always in a `.by` file, and in
-a `.py` file under `infer-unannotated-signatures` or
-[`sound-types`](sound-types.md). the [default](inherited-defaults.md) a
-parameter inherits is a separate rule, which holds in `.by` files only
+- [inherited default values](inherited-defaults.md)
