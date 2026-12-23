@@ -9831,17 +9831,145 @@ fn is_filtered_relation<'db>(
     }
 }
 
-/// how the `__init__` a call of an aggregate class reaches hands its arguments on to
-/// `Aggregate.__init__`, whose positional arguments are the aggregate's source expressions
+/// how the `__init__` a call of a function class reaches hands its arguments on to
+/// `Func.__init__`, whose positional arguments are the function's source expressions, and which
+/// makes an `F()` of each string among them
 #[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize)]
-enum AggregateSources {
-    /// `Aggregate.__init__` itself: the call's positional arguments
+enum FuncSources {
+    /// `Func.__init__` or `Aggregate.__init__` itself, or one handing on every positional
+    /// argument, as `Coalesce`'s and `Concat`'s do: the call's positional arguments
     Positional,
-    /// the `__init__` of `BitAggregate`, `StdDev` and `Variance`, which hands on its one
-    /// `expression` alone
+    /// an `__init__` handing on its first argument, `expression`, alone among those it is
+    /// given as strings, as `BitAggregate`'s, `Cast`'s and `Trunc`'s do
     Expression,
     /// `Count.__init__`, which hands on its one `expression` alone, as `Star()` where it is `"*"`
     Count,
+}
+
+/// how the `__init__` a call of one of django's expression classes reaches hands on the strings
+/// it is given to be read as `F()`s
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+enum ExpressionSources {
+    Func(FuncSources),
+    /// `Window.__init__`, which hands its `partition_by` to an `ExpressionList`, a `Func`, and its
+    /// `order_by` to an `OrderByList`, which reads a leading `-` as descending: each a string or a
+    /// list or tuple of them
+    Window,
+}
+
+/// what `init`, a class of django's own module that defines `__init__`, hands on, where it is one
+/// of the constructors [`ExpressionSources`] reads
+fn constructor_sources(db: &dyn Db, init: StaticClassLiteral<'_>) -> Option<ExpressionSources> {
+    use ExpressionSources::{Func, Window};
+    use FuncSources::{Count, Expression, Positional};
+    let constructors: [(&str, &[&str], ExpressionSources); 12] = [
+        (EXPRESSIONS_MODULE, &["Func"], Func(Positional)),
+        (EXPRESSIONS_MODULE, &["Window"], Window),
+        (AGGREGATES_MODULE, &["Aggregate"], Func(Positional)),
+        (AGGREGATES_MODULE, &["Count"], Func(Count)),
+        (
+            AGGREGATES_MODULE,
+            &["BitAggregate", "StdDev", "Variance"],
+            Func(Expression),
+        ),
+        (
+            "django.db.models.functions.comparison",
+            &["Coalesce", "Greatest", "Least"],
+            Func(Positional),
+        ),
+        (
+            "django.db.models.functions.comparison",
+            &["Cast", "Collate"],
+            Func(Expression),
+        ),
+        (
+            "django.db.models.functions.text",
+            &["Concat"],
+            Func(Positional),
+        ),
+        (
+            "django.db.models.functions.text",
+            &["Left", "LPad", "Repeat", "Replace", "Substr"],
+            Func(Expression),
+        ),
+        (
+            "django.db.models.functions.datetime",
+            &["Extract", "TruncBase", "Trunc"],
+            Func(Expression),
+        ),
+        (
+            "django.db.models.functions.math",
+            &["Round"],
+            Func(Expression),
+        ),
+        (
+            "django.db.models.functions.window",
+            &["LagLeadFunction", "NthValue"],
+            Func(Expression),
+        ),
+    ];
+    constructors
+        .into_iter()
+        .find_map(|(module, names, sources)| {
+            names
+                .iter()
+                .any(|name| is_literal_named(db, init, module, name))
+                .then_some(sources)
+        })
+}
+
+/// [`ExpressionSources`] of a call of `class`, where it is, or inherits from, one of django's
+/// expression classes: `None` where a class of the project's before django's makes or resolves
+/// the source expressions otherwise (its own `__init__`, `__new__`, `_parse_expressions`,
+/// `get_source_expressions` or `resolve_expression`), and where the constructor django's class
+/// reaches isn't one [`ExpressionSources`] reads, as `JSONObject`'s and `KeyTransform`'s aren't
+///
+/// the stubs don't say how django's constructors hand on their arguments, so that is read off the
+/// class the stub describes in django's own module
+#[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
+fn expression_sources<'db>(
+    db: &'db dyn Db,
+    class: StaticClassLiteral<'db>,
+) -> Option<ExpressionSources> {
+    let mut djangos = None;
+    for base in class.iter_mro(db, None) {
+        let base = match base {
+            ClassBase::Class(base) => base,
+            ClassBase::Generic | ClassBase::Protocol => continue,
+            _ => return None,
+        };
+        let literal = base.class_literal(db).as_static()?;
+        let module = file_to_module(db, literal.program_file(db).resolver_file(db))?;
+        if module.name(db).as_str().starts_with("django.") {
+            djangos = Some(literal);
+            break;
+        }
+        let body = literal.body_scope(db);
+        if [
+            "__init__",
+            "__new__",
+            "_parse_expressions",
+            "get_source_expressions",
+            "resolve_expression",
+        ]
+        .iter()
+        .any(|member| body_has(db, body, member))
+        {
+            return None;
+        }
+    }
+    let djangos = djangos?;
+    let runtime = if djangos.program_file(db).file(db).is_stub(db) {
+        runtime_class(db, djangos)?
+    } else {
+        djangos
+    };
+    let init = runtime
+        .iter_mro(db, None)
+        .filter_map(ClassBase::into_class)
+        .filter_map(|base| base.class_literal(db).as_static())
+        .find(|base| body_has(db, base.body_scope(db), "__init__"))?;
+    constructor_sources(db, init)
 }
 
 /// what django's `Aggregate.default_alias` reads off an aggregate class: its `name`, in lower
@@ -9849,14 +9977,14 @@ enum AggregateSources {
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
 struct AggregateAlias {
     suffix: Box<str>,
-    sources: AggregateSources,
+    sources: FuncSources,
 }
 
 /// [`AggregateAlias`] of `class`, a class inheriting django's `Aggregate`: `None` where a class of
 /// the project's makes the aggregate or its alias otherwise (its own `__init__`, `__new__`,
 /// `_parse_expressions`, `default_alias` or `get_source_expressions`), where its `name` isn't a
 /// string literal, and
-/// where the constructor django's class reaches isn't one of those [`AggregateSources`] reads
+/// where the constructor django's class reaches isn't one of those [`FuncSources`] reads
 ///
 /// the stubs don't say django's `name`s, nor how its constructors hand on their arguments, so
 /// those are read off the class the stub describes in django's own module
@@ -9944,16 +10072,7 @@ fn aggregate_alias<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Opti
         return None;
     }
     let init = binder(runtime, "__init__")?;
-    let sources = if is_aggregates(init, "Aggregate") {
-        AggregateSources::Positional
-    } else if is_aggregates(init, "Count") {
-        AggregateSources::Count
-    } else if ["BitAggregate", "StdDev", "Variance"]
-        .iter()
-        .any(|class| is_aggregates(init, class))
-    {
-        AggregateSources::Expression
-    } else {
+    let Some(ExpressionSources::Func(sources)) = constructor_sources(db, init) else {
         return None;
     };
     let name = match name {
@@ -9970,39 +10089,75 @@ fn aggregate_alias<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> Opti
     })
 }
 
-/// the source expressions `call`, a call of `class`, gives its aggregate as strings, which
-/// `Func._parse_expressions` makes an `F()` of: each positional argument where its constructor
-/// is `Aggregate.__init__`, and the one `expression` where it hands on that alone (see
-/// [`AggregateSources`]), but the `"*"` `Count()` counts as `Star()`. none where `class` doesn't
-/// inherit django's `Aggregate`, or makes the aggregate in a way [`aggregate_alias`] doesn't read
-pub(in crate::types) fn aggregate_string_sources<'a>(
+/// a string a call of one of django's expression classes reads as the name of an `F()`
+pub(in crate::types) struct SourceString<'a> {
+    literal: &'a ast::ExprStringLiteral,
+    /// whether it is an entry of an `OrderByList`, which reads a leading `-` as descending
+    ordered: bool,
+}
+
+impl<'a> SourceString<'a> {
+    /// the name the `F()` is made of
+    fn path(&self) -> &'a str {
+        let value = self.literal.value.to_str();
+        if self.ordered {
+            value.strip_prefix('-').unwrap_or(value)
+        } else {
+            value
+        }
+    }
+}
+
+/// the strings `call`, a call of `class`, gives its expression to be read as `F()`s, as
+/// [`expression_sources`] says it hands them on: each positional argument, or the one
+/// `expression`, but the `"*"` `Count()` counts as `Star()`, and a `Window`'s `partition_by` and
+/// `order_by`. none where `class` hands its arguments on in a way that isn't read
+pub(in crate::types) fn expression_string_sources<'a>(
     db: &dyn Db,
     class: StaticClassLiteral<'_>,
     call: &'a ast::ExprCall,
-) -> Vec<&'a ast::ExprStringLiteral> {
-    if !has_base_named(db, class, AGGREGATES_MODULE, "Aggregate") {
-        return Vec::new();
-    }
-    let Some(alias) = aggregate_alias(db, class).as_ref() else {
-        return Vec::new();
-    };
+) -> Vec<SourceString<'a>> {
     let arguments = &call.arguments;
-    let sources: Vec<&ast::Expr> = match alias.sources {
-        AggregateSources::Positional => arguments
+    let name = |literal| SourceString {
+        literal,
+        ordered: false,
+    };
+    match expression_sources(db, class) {
+        None => Vec::new(),
+        Some(ExpressionSources::Func(FuncSources::Positional)) => arguments
             .args
             .iter()
-            .filter(|argument| !argument.is_starred_expr())
+            .filter_map(ast::Expr::as_string_literal_expr)
+            .map(name)
             .collect(),
-        AggregateSources::Expression | AggregateSources::Count => arguments
-            .find_argument_value("expression", 0)
-            .into_iter()
-            .collect(),
-    };
-    sources
-        .into_iter()
-        .filter_map(ast::Expr::as_string_literal_expr)
-        .filter(|literal| alias.sources != AggregateSources::Count || literal.value.to_str() != "*")
-        .collect()
+        Some(ExpressionSources::Func(sources @ (FuncSources::Expression | FuncSources::Count))) => {
+            arguments
+                .find_argument_value("expression", 0)
+                .and_then(ast::Expr::as_string_literal_expr)
+                .filter(|literal| sources != FuncSources::Count || literal.value.to_str() != "*")
+                .map(name)
+                .into_iter()
+                .collect()
+        }
+        Some(ExpressionSources::Window) => {
+            let strings = |keyword, position, ordered| {
+                let value = arguments.find_argument_value(keyword, position);
+                let entries = match value {
+                    Some(ast::Expr::List(list)) => &list.elts[..],
+                    Some(ast::Expr::Tuple(tuple)) => &tuple.elts[..],
+                    Some(value) => std::slice::from_ref(value),
+                    None => &[],
+                };
+                entries
+                    .iter()
+                    .filter_map(ast::Expr::as_string_literal_expr)
+                    .map(move |literal| SourceString { literal, ordered })
+            };
+            strings("partition_by", 1, false)
+                .chain(strings("order_by", 2, true))
+                .collect()
+        }
+    }
 }
 
 /// the name `annotate()` and `alias()` give `argument`, one of their positional arguments: its
@@ -10087,11 +10242,11 @@ pub(in crate::types) fn positional_aggregate_alias<'db>(
         return PositionalAlias::Unknown;
     }
     let source = match alias.sources {
-        AggregateSources::Positional => match &*arguments.args {
+        FuncSources::Positional => match &*arguments.args {
             [source] => source,
             _ => return PositionalAlias::Unknown,
         },
-        AggregateSources::Expression | AggregateSources::Count => {
+        FuncSources::Expression | FuncSources::Count => {
             match (&*arguments.args, arguments.find_keyword("expression")) {
                 ([source], None) => source,
                 ([], Some(keyword)) => &keyword.value,
@@ -10114,7 +10269,7 @@ pub(in crate::types) fn positional_aggregate_alias<'db>(
             .filter(|ty| !Type::none(db, env).is_assignable_to(db, env, *ty))
             .map(|_| true),
     };
-    let star = alias.sources == AggregateSources::Count
+    let star = alias.sources == FuncSources::Count
         && source
             .as_string_literal_expr()
             .is_some_and(|literal| literal.value.to_str() == "*");

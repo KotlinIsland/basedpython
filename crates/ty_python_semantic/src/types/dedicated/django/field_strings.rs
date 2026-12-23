@@ -32,8 +32,8 @@ use super::{
     property_constructor_parameters, queryset_or_manager_model, resolve_local_field, walk_lookup,
 };
 use super::{
-    KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, UpdateTarget,
-    added_names, added_names_read, aggregate_string_sources, django_queryset_method,
+    KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, SourceString,
+    UpdateTarget, added_names, added_names_read, django_queryset_method, expression_string_sources,
     fields_checked_entries, fieldsets_checked_entries, fieldsets_form_entries,
     is_method_own_keyword, list_or_tuple_elements, manager_queryset_is_plain, prefetch_lookup,
     queryset_call_keywords, queryset_or_manager_lookup_models, resolve_prefetch_related,
@@ -185,6 +185,9 @@ pub(in crate::types) enum FieldReading<'db> {
     Lookup,
     /// an ordering: a leading `-` orders descending and `?` alone at random, the rest is a lookup
     Ordering,
+    /// an entry of an expression's `OrderByList`: a leading `-` orders descending, the rest is
+    /// the name of an `F()`
+    ExpressionOrdering,
     /// a field name of `values()` and the like, which take no ordering prefix: a lookup
     FieldName,
     /// a field `only()` or `defer()` loads or defers: fields through relations, a lookup or a
@@ -341,6 +344,10 @@ impl<'db> FieldString<'db> {
                     return FieldPath::nothing();
                 }
                 let path = value.strip_prefix('-').unwrap_or(value);
+                lookup_path(db, env, model, path, value.len() - path.len())
+            }
+            FieldReading::ExpressionOrdering => {
+                let path = self.path();
                 lookup_path(db, env, model, path, value.len() - path.len())
             }
             FieldReading::FieldName => lookup_path(db, env, model, value, 0),
@@ -614,12 +621,12 @@ impl<'db> FieldString<'db> {
                 FieldSite::QuerysetFieldNames => {
                     format!("Model `{named}` has no field `{segment}`")
                 }
-                FieldSite::QuerysetLookup | FieldSite::Expression if **segment == *self.value => {
+                FieldSite::QuerysetLookup | FieldSite::Expression if **segment == *self.path() => {
                     format!("Model `{named}` has no field `{segment}`")
                 }
                 FieldSite::QuerysetLookup | FieldSite::Expression => format!(
                     "Model `{named}` has no field `{segment}` (in lookup `{}`)",
-                    self.value
+                    self.path()
                 ),
                 FieldSite::QuerysetSelectRelated => format!(
                     "Model `{named}` has no field `{segment}` ({})",
@@ -703,6 +710,14 @@ impl<'db> FieldString<'db> {
 }
 
 impl FieldString<'_> {
+    /// the path the string's reading reads, with the prefix of an expression's ordering left out
+    fn path(&self) -> &str {
+        match self.reading {
+            FieldReading::ExpressionOrdering => self.value.strip_prefix('-').unwrap_or(&self.value),
+            _ => &self.value,
+        }
+    }
+
     /// where a diagnostic says the string is: a path is named beside the method it is given to
     fn within_path(&self) -> String {
         if self.value.contains("__") {
@@ -2006,7 +2021,7 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                     .map(|keyword| (&keyword.value, Some(keyword))),
             );
         let mut own_names: Vec<&str> = Vec::new();
-        let mut literals: Vec<&ast::ExprStringLiteral> = Vec::new();
+        let mut sources: Vec<SourceString> = Vec::new();
         'arguments: for (value, keyword) in arguments {
             // each part of the argument, with the name it adds: `None` where it may add any,
             // which a later `F()` may read
@@ -2040,11 +2055,11 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                     found: Vec::new(),
                 };
                 expressions.visit_expr(part);
-                literals.extend(expressions.found.into_iter().filter(|literal| {
-                    if !is_wanted(only, literal) {
+                sources.extend(expressions.found.into_iter().filter(|source| {
+                    if !is_wanted(only, source.literal) {
                         return false;
                     }
-                    let path = literal.value.to_str();
+                    let path = source.path();
                     let root = path.split_once("__").map_or(path, |(root, _)| root);
                     !own_names.contains(&root)
                         && !resolves_added_name(
@@ -2065,8 +2080,13 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                 }
             }
         }
-        for literal in literals {
-            found.extend(strings(FieldSite::Expression, FieldReading::Lookup).of(&[literal]));
+        for source in sources {
+            let reading = if source.ordered {
+                FieldReading::ExpressionOrdering
+            } else {
+                FieldReading::Lookup
+            };
+            found.extend(strings(FieldSite::Expression, reading).of(&[source.literal]));
         }
     }
     found
@@ -2128,13 +2148,13 @@ pub(in crate::types) fn queryset_call_field_keywords<'db>(
 }
 
 /// the names of the `F()` expressions among the arguments of a queryset method call, and the
-/// sources of its aggregates given as strings, a call of another queryset method among them left
-/// to that call
+/// strings its expressions read as `F()`s, `Lower("title")` and `Window(order_by="-title")` (see
+/// [`expression_string_sources`]), a call of another queryset method among them left to that call
 struct Expressions<'a, 'b, 'db> {
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
     expression_type: &'a dyn Fn(&ast::Expr) -> Option<Type<'db>>,
-    found: Vec<&'b ast::ExprStringLiteral>,
+    found: Vec<SourceString<'b>>,
 }
 
 impl<'b> Visitor<'b> for Expressions<'_, 'b, '_> {
@@ -2145,12 +2165,15 @@ impl<'b> Visitor<'b> for Expressions<'_, 'b, '_> {
                     Some(Type::ClassLiteral(ClassLiteral::Static(class)))
                         if is_django_f(self.db, class) =>
                     {
-                        if let Some(name) = call
+                        if let Some(literal) = call
                             .arguments
                             .find_argument_value("name", 0)
                             .and_then(ast::Expr::as_string_literal_expr)
                         {
-                            self.found.push(name);
+                            self.found.push(SourceString {
+                                literal,
+                                ordered: false,
+                            });
                         }
                         return;
                     }
@@ -2160,16 +2183,15 @@ impl<'b> Visitor<'b> for Expressions<'_, 'b, '_> {
                     {
                         return;
                     }
-                    // an aggregate's source given as a string is an `F()` of it
                     Some(Type::ClassLiteral(ClassLiteral::Static(class))) => {
                         self.found
-                            .extend(aggregate_string_sources(self.db, class, call));
+                            .extend(expression_string_sources(self.db, class, call));
                     }
                     Some(Type::GenericAlias(alias))
                         if let Some(class) = alias.origin(self.db).as_static() =>
                     {
                         self.found
-                            .extend(aggregate_string_sources(self.db, class, call));
+                            .extend(expression_string_sources(self.db, class, call));
                     }
                     _ => {}
                 }

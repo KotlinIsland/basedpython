@@ -5141,6 +5141,67 @@ Author.objects.aggregate(n=Count(expression="nme"))
 Book.objects.annotate(longest=Max("author__nme"))
 ```
 
+a database function reads the strings it is given positionally as `F()`s as well, and so do django's
+functions whose own constructor hands them on to `Func`'s: each of them for `Coalesce`, the first,
+`expression`, for `Collate`, whose collation names no field. a function of the project's that makes
+its source expressions itself reads its arguments its own way, and is left alone:
+
+`functions.py`:
+
+```py
+from django.db.models import Func, Value
+from django.db.models.functions import Coalesce, Collate, Lower
+
+from mdtest_snippet import Author, Book
+
+class Shout(Lower):
+    pass
+
+class Pick(Func):
+    function = "LOWER"
+
+    def __init__(self, name: str) -> None:
+        super().__init__(Value(name))
+
+Book.objects.annotate(lowered=Lower("title"), first=Coalesce("note", "author__name"))  # ok
+Book.objects.annotate(shout=Lower("title")).order_by(Lower("shout"))  # ok
+Author.objects.annotate(lowered=Lower("book__title"))  # ok
+Book.objects.annotate(collated=Collate("title", "nocase"))  # ok
+Book.objects.annotate(picked=Pick("titel"))  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.annotate(lowered=Lower("titel"))
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme` (in lookup `author__nme`)"
+Book.objects.order_by(Lower("author__nme").desc())
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.annotate(first=Coalesce("note", "titel"))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.annotate(shout=Shout("titel"))
+```
+
+a `Window` reads its `partition_by` and `order_by` as `F()`s, each a string or a list or tuple of
+them, and an `order_by` string starting with `-` orders by the rest descending:
+
+`window.py`:
+
+```py
+from django.db.models import F, Window
+from django.db.models.functions import RowNumber
+
+from mdtest_snippet import Book
+
+Book.objects.annotate(row=Window(RowNumber(), partition_by="author", order_by=["-title", F("note")]))  # ok
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.annotate(row=Window(RowNumber(), order_by="-titel"))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `authr`"
+Book.objects.annotate(row=Window(RowNumber(), partition_by=("title", "authr")))
+```
+
 ## Field names given to `bulk_update()`, `save()` and `refresh_from_db()`
 
 `bulk_update()` reads each of its field names with `Options.get_field` and raises for one that isn't
