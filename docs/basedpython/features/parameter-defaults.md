@@ -1,7 +1,7 @@
 # defaults that initialise type parameters
 
-a parameter's default can decide a type parameter: when a call leaves the argument out, the type
-parameter is solved from the default, the same as if the default had been passed
+the default of a parameter can determine a type parameter. a call that leaves the argument out
+solves the type parameter from the default, as if the default had been passed:
 
 ```by
 def f[T](t: T = 1) -> T:
@@ -11,15 +11,14 @@ one = f()  # `1`
 a = f("a")  # `"a"`
 ```
 
-the default only has to fit *some* specialization of the annotation, not every one. `1` is not a
-valid `T` for every `T`, but it is for the `T` that a call leaving `t` out solves
+the default has to fit at least one specialization of the annotation. it does not have to fit
+all of them
 
-this is purely a checker rule: the program transpiles and runs unchanged
+the feature only affects type checking. the program runs the same
 
-## the default is solved with the other arguments
+## with other arguments
 
-a default the call falls back on is one more value for the type parameter, alongside the arguments
-that were passed
+the default is combined with the arguments that were passed:
 
 ```by
 def pair[T](first: T, second: T = 1) -> T:
@@ -28,45 +27,44 @@ def pair[T](first: T, second: T = 1) -> T:
 either = pair("a")  # `"a" | 1`
 ```
 
-when an argument pins the type parameter to something the default doesn't fit, the call is an
-`invalid-argument-type` error, with a note naming the default that took part
+when the other arguments determine a type that the default does not fit, the call is an
+`invalid-argument-type` error:
 
 ```by
 def first[T](items: list[T], fallback: T = 0) -> T:
     return items[0] if items else fallback
 
 def _(names: list[str]):
-    name = first(names, "")  # fine
-    name = first(names)  # error: `list[T]` makes `T` a `str`, and `0` isn't one
+    name = first(names, "")  # ok
+    name = first(names)  # error: `T` is `str`, and `0` is not a `str`
 ```
 
-a display that doesn't fit the annotation is typed on its own, so `[1]` against `list[T]` is a
-`list[int]`, which only `T = int` fits
+`[1]` as a default for `list[T]` is a `list[int]`, so it only fits when `T` is `int`:
 
 ```by
 def first_or[T](value: T, fallback: list[T] = [1]) -> list[T]:
     return fallback
 
 first_or(2)  # `list[int]`
-first_or("a")  # error: `"a"` makes `T` a `str`, and `[1]` isn't a `list[str]`
+first_or("a")  # error: `[1]` is not a `list[str]`
 ```
 
 ## unpacked arguments
 
-an unpacked argument that may be too short to reach the parameter may or may not supply it, so the
-default takes part alongside what it unpacks
+when an unpacked argument may be too short to reach the parameter, the default is combined with
+the unpacked type:
 
 ```by
 def f[T](t: T = 1) -> T:
     return t
 
 def _(maybe: tuple[()] | tuple[str]):
-    x = f(*maybe)  # `str | 1`: `f(*())` is `f()`
+    x = f(*maybe)  # `str | 1`, because `f(*())` is `f()`
 ```
 
 ## class type parameters
 
-a constructor's defaults initialise the class's type parameters
+the defaults of a constructor determine the type parameters of the class:
 
 ```by
 class Box[T]:
@@ -80,8 +78,8 @@ numbers = Box()  # `Box[int]`
 words = Box("a")  # `Box[str]`
 ```
 
-a method's call is given the class's type parameters by the receiver, so its default is checked
-against them
+in a method call the type parameters of the class are already known, so the default is checked
+against them:
 
 ```by
 def _(box: Box[str]):
@@ -92,8 +90,8 @@ empty = Box[str]()  # error: the default `1` is not a `str`
 
 ## `some` parameters
 
-a [`some`](sound-types.md) parameter opens an anonymous type parameter, and its default initialises
-it like any other. another parameter annotated with that type contributes to it too
+the default of a [`some`](sound-types.md) parameter determines its type in the same way. so does
+the default of another parameter that uses that type:
 
 ```by
 def f(n: some int = 1, m: n = 2) -> n:
@@ -104,8 +102,7 @@ n = f(m=5)  # `5 | 1`
 
 ## inherited defaults
 
-an override that [inherits a default](inherited-defaults.md) solves it against its own annotation,
-not the base's
+an override that [inherits a default](inherited-defaults.md) solves it with its own annotation:
 
 ```by
 class A:
@@ -119,11 +116,10 @@ class B(A):
 one = B().f()  # `1`
 ```
 
-## overrides, protocols and overloads keep the default
+## overrides, protocols and overloads
 
-a caller that holds an `A` and calls `a.m()` solves `T` from the default `A.m` declares, whatever
-subclass it really holds. so an override, a protocol implementation, or a function passed where a
-callable protocol is expected has to run with a default that the declared one describes
+a call of `a.m()` on an `A` solves `T` from the default that `A.m` declares, so an override needs
+a default of the same type:
 
 ```by
 class A:
@@ -131,17 +127,18 @@ class A:
         return t
 
 class B(A):
-    override def m[T](self, t: T = "a") -> T:  # error: invalid-method-override
+    override def m[T](self, t: T = "a") -> T:  # error: incompatible-method-override
         return t
 ```
 
-an overload's default makes the same promise about its implementation, which is what runs. an
-implementation whose default the overload's doesn't describe is an `invalid-overload` error
+the same applies to an implementation of a protocol, and to a function passed where a callable
+protocol is expected. an overload implementation whose default does not fit the default of the
+overload is an `inconsistent-overload-implementation` error
 
 ## passing the function on
 
-a function whose default initialises a type parameter can stand in for a callable that leaves the
-argument out, and a `ParamSpec` that forwards its parameters keeps the default
+a function with such a default can be passed where a callable without the parameter is expected. a
+`ParamSpec` that forwards the parameters keeps the default:
 
 ```by
 from collections.abc import Callable
@@ -155,34 +152,32 @@ def call[R](f: Callable[[], R]) -> R:
 one = call(g)  # `1`
 ```
 
-a `functools.partial` that leaves the parameter to the later call solves the default together with
-the arguments it binds, since the later call may fall back on it
+a call of a `functools.partial` that leaves the parameter out combines the default with the
+arguments that the `partial` binds
 
-## what is still an error
+## invalid defaults
 
-a default no specialization fits is an `invalid-parameter-default` error where it is written. that
-includes a default for a type parameter of an enclosing function, which no call can change, and a
-default whose own type names the type parameter: a default is typed as the one value made where the
-`def` runs, which no single call's type parameter describes
+a default that fits no specialization is an `invalid-parameter-default` error. a type parameter
+of an enclosing function cannot be determined by a default:
 
 ```by
 def bounded[T: str](t: T = 1): ...  # error: `1` is never a `str`
 
 def outer[T](value: T):
-    def inner(t: T = 1): ...  # error: `T` is fixed by `outer`
+    def inner(t: T = 1): ...  # error: `T` belongs to `outer`
 ```
 
-an [inherited default](inherited-defaults.md) that fits no specialization of the override's
-annotation is reported on the override
+a default whose own type contains the type parameter is also an error. an
+[inherited default](inherited-defaults.md) that does not fit is reported on the override
 
-the `...` that a stub, an `@overload`, an `@abstractmethod`, a protocol member or a declaration under
-`if TYPE_CHECKING:` writes in place of a default is not a value, so it solves nothing
+a `...` default in a stub, an `@overload`, an `@abstractmethod`, a protocol member or a
+declaration under `if TYPE_CHECKING:` does not determine anything
 
 ## limitations
 
-a function given where a callable type is declared doesn't have its default checked against that
-type yet, whether it is assigned, `c: Callable[[], str] = g`, or passed to a parameter. so a call
-that solves the type parameter to something the default isn't is accepted
+the default is not checked when a function is used as a callable type, in an assignment such as
+`c: Callable[[], str] = g` or as an argument. a call that solves the type parameter to a type that
+the default does not fit is accepted:
 
 ```by
 from collections.abc import Callable
@@ -193,5 +188,5 @@ def wrap[T](value: T, values: list[T] = [1]) -> list[T]:
 def call(f: Callable[[str], list[str]]) -> list[str]:
     return f("a")
 
-call(wrap)  # accepted, though it returns `[1]`
+call(wrap)  # accepted, but it returns `[1]`
 ```

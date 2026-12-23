@@ -745,7 +745,7 @@ uv add --dev "basedpython>=0.0.4"
     project's search paths on `sys.path` in the order the checker reads them, as `by run` does,
     and `_by_build.json` records the tree's `layout` and its `searchPath`. `by compile` writes
     each extension beside the python of its module
-- [`shadowed-first-party-module`](https://kotlinisland.github.io/basedpython/features/packages/#a-name-python-takes-from-elsewhere)
+- [`shadowed-first-party-module`](https://kotlinisland.github.io/basedpython/features/packages/#modules-that-python-resolves-differently)
     reports a name python takes from elsewhere once the project is laid out as a mirror: one the
     project root, which python searches first for a module run from it, provides for another
     module than the checker reads, one python imports as it starts, as `os` imports `stat`, a

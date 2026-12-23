@@ -1,7 +1,7 @@
 # packages without `__init__.by`
 
-below `src/`, a directory holding a basedpython module is a package. it needs no
-`__init__.by`, and the build writes the `__init__.py` python needs:
+under `src/`, a directory that contains a basedpython module is a package. it does not need an
+`__init__.by`, and the build creates the `__init__.py` that python needs:
 
 ```text
 src/app/main.by
@@ -13,27 +13,28 @@ src/app/util/text.by
 from app.util.text import shout
 ```
 
-`by build` writes:
+`by build` creates these, among other files:
 
 ```text
-build/app/__init__.py
-build/app/main.py
-build/app/util/__init__.py
-build/app/util/text.py
+build/src/app/__init__.py
+build/src/app/main.py
+build/src/app/util/__init__.py
+build/src/app/util/text.py
 ```
 
-both initializers are empty. `app` and `app.util` are regular packages to the
-checker and to python alike, and a wheel ships `app`. `by run` and `by compile`
-write them into their trees too, and `by transpile <dir>` writes them beside the
-python it puts in the source tree
+both `__init__.py` files are empty. `app` and `app.util` are regular packages, for the type
+checker and at runtime. `by run` and `by compile` also create the files in their output, and
+`by transpile <dir>` creates them in the source tree, next to the python files
 
 ## which directories are packages
 
-a directory is a package when it is below a package root and holds a basedpython
-module at any depth: a `.by` or `.byi` file whose name python can import, reached
-through directories whose names it can import
+a directory is a package when all of these are true:
 
-so in
+- it is below a [package root](#package-roots), which is `src/` by default
+- it contains a `.by` or `.byi` file, directly or in a subdirectory
+- python can import the names of the file and of the directories that lead to it
+
+for example:
 
 ```text
 src/app/core/engine.by
@@ -43,212 +44,164 @@ src/tools/run.py
 tests/test_engine.by
 ```
 
-`app` and `app.core` are packages. `app.static` holds no module and is left as it
-is. `my-data` is not a name python can import. `tools` holds only python, and
-keeps python's meaning: it is a namespace package. `tests` is not below a package
-root, so it is a folder of test modules, as it is in python, and runs by path
+| directory        | is a package | because                                                      |
+| ---------------- | ------------ | ------------------------------------------------------------ |
+| `src/app`        | yes          | `core/engine.by` is below it                                 |
+| `src/app/core`   | yes          | it contains `engine.by`                                      |
+| `src/app/static` | no           | it contains no module                                        |
+| `src/my-data`    | no           | `my-data` cannot be imported                                 |
+| `src/tools`      | no           | it contains only python, so it is a python namespace package |
+| `tests`          | no           | it is not below a package root                               |
 
-a package root itself is never a package, and neither is anything installed into
-the environment: only the project's own directories are built
+a package root itself is never a package. installed packages are not affected, only the
+project's own directories
 
 ## package roots
 
-the package root is `src/` unless
-[`environment.package-roots`](../configuration.md) says otherwise. each one has to
-be a module root: `src/` and the project root are, unless `environment.root` names
-others. a directory is measured from the deepest module root holding it, so a
-project without a `src/` directory names its own root:
+the package root is `src/`, unless [`environment.package-roots`](../configuration.md) is set. a
+project without a `src/` directory can use its own root:
 
 ```toml
 [tool.basedpython.environment]
 package-roots = ["."]
 ```
 
-every directory of that project holding a basedpython module is then a package,
-`tests/` and `scripts/` included. the linter reads the same setting, so the two
-agree on which directories are packages. an entry that is not a module root is
-reported as `invalid-package-root`
+every directory of the project that contains a basedpython module is then a package, including
+`tests/` and `scripts/`. the linter uses the same setting
 
-with uv workspace discovery on (`TY_UV=1`), a project rooted at a uv workspace's
-root that sets neither `environment.root` nor `environment.package-roots` takes
-each member's `src/` as a module root and a package root too, so a member laid out
-in `src/` is built as it would be as a project of its own. the member's other
-layout directories are module roots as [`environment.root`](../configuration.md)
-describes, and its own directory is not one
+a package root has to be a module root, or it is reported as `invalid-package-root`. the module
+roots are `src/` and the project root, unless `environment.root` is set. a directory below
+several module roots belongs to the deepest one, so `package-roots = ["."]` does not include
+the directories below `src/`
 
-## a name python takes from elsewhere
+in a uv workspace, with uv workspace discovery on (`TY_UV=1`), the `src/` directory of each
+member is a module root and a package root too. this applies when the project is the root of the
+workspace and sets neither `environment.root` nor `environment.package-roots`
 
-the build lays the project out as it is, every file at its path below the
-project root, and the program is given the project's search paths on
-`sys.path` in the order the checker reads them: `environment.extra-paths`, then
-the program's own `PYTHONPATH`, then the module roots, all ahead of the standard
-library and the installed packages. ahead of them, python puts the directory
-the program runs from: the project root for a module run as `python -m` runs
-one there, and a script's own directory for a script. a name the project root
-provides can then be another module to python than to the checker:
+## modules that python resolves differently
+
+a build keeps every file at its path relative to the project root. python searches for a module in this order:
+
+1. the directory that the program runs from: the project root for a module, or the script's own
+    directory for a script
+1. `environment.extra-paths`
+1. `PYTHONPATH`
+1. the module roots
+1. the standard library and the installed packages
+
+the type checker does not search the first of these. so a module in the project root can be
+imported by python in place of the one that was checked:
 
 ```text
 lib/config.by
 config/__init__.by
 ```
 
-with `lib` and the project root both module roots, `by check` takes `config` from
-the root it searches first, while python, searching the project root first,
-imports the package. such a module is reported as `shadowed-first-party-module`,
-and `by build` and `by run` refuse the project, unless a suppression comment
-suppresses each report of it. an import in `if TYPE_CHECKING:`, which the
-program never runs, is not asked about. renaming or removing one of the
-two settles it; keeping the one the checker resolves out of the build with
-`build.exclude` does not, as the checker still resolves it
+here, with `lib` and the project root as module roots, the type checker resolves `config` to
+`lib/config.by`, and python imports `config/__init__.by`
 
-python imports some modules of the standard library as it starts, before the
-program runs, such as `os` and the `stat` it imports, and a module run imports
-`runpy` first, and more with it. an import of one takes the module already
-imported, so a module of the project of such a name, on any version of python
-from the one checked for, is reported and refused too
+this is reported as `shadowed-first-party-module`, and `by build` and `by run` fail, unless a
+suppression comment suppresses every report. to fix it, rename or remove one of the modules.
+leaving one out of the build with `build.exclude` does not fix it
 
-python and the checker agree on a name where they take the same module or
-package, and where the checker reads a stub (`.pyi` or `.byi`) of the kind of
-module python imports, so these are not reported:
+these are also reported:
 
-- a module in one root and a namespace package in another: python imports the
-    module before a directory of its name, and so does the checker, unless the
-    module is compiled (an extension module or bytecode) and has no stub, which
-    the checker cannot read
-- a stub in one root and its implementation in another, of the same kind: a stub
-    module for a module, or a stub package for a package
-- a package in one root and directories of its name in others: both take the
-    first, and neither imports a module of the others, so the checker reports an
-    import of one as unresolved
+- a module with the name of a standard library module that python imports when it starts, such as
+    `stat`
+- an import of a module that python will not find, because it is outside the project (in an extra
+    search path or a module root) or is left out of the build
+- an import that a script in no module root causes python to resolve to a file next to the
+    script. a `scripts/app.by` that imports a package `app` from `src` would import itself
 
-a module the checker resolves where python finds nothing of its name is reported
-and refused too, as the program would fail to import it: one of an extra search
-path or a module root outside the project, which the build never lays out, at
-each import of it. a module the build leaves out by a rule is not reported: one
-the project excludes, a basedpython source or stub an ignore file hides, which is
-[no part of the project](../packaging.md#choosing-what-goes-in), one
-`build.exclude` leaves out where it is no `.by` source, which the build transpiles
-all the same, one in a hidden directory or in one named `build`, `out`, `target`,
-`env`, `site-packages`, `.pytest_cache` or `__pycache__`, and a symlink, which the
-checker reads through, which says it is no module of the program. an import of one
-is reported, as the built program cannot import it. nor is a stub with nothing of
-its name where python looks, which declares a module the program gets by other means
+these are not reported:
 
-a namespace package the checker reads where python finds nothing, such as a
-directory of bytecode caches, is not reported itself: the modules inside it are,
-where python finds nothing of them either. an editable install of a directory of
-the project stays where its `.pth` puts it, among the installed packages, where
-the checker reads it too
+- an import inside `if TYPE_CHECKING:`
+- a module in one root and a namespace package of the same name in another, because python also
+    prefers the module. the exception is a compiled module without a stub
+- a stub in one root and its implementation in another
+- a package in one root and a directory of the same name in another. python uses the first, and
+    cannot import the modules of the second
+- a stub without an implementation
 
-a module of a module root below another is a module of both, as it is to python:
-`src/inner/mod.by` of the roots `src` and `src/inner` is `mod`, and `inner.mod`
-too, and imported by both names it runs twice
+a module in a module root that is inside another module root has two names. with the roots `src`
+and `src/inner`, `src/inner/mod.by` is both `mod` and `inner.mod`, and runs twice if both
+names are imported
 
-a file below no module root and no extra search path is no module an import can
-name, so it runs only as a script, with its own directory at the head of
-`sys.path`. the checker asks every name the program it starts imports, the
-script's imports and those of each module of the project it imports in turn,
-with that directory first, and reports one python takes otherwise at the import
-of the script that brings it in: a `scripts/app.by` that imports `app`, a package
-of `src`, imports itself. `by build` refuses the same, and `by run` given a
-script by its path refuses what its own program imports, and nothing of a file
-beside it that the program never imports
+two cases are not detected:
 
-neither the checker nor the build can know of a module run by its path as a
-script: it has its own directory at the head of `sys.path`, where the checker
-reads it as a module, with the project root there. `by run` given one refuses a
-name its program takes otherwise, while a built program started from its launcher
-by such a path has nothing to say so. nor can either follow what the standard
-library or the installed packages import: a module beside a script that one of
-them imports is imported in its place
+- a file run by its path, `by run src/app/main.by`, is checked by `by run` but not by `by check`
+    or `by build`
+- a module next to a script can replace one that the standard library or an installed package
+    imports
 
 ## a name a wheel installs differently
 
-a wheel installs the packages of the project's packaging roots — the module roots
-it declares, or the project root where it declares none — and the
-[namespace packages](#namespace-packages) it declares there into one directory
-among the installed packages, which python searches after `PYTHONPATH` and the
-standard library, and ships no module outside a package. for a project whose
-`pyproject.toml` names `basedpython.build` as its build backend, the checker
-reports, as `unshippable-first-party-module`:
+a wheel puts the packages of all module roots into one directory, among the other installed
+packages. modules that are not in a package are left out. for a project with `basedpython.build`
+as its build backend, these are reported as `unshippable-first-party-module`:
 
-- a name two packaging roots provide, which the wheel installs into one
-    directory, where python takes it otherwise than the checker, which reads the
-    first root's
-- a package named as a module of the standard library's, which python imports
-    ahead of the installed wheel
-- a package another distribution of the checked environment installs too, other
-    than the project's own: the wheel installs into the same directory, and
-    installing one overwrites the other's files
-- an import, in a module the wheel ships, of a first-party module it does not
-    ship: one at the top of a packaging root, or below no packaging root
+- a module that two module roots contain, such as `lib/app/config.by` and `src/app/config.by`
+- a package with the name of a standard library module, because python imports the standard
+    library's
+- a package that another installed distribution also contains, because one would overwrite the
+    other
+- an import of a project module that is not in the wheel, from one that is
 
-`uv build` refuses to package such a project, whether or not the rule is enabled,
-asking the same question, unless a suppression comment suppresses each report
+`uv build` fails for such a project, even when the rule is disabled, unless a suppression
+comment suppresses every report
 
-## writing an `__init__.by` anyway
+## writing an `__init__.by`
 
-a package can still have one. it is the module that `import app` runs, so it is
-where a package's [exports](export-imports.md) and its
-[module api rules](module-api.md) go:
+a package can still have an `__init__.by`. it runs when the package is imported, and is the
+place for the package's [exports](export-imports.md) and [module api rules](module-api.md):
 
 ```by
 # src/app/__init__.by
 from .core.engine export Engine
 ```
 
-an `__init__.by` with nothing in it says nothing a package without one does not.
-outside a package root, a directory still needs one to be a regular package
+outside a package root, a directory needs one to be a regular package
 
 ## namespace packages
 
-a namespace package is a package python assembles from every directory of its
-name on the path, as it does for a plugin directory several distributions add
-to. a directory below a package root declared in
-[`environment.namespace-packages`](../configuration.md) stays one:
+a namespace package is one that python assembles from every directory of its name on the search
+path. it is used for plugin directories that several distributions add to. to keep a directory a
+namespace package, list it in [`environment.namespace-packages`](../configuration.md):
 
 ```toml
 [tool.basedpython.environment]
 namespace-packages = ["src/acme/plugins"]
 ```
 
-the build writes no initializer for it. only the directory named is declared: a
-directory below it holding a module is a package of its own, as each
-distribution's part of a namespace package usually is. an entry that is not a
-directory below a package root is reported as `invalid-namespace-package`, and so
-is one that holds an initializer, which is a regular package whatever is declared
+- the build does not create an `__init__.py` in it. a directory below it that contains a module
+    is still a regular package
+- an entry that is not a directory below a package root, or that has an `__init__` file, is
+    reported as `invalid-namespace-package`
+- a wheel includes a namespace package only when it is listed. this also applies to a directory
+    that contains only python files. importing one that is not included is reported as
+    `unshippable-first-party-module`
+- a namespace package has no `by.typed` marker. the packages inside it have their own
 
-a wheel ships a namespace package declared at the top of a packaging root as a
-directory without an initializer, the portion of it the distribution installs. a
-directory of its name in another root is shipped where it is declared too. one
-declared nowhere is not shipped, though python reads a directory holding only
-python as a namespace package too, as it does a directory of tests or scripts: an
-import of one from a module the wheel ships is reported as
-`unshippable-first-party-module`. a namespace package holds no `by.typed` marker
-of its own, which every distribution installing a portion of it would install:
-the packages inside it hold theirs
+## differences from python
 
-## how it differs from python
+in python, a directory without an `__init__.py` is a namespace package. a basedpython package is
+a regular package, which behaves differently:
 
-in python a directory without an `__init__.py` is a namespace package, which
-behaves differently from a regular one:
-
-- **it does not shadow.** a regular package found anywhere on the path wins over
-    a namespace package found earlier, so with `src/app/` and an installed
-    `app/__init__.py`, python imports the installed one. a basedpython `app` is
-    the project's
-- **it does not outrank a module.** python looks for a package with an
-    initializer before a module of the same name, so `src/app/` holding a module
-    is what `import app` runs, not a `src/app.by` beside it
-- **`__file__` is `None`.** for a basedpython package it is the path of the
-    `__init__.py` the build wrote
+- it is found before an installed package of the same name. python prefers any regular package on
+    the search path to a namespace package that comes earlier
+- it is found before a module of the same name, so `import app` imports `src/app/` and not
+    `src/app.by`
+- its `__file__` is the path of the created `__init__.py`. for a namespace package it is `None`
 
 ## converting python
 
-[`by transpile --reverse`](../getting-started.md#converting-python-to-basedpython)
-keeps a project's packages what they were. below a package root, an empty
-`__init__.py` converts to nothing when the directory is a package without it, and
-is kept when it is all the directory holds. a directory with no `__init__.py`
-that would become a package is declared in `environment.namespace-packages`, in
-the project's `basedpython.toml`, `ty.toml` or `pyproject.toml`. a stub-only
-`__init__.pyi` is kept: it makes the directory a package to a type checker alone
+[`by transpile --reverse`](../getting-started.md#converting-python-to-basedpython) keeps each
+package of a project the kind it was:
+
+- an empty `__init__.py` below a package root is removed when the directory is a package without
+    it, and kept when it is the only file
+- a directory without an `__init__.py` that would become a package is added to
+    `environment.namespace-packages`, in the project's `basedpython.toml`, `ty.toml` or
+    `pyproject.toml`
+- an `__init__.pyi` without an `__init__.py` is kept, and the directory is added to
+    `environment.namespace-packages` too

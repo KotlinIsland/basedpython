@@ -1,8 +1,7 @@
 # bounds on a variadic pack
 
-a variadic type parameter may carry an upper bound, and the star count on the bound decides what
-it constrains. an *unstarred* bound bounds every member of the pack; a *starred* one — taking the
-same star count the pack was declared with — bounds the pack as a whole:
+a variadic type parameter can have an upper bound. a bound without a star applies to every
+member of the pack, and a starred bound applies to the pack as a whole:
 
 ```by
 class EveryElement[*Ts: int]: ...
@@ -14,14 +13,12 @@ class EveryField[**Kwargs: int]: ...
 class WholeShape[**Kwargs: **{"a": int}]: ...
 ```
 
-this mirrors the value-parameter forms exactly, the way the rest of the
-[type parameter list](generics.md) does: `*args: int` types each argument while `*args: *Ts`
-types the whole run, and `**kwargs: int` types each value while `**kwargs: **Kwargs` types the
-whole mapping
+a starred bound has the same number of stars as the pack. the forms match those of function
+parameters, where `*args: int` types each argument and `*args: *Ts` types all of them together
 
-CPython rejects a bound on a `TypeVarTuple` and on a `ParamSpec`, so all four forms are `.by`-only
+python has no bound on either kind of pack, so all four forms are only allowed in `.by` files
 
-## element-wise
+## a bound on every member
 
 `*Ts: int` requires every element of the pack to be a subtype of `int`:
 
@@ -29,34 +26,34 @@ CPython rejects a bound on a `TypeVarTuple` and on a `ParamSpec`, so all four fo
 class A[*Ts: int]: ...
 
 def ok(a: A[int, bool]): ...
-def bad(a: A[int, str]): ...  # error
+def bad(a: A[int, str]): ...  # error: invalid-type-arguments
 ```
 
-`**Kwargs: int` is the same for a [keyword-variadic pack](keyword-variadic.md) — every *field's
-type* is bounded, and the field names are unconstrained:
+`**Kwargs: int` does the same for the type of every field of a
+[keyword-variadic pack](keyword-variadic.md). the field names are not restricted:
 
 ```by
 class A[**Kwargs: int]: ...
 
 def ok(a: A[x=int, y=bool]): ...
-def bad(a: A[x=int, y=str]): ...  # error
+def bad(a: A[x=int, y=str]): ...  # error: invalid-type-arguments
 ```
 
-## whole-pack
+## a bound on the whole pack
 
-`*Ts: *X` is an ordinary assignability check against the packed tuple, so `X` constrains the
-pack's length as well as its elements:
+with `*Ts: *X`, the pack as a tuple has to be assignable to `X`. this checks the length of the
+pack as well as its elements:
 
 ```by
 class A[*Ts: *(int, str)]: ...
 
 def ok(a: A[int, str]): ...
-def narrower(a: A[bool, str]): ...  # a tuple is covariant in its elements
-def too_short(a: A[int]): ...  # error
-def wrong_element(a: A[int, bytes]): ...  # error
+def narrower(a: A[bool, str]): ...  # ok, `bool` is a subtype of `int`
+def too_short(a: A[int]): ...  # error: invalid-type-arguments
+def wrong_element(a: A[int, bytes]): ...  # error: invalid-type-arguments
 ```
 
-a variable-length bound admits any length:
+a bound of variable length allows any length:
 
 ```by
 class A[*Ts: *tuple[int, ...]]: ...
@@ -65,22 +62,21 @@ def one(a: A[int]): ...
 def many(a: A[int, bool, int]): ...
 ```
 
-`**Kwargs: **X` names the fields the pack must have. `X` is a
-[dict literal type](typed-dict-literal.md) or a `TypedDict`; every field it names has to be
-present with an assignable type. extra fields are what an upper bound permits:
+with `**Kwargs: **X`, `X` is a [dict literal type](typed-dict-literal.md) or a `TypedDict`. the
+pack has to have every field of `X`, with an assignable type, and can have others:
 
 ```by
 class A[**Kwargs: **{"a": int}]: ...
 
 def ok(a: A[a=int]): ...
 def extra(a: A[a=int, b=str]): ...
-def wrong_type(a: A[a=str]): ...  # error
-def missing(a: A[b=str]): ...  # error
+def wrong_type(a: A[a=str]): ...  # error: invalid-type-arguments
+def missing(a: A[b=str]): ...  # error: invalid-type-arguments
 ```
 
 ## inferred packs
 
-a pack solved from a call is checked where it is solved, not only where it is written out:
+the bound is also checked when the pack is inferred from a call:
 
 ```by
 class A[**Kwargs: int]:
@@ -88,20 +84,18 @@ class A[**Kwargs: int]:
 
 
 a = A(x=1, y=True)  # A[x=int, y=bool]
-b = A(x=1, y="s")  # error
+b = A(x=1, y="s")  # error: invalid-argument-type
 ```
 
-## a pack bound is not a type bound
+## inside the generic
 
-an ordinary type parameter's bound is an upper bound on the type it stands for, so an
-unspecialized `T` behaves like its bound — `T: int` supports `+`, and `T` is assignable to `int`.
-a pack's bound is not that: the pack's value is a tuple or a field mapping, and the bound
-describes its members or its shape. an unspecialized `*Ts` or `**Kwargs` therefore behaves exactly
-as it does without a bound, and the bound is checked only where the pack is specialized
+the bound has no effect inside the class or function that declares it. for an ordinary type
+parameter `T: int`, a value of type `T` can be used as an `int`. for `*Ts: int`, an element of
+the pack is an `object`, as it is without a bound
 
-## lowering
+## transpilation
 
-python has no bound on either kind of pack, so the bound is erased:
+the bound is removed:
 
 ```by
 class A[*Shape: *(int, str), **Kwargs: **{"a": int}]: ...
@@ -113,13 +107,9 @@ transpiles to:
 class A[*Shape, **Kwargs]: ...
 ```
 
-the bound is checked against the `.by` source, not the emitted python — the same way
-[bound ranges](bound-ranges.md) and [type mappings](type-mappings.md) are
-
 ## see also
 
-- [generics](generics.md) — the type parameter forms
-- [keyword-variadic packs](keyword-variadic.md) — what `**Kwargs` declares
-- [dict literal types](typed-dict-literal.md) — the `{"a": int}` bound spelling
-- [type parameter bound ranges](bound-ranges.md) — `T: Lower..Upper` on an ordinary type parameter
-- [type mappings](type-mappings.md) — `T in (int, str)`
+- [generics](generics.md)
+- [keyword-variadic packs](keyword-variadic.md)
+- [type parameter bound ranges](bound-ranges.md): `T: Lower..Upper` on an ordinary type parameter
+- [type mappings](type-mappings.md): `T in (int, str)`

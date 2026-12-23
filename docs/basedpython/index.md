@@ -9,8 +9,8 @@ what your code means, lowered to files any python tool can read
 - **a python type checker with [framework support](frameworks/index.md)**:
     pydantic, sqlalchemy, pytest and django are checked with the types they have
     at runtime
-- **transpilation and polyfills**: write for the latest version of python, and
-    ship wheels that run on older ones
+- **transpilation and polyfills**: write the latest python syntax, and ship
+    wheels that run on [older versions](features/polyfills.md)
 - **the basedpython language**: python with more syntax and a stricter type
     system. every place it treats python source differently is
     [listed](features/differences-from-python.md)

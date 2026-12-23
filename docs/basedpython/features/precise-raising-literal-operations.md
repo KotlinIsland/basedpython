@@ -1,59 +1,51 @@
 # precise raising literal operations
 
-an operation on literals that raises at runtime is `Never`
+an operation on literals that always raises an exception has the type `Never`:
 
 ```python
-reveal_type(1 / 0)        # Never
-reveal_type(1 << -1)      # Never
+reveal_type(1 / 0)  # Never
+reveal_type(1 << -1)  # Never
 reveal_type(10.0 ** 400)  # Never
 ```
 
-`Never` is the precise answer: the operation never produces a value. its ordinary type is the one it
-would produce were it to return, so `1 / 0` would be `float`, though it only ever raises
-`ZeroDivisionError`
+without this feature the type is that of a successful operation, such as `float` for `1 / 0`
 
-the operations that raise are:
+the operations are:
 
-- `/`, `//` and `%` by zero, for an int or a float, and `/` by zero for a complex
-- an int or a float zero to a negative power
-- a float power too large for a float, which raises `OverflowError`
+- `/`, `//` and `%` by zero on an `int` or a `float`, and `/` by zero on a `complex`
+- an `int` or `float` zero to a negative power
+- a `float` power that is too large, which raises `OverflowError`
 - a shift by a negative count, which raises `ValueError`
 
-an int that overflows does not raise, so `10 ** 400` is `int`, and only operands with literal types
-count: `x / 0` with `x: int` may reach a subclass's `__truediv__`, so it keeps its ordinary type. a
-float operation in a `.py` file needs the float literal types
-[`float-literal-types`](float-literals.md#in-python-files) gives it
+both operands need to have literal types. `x / 0` with `x: int` is a `float`, because a subclass of
+`int` can define its own division. in a `.py` file, float operations also need
+[`float-literal-types`](float-literals.md#in-python-files)
 
-symbolic type arithmetic folds the same way, so `Array[Dim // 0]` specialized at `Dim = 5` is
-`Array[Never]`
+[symbolic type operations](symbolic-type-ops.md) work the same way: `Array[Dim // 0]` with `Dim` as
+`5` is `Array[Never]`
 
-## the code after it is still reachable
+## reachability
 
-a call returning `Never` ends the flow of control. a raising operation does not, so the code after
-it is still checked
+the code after the operation is still checked, unlike the code after a call that returns `Never`:
 
 ```python
 def f():
-    x = 1 / 0
-    reveal_type(x)   # Never
-    y: int = "a"     # error: [invalid-assignment]
+    x = 1 / 0  # error: division-by-zero
+    reveal_type(x)  # Never
+    y: int = "a"  # error: invalid-assignment
 ```
-
-`division-by-zero` reports a division by zero as it did before
 
 ## configuration
 
-this is always on in a `.by` file. in a `.py` file it is on by default, and off under the
-`ty-compatible` preset. to turn it off
+this is always on in `.by` files. in `.py` files it is on by default, and off under the
+`ty-compatible` [preset](../configuration.md#the-preset). to turn it off:
 
 ```toml
-[analysis]
+[tool.basedpython.analysis]
 precise-raising-literal-operations = false
 ```
 
-## related
+## see also
 
-- [precise unsolved type variables](precise-unsolved-typevars.md) — `Never` where a call leaves a
-    type variable unsolved
-- [infinity and nan float literals](float-literals.md) — the float literals these operations fold
-    to when they do not raise
+- [precise unsolved type variables](precise-unsolved-typevars.md)
+- [infinity and nan float literals](float-literals.md)

@@ -1,9 +1,6 @@
 # properties
 
-basedpython gives classes Kotlin-style property syntax. `var` and `let`
-declare instance state with a single declaration site; custom `get`/`set`
-accessors turn the declaration into a python `@property` with a backing
-field
+a `var` or `let` declaration in a class can have a `get` and a `set`:
 
 ```by
 class Person:
@@ -29,60 +26,19 @@ class Person:
         self.__age = value
 ```
 
-> **STATUS: implemented, with one deliberate deviation from the shape originally
-> sketched here.**
->
-> - **a plain `var` / `let` declaration stays class-level.** only an accessor
->     property's backing-field initialiser moves into `__init__`; a declaration
->     without accessors is emitted as a class-body attribute, because dataclasses,
->     `TypedDict`, `Protocol`, enums, and the framework integrations all read
->     class-level annotations and would lose their fields otherwise. the
->     consequence is that `var items: list[int] = []` with no accessors is one
->     list shared by every instance — python's own semantics for what the user
->     wrote
->
-> also not enforced: `field` referenced outside an accessor body is an ordinary
-> identifier rather than a parse error. a basedpython-only construct written
-> *inside* an accessor body is lowered as it is anywhere else: the body is passed
-> through from the source, with the lowerings written inside it
+`field` is the stored value of the property
 
-without accessors the declaration stays a plain attribute — no descriptor
-overhead
+## declarations
 
-read-only-ness is a type-checker-only marker. no `Final` annotation is
-emitted, so subclasses are free to override the property
+| form                                | meaning                                       |
+| ----------------------------------- | --------------------------------------------- |
+| `var x: T = init`                   | an attribute                                  |
+| `let x: T = init`                   | a read-only attribute                         |
+| `var x: T = init` with `get`, `set` | a property                                    |
+| `let x: T = init` with `get`        | a read-only property                          |
+| `static let x: T` with `get`        | a [property of the class](#static-properties) |
 
-## surface syntax
-
-```by
-class Person:
-    var name: str = ""
-    let id: int
-
-    var age: int = 0
-        get() = field
-        set(value):
-            assert value >= 0
-            field = value
-```
-
-| form                            | meaning                                |
-| ------------------------------- | -------------------------------------- |
-| `var x: T = init`               | mutable instance attribute             |
-| `let x: T = init`               | read-only instance attribute           |
-| `var x: T = init` + `get`/`set` | `@property` with backing storage `__x` |
-| `let x: T = init` + `get`       | `@property` with getter only           |
-| `static let x: T` + `get`       | class-level property (descriptor)      |
-
-`let` at class scope used to lower to `x: Final = ...` (see [modifiers](modifiers.md)).
-property lowering supersedes that: inside a class body `let x: T = init` now
-emits a plain `x: T = init`, with read-only enforcement done by ty.
-module-scope `let` is unaffected
-
-## plain `var` / `let`
-
-without accessors the keyword is stripped and the declaration stays a class-body
-attribute. no `Final` is emitted
+without `get` and `set`, the declaration becomes a class attribute:
 
 ```by
 class Point:
@@ -98,78 +54,37 @@ class Point:
     y: int = 0
 ```
 
-ty sees `let` in the basedpython AST and records the attribute as read-only.
-assignment outside the declaration site is reported. subclasses
-may shadow `x` with their own declaration (mutable or immutable) — no
-`Final` blocks them
+so all instances share the value, as in python. a `var items: list[int] = []` is one list for every
+instance
 
-## accessor block
+assigning to a `let` outside the class body or `__init__` is an error (`invalid-assignment`). a
+subclass can declare the attribute again, with `let` or with `var`
 
-accessor block is a suite directly following the declaration, indented one
-level deeper. accepted entries: `get()`, `set(name)`, and `field`. each is
-optional:
+## `get` and `set`
 
-- `field` alone → property with an implicit getter
-- `let` with `get` only → read-only property
-- `let` with `set` → parse error
-- `var` with `get` only → property + pass-through setter
-- `var` with `set` only → property + pass-through getter
-- `var` with both → both accessors emitted
-
-single-expression accessor uses `=`:
+the accessors are written in an indented block below the declaration. the body of an accessor is
+either an expression after `=`, or a block after `:`:
 
 ```by
-get() = field * 2
-```
-
-multi-statement accessor uses `:` and a block:
-
-```by
-set(value):
-    if value < 0: raise ValueError
-    field = value
-```
-
-## inferred type
-
-a property that carries an accessor block may leave its type out. with an
-initialiser, the property's type is the one the initialiser declares, exactly as
-if it were written: `var count = 0` is `var count: int = 0`, so `get` must return
-an `int` and `set` accepts one
-
-```by
-class Counter:
-    var count = 0
+class Temperature:
+    var celsius: float = 0.0
         get() = field
         set(value):
-            assert value >= 0
+            if value < -273.15:
+                raise ValueError
             field = value
 ```
 
-without an initialiser the type is whatever `get` returns. only a `let` can leave
-both out — a `var` needs a type or an initialiser
+an accessor that is left out is generated:
 
-```by
-class A:
-    let a
-        get() = 1
-```
+| declaration                                                                      | property                      |
+| -------------------------------------------------------------------------------- | ----------------------------- |
+| `var` with `get` only                                                            | the setter assigns to `field` |
+| `var` with `set` only                                                            | the getter returns `field`    |
+| `var` or `let` with only a [`field` declaration](#a-separate-type-for-the-field) | the getter returns `field`    |
+| `let` with `get` only                                                            | read-only                     |
 
-`A().a` reads as `1`. the editor draws the recovered type where the declaration
-left it out — `var count⟨: int⟩ = 0`, `let a⟨: 1⟩` — and
-`ty.inlayHints.propertyTypes` turns that off; see [editor features](editor.md)
-
-an initialiser is stored in the backing field, so a computed property — one whose
-accessors never mention `field` — takes none
-
-## `field` keyword
-
-inside `get`/`set` body, `field` refers to backing storage. lowers to
-`self.__<name>`. it is only meaningful inside an accessor; elsewhere it stays an
-ordinary identifier (not currently a parse error — see the status note)
-
-accessor that never references `field` allocates no backing storage —
-property is computed. matches Kotlin's "no backing field" rule:
+a property whose accessors do not use `field` stores nothing, and cannot have an initial value:
 
 ```by
 class Rect:
@@ -190,14 +105,41 @@ class Rect:
         return self.w * self.h
 ```
 
-## explicit backing field
+outside of an accessor, `field` is an ordinary name
 
-backing field type defaults to the property type. an explicit `field`
-declaration inside the accessor block overrides both the type and the
-initialiser of the backing storage. lets the public property expose a
-narrower or wholly different type than the storage carries:
+## leaving the type out
+
+a property with an initial value takes its type from the value. here `count` is an `int`:
 
 ```by
+class Counter:
+    var count = 0
+        get() = field
+        set(value):
+            assert value >= 0
+            field = value
+```
+
+a `let` without an initial value has the type that `get` returns:
+
+```by
+class A:
+    let a
+        get() = 1
+
+A().a  # `1`
+```
+
+a `var` needs a type or an initial value. an editor can show the inferred type as an
+[inlay hint](editor.md)
+
+## a separate type for the field
+
+a `field` declaration in the block gives the stored value its own type and initial value:
+
+```by
+from collections.abc import Sequence
+
 class Bag:
     let items: Sequence[int]
         field: list[int] = []
@@ -215,30 +157,16 @@ class Bag:
         return self.__items
 ```
 
-rules:
+- it can be written as `field: T = init`, `field: T`, `late field: T` or `field = init`. without a
+    type, the type comes from the initial value
+- `get() = field` can be left out
+- a `get` or `set` that is written has to use `field`
+- only one of `field` and the property can have an initial value
 
-- the declaration form is `field: <type> = <init>`, `field: <type>` (no
-    initialiser, paired with `late`), or `field = <init>` — an unannotated
-    declaration takes its type from the initialiser, *not* from the property's
-    public type
-- a `field` declaration on its own is a complete property: the getter is
-    implicit. no `get() = field` boilerplate is needed
-- only one `field` declaration per accessor block
-- an accessor that was written must reference `field` somewhere — otherwise the
-    explicit backing field is unused, which is a parse error. an implicit getter
-    always reads it
-- the property's own initialiser (`var x: T = init`) is rejected when an
-    explicit `field` declaration carries its own initialiser. choose one site
+### inside the class
 
-shape mirrors Kotlin's explicit backing field proposal — the public type
-and the storage type are stated independently, and `field` is typed by the
-explicit declaration rather than inferred from the property
-
-## storage type inside the class
-
-inside the declaring class a property *reads* at its storage type rather than its
-public one — the class works with the implementation without a second name for
-storage, which is the reason to state the two types separately:
+inside the class that declares it, the property has the type of the field when it is read. outside,
+and in subclasses, it has the declared type:
 
 ```by
 class A:
@@ -246,139 +174,52 @@ class A:
         field = 1
 
     def f(self):
-        reveal_type(self.a)   # int — the storage type
+        reveal_type(self.a)  # int
 
 def outside(x: A):
-    reveal_type(x.a)          # object — the public type
+    reveal_type(x.a)  # object
 ```
 
-three rules keep this sound:
+so a method of `Bag` can call `self.items.append(1)`
 
-- only **reads** narrow. a write goes through the setter, which may validate
-- only when the getter is a **pure field read** (implicit, or literally
-    `get() = field`). a getter with logic has to keep being called, so it keeps
-    the public type
-- only in the **declaring class**. a subclass sees the public type
+this applies when the getter is left out or is `get() = field`. with any other getter, the property
+has its declared type everywhere. assignments always use the declared type
 
-nothing changes in the emitted python: `self.a` stays `self.a` and calls the
-getter, which returns exactly the backing field, so the narrower type cannot
-disagree with the value
+## initial values
 
-the property's own name is the only way to reach storage — write `self.a`, and
-mutate through it directly:
+the initial value of a property is assigned in `__init__`, so every instance gets its own. a class
+without an `__init__` gets one, and in an existing one the assignment comes first
+
+there are two exceptions, where the value is shared between instances:
+
+- a class with an [`init(...)`](init-method.md) without a body
+- a class with a one-line constructor, `def __init__(self): ...`
+
+an initial value cannot use the parameters of the constructor. assign it in the constructor instead:
 
 ```by
-class Bag:
-    let items: Sequence[int]
-        field: list[int] = []
-
-    def add(self, n: int):
-        self.items.append(n)   # `items` is `list[int]` here
+class Greeting:
+    init(self, who: str):
+        self.message = f"hello, {who}"
+    let message: str
 ```
-
-storage is named `__a`, so python's name mangling hides it: there is no `_a` for
-anything to reach, inside the class or out. that also means a getter carrying
-logic (which turns the narrow view off) leaves storage reachable only as
-`self.__a` inside the class body
-
-## lowering — accessor form
-
-the accessor form lowers to a `@property` pair over a backing field, as in the
-opening example
-
-setter parameter annotation comes from the property's declared type.
-getter return annotation matches. without an explicit `field` declaration,
-backing field type also matches the property type
-
-the backing field's initialiser is emitted into `__init__` — synthesized when the
-class has none, otherwise injected ahead of the constructor's own statements — so
-each instance gets its own storage. that matters because an explicit backing field
-usually holds a mutable implementation behind a read-only public view, and a
-class-body `__items: list[int] = []` would be one list shared by every instance
-
-a declaration with no initialiser (a `late field: T`) stays a class-level
-annotation, which creates no runtime attribute and only declares the type
-
-two constructor shapes are not yet injected into and keep the class-level
-declaration: a bodyless `init(...)`, whose body the
-[init shorthand](init-method.md) lowering completes, and an inline
-`def __init__(self): ...`. both need the two lowerings to agree on a single body
 
 ## modifiers
 
-property declarations compose with [modifier keywords](modifiers.md):
+a property can have [modifiers](modifiers.md):
 
-| basedpython                | Python output                                  |
-| -------------------------- | ---------------------------------------------- |
-| `override var x: int = 0`  | `x` overrides parent; `@override` on accessors |
-| `final var x: int = 0`     | property marked `@final`                       |
-| `abstract let x: int`      | `@property` + `@abstractmethod`, no body       |
-| `private var x: int = 0`   | property renamed `__x`, storage `__x_field`    |
-| `protected var x: int = 0` | property renamed `_x`, storage `__x`           |
+| basedpython                                | output                                       |
+| ------------------------------------------ | -------------------------------------------- |
+| `override var x: int = 0`                  | `@override` on the getter and setter         |
+| `final var x: int = 0`                     | `@final` on the getter and setter            |
+| `abstract let x: int` with `get() = field` | an abstract property. the body is not used   |
+| `private var x: int = 0`                   | the property is `__x`, the field `__x_field` |
+| `protected var x: int = 0`                 | the property is `_x`, the field `__x`        |
 
-`abstract let` / `abstract var` are bodyless. abstract `var` produces both
-abstract getter and abstract setter. the modifiers apply to a declaration that
-carries an accessor block; `abstract let x: int` on its own (no accessors) is
-still a plain annotated attribute, not a property
+this table is for declarations with an accessor block. `abstract let x: int` without one is an
+attribute, and a subclass does not have to implement it
 
-## `static` — a class-level property
-
-`static let` declares a computed property on the *class*:
-
-```by
-class Config:
-    static let default_name: str
-        get() = "config"
-
-print(Config.default_name)
-```
-
-the getter receives the owning class under the implicit name `cls`, the way an
-instance accessor receives `self`:
-
-```by
-class Widget:
-    static let label: str
-        get() = cls.__name__
-```
-
-reading it works on the class and on an instance — `Config.default_name` and
-`Config().default_name` both give `str`
-
-python has no class-level `property`: chaining `classmethod` onto `property` was
-deprecated in 3.11 and removed in 3.13. so the construct lowers to a small
-read-only descriptor emitted into the preamble rather than to `property`:
-
-```python
-class _by_static_property:
-    def __init__(self, fget):
-        self._fget = fget
-    def __get__(self, instance, owner=None):
-        return self._fget(owner if owner is not None else type(instance))
-
-class Config:
-    @_by_static_property
-    def default_name(cls) -> str:
-        return "config"
-```
-
-a `static` property is read-only and purely computed. a descriptor's `__set__`
-never fires for an assignment through the class (`Config.default_name = x`
-rebinds the class attribute outright), and there is no per-instance slot for a
-class-level property to store in, so `static var`, a `set` accessor, a `field`
-declaration, and an initialiser are each rejected rather than silently ignored.
-honouring any of them would mean installing a metaclass
-
-inside an [extension](extensions.md) the same declaration needs no descriptor at
-all — the access site is rewritten at transpile time, so the backing function
-just receives the class
-
-## `private` and `protected`
-
-a visibility keyword renames a property the way it renames any member: `private`
-to `__x`, which python name-mangles per class, and `protected` to `_x`. the storage
-of a `private` property takes a name of its own, `__x_field`, since `__x` is the
-property:
+### `private` and `protected`
 
 ```by
 class A:
@@ -408,142 +249,73 @@ class A:
         self._A__x = self._A__x + 1
 ```
 
-accesses written inside the class under the declared name are renamed with it, so
-the declaration is written once. an access from outside the class is reported as
-`inaccessible-member`, and so is one from a subclass when the property is
-`private`
+inside the class the property is used by its declared name, and an assignment calls the setter.
+using it from outside is an error (`inaccessible-member`). so is using a `private` property from a
+subclass. see [modifiers](modifiers.md#private-and-protected)
 
-a write inside the class goes through the property, not its storage, so a
-validating setter still runs
+## static properties
 
-a plain `private var x: int = 0` with no accessor block is the attribute `__x`
-itself — there is no property to keep separate from its storage. see
-[modifiers](modifiers.md#private-and-protected)
+`static let` declares a read-only property of the class. the getter can use `cls`:
+
+```by
+class Widget:
+    static let label: str
+        get() = cls.__name__
+
+print(Widget.label)  # Widget
+print(Widget().label)  # Widget
+```
+
+transpiles to:
+
+```python
+class Widget:
+    @_by_static_property
+    def label(cls) -> str:
+        return cls.__name__
+```
+
+`_by_static_property` is a small descriptor that is added to the output. python cannot intercept an
+assignment to an attribute of a class, so a static property cannot have a `set`, a `field` or an
+initial value, and `static var` is an error
+
+a static property can also be declared in an [extension](extensions.md)
 
 ## `late`
 
-`late var x: T` declares a property whose initialisation is deferred.
-no initialiser, no accessor block:
+`late var` declares an attribute that is assigned later:
 
 ```by
 class Loader:
-    late var handle: File
+    late var handle: str
 ```
 
 transpiles to:
 
 ```python
 class Loader:
-    handle: File  # class-level annotation, no assignment
+    handle: str
 ```
 
-reading `handle` before assignment raises `AttributeError` at runtime —
-same as ordinary unbound python attributes. `late` is therefore a
-type-checker hint: `handle` treated as `File` (not `File | None`) at use
-sites, unassignment is the user's responsibility. only valid on `var`,
-never on `let`
+its type is `str`, not `str?`. reading it before it is assigned raises `AttributeError`
 
-`late` also accepted on a `field:` declaration when the property's
-public form has no initialiser:
+`late` can also be used for the `field` of a property:
 
 ```by
+from collections.abc import Sequence
+
 class Bag:
     let items: Sequence[int]
         late field: list[int]
         get() = field
 ```
 
-## scope and placement
+## errors
 
-accessor blocks are recognised only inside a class body. `var` and `let`
-themselves are declarations in every scope: outside a class they keep their
-[modifier-style meaning](modifiers.md) — `let` is a module-level constant and
-`var` a plain mutable declaration, neither with property semantics
+these are syntax errors:
 
-accessor blocks recognised only directly following a `let`/`var`
-declaration. stray `get()` / `set(...)` elsewhere parses as normal call
-
-## interaction with `init(...)`
-
-`var` / `let` declarations and `init(let ...)` parameters coexist. because
-declarations and backing fields lower to class-body attributes rather than
-constructor assignments (see the status note above), there is no ordering to
-reconcile inside `__init__` — an `init(...)` body is untouched by this feature.
-should storage move into the constructor later, that ordering becomes:
-`let`-parameter self-assignments, then backing-field initialisers, then plain
-`var` / `let` initialisers, then the user's `init` body
-
-note: the `let` parameter modifier on `init` parameters is unrelated to the
-class-body `let` property — it's the existing
-[init shorthand](init-method.md) and continues to mean "self-assign this
-parameter". no ambiguity since they appear in different positions
-
-if a property's initialiser depends on a constructor parameter, the user
-writes the assignment in the `init` body — declarations cannot reference
-parameters:
-
-```by
-class Greeting:
-    init(self, who: str):
-        self.message = f"hello, {who}"
-    let message: str
-```
-
-## ty integration
-
-the parser synthesises a real `@property` descriptor for accessor-form
-declarations, so ty's existing property handling applies unchanged — there is no
-property-specific inference. for plain `var` / `let` the lowering produces an
-ordinary class-body attribute, which ty already analyses
-
-read-only enforcement for `let` reuses ty's `Final` machinery: the `let` marker
-in the pre-lowering tree carries the `Final` qualifier, so a write away from the
-declaration is reported as `invalid-assignment`. a `let` is exempt from the
-override-of-final check, so subclasses are not blocked from overriding. no
-runtime annotation is emitted — the marker exists only in the pre-lowering
-tree
-
-`field` is rewritten to `self.__<name>` by the parser, before ty sees the tree at
-all, so ty never needs a special-case rule for it
-
-## polyfill imports
-
-property lowering injects, on demand, only what is used:
-
-- `override` / `final` / `abstractmethod` as already documented in
-    [modifiers](modifiers.md)
-
-no `Final`, no `cached_property` — neither is emitted by this feature
-
-## rejected forms
-
-- `let` + `set` → parse error: "read-only property cannot define a setter"
-- `late let` → parse error: "late requires var"
-- `late` with initialiser → parse error
-- `field` referenced outside accessor body → *not enforced*: it stays an
-    ordinary identifier
-- accessor block at module scope → parse error
-- duplicate `get` / `set` / `field` in same accessor block → parse error
-- explicit `field` with initialiser combined with property-side initialiser
-    → parse error
-- accessor block declaring explicit `field` but referencing it nowhere
-    → parse error
-- `static var`, or `static let` with `set` / `field` / an initialiser → parse
-    error: a class-level property is read-only and purely computed
-- `class let` / `class var` with an accessor block → parse error naming `static`
-    as the modifier. the `class` keyword declares a
-    [class variable](modifiers.md) (`class x = 1`, `class var x: T`) and a
-    classmethod (`class def`), but not a property
-
-## why
-
-python's `@property` + `@x.setter` pair forces a four-line ritual for
-every piece of validated state and physically separates getter from
-setter. the Kotlin shape keeps property declaration, storage, and accessors
-in one contiguous block. for the common case (plain attribute) basedpython
-emits plain attribute — properties only show up when the user asks for
-accessors
-
-read-only via type-check-only marker (not `Final`) keeps subtyping open.
-explicit backing field lets the exposed type and the storage type diverge
-without hand-rolling a private attribute and a wrapper property
+- a `let` with a `set`
+- a second `get`, `set` or `field` in a block
+- an accessor block with `late let`, or with `late var` and an initial value
+- an accessor block outside a class
+- an accessor block with `class let` or `class var`. use `static let`

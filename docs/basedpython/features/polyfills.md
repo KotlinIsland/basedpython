@@ -1,6 +1,7 @@
 # polyfills
 
-a polyfill takes plain python source and rewrites it into equivalent code that runs on an older target — python in, older python out:
+python syntax that is newer than the target version is rewritten into an older equivalent. with a
+target of python 3.11, this:
 
 ```python
 class Map[K, V]: ...
@@ -17,519 +18,233 @@ _V = TypeVar("_V")
 class Map(Generic[_K, _V]): ...
 ```
 
-basedpython backfills modern python syntax and stdlib features to older supported versions this way, at transpile time. **python 3.10** is the version the toolchain is built around, and the one everything below is written against; the 3.10 section covers the constructs that are lowered for a target older still
+the target is the python version of the project, or the `--min-version` flag of `by run` and
+`by transpile`. the oldest target is python 3.7
 
-whatever is left — syntax no polyfill covers, aimed at a version that cannot parse it — is a transpile error rather than a file that fails at import. the output is parsed a second time as the target version, and the first construct that version does not have is reported against the `.by` line that produced it:
+syntax that is newer than the target, and has no polyfill, is an error:
 
 ```text
-error[invalid-syntax]: Cannot use `except*` on Python 3.9 (syntax was added in Python 3.11)
- --> probe.by:4:1
-  |
-4 |     except* ValueError:
-  | ^^^^^^^^^^^^^^^^^^^^^^^
+error[invalid-syntax]: Cannot use `except*` on Python 3.10 (syntax was added in Python 3.11)
 ```
 
-scope of this page: rewrites that apply to **plain python source** (forms a user could type into a `.py` file). basedpython-specific surface syntax has its own feature page
+## summary
 
-polyfills fall into a few categories:
+| feature                                                       | added in | output for an older target        | oldest target |
+| ------------------------------------------------------------- | -------- | --------------------------------- | ------------- |
+| [`except A, B:`](#except-without-parentheses)                 | 3.14     | `except (A, B):`                  | 3.7           |
+| [type parameter defaults](#generic-classes-and-functions)     | 3.13     | `typing_extensions.TypeVar`       | 3.7           |
+| [`class A[T]` and `def f[T]`](#generic-classes-and-functions) | 3.12     | `TypeVar` and `Generic`           | 3.7           |
+| [`type` statements](#type-aliases)                            | 3.12     | `TypeAliasType`                   | 3.7           |
+| [`match`](#match-statements)                                  | 3.10     | `if` and `elif`                   | 3.8           |
+| [`X \| Y` at runtime](#unions)                                | 3.10     | `Union[X, Y]`                     | 3.7           |
+| [names from `typing`](#names-from-typing)                     | various  | imported from `typing_extensions` | 3.7           |
+| [three standard library functions](#standard-library)         | 3.11     | an equivalent expression          | 3.7           |
 
-- **syntax rewrites** — new grammar that basedpython desugars into equivalent 3.10 code
-- **import redirects** — `typing` names that are not yet in 3.10/3.11/3.12 stdlib, transparently redirected to [`typing_extensions`](https://pypi.org/project/typing-extensions/)
-- **expression rewrites** — simple attribute or call expressions with a direct 3.10 equivalent
-- **stdlib shims** — functions or classes not yet in the stdlib, injected as pure-python implementations
+these have no polyfill:
 
-______________________________________________________________________
+- `except*`, below python 3.11
+- t-strings, below python 3.14. a [custom string tag](string-tags.md) works on every version
+- quotes that are reused inside an f-string, below python 3.12
+- [reified type parameters](reified-generics.md), below python 3.12, or below 3.13 when one of them
+    has a default
+- [destructuring](destructuring.md) and [`if let`](if-let.md), below python 3.10
+- `list[int]` and other subscripted builtin classes that are evaluated at runtime, below python 3.9.
+    this is not reported as an error
 
-## Python 3.14
-
-### bracketless `except` (PEP 758)
-
-`except` clauses without parentheses are rewritten to use them:
+## `except` without parentheses
 
 ```python
-# python source
+try:
+    connect()
 except TimeoutError, ConnectionRefusedError:
-    ...
+    retry()
 ```
 
+transpiles to:
+
 ```python
-# generated Python
+try:
+    connect()
 except (TimeoutError, ConnectionRefusedError):
-    ...
+    retry()
 ```
 
 the same goes for `except*`
 
-### template strings / t-strings (PEP 750)
+## generic classes and functions
 
-`t'...'` literals produce `string.templatelib.Template` objects. below 3.14 there is no runtime
-t-string, so a [custom string tag](string-tags.md) — the only construct that currently emits one —
-has its template rewritten to an explicit `Template(...)` constructor over a polyfill with the same
-`strings` / `interpolations` shape. lowering of a bare standalone `t'...'` literal is planned for a
-future release
+| source                                                 | output                                        |
+| ------------------------------------------------------ | --------------------------------------------- |
+| `class A[T]: ...`                                      | `class A(Generic[_T]): ...`                   |
+| `class A[K, V](dict[K, V]): ...`                       | `class A(dict[_K, _V], Generic[_K, _V]): ...` |
+| `def f[T](x: T) -> T: ...`                             | `def f(x: _T) -> _T: ...`                     |
+| `[T: int]`                                             | `_T = TypeVar("_T", bound=int)`               |
+| `[T in (int, str)]` ([type mapping](type-mappings.md)) | `_T = TypeVar("_T", int, str)`                |
+| `[out T]` ([variance](variance.md))                    | `_T = TypeVar("_T", covariant=True)`          |
+| `[T = int]`                                            | `_T = TypeVar("_T", default=int)`             |
+| `[*Ts]`                                                | `_Ts = TypeVarTuple("_Ts")`                   |
+| `[**P]`                                                | `_P = ParamSpec("_P")`                        |
 
-### `operator.is_none` / `operator.is_not_none`
-
-rewritten to lambda equivalents or inline expressions:
-
-```python
-# python source
-filter(operator.is_none, items)
-filter(operator.is_not_none, items)
-```
-
-```python
-# generated Python
-filter(lambda x: x is None, items)
-filter(lambda x: x is not None, items)
-```
-
-### `heapq` max-heap functions
-
-`heapq.heapify_max`, `heapq.heappush_max`, `heapq.heappop_max`, `heapq.heapreplace_max`, and `heapq.heappushpop_max` are injected as pure-python shims when used
-
-### `datetime.date.strptime` / `datetime.time.strptime`
-
-rewritten to the existing `datetime.datetime.strptime` with appropriate extraction:
+`default=` needs python 3.13, so with a default, `TypeVar`, `TypeVarTuple` and `ParamSpec` are
+imported from `typing_extensions`:
 
 ```python
-# python source
-datetime.date.strptime("2024-01-15", "%Y-%m-%d")
-datetime.time.strptime("14:30:00", "%H:%M:%S")
-```
-
-```python
-# generated Python
-datetime.datetime.strptime("2024-01-15", "%Y-%m-%d").date()
-datetime.datetime.strptime("14:30:00", "%H:%M:%S").time()
-```
-
-______________________________________________________________________
-
-## Python 3.13
-
-### generic type parameter defaults (PEP 696)
-
-`TypeVar` with a `default=` argument requires Python 3.13+. basedpython imports `TypeVar` from `typing_extensions` instead (which supports `default=`).
-this applies when using PEP 695 generic syntax with a default (see the [generics polyfill](#generic-classes-and-functions-pep-695) below)
-
-the same goes for `ParamSpec` and `TypeVarTuple`. a keyword argument can't be starred, so a variadic's default is passed unpacked with `Unpack`:
-
-```python
-# basedpython source
 class Row[T = str, *Ts = *tuple[int, str]]: ...
 ```
 
-```python
-# generated Python
-_T = TypeVar("_T", default=str)  # from typing_extensions
-_Ts = TypeVarTuple("_Ts", default=Unpack[tuple[int, str]])  # from typing_extensions
+transpiles to:
 
-class Row(Generic[_T, Unpack[_Ts]]): ...
+```python
+from typing import Generic
+from typing_extensions import TypeVar, TypeVarTuple, Unpack
+
+_T = TypeVar("_T", default=str)
+_Ts = TypeVarTuple("_Ts", default=Unpack[tuple[int, str]])
+
+class Row(Generic[_T, *_Ts]): ...
 ```
 
-a module that binds `TypeVar` itself to something other than the polyfill's — `from typing import TypeVar` binds the one without `default=` — keeps its own, and the polyfill's is imported under a name the module does not spell, `TypeVar2`. the same goes for every name the polyfill calls, `Generic`, `ParamSpec`, `TypeVarTuple`, `Unpack` and `TypeAliasType`, and for every typing name any other lowering writes
+with a target of python 3.12, only the declarations with a default are rewritten
 
-the `[T = int]` header syntax is itself 3.13+: on a 3.12 target, a declaration with a defaulted type parameter is desugared by the generics polyfill while declarations without defaults keep the native syntax. a [reified](reified-generics.md) function can't be desugared, so a defaulted reified function on a 3.12 target is a transpile error
+### where the type variables are declared
 
-### `typing.TypeIs` (PEP 742)
+- a `TypeVar` is declared at module level, above the class or function that uses it. a bound or
+    default that uses a local name of a function is declared in that function
+- a bound that uses a name from the enclosing class becomes a string, as in
+    `TypeVar("_T", bound="Config.Inner")`
+- a second type parameter of the same name, with a different declaration, gets a number: `_T_1`
+- a name that the module already uses is avoided. a module with its own `_T` gets `_T2`, and one
+    that imports `TypeVar` from `typing` gets `_TypeVar` for the one from `typing_extensions`
 
-redirected to `typing_extensions.TypeIs`:
+## `type` aliases
 
 ```python
-# python source
-from typing import TypeIs
+type Point = tuple[int, int]
+type Grid[T] = list[list[T]]
 ```
 
+transpiles to:
+
 ```python
-# generated Python
-from typing_extensions import TypeIs
+from typing import TypeVar
+from typing_extensions import TypeAliasType
+
+Point = TypeAliasType("Point", tuple[int, int])
+
+_T = TypeVar("_T")
+Grid = TypeAliasType("Grid", list[list[_T]], type_params=(_T,))
 ```
 
-### `typing.ReadOnly` (PEP 705)
+an alias in a class body includes the name of the class, as in `TypeAliasType("Config.Point", ...)`,
+so that it can be pickled. the `__name__` of an alias that python creates is only `Point`
 
-redirected to `typing_extensions.ReadOnly`
+## `match` statements
 
-### `warnings.deprecated` (PEP 702)
-
-redirected to `typing_extensions.deprecated`
-
-### `copy.replace()`
-
-injected as a pure-python shim that calls `obj.__replace__(**changes)`:
+a `match` becomes a chain of `if` and `elif`:
 
 ```python
-# python source
-from copy import replace
-new = replace(obj, x=1)
+def f(point: Point):
+    match point:
+        case Point(0, y) if y > 0:
+            north(y)
+        case _:
+            elsewhere()
 ```
 
+transpiles to:
+
 ```python
-# generated Python
-def _replace(obj, **changes):
-    return obj.__replace__(**changes)
-new = _replace(obj, x=1)
+def f(point: Point):
+    if [__by_match_0__ := (point)]:
+        if isinstance(__by_match_0__, (__by_match_1__ := (Point))) and ...:
+            north(y)
+        else:
+            elsewhere()
 ```
 
-### `base64.z85encode` / `base64.z85decode`
+this includes the `match` statements that [statement expressions](statement-expressions.md) and
+[enums](enums.md) produce
 
-injected as pure-python shims (the Z85 alphabet and algorithm are fully specifiable in Python)
+- the subject is evaluated once, and the cases are tried in order
+- the case bodies stay on the same lines
+- a comment inside a pattern is removed
+- the temporary variables (`__by_match_0__`) still exist after the statement
 
-______________________________________________________________________
+## unions
 
-## Python 3.12
-
-### generic classes and functions (PEP 695)
-
-the `[T]` type parameter syntax and `type` alias statement are desugared to `TypeVar`, `Generic`, and `TypeAlias`. see the detailed examples in the section below
-
-### `typing.override` (PEP 698)
-
-redirected to `typing_extensions.override` on 3.10–3.11
-
-### `typing.TypedDict` with `Unpack` / `**kwargs` (PEP 692)
-
-redirected to `typing_extensions.Unpack` on 3.10–3.11
-
-### `itertools.batched()`
-
-injected as a pure-python shim on 3.10–3.11:
+`int | str` raises `TypeError` below python 3.10, so a union that is evaluated at runtime is
+rewritten:
 
 ```python
-def _batched(iterable, n, *, strict=False):
-    it = iter(iterable)
-    while batch := tuple(itertools.islice(it, n)):
-        if strict and len(batch) < n:
-            raise ValueError("batched(): incomplete batch")
-        yield batch
-```
-
-### `math.sumprod(x, y)`
-
-injected as `sum(a * b for a, b in zip(x, y))`
-
-### `pathlib.Path.walk()`
-
-injected as a wrapper around `os.walk()`
-
-### `random.binomialvariate(n, p)`
-
-injected as a pure-python shim
-
-______________________________________________________________________
-
-## Python 3.11
-
-### `typing.Self` (PEP 673)
-
-redirected to `typing_extensions.Self`
-
-### `typing.Never` / `typing.assert_never`
-
-redirected to `typing_extensions.Never` / `typing_extensions.assert_never`
-
-### `typing.LiteralString` (PEP 675)
-
-redirected to `typing_extensions.LiteralString`
-
-### `typing.Required` / `typing.NotRequired` (PEP 655)
-
-redirected to `typing_extensions.Required` / `typing_extensions.NotRequired`
-
-### `typing.TypeVarTuple` / `typing.Unpack` (PEP 646)
-
-redirected to `typing_extensions.TypeVarTuple` / `typing_extensions.Unpack`
-
-### `typing.dataclass_transform` (PEP 681)
-
-redirected to `typing_extensions.dataclass_transform`
-
-### `typing.reveal_type` / `typing.assert_type`
-
-redirected to `typing_extensions.reveal_type` / `typing_extensions.assert_type`
-
-### `datetime.UTC`
-
-rewritten to `datetime.timezone.utc`:
-
-```python
-# python source
-from datetime import UTC
-```
-
-```python
-# generated Python
-from datetime import timezone as UTC
-```
-
-or inline:
-
-```python
-# python source
-datetime.UTC
-```
-
-```python
-# generated Python
-datetime.timezone.utc
-```
-
-### `sys.exception()`
-
-rewritten to `sys.exc_info()[1]`:
-
-```python
-# python source
-err = sys.exception()
-```
-
-```python
-# generated Python
-err = sys.exc_info()[1]
-```
-
-### `math.exp2(x)`
-
-rewritten to `2 ** x`
-
-### `math.cbrt(x)`
-
-injected as a shim: `x ** (1 / 3)` for positive values, with sign handling for negative values
-
-### `enum.StrEnum`
-
-injected as a pure-python shim:
-
-```python
-class StrEnum(str, enum.Enum):
-    pass
-```
-
-### `BaseException.add_note()`
-
-injected as a monkey-patch on 3.10 when used:
-
-```python
-# python source
-e.add_note("context")
-```
-
-```python
-# generated Python
-if not hasattr(e, "__notes__"):
-    e.__notes__ = []
-e.__notes__.append("context")
-```
-
-### `tomllib`
-
-rewritten to fall back to `tomli` (the third-party backport):
-
-```python
-# python source
-import tomllib
-```
-
-```python
-# generated Python
-try:
-    import tomllib
-except ModuleNotFoundError:
-    import tomli as tomllib
-```
-
-______________________________________________________________________
-
-## Python 3.10
-
-### the `match` statement (PEP 634)
-
-`match` is grammar, so a target below 3.10 cannot even parse a file containing one. every `match` statement in the output — the ones you wrote, and the ones [statement expressions](statement-expressions.md) and [enum](enums.md) exhaustiveness produce — becomes an `if`/`elif` chain whose conditions do the matching:
-
-```python
-# python source
-match point:
-    case Point(0, y) if y > 0:
-        north(y)
-    case _:
-        elsewhere()
-```
-
-```python
-# generated Python
-if [__by_match_0__ := (point)]:
-    if isinstance(__by_match_0__, (__by_match_1__ := (Point))) and ...:
-        north(y)
-    else:
-        elsewhere()
-```
-
-captures are bound by assignment expressions along the way, and the structure python cannot ask for in an expression — whether a value counts as a sequence or a mapping, what a class's `__match_args__` names — is asked of small helper functions the output carries. the subject is evaluated once, the cases are tried in order, and a sub-pattern that fails falls through to the next case exactly as it would have
-
-only the `match` and `case` headers are replaced, so every case body keeps its source bytes at its own indentation and the statement occupies the same lines it did before
-
-two things are not reproduced: a comment written *inside* a multi-line pattern is dropped, and a temporary is left bound after the statement (python has no expression that unbinds a name). the temporaries are dunder-named, so a `match` in a class body leaves nothing `enum` or `dataclass` reads as a member
-
-the lowering binds with assignment expressions, so it needs python 3.8. below that a `match` is reported rather than lowered
-
-[destructuring](destructuring.md) — a `let`, an `if let` or `elif let`, and a pattern written as a `for` or `with` target or as a parameter — is written as a `match` statement too, but is not lowered: it needs a target of 3.10 or later, and an older one is reported
-
-### `X | Y` at runtime (PEP 604)
-
-`int | str` calls `type.__or__`, which arrived in 3.10. in an *annotation* that costs nothing — a target this old always gets `from __future__ import annotations`, so no annotation is ever evaluated — but where the value is really produced it is a `TypeError` at import time. those are spelled the way the target can:
-
-```python
-# python source
 Alias = int | str
 isinstance(x, int | None)
 cast(int | str, value)
 Rows = list[int | None]
 class Items(list[int | str]): ...
-def f[T: int | str](t: T) -> T: ...
 ```
 
+transpiles to:
+
 ```python
-# generated Python
 Alias = Union[int, str]
 isinstance(x, (int, type(None),))
 cast(Union[int, str], value)
 Rows = list[Union[int, None]]
 class Items(list[Union[int, str]]): ...
-_T = TypeVar("_T", bound=Union[int, str])
-def f(t: _T) -> _T: ...
 ```
 
-the two spellings are not interchangeable — `isinstance` takes a tuple of classes and rejects a `typing.Union` — so the classinfo argument of `isinstance` and `issubclass`, under whatever name they are called, becomes a tuple and everything else a `Union`. whether a `|` is a union at all is asked of the checker rather than guessed from the shape, so an ordinary bitwise or is left alone
+- the second argument of `isinstance` and `issubclass` becomes a tuple, because they do not accept
+    a `Union`
+- the bound, default and constraints of a type parameter are rewritten too
+- a `|` in an annotation is not changed. the output starts with
+    `from __future__ import annotations`, so annotations are not evaluated
+- [`T?`](wrapped-results.md) and `A or B` become `Union[T, None]` and `Union[A, B]`, in annotations
+    too
+- `|` between values that are not types is not changed
 
-a type the runtime evaluates is spelled this way at any depth: a type written as a value, a class base, a `cast` target, and a type parameter's bound, default or alias value, which the [generics polyfill](#generic-classes-and-functions-pep-695) turns into call arguments
+a union that is assigned to a name cannot be passed to `isinstance`. with `Alias = int | str`,
+`isinstance(x, Alias)` is an `invalid-argument-type` error. write the union in the call instead
 
-[`T?`](wrapped-results.md) and `A or B` are spelled `Union[T, None]` and `Union[A, B]` on these targets, in annotations too: a union basedpython spells itself is one `typing.get_type_hints` can evaluate. a `|` written in an annotation is kept as written. `T?` is a union where `isinstance` expects classes too, so there it is the tuple `(T, type(None),)`, alone or inside a union or tuple of classes
+## names from `typing`
 
-a union given a name is spelled `Union[...]`, since it may be read as a type, so it cannot then be handed to `isinstance`: `Alias = int | str` followed by `isinstance(x, Alias)` raises `TypeError` below 3.10, and `by check` reports it. write the union, or the tuple, where `isinstance` is called
-
-### `typing.ParamSpec`, `Concatenate`, `TypeAlias`, `TypeGuard` (PEP 612, 613, 647)
-
-redirected to `typing_extensions`, as is the `ParamSpec` the [generics polyfill](#generic-classes-and-functions-pep-695) declares for a `**P`
-
-______________________________________________________________________
-
-## generic classes and functions (PEP 695)
-
-python 3.12 introduced compact generic syntax. basedpython rewrites it using `typing.TypeVar` and `typing.Generic`
-
-| basedpython                        | Python output                                   |
-| ---------------------------------- | ----------------------------------------------- |
-| `class A[T]: ...`                  | `class A(Generic[T]): ...`                      |
-| `class A[T=int]: ...`              | `class A(Generic[T]): ...` (with `default=int`) |
-| `class A[T: int]: ...`             | `class A(Generic[T]): ...` (with `bound=int`)   |
-| `def f[T](x: T) -> T: ...`         | `def f(x: T) -> T: ...`                         |
-| `type Point = tuple[float, float]` | `Point: TypeAlias = tuple[float, float]`        |
-
-each type parameter becomes a `TypeVar` with a mangled name (`_T`, `_K`, etc), declared at module scope, just above the generic or above the class or function at module scope it is written inside. a method's type parameter is declared above its class, so `typing.get_type_hints` finds it in the module, where it resolves the method's annotations. a bound or default that reads a name of the class the generic stands in reads it through the class, as a string — `T: Inner` in `class C` is declared `TypeVar("_T", bound="C.Inner")` — since the class does not exist yet where the declaration is written. one that reads a name of a function around the generic stays in that function, where the name is in scope. the name is never one the module spells: in a module that binds `_T` itself, `T` is declared as `_T2`, so the module's own `_T` is left alone. a parameter declared again with different arguments, or in a different block — inside an `if`, say, and a function's of the same name further down — gets a numbered name of its own, `_T_1`
+a name that is newer than the target is imported from
+[`typing_extensions`](https://pypi.org/project/typing-extensions/):
 
 ```python
-# python source
-class A[T=int]: ...
+from typing import Self, TypeVar
 ```
 
-```python
-# generated Python
-from typing import TypeVar, Generic
-
-_T = TypeVar("_T", default=int)  # from typing_extensions
-
-class A(Generic[_T]): ...
-```
-
-multiple parameters:
+transpiles to:
 
 ```python
-# python source
-class Map[K, V]: ...
-```
-
-```python
-# generated Python
-from typing import TypeVar, Generic
-
-_K = TypeVar("_K")
-_V = TypeVar("_V")
-
-class Map(Generic[_K, _V]): ...
-```
-
-existing base classes are preserved:
-
-```python
-# python source
-class SortedMap[K, V](dict): ...
-```
-
-```python
-# generated Python
-class SortedMap(dict, Generic[_K, _V]): ...
-```
-
-generic functions:
-
-```python
-# python source
-def identity[T](x: T) -> T:
-    return x
-```
-
-```python
-# generated Python
 from typing import TypeVar
-
-_T = TypeVar("_T")
-
-def identity(x: T) -> T:
-    return x
+from typing_extensions import Self
 ```
 
-a bound (`T: Foo`) maps to `TypeVar("_T", bound=Foo)`. a [type mapping](type-mappings.md) (`T in (Foo, Bar)`) maps to `TypeVar("_T", Foo, Bar)`
+| added in | names                                                                                                                                                                                          |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 3.10     | `Concatenate`, `ParamSpec`, `ParamSpecArgs`, `ParamSpecKwargs`, `TypeAlias`, `TypeGuard`, `is_typeddict`                                                                                       |
+| 3.11     | `LiteralString`, `Never`, `NotRequired`, `Required`, `Self`, `TypeVarTuple`, `Unpack`, `assert_never`, `assert_type`, `clear_overloads`, `dataclass_transform`, `get_overloads`, `reveal_type` |
+| 3.12     | `TypeAliasType`, `override`                                                                                                                                                                    |
+| 3.13     | `NoDefault`, `ReadOnly`, `TypeIs`, `get_protocol_members`, `is_protocol`, and `deprecated` from `warnings`                                                                                     |
 
-`type` aliases:
+this only applies to `from typing import ...`. with `import typing`, `typing.Never` is an error on
+an older version
 
-```python
-# python source
-type Point = tuple[float, float]
-type Grid[T] = list[list[T]]
-```
+the project then needs `typing_extensions` at runtime. a build adds the
+[dependency](../packaging.md#dependencies-lowering-adds) to the wheel
 
-```python
-# generated Python
-from typing_extensions import TypeAliasType
+## standard library
 
-Point = TypeAliasType("Point", tuple[float, float])
-Grid = TypeAliasType("Grid", list[list[T]])
-```
+below python 3.11, these are rewritten when written exactly like this, with the name of the module:
 
-an alias in a class body, and a `TypeVar` declared beside it, is named by the classes it stands
-in, `TypeAliasType("Config.Point", ...)`, which is the name pickle finds it by. a `type` statement
-python runs itself names its alias `Point` alone
+| source            | output                  |
+| ----------------- | ----------------------- |
+| `datetime.UTC`    | `datetime.timezone.utc` |
+| `sys.exception()` | `sys.exc_info()[1]`     |
+| `math.exp2(x)`    | `2 ** (x)`              |
 
-______________________________________________________________________
+the type checker still reports them as a `missing-attribute`
 
-## import redirect summary
-
-when basedpython detects one of these names imported from `typing` on a runtime older than the version that added it,
-it silently redirects to `typing_extensions`
-
-| Name                         | Added in | Redirect source     |
-| ---------------------------- | -------- | ------------------- |
-| `Self`                       | 3.11     | `typing_extensions` |
-| `Never`, `assert_never`      | 3.11     | `typing_extensions` |
-| `LiteralString`              | 3.11     | `typing_extensions` |
-| `Required`, `NotRequired`    | 3.11     | `typing_extensions` |
-| `TypeVarTuple`, `Unpack`     | 3.11     | `typing_extensions` |
-| `dataclass_transform`        | 3.11     | `typing_extensions` |
-| `reveal_type`, `assert_type` | 3.11     | `typing_extensions` |
-| `override`                   | 3.12     | `typing_extensions` |
-| `TypeVar(default=...)`       | 3.13     | `typing_extensions` |
-| `ParamSpec(default=...)`     | 3.13     | `typing_extensions` |
-| `TypeVarTuple(default=...)`  | 3.13     | `typing_extensions` |
-| `TypeIs`                     | 3.13     | `typing_extensions` |
-| `ReadOnly`                   | 3.13     | `typing_extensions` |
-| `deprecated` (warnings)      | 3.13     | `typing_extensions` |
+nothing else in the standard library is replaced. using a function or module that the target
+version does not have is an error
