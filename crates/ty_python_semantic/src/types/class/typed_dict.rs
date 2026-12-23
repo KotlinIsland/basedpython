@@ -1050,12 +1050,29 @@ impl<'db> DynamicTypedDictLiteral<'db> {
             })
             .collect();
 
+        let mut mapped_openness =
+            openness.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor);
         let mut pending = Vec::with_capacity(packs.len());
         for pack in packs {
             let pack = pack.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor);
-            match pack.keyword_pack_fields(db) {
-                Some(fields) => {
-                    for (name, field_ty) in fields {
+            match pack.keyword_pack(db) {
+                Some(pack) => {
+                    // the fields a `**=T` stands for have no names, so they are extra items
+                    if let Some(rest) = pack.rest {
+                        let mut declared_ty = rest.annotated_type();
+                        let mut is_read_only = false;
+                        if let Some(extra) = mapped_openness.explicit_extra_items() {
+                            declared_ty = UnionType::from_two_elements(
+                                db,
+                                env,
+                                extra.declared_ty,
+                                declared_ty,
+                            );
+                            is_read_only = extra.is_read_only();
+                        }
+                        mapped_openness = TypedDictOpenness::extra(db, declared_ty, is_read_only);
+                    }
+                    for (name, field_ty) in pack.fields {
                         mapped.insert(
                             name.clone(),
                             TypedDictFieldBuilder::new(field_ty).required(true).build(),
@@ -1066,7 +1083,6 @@ impl<'db> DynamicTypedDictLiteral<'db> {
             }
         }
         let pending: Box<[Type<'db>]> = pending.into_boxed_slice();
-        let mapped_openness = openness.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor);
 
         if &mapped == schema && &pending == packs && mapped_openness == *openness {
             return self;

@@ -31,6 +31,7 @@ Module(
                                         },
                                     ),
                                     ctx: Load,
+                                    is_annotated: false,
                                 },
                             ),
                             generators: [
@@ -82,6 +83,7 @@ Module(
                                         },
                                     ),
                                     ctx: Load,
+                                    is_annotated: false,
                                 },
                             ),
                             generators: [
@@ -178,6 +180,7 @@ Module(
                                         },
                                     ),
                                     ctx: Load,
+                                    is_annotated: false,
                                 },
                             ),
                             generators: [
@@ -246,6 +249,7 @@ Module(
                                                         },
                                                     ),
                                                     ctx: Load,
+                                                    is_annotated: false,
                                                 },
                                             ),
                                             generators: [

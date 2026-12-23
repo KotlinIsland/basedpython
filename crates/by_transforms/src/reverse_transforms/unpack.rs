@@ -1,6 +1,8 @@
 //! reverse of `crate::transforms::unpack`:
 //!   `*args: Unpack[T]` → `*args: *T`
+//!   `*args: Unpack[tuple[T, ...]]` → `*args: T`
 //!   `*args: P.args, **kwargs: P.kwargs` → `*args: *P, **kwargs: **P`
+//!   `*args: Any, **kwargs: Any` → `*args: *dynamic, **kwargs: **dynamic`
 //!
 //! the `Unpack` rewrite only fires on vararg annotations when `Unpack` resolves to the typing
 //! import. the parameter-pack rewrite only fires on the pair, which is the only shape the typing
@@ -11,6 +13,7 @@ use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
+use super::tuple_type::unpacked_run;
 use crate::type_info::{TypeInfo, trailing_name};
 
 pub(crate) struct UnpackReverse<'src> {
@@ -33,6 +36,23 @@ impl<'src> UnpackReverse<'src> {
     }
 
     fn process_vararg_annotation(&mut self, ann: &Expr) {
+        // `*args: *tuple[int, ...]` is `*args: int`, and `*args: *tuple[Any, ...]` leaves how many
+        // arguments there are unknown too, as `*args: *dynamic` does
+        if let Some(element) = unpacked_run(self.types, ann) {
+            let opening = TextRange::new(ann.start(), element.start());
+            self.edits
+                .push(Fix::safe_edit(if self.types.is_any(element) {
+                    Edit::range_replacement("*".to_owned(), opening)
+                } else {
+                    Edit::range_deletion(opening)
+                }));
+            self.edits
+                .push(Fix::safe_edit(Edit::range_deletion(TextRange::new(
+                    element.end(),
+                    ann.end(),
+                ))));
+            return;
+        }
         let Expr::Subscript(s) = ann else {
             return;
         };
@@ -81,9 +101,11 @@ impl<'src> UnpackReverse<'src> {
         (attribute.attr.id == name).then(|| attribute.value.as_ref())
     }
 
+    /// the annotations of a `*args` and a `**kwargs` that only mean what they do as a pair
+    ///
     /// `*args: P.args, **kwargs: P.kwargs` — the paired form, the only one the typing spec
     /// allows a `ParamSpec` to be forwarded in, and so the only one that identifies `P` as one
-    fn process_paramspec_pair(&mut self, parameters: &ruff_python_ast::Parameters) {
+    fn process_variadic_pair(&mut self, parameters: &ruff_python_ast::Parameters) {
         let vararg = parameters
             .vararg
             .as_deref()
@@ -92,6 +114,19 @@ impl<'src> UnpackReverse<'src> {
             .kwarg
             .as_deref()
             .and_then(|kwarg| kwarg.annotation.as_deref());
+        // `*args: Any, **kwargs: Any` is `...` to the typing spec, which takes any parameters
+        if let (Some(args), Some(kwargs)) = (vararg, kwarg)
+            && self.types.is_any(args)
+            && self.types.is_any(kwargs)
+        {
+            for (annotation, stars) in [(args, "*"), (kwargs, "**")] {
+                self.edits.push(Fix::safe_edit(Edit::insertion(
+                    stars.to_owned(),
+                    annotation.start(),
+                )));
+            }
+            return;
+        }
         let (Some(args), Some(kwargs)) = (
             Self::component_receiver(vararg, "args"),
             Self::component_receiver(kwarg, "kwargs"),
@@ -118,7 +153,7 @@ impl<'ast> Visitor<'ast> for UnpackReverse<'_> {
                     self.process_vararg_annotation(ann);
                 }
             }
-            self.process_paramspec_pair(&f.parameters);
+            self.process_variadic_pair(&f.parameters);
         }
         walk_stmt(self, stmt);
     }
@@ -145,7 +180,7 @@ mod tests {
             "},
             indoc! {"
                 from typing import Unpack
-                def f(*args: *tuple[int, ...]): ...
+                def f(*args: int): ...
             "},
         );
     }
@@ -161,7 +196,7 @@ mod tests {
             indoc! {"
                 from typing import Unpack
                 class A:
-                    def method(self, *args: *tuple[str, ...]): ...
+                    def method(self, *args: str): ...
             "},
         );
     }

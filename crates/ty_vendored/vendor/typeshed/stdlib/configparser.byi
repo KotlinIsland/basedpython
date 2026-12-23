@@ -677,7 +677,7 @@ class SectionProxy(MutableMapping[str, str]):
     def getboolean[Element](self, option: str, fallback: Element = ..., *, raw: bool = False, vars: _Section? = None) -> bool | Element
 
     # SectionProxy can have arbitrary attributes when custom converters are used
-    def __getattr__(self, key: str) -> (...) -> dynamic
+    def __getattr__(self, key: str) -> Callable[dynamic, dynamic]
 
 class ConverterMapping(MutableMapping[str, ConverterCallback | None]):
     """Enables reuse of get*() methods between the parser and section proxies.

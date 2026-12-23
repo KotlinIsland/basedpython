@@ -110,7 +110,7 @@ the `TypeVarTuple` spelling and does not parse here
 ```by
 class A[**Kwargs]:
     # error: [invalid-syntax] "Starred expression cannot be used here"
-    # error: [invalid-type-form] "Unpacked value for `**kwargs` must be a TypedDict, not `(*: Unknown)`"
+    # error: [invalid-type-form] "Unpacked value for `**kwargs` must be a TypedDict, not `(*Unknown)`"
     # error: [invalid-type-form] "Bare keyword-variadic pack `Kwargs` is not valid in this context in a parameter annotation"
     def __init__(self, **kwargs: *Kwargs) -> None: ...
 ```

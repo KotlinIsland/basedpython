@@ -882,8 +882,8 @@ impl TypeAwarePass for ParametricIsPass<'_> {
 
     /// the runtime probe is built from the checker's reading of the type it tests against,
     /// and the type is left out where the checker settles the test without it, so it writes
-    /// these lowerings of the type as written itself — literals, the `None` of an optional
-    /// and the emitted name of a `private` class among them. where the probe passes the
+    /// these lowerings of the type as written itself — literals, the `None` of an optional,
+    /// a `list[*]` and the emitted name of a `private` class among them. where the probe passes the
     /// type as written through, the lowerings inside pass through with it
     fn subsumes(&self) -> &'static [super::ast_driver::Lowering] {
         &[
@@ -958,18 +958,34 @@ mod tests {
 
     #[test]
     fn a_value_of_the_target_type_is_still_tested() {
-        // `A[int]` is an `A[object]` when `T` is covariant (`out T`), but the value's type is
+        // `A[bool]` is an `A[int]` when `T` is covariant (`out T`), but the value's type is
         // the checker's claim, and the test is what checks it
         let out = out(indoc! {"
             class A[out T]:
                 def __init__(self): ...
-            def f(a: A[int]) -> bool:
-                return a is A[object]
+            def f(a: A[bool]) -> bool:
+                return a is A[int]
         "});
         assert!(
-            out.contains("return _parametric_is(a, A[object], (1,))"),
-            "covariant A[int] is probed: {out}"
+            out.contains("return _parametric_is(a, A[int], (1,))"),
+            "covariant A[bool] is probed: {out}"
         );
+    }
+
+    #[test]
+    fn the_top_of_a_covariant_class_is_its_class() {
+        // `A[object]` is what `A` on its own means, and every instance is one, whether or not
+        // it recorded an argument
+        let out = out(indoc! {"
+            class A[out T]:
+                def __init__(self): ...
+            def f(a: object) -> bool:
+                return a is A[object]
+            def g(a: object):
+                return a cast? A[object]
+        "});
+        assert!(out.contains("return isinstance(a, A)"), "{out}");
+        assert!(out.contains("return _try_cast(a, A)"), "{out}");
     }
 
     #[test]
@@ -980,10 +996,10 @@ mod tests {
             class A[out T]:
                 def __init__(self): ...
             def f(a: object) -> bool:
-                return a is A[object]
+                return a is A[int]
         "});
         assert!(
-            out.contains("return _parametric_is(a, A[object], (1,))"),
+            out.contains("return _parametric_is(a, A[int], (1,))"),
             "covariant probe carries variance code 1: {out}"
         );
     }

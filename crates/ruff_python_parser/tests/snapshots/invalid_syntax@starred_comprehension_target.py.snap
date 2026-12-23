@@ -43,6 +43,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                     iter: Name(

@@ -504,6 +504,7 @@ fn mdtest_analysis_settings(
         strict_float: strict_float_default,
         disable_fluid_specializations: disable_fluid_specializations_default,
         sound_types: sound_types_default,
+        explicit_gradual: explicit_gradual_default,
         infer_unannotated_signatures: infer_unannotated_signatures_default,
         bivariant_private_attributes: bivariant_private_attributes_default,
         bivariant_unused_type_parameters: bivariant_unused_type_parameters_default,
@@ -587,6 +588,7 @@ fn mdtest_analysis_settings(
             .disable_fluid_specializations
             .unwrap_or(disable_fluid_specializations_default),
         sound_types: options.sound_types.unwrap_or(sound_types_default),
+        explicit_gradual: options.explicit_gradual.unwrap_or(explicit_gradual_default),
         infer_unannotated_signatures: infer_unannotated_signatures
             .unwrap_or(infer_unannotated_signatures_default),
         bivariant_private_attributes: options

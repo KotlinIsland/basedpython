@@ -52,13 +52,13 @@ class Pool:
     init(
         self,
         processes: int? = None,
-        initializer: (...) -> object? = None,
+        initializer: Callable[dynamic, object]? = None,
         initargs: Iterable[dynamic] = (),
         maxtasksperchild: int? = None,
         context: dynamic? = None,
     )
-    static def Process(ctx: DefaultContext, *args: dynamic, **kwds: dynamic) -> _Process
-    def apply[Element](self, func: (...) -> Element, args: Iterable[dynamic] = (), kwds: Mapping[str, dynamic] = {}) -> Element:
+    static def Process(ctx: DefaultContext, *args: *dynamic, **kwds: **dynamic) -> _Process
+    def apply[Element](self, func: Callable[dynamic, Element], args: Iterable[dynamic] = (), kwds: Mapping[str, dynamic] = {}) -> Element:
         """
         Equivalent of `func(*args, **kwds)`.
         Pool must be running.
@@ -66,7 +66,7 @@ class Pool:
 
     def apply_async[Element](
         self,
-        func: (...) -> Element,
+        func: Callable[dynamic, Element],
         args: Iterable[dynamic] = (),
         kwds: Mapping[str, dynamic] = {},
         callback: ((Element) -> object)? = None,
@@ -104,7 +104,7 @@ class Pool:
         Like `imap()` method but ordering of results is arbitrary.
         """
 
-    def starmap[Element](self, func: (...) -> Element, iterable: Iterable[Iterable[dynamic]], chunksize: int? = None) -> list[Element]:
+    def starmap[Element](self, func: Callable[dynamic, Element], iterable: Iterable[Iterable[dynamic]], chunksize: int? = None) -> list[Element]:
         """
         Like `map()` method but the elements of the `iterable` are expected to
         be iterables as well and will be unpacked as arguments. Hence
@@ -113,7 +113,7 @@ class Pool:
 
     def starmap_async[Element](
         self,
-        func: (...) -> Element,
+        func: Callable[dynamic, Element],
         iterable: Iterable[Iterable[dynamic]],
         chunksize: int? = None,
         callback: ((list[Element]) -> object)? = None,
@@ -134,7 +134,7 @@ class Pool:
 
 class ThreadPool(Pool):
     init(
-        self, processes: int? = None, initializer: (...) -> object? = None, initargs: Iterable[dynamic] = ()
+        self, processes: int? = None, initializer: Callable[dynamic, object]? = None, initargs: Iterable[dynamic] = ()
     )
 
 # undocumented

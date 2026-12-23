@@ -787,7 +787,7 @@ class BaseEventLoop(AbstractEventLoop):
         self,
         protocol_factory: () -> ProtocolT,
         program: dynamic,
-        *args: dynamic,
+        *args: *dynamic,
         stdin: int | IO[dynamic] | None = -1,
         stdout: int | IO[dynamic] | None = -1,
         stderr: int | IO[dynamic] | None = -1,
@@ -797,7 +797,7 @@ class BaseEventLoop(AbstractEventLoop):
         encoding: None = None,
         errors: None = None,
         text: False? = None,
-        **kwargs: dynamic,
+        **kwargs: **dynamic,
     ) -> (SubprocessTransport, ProtocolT)
     override def add_reader[*Args](self, fd: FileDescriptorLike, callback: (*Args) -> dynamic, *args: *Args)
     override def remove_reader(self, fd: FileDescriptorLike) -> bool

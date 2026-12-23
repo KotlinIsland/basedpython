@@ -1505,6 +1505,58 @@ impl<'db> GenericContext<'db> {
         prefix.into_boxed_slice()
     }
 
+    /// basedpython: the arguments that `_` leaves out of `ty`, in the order they are written, or
+    /// `None` where it has none
+    pub(crate) fn of_holes(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        ty: Type<'db>,
+    ) -> Option<Self> {
+        let holes = RefCell::new(FxOrderSet::default());
+        any_over_type_including_alias_arguments(db, env, ty, |ty| {
+            if let Type::TypeVar(typevar) = ty
+                && typevar.is_hole(db)
+            {
+                holes.borrow_mut().insert(typevar);
+            }
+            false
+        });
+        Self::try_from_typevar_instances(db, env, holes.into_inner())
+    }
+
+    /// basedpython: what `value` gives each of these holes of `ty`, or `None` where no argument
+    /// makes `ty` accept it
+    pub(crate) fn fill_holes(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        ty: Type<'db>,
+        value: Type<'db>,
+    ) -> Option<Specialization<'db>> {
+        let constraints = ConstraintSetBuilder::new();
+        let mut builder = SpecializationBuilder::new(db, env, &constraints, self);
+        builder.infer(ty, value).ok()?;
+        let filled = builder.build_merged_with(|_, _| None);
+        // a gradual argument is one that the value itself leaves unchecked, as a `list[Any]` does,
+        // so any other in its place takes the value as well. a `list[*]` leaves nothing unchecked,
+        // and is a `list[_]` for no one argument
+        let is_gradual =
+            |given: &Type<'db>| any_over_type(db, env, *given, false, |ty| ty.is_dynamic());
+        if filled.types(db).iter().any(is_gradual) {
+            let fixed = self.specialize_partial(
+                db,
+                filled
+                    .types(db)
+                    .iter()
+                    .map(|given| Some(given.top_materialization(db, env))),
+            );
+            if !value.is_assignable_to(db, env, ty.apply_specialization(db, fixed)) {
+                return None;
+            }
+        }
+        Some(filled)
+    }
+
     /// Creates a specialization of this generic context. Panics if the length of `types` does not
     /// match the number of typevars in the generic context. If any provided type is `None`, we
     /// will use the corresponding typevar's default type.
@@ -1944,7 +1996,7 @@ impl<'db> Specialization<'db> {
         if !matches!(
             tuple.tuple(db),
             TupleSpec::Variable(tuple)
-                if matches!(tuple.variable(), VariableSegment::TypeVarTuple(_))
+                if tuple.variable().typevartuples(db).next().is_some()
         ) {
             return self;
         }
@@ -3836,7 +3888,8 @@ impl<'db> ConstraintSetAnalysis<'db> {
                 SpecializationError::MismatchedConstraint { .. }
                 | SpecializationError::UnsatisfiedPackBound { .. }
                 | SpecializationError::MismatchedRelation { .. }
-                | SpecializationError::RepeatedSuffixKeyword { .. } => None,
+                | SpecializationError::RepeatedSuffixKeyword { .. }
+                | SpecializationError::SharedPack { .. } => None,
             }
         });
         if lower_bounds.clone().all(|bound| bound.is_some()) {
@@ -6065,7 +6118,8 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                                 SpecializationError::MismatchedConstraint {
                                     evidence: ConstraintFailureEvidence::UpperUnknown,
                                     ..
-                                } => false,
+                                }
+                                | SpecializationError::SharedPack { .. } => false,
                             })
                         }
                         // Do not bypass exhausted budgets by retrying recursive inference.
@@ -6292,6 +6346,64 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                 if let Some(formal_tuple) = formal.tuple_spec(db, self.env)
                     && let Some(actual_tuple) = actual.tuple_spec(db, self.env) =>
             {
+                // basedpython: nothing says where one of several runs ends and the next starts, so
+                // a pack among them is given only by another argument. the call reports one that
+                // none gives
+                if formal_tuple
+                    .several_run_packs(db)
+                    .iter()
+                    .any(|pack| pack.is_inferable(db, self.inferable))
+                    && let TupleSpec::Variable(formal) = &*formal_tuple
+                {
+                    // the elements around the runs have their place whatever the runs hold
+                    let variance = TypeVarVariance::Covariant.compose(polarity);
+                    let (prefix, suffix) = (formal.prefix_elements(), formal.suffix_elements());
+                    let (actual_prefix, actual_suffix) = match &*actual_tuple {
+                        TupleSpec::Fixed(actual) => {
+                            let elements = actual.elements_slice();
+                            let Some(middle) = elements.len().checked_sub(suffix.len()) else {
+                                return Ok(());
+                            };
+                            if middle < prefix.len() {
+                                return Ok(());
+                            }
+                            if let Some(packs) = formal_tuple.split_between_packs(
+                                db,
+                                self.env,
+                                &elements[prefix.len()..middle],
+                            ) {
+                                for (pack, held) in packs {
+                                    let held = Type::heterogeneous_tuple(
+                                        db,
+                                        self.env,
+                                        held.iter().copied(),
+                                    );
+                                    self.add_type_mapping(pack, held, variance);
+                                }
+                            }
+                            (elements, &elements[middle..])
+                        }
+                        TupleSpec::Variable(actual) => {
+                            let actual_suffix = actual.suffix_elements();
+                            let Some(start) = actual_suffix.len().checked_sub(suffix.len()) else {
+                                return Ok(());
+                            };
+                            if actual.prefix_elements().len() < prefix.len() {
+                                return Ok(());
+                            }
+                            (actual.prefix_elements(), &actual_suffix[start..])
+                        }
+                    };
+                    for (formal, actual) in prefix
+                        .iter()
+                        .zip(actual_prefix)
+                        .chain(suffix.iter().zip(actual_suffix))
+                    {
+                        self.infer_map_impl(*formal, *actual, variance, visitor)?;
+                    }
+                    return Ok(());
+                }
+
                 if let TupleSpec::Variable(formal_variable) = &*formal_tuple
                     && let VariableSegment::TypeVarTuple(typevartuple) = formal_variable.variable()
                 {
@@ -6590,6 +6702,12 @@ pub(crate) enum SpecializationError<'db> {
         argument: Type<'db>,
         name: ruff_python_ast::name::Name,
     },
+    /// basedpython: a pack that shares a tuple with another run, `(*A, *B)`, and that no other
+    /// argument gives. Where one ends and the other starts is not known
+    SharedPack {
+        bound_typevar: BoundTypeVarInstance<'db>,
+        declared: Type<'db>,
+    },
 }
 
 impl<'db> SpecializationError<'db> {
@@ -6599,7 +6717,8 @@ impl<'db> SpecializationError<'db> {
             | Self::MismatchedConstraint { bound_typevar, .. }
             | Self::UnsatisfiedPackBound { bound_typevar, .. }
             | Self::MismatchedRelation { bound_typevar, .. }
-            | Self::RepeatedSuffixKeyword { bound_typevar, .. } => *bound_typevar,
+            | Self::RepeatedSuffixKeyword { bound_typevar, .. }
+            | Self::SharedPack { bound_typevar, .. } => *bound_typevar,
         }
     }
 }

@@ -29,21 +29,25 @@ use crate::subscript::{
 use crate::types::class::{ClassType, KnownClass};
 use crate::types::constraints::projection::ProjectionError;
 use crate::types::constraints::{ConstraintSet, IteratorConstraintsExtension};
+use crate::types::gradual::GradualReading;
 use crate::types::relation::{
     DisjointnessChecker, TypeRelation, TypeRelationChecker, try_constraint,
 };
 use crate::types::set_theoretic::RecursivelyDefined;
 use crate::types::visitor::any_over_type_expanding_aliases;
 use crate::types::{
-    ApplyTypeMappingVisitor, BoundTypeVarInstance, ErrorContext, FindLegacyTypeVarsVisitor,
-    IntersectionType, MaterializationKind, RecursiveTypeNormalizer, Type, TypeContext, TypeMapping,
-    UnionBuilder, UnionType,
+    ApplyTypeMappingVisitor, BoundTypeVarInstance, DynamicType, ErrorContext,
+    FindLegacyTypeVarsVisitor, IntersectionType, MaterializationKind, RecursiveTypeNormalizer,
+    Type, TypeContext, TypeMapping, UnionBuilder, UnionType,
 };
 use crate::{Db, FxOrderSet};
 use ty_python_core::Truthiness;
 use ty_python_core::definition::Definition;
 
 pub(crate) mod promotion;
+mod runs;
+
+pub(crate) use runs::{SeveralRuns, TuplePart};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TupleLength {
@@ -141,6 +145,35 @@ pub struct TupleType<'db> {
     pub(crate) tuple: TupleSpec<'db>,
 }
 
+fn walk_segment<'db, V: super::visitor::TypeVisitor<'db> + ?Sized>(
+    db: &'db dyn Db,
+    segment: VariableSegment<'db>,
+    visitor: &V,
+) {
+    match segment {
+        VariableSegment::Bottom => {}
+        VariableSegment::Homogeneous(element) | VariableSegment::Exact(element) => {
+            visitor.visit_type(db, element);
+        }
+        VariableSegment::Repeated(unit) => {
+            for &element in unit.elements(db) {
+                visitor.visit_type(db, element);
+            }
+        }
+        VariableSegment::TypeVarTuple(typevartuple) => {
+            visitor.visit_type(db, Type::TypeVar(typevartuple));
+        }
+        VariableSegment::Several(several) => {
+            for part in several.parts(db) {
+                match part {
+                    TuplePart::Element(element) => visitor.visit_type(db, *element),
+                    TuplePart::Run(run) => walk_segment(db, *run, visitor),
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn walk_tuple_type<'db, V: super::visitor::TypeVisitor<'db> + ?Sized>(
     db: &'db dyn Db,
     tuple: TupleType<'db>,
@@ -156,20 +189,7 @@ pub(super) fn walk_tuple_type<'db, V: super::visitor::TypeVisitor<'db> + ?Sized>
             for element in tuple.iter_prefix_elements() {
                 visitor.visit_type(db, element);
             }
-            match tuple.variable() {
-                VariableSegment::Bottom => {}
-                VariableSegment::Homogeneous(element) => {
-                    visitor.visit_type(db, element);
-                }
-                VariableSegment::Repeated(unit) => {
-                    for &element in unit.elements(db) {
-                        visitor.visit_type(db, element);
-                    }
-                }
-                VariableSegment::TypeVarTuple(typevartuple) => {
-                    visitor.visit_type(db, Type::TypeVar(typevartuple));
-                }
-            }
+            walk_segment(db, tuple.variable(), visitor);
             for element in tuple.iter_suffix_elements() {
                 visitor.visit_type(db, element);
             }
@@ -337,6 +357,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         source: &TupleSpec<'db>,
         target: &TupleSpec<'db>,
     ) -> ConstraintSet<'db, 'c> {
+        if source.holds_several_runs() || target.holds_several_runs() {
+            return self.check_runs(db, source, target);
+        }
         match source {
             Tuple::Fixed(source) => self.check_fixed_length_tuple_vs_tuple_spec(db, source, target),
             // With no fixed elements, the bottom segment alone is below every tuple.
@@ -450,7 +473,12 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             self.check_type_pair(db, packed, Type::TypeVar(typevartuple))
                         })
                     }
+                    // `check_tuple_spec_pair` compares a tuple of several runs before it comes here
+                    VariableSegment::Several(_) => {
+                        self.check_runs(db, &Tuple::Fixed(source_tuple.clone()), target_tuple)
+                    }
                     target_segment @ (VariableSegment::Homogeneous(_)
+                    | VariableSegment::Exact(_)
                     | VariableSegment::Repeated(_)) => {
                         // In addition, any remaining elements in this tuple must satisfy the
                         // variable-length portion of the other tuple, which they can only fill
@@ -588,7 +616,11 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                             Type::Never,
                         );
                     }
-                    (Some(source_element), VariableSegment::Homogeneous(target_element)) => {
+                    (
+                        Some(source_element),
+                        VariableSegment::Homogeneous(target_element)
+                        | VariableSegment::Exact(target_element),
+                    ) => {
                         return self.check_tuple_alignments(
                             db,
                             source,
@@ -1145,12 +1177,25 @@ pub enum VariableSegment<'db> {
     /// sequence of tuple elements. Even the empty sequence is a strict supertype.
     Bottom,
     /// A segment whose elements all have the same type, such as `int` in `tuple[int, ...]`.
+    ///
+    /// Where the element is gradual so is the length: `tuple[Any, ...]` has any length a use of
+    /// it needs.
     Homogeneous(Type<'db>),
+    /// basedpython: a segment whose elements all have the same type and whose length is unknown,
+    /// not gradual, whatever the element is: `(*: dynamic)` in a module that reads only `Any` as
+    /// gradual. It isn't assignable to `(int, str)`, as `(*: object)` is not.
+    ///
+    /// Construct one through `VariableSegment::run`, which gives [`Self::Homogeneous`] for an
+    /// element that no specialization makes gradual, so the two never differ over nothing.
+    Exact(Type<'db>),
     /// basedpython: a run of two or more element types repeated as a whole, such as
     /// `(int, str)` in `(int, str) * int`. A unit of one element is [`Self::Homogeneous`].
     Repeated(RepeatedUnit<'db>),
     /// An unpacked type variable tuple, such as `Ts` in `tuple[*Ts]`.
     TypeVarTuple(BoundTypeVarInstance<'db>),
+    /// basedpython: several runs in order, with the elements between them, such as
+    /// `*: int, bool, *: str` in `(*: int, bool, *: str)`.
+    Several(SeveralRuns<'db>),
 }
 
 /// basedpython: the unit of a [`VariableSegment::Repeated`] segment.
@@ -1177,6 +1222,44 @@ pub struct RepeatedUnit<'db> {
 impl get_size2::GetSize for RepeatedUnit<'_> {}
 
 impl<'db> VariableSegment<'db> {
+    /// basedpython: any number of `element`, whose number is never a gradual choice.
+    fn run(db: &'db dyn Db, env: &ProgramEnvironment<'db>, element: Type<'db>) -> Self {
+        // the length of a segment is gradual only where its element is made of nothing but
+        // dynamic types, see `gradual_element_type`. a type variable may be specialized to one
+        let may_be_gradual = !any_over_type_expanding_aliases(db, env, element, |ty| {
+            !matches!(
+                ty,
+                Type::TypeAlias(_)
+                    | Type::TypeVar(_)
+                    | Type::Union(_)
+                    | Type::Dynamic(DynamicType::Any)
+            )
+        });
+        if may_be_gradual {
+            Self::Exact(element)
+        } else {
+            Self::Homogeneous(element)
+        }
+    }
+
+    /// A segment of any number of `element`, whose length is gradual under the same rule as this
+    /// segment's is.
+    fn with_element(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        element: Type<'db>,
+    ) -> Self {
+        match self {
+            Self::Exact(_) => Self::run(db, env, element),
+            Self::Bottom
+            | Self::Homogeneous(_)
+            | Self::Repeated(_)
+            | Self::TypeVarTuple(_)
+            | Self::Several(_) => Self::Homogeneous(element),
+        }
+    }
+
     /// The segment that repeats `elements` as a whole any number of times, including zero.
     ///
     /// A single-element unit is [`Self::Homogeneous`]. An empty unit is `None`: every number of
@@ -1232,8 +1315,8 @@ impl<'db> VariableSegment<'db> {
 
     pub(crate) const fn homogeneous_type(self) -> Option<Type<'db>> {
         match self {
-            Self::Homogeneous(element) => Some(element),
-            Self::Bottom | Self::Repeated(_) | Self::TypeVarTuple(_) => None,
+            Self::Homogeneous(element) | Self::Exact(element) => Some(element),
+            Self::Bottom | Self::Repeated(_) | Self::TypeVarTuple(_) | Self::Several(_) => None,
         }
     }
 
@@ -1242,9 +1325,11 @@ impl<'db> VariableSegment<'db> {
         match self {
             Self::Repeated(unit) => SegmentElements::Repeated(unit.elements(db).to_vec()),
             // the bottom segment supplies any number of `Never`s, in any order
-            Self::Bottom | Self::Homogeneous(_) | Self::TypeVarTuple(_) => {
-                SegmentElements::Unordered(vec![self.element_type(db)])
-            }
+            Self::Bottom
+            | Self::Homogeneous(_)
+            | Self::Exact(_)
+            | Self::TypeVarTuple(_)
+            | Self::Several(_) => SegmentElements::Unordered(vec![self.element_type(db)]),
         }
     }
 
@@ -1254,7 +1339,11 @@ impl<'db> VariableSegment<'db> {
     pub(crate) fn unit_len(self, db: &'db dyn Db) -> usize {
         match self {
             Self::Repeated(unit) => unit.elements(db).len(),
-            Self::Bottom | Self::Homogeneous(_) | Self::TypeVarTuple(_) => 1,
+            Self::Bottom
+            | Self::Homogeneous(_)
+            | Self::Exact(_)
+            | Self::TypeVarTuple(_)
+            | Self::Several(_) => 1,
         }
     }
 
@@ -1265,7 +1354,11 @@ impl<'db> VariableSegment<'db> {
                 let elements = unit.elements(db);
                 elements[index % elements.len()]
             }
-            Self::Bottom | Self::Homogeneous(_) | Self::TypeVarTuple(_) => self.element_type(db),
+            Self::Bottom
+            | Self::Homogeneous(_)
+            | Self::Exact(_)
+            | Self::TypeVarTuple(_)
+            | Self::Several(_) => self.element_type(db),
         }
     }
 
@@ -1285,6 +1378,8 @@ impl<'db> VariableSegment<'db> {
             }
             // the bottom segment is below every run of elements, so it is its own reversal
             Self::Bottom => Self::Bottom,
+            Self::Exact(element) => Self::Exact(element),
+            Self::Several(several) => several.reversed(db, env),
             // Reversing a `TypeVarTuple` changes its element order, so the result can no longer
             // use the original symbolic segment.
             Self::Homogeneous(_) | Self::TypeVarTuple(_) => {
@@ -1299,7 +1394,9 @@ impl<'db> VariableSegment<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Option<Type<'db>> {
-        let element = self.homogeneous_type()?;
+        let Self::Homogeneous(element) = self else {
+            return None;
+        };
         // A static constructor or an alias cycle rules out gradual arity, even if it contains Any.
         (!any_over_type_expanding_aliases(db, env, element, |ty| {
             !matches!(ty, Type::TypeAlias(_)) && !ty.is_dynamic()
@@ -1307,9 +1404,23 @@ impl<'db> VariableSegment<'db> {
         .then_some(element)
     }
 
+    /// Whether the number of elements is a gradual choice.
+    pub(crate) fn has_gradual_length(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> bool {
+        match self {
+            Self::Several(several) => several.parts(db).iter().any(|part| {
+                matches!(part, TuplePart::Run(run) if run.gradual_element_type(db, env).is_some())
+            }),
+            run => run.gradual_element_type(db, env).is_some(),
+        }
+    }
+
     pub(crate) const fn typevartuple(self) -> Option<BoundTypeVarInstance<'db>> {
         match self {
-            Self::Bottom | Self::Homogeneous(_) | Self::Repeated(_) => None,
+            Self::Bottom
+            | Self::Homogeneous(_)
+            | Self::Exact(_)
+            | Self::Repeated(_)
+            | Self::Several(_) => None,
             Self::TypeVarTuple(typevartuple) => Some(typevartuple),
         }
     }
@@ -1317,9 +1428,10 @@ impl<'db> VariableSegment<'db> {
     pub(crate) fn element_type(self, db: &'db dyn Db) -> Type<'db> {
         match self {
             Self::Bottom => Type::Never,
-            Self::Homogeneous(element) => element,
+            Self::Homogeneous(element) | Self::Exact(element) => element,
             Self::Repeated(unit) => unit.element_type(db),
             Self::TypeVarTuple(_) => Type::object(),
+            Self::Several(several) => several.element_type(db),
         }
     }
 
@@ -1330,9 +1442,84 @@ impl<'db> VariableSegment<'db> {
     pub(super) fn tuple_class_type(self, db: &'db dyn Db) -> Type<'db> {
         match self {
             Self::Bottom => Type::Never,
-            Self::Homogeneous(element) => element,
+            Self::Homogeneous(element) | Self::Exact(element) => element,
             Self::Repeated(unit) => unit.element_type(db),
             Self::TypeVarTuple(typevartuple) => Type::TypeVar(typevartuple),
+            Self::Several(several) => several.class_type(db),
+        }
+    }
+
+    fn normalize_recursive(
+        self,
+        db: &'db dyn Db,
+        normalizer: &mut RecursiveTypeNormalizer<'_, 'db>,
+        nested: bool,
+    ) -> Option<Self> {
+        Some(match self {
+            Self::Homogeneous(ty) => {
+                Self::Homogeneous(normalizer.normalize_argument(db, ty, nested)?)
+            }
+            Self::Exact(ty) => Self::Exact(normalizer.normalize_argument(db, ty, nested)?),
+            Self::Repeated(unit) => {
+                let elements = unit
+                    .elements(db)
+                    .iter()
+                    .map(|ty| normalizer.normalize_argument(db, *ty, nested))
+                    .collect::<Option<Vec<_>>>()?;
+                Self::repeated_unit_in_cycle_recovery(db, normalizer.env, &elements)
+            }
+            Self::Several(several) => several.normalize_recursive(db, normalizer, nested)?,
+            Self::Bottom | Self::TypeVarTuple(_) => self,
+        })
+    }
+
+    fn find_legacy_typevars_impl(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        binding_context: Option<Definition<'db>>,
+        typevars: &mut FxOrderSet<BoundTypeVarInstance<'db>>,
+        visitor: &FindLegacyTypeVarsVisitor<'db>,
+    ) {
+        match self {
+            Self::Bottom => {}
+            Self::Homogeneous(element) | Self::Exact(element) => {
+                element.find_legacy_typevars_impl(db, env, binding_context, typevars, visitor);
+            }
+            Self::Repeated(unit) => {
+                for ty in unit.elements(db) {
+                    ty.find_legacy_typevars_impl(db, env, binding_context, typevars, visitor);
+                }
+            }
+            Self::TypeVarTuple(typevartuple) => {
+                Type::TypeVar(typevartuple).find_legacy_typevars_impl(
+                    db,
+                    env,
+                    binding_context,
+                    typevars,
+                    visitor,
+                );
+            }
+            Self::Several(several) => {
+                for part in several.parts(db) {
+                    match part {
+                        TuplePart::Element(element) => element.find_legacy_typevars_impl(
+                            db,
+                            env,
+                            binding_context,
+                            typevars,
+                            visitor,
+                        ),
+                        TuplePart::Run(run) => run.find_legacy_typevars_impl(
+                            db,
+                            env,
+                            binding_context,
+                            typevars,
+                            visitor,
+                        ),
+                    }
+                }
+            }
         }
     }
 }
@@ -1962,7 +2149,8 @@ impl VariableTupleSlicePlan {
                 let variable_segment = match variable.kind {
                     VariableSliceKind::Preserved => tuple.variable(),
                     VariableSliceKind::Excluded | VariableSliceKind::ElementType => {
-                        VariableSegment::Homogeneous(variable.ty(db, env, tuple))
+                        let element = variable.ty(db, env, tuple);
+                        tuple.variable().with_element(db, env, element)
                     }
                 };
                 Type::tuple(TupleType::mixed_with_segment(
@@ -2648,22 +2836,9 @@ impl<'db> VariableLengthTuple<Type<'db>, VariableSegment<'db>> {
         nested: bool,
     ) -> Option<Self> {
         let mut tuple = self.clone();
-        match self.variable_segment {
-            VariableSegment::Homogeneous(ty) => {
-                tuple.variable_segment =
-                    VariableSegment::Homogeneous(normalizer.normalize_argument(db, ty, nested)?);
-            }
-            VariableSegment::Repeated(unit) => {
-                let elements = unit
-                    .elements(db)
-                    .iter()
-                    .map(|ty| normalizer.normalize_argument(db, *ty, nested))
-                    .collect::<Option<Vec<_>>>()?;
-                tuple.variable_segment =
-                    VariableSegment::repeated_unit_in_cycle_recovery(db, normalizer.env, &elements);
-            }
-            VariableSegment::Bottom | VariableSegment::TypeVarTuple(_) => {}
-        }
+        tuple.variable_segment = self
+            .variable_segment
+            .normalize_recursive(db, normalizer, nested)?;
         for ty in &mut tuple.fixed_elements {
             *ty = normalizer.normalize_argument(db, *ty, nested)?;
         }
@@ -2710,6 +2885,15 @@ impl<'db> VariableLengthTuple<Type<'db>, VariableSegment<'db>> {
                 };
                 Self::mixed(prefix, segment, suffix)
             }
+            VariableSegment::Exact(element) => Self::mixed(
+                prefix,
+                VariableSegment::run(
+                    db,
+                    visitor.env,
+                    element.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
+                ),
+                suffix,
+            ),
             // a repeated unit's arity is never gradual, so a materialization maps its elements
             // alone and keeps the unit even where an element becomes `Never`
             VariableSegment::Repeated(unit) => Self::mixed(
@@ -2754,7 +2938,7 @@ impl<'db> VariableLengthTuple<Type<'db>, VariableSegment<'db>> {
                     for element in prefix {
                         builder.push(element);
                     }
-                    builder = builder.concat(db, visitor.env, &mapped_tuple);
+                    builder = builder.concat_in_order(db, visitor.env, &mapped_tuple);
                     for element in suffix {
                         builder.push(element);
                     }
@@ -2762,6 +2946,25 @@ impl<'db> VariableLengthTuple<Type<'db>, VariableSegment<'db>> {
                 }
 
                 Self::mixed(prefix, VariableSegment::Homogeneous(mapped), suffix)
+            }
+            // each run is mapped as the tuple of that run alone is, and what it becomes takes its
+            // place
+            VariableSegment::Several(several) => {
+                let mut parts: Vec<_> = prefix.map(TuplePart::Element).collect();
+                for part in several.parts(db) {
+                    match part {
+                        TuplePart::Element(element) => parts.push(TuplePart::Element(
+                            element.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
+                        )),
+                        TuplePart::Run(run) => parts.extend(
+                            Self::homogeneous(*run)
+                                .apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
+                                .parts(db),
+                        ),
+                    }
+                }
+                parts.extend(suffix.map(TuplePart::Element));
+                TupleSpec::from_parts(db, visitor.env, parts)
             }
         }
     }
@@ -2777,26 +2980,8 @@ impl<'db> VariableLengthTuple<Type<'db>, VariableSegment<'db>> {
         for ty in self.prefix_elements() {
             ty.find_legacy_typevars_impl(db, env, binding_context, typevars, visitor);
         }
-        match self.variable() {
-            VariableSegment::Bottom => {}
-            VariableSegment::Homogeneous(variable) => {
-                variable.find_legacy_typevars_impl(db, env, binding_context, typevars, visitor);
-            }
-            VariableSegment::Repeated(unit) => {
-                for ty in unit.elements(db) {
-                    ty.find_legacy_typevars_impl(db, env, binding_context, typevars, visitor);
-                }
-            }
-            VariableSegment::TypeVarTuple(typevartuple) => {
-                Type::TypeVar(typevartuple).find_legacy_typevars_impl(
-                    db,
-                    env,
-                    binding_context,
-                    typevars,
-                    visitor,
-                );
-            }
-        }
+        self.variable()
+            .find_legacy_typevars_impl(db, env, binding_context, typevars, visitor);
         for ty in self.suffix_elements() {
             ty.find_legacy_typevars_impl(db, env, binding_context, typevars, visitor);
         }
@@ -3031,9 +3216,27 @@ impl<T, V> Tuple<T, V> {
             Tuple::Variable(tuple) => tuple.len(),
         }
     }
+}
 
-    pub(crate) fn truthiness(&self) -> Truthiness {
-        match self.len().size_hint() {
+impl<'db> Tuple<Type<'db>, VariableSegment<'db>> {
+    /// The fewest elements this tuple can have. [`Self::len`] counts only those before the first
+    /// run and after the last, and `(*: int, bool, *: str)` always has a `bool` between them.
+    pub(crate) fn minimum_len(&self, db: &'db dyn Db) -> usize {
+        let between_runs = match self {
+            Tuple::Variable(tuple) if let VariableSegment::Several(several) = tuple.variable() => {
+                several
+                    .parts(db)
+                    .iter()
+                    .filter(|part| matches!(part, TuplePart::Element(_)))
+                    .count()
+            }
+            _ => 0,
+        };
+        self.len().minimum() + between_runs
+    }
+
+    pub(crate) fn truthiness(&self, db: &'db dyn Db) -> Truthiness {
+        match (self.minimum_len(db), self.len().maximum()) {
             // The tuple type is AlwaysFalse if it contains only the empty tuple
             (_, Some(0)) => Truthiness::AlwaysFalse,
             // The tuple type is AlwaysTrue if its inhabitants must always have length >=1
@@ -3042,12 +3245,15 @@ impl<T, V> Tuple<T, V> {
             _ => Truthiness::Ambiguous,
         }
     }
-}
 
-impl<'db> Tuple<Type<'db>, VariableSegment<'db>> {
     /// Returns the spec for `Bottom[tuple[Any, ...]]`, a subtype of every tuple type.
     pub(super) const fn bottom() -> Self {
         Self::Variable(VariableLengthTuple::homogeneous(VariableSegment::Bottom))
+    }
+
+    /// basedpython: whether more than one run of unknown length stands in this tuple
+    pub(crate) fn holds_several_runs(&self) -> bool {
+        matches!(self, Self::Variable(tuple) if matches!(tuple.variable(), VariableSegment::Several(_)))
     }
 
     pub(crate) fn has_bottom_segment(&self) -> bool {
@@ -3060,6 +3266,20 @@ impl<'db> Tuple<Type<'db>, VariableSegment<'db>> {
         ))
     }
 
+    /// basedpython: any number of `element`, whose number is never a gradual choice, see
+    /// [`VariableSegment::Exact`]
+    pub(crate) fn run(db: &'db dyn Db, env: &ProgramEnvironment<'db>, element: Type<'db>) -> Self {
+        Self::Variable(VariableLengthTuple::homogeneous(VariableSegment::run(
+            db, env, element,
+        )))
+    }
+
+    /// basedpython: whether this is a run of nothing but gradual elements whose length is
+    /// gradual too, which is what `(*dynamic)` is
+    pub(crate) fn is_gradual_run(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> bool {
+        self.fixed_elements().len() == 0 && self.has_gradual_length(db, env)
+    }
+
     /// Whether this tuple's length is a gradual choice, as in `tuple[Any, ...]` or
     /// `tuple[int, *tuple[Any, ...]]`, which can stand for a tuple of any length.
     pub(crate) fn has_gradual_length(
@@ -3069,7 +3289,7 @@ impl<'db> Tuple<Type<'db>, VariableSegment<'db>> {
     ) -> bool {
         match self {
             Tuple::Fixed(_) => false,
-            Tuple::Variable(tuple) => tuple.variable().gradual_element_type(db, env).is_some(),
+            Tuple::Variable(tuple) => tuple.variable().has_gradual_length(db, env),
         }
     }
 
@@ -3171,8 +3391,33 @@ impl<'db> Tuple<Type<'db>, VariableSegment<'db>> {
                         env,
                         &vec![object; unit.elements(db).len()],
                     ),
-                    VariableSegment::Homogeneous(_) | VariableSegment::TypeVarTuple(_) => {
-                        VariableSegment::Homogeneous(object)
+                    VariableSegment::Homogeneous(_)
+                    | VariableSegment::Exact(_)
+                    | VariableSegment::TypeVarTuple(_) => VariableSegment::Homogeneous(object),
+                    VariableSegment::Several(several) => {
+                        let elements =
+                            |count| std::iter::repeat_n(TuplePart::Element(object), count);
+                        let shapes = several.parts(db).iter().map(|part| match part {
+                            TuplePart::Element(_) => TuplePart::Element(object),
+                            TuplePart::Run(VariableSegment::Bottom) => *part,
+                            TuplePart::Run(VariableSegment::Repeated(unit)) => {
+                                TuplePart::Run(VariableSegment::repeated_unit(
+                                    db,
+                                    env,
+                                    &vec![object; unit.elements(db).len()],
+                                ))
+                            }
+                            TuplePart::Run(_) => {
+                                TuplePart::Run(VariableSegment::Homogeneous(object))
+                            }
+                        });
+                        return Self::from_parts(
+                            db,
+                            env,
+                            elements(tuple.prefix_len())
+                                .chain(shapes)
+                                .chain(elements(tuple.suffix_len())),
+                        );
                     }
                 };
                 VariableLengthTuple::mixed(
@@ -3215,6 +3460,12 @@ impl<'db> Tuple<Type<'db>, VariableSegment<'db>> {
         env: &ProgramEnvironment<'db>,
         new_length: TupleLength,
     ) -> Result<Self, ResizeTupleError> {
+        if new_length
+            .maximum()
+            .is_some_and(|maximum| maximum < self.minimum_len(db))
+        {
+            return Err(ResizeTupleError::TooManyValues);
+        }
         Ok(self
             .unpack(
                 new_length,
@@ -3252,8 +3503,18 @@ impl<'db> Tuple<Type<'db>, VariableSegment<'db>> {
         match (truthy, segment) {
             // the bottom segment is already below the tuples of either truthiness
             (_, VariableSegment::Bottom | VariableSegment::TypeVarTuple(_)) => None,
+            (_, VariableSegment::Several(several))
+                if several
+                    .parts(db)
+                    .iter()
+                    .any(|part| matches!(part, TuplePart::Element(_))) =>
+            {
+                None
+            }
+            // which of the runs holds the first element is not known
+            (true, VariableSegment::Several(_)) => None,
             (false, _) => Some(Tuple::Fixed(FixedLengthTuple::empty())),
-            (true, VariableSegment::Homogeneous(element)) => {
+            (true, VariableSegment::Homogeneous(element) | VariableSegment::Exact(element)) => {
                 Some(VariableLengthTuple::mixed([element], segment, []))
             }
             (true, VariableSegment::Repeated(unit)) => Some(VariableLengthTuple::mixed(
@@ -3721,20 +3982,29 @@ impl<'db> TupleSpecBuilder<'db> {
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        reading: GradualReading,
         typevar: BoundTypeVarInstance<'db>,
     ) -> Self {
         debug_assert!(typevar.is_typevartuple(db));
         let other = VariableLengthTuple::mixed([], VariableSegment::TypeVarTuple(typevar), []);
-        self.concat(db, env, &other)
+        self.concat(db, env, reading, &other)
     }
 
     /// Concatenates another tuple to the end of this tuple, returning a new tuple.
+    ///
+    /// The typing spec has a tuple hold one run of unknown length at most, so by its reading two
+    /// of them join into one run of both element types. `tuple[int, ...] + tuple[str, ...]` is a
+    /// `tuple[int | str, ...]`. In a module that reads types explicitly each stays where it is.
     pub(crate) fn concat(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        reading: GradualReading,
         other: &TupleSpec<'db>,
     ) -> Self {
+        if reading.is_explicit() {
+            return self.concat_in_order(db, env, other);
+        }
         self.concat_with(other, |suffix, left, right, prefix| {
             // `U* W U*` is `W U*` when `W` is a whole number of `U`s: every length of the
             // combined run is reachable by one segment alone. A symbolic pack is not a repetition
@@ -3752,7 +4022,7 @@ impl<'db> TupleSpecBuilder<'db> {
             {
                 return SegmentMerge::KeepBetween;
             }
-            *left = VariableSegment::Homogeneous(UnionType::from_elements_leave_aliases(
+            let element = UnionType::from_elements_leave_aliases(
                 db,
                 env,
                 suffix
@@ -3760,7 +4030,12 @@ impl<'db> TupleSpecBuilder<'db> {
                     .copied()
                     .chain([left.element_type(db), right.element_type(db)])
                     .chain(prefix.iter().copied()),
-            ));
+            );
+            *left = if matches!(right, VariableSegment::Exact(_)) {
+                right.with_element(db, env, element)
+            } else {
+                left.with_element(db, env, element)
+            };
             SegmentMerge::Merged
         })
     }

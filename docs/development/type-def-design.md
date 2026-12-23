@@ -244,12 +244,12 @@ class TypeInfo:
     def is_fully_static(self) -> bool
 
     # structure
-    bases: tuple[TypeInfo, ...]
-    mro: tuple[TypeInfo, ...]
+    bases: (*: TypeInfo)
+    mro: (*: TypeInfo)
     members: Mapping[str, TypeInfo]  # lazily faulted in, not eagerly shipped
-    args: tuple[TypeInfo, ...]       # specialization arguments
+    args: (*: TypeInfo)       # specialization arguments
     literal: object | None           # the value behind `Literal[...]`
-    union_members: tuple[TypeInfo, ...] | None
+    union_members: (*: TypeInfo) | None
 
     # construction
     def __or__(self, other: TypeLike) -> TypeInfo

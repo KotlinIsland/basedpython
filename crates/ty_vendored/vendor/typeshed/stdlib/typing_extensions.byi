@@ -431,7 +431,7 @@ class _TypedDict(Mapping[str, object], metaclass=abc.ABCMeta):
     __required_keys__: ClassVar[frozenset[str]]
     __optional_keys__: ClassVar[frozenset[str]]
     __total__: ClassVar[bool]
-    __orig_bases__: ClassVar[(*: dynamic)]
+    __orig_bases__: ClassVar[(*dynamic)]
     # PEP 705
     __readonly_keys__: ClassVar[frozenset[str]]
     __mutable_keys__: ClassVar[frozenset[str]]
@@ -704,7 +704,7 @@ else:
     def clear_overloads():
         """Clear all overloads in the registry."""
 
-    def get_overloads(func: (...) -> object) -> Sequence[(...) -> object]:
+    def get_overloads(func: Callable[dynamic, object]) -> Sequence[Callable[dynamic, object]]:
         """Return all defined overloads for *func* as a sequence."""
 
     Required: _SpecialForm
@@ -803,7 +803,7 @@ else:
         kw_only_default: bool = False,
         frozen_default: bool = False,
         slots_default: bool = False,
-        field_specifiers: (*: type[dynamic] | (...) -> dynamic) = (),
+        field_specifiers: (*: type[dynamic] | Callable[dynamic, dynamic]) = (),
     ) -> IdentityFunction:
         """Decorator that marks a function, class, or metaclass as providing
         dataclass-like behavior.
@@ -867,7 +867,7 @@ else:
 
         """
 
-    class NamedTuple((*: dynamic)):
+    class NamedTuple((*dynamic)):
         """Typed version of namedtuple.
 
         Usage::
@@ -890,7 +890,7 @@ else:
 
         _field_defaults: ClassVar[dict[str, dynamic]]
         _fields: ClassVar[(*: str)]
-        __orig_bases__: ClassVar[(*: dynamic)]
+        __orig_bases__: ClassVar[(*dynamic)]
 
         init(self, typename: str, fields: Iterable[(str, dynamic)] = ...)
         init(self, typename: str, fields: None = None, **kwargs: dynamic)
@@ -962,7 +962,7 @@ else:
 
         """
 
-    def get_original_bases(cls: type, /) -> (*: dynamic):
+    def get_original_bases(cls: type, /) -> (*dynamic):
         """Return the class's "original" bases prior to modification by `__mro_entries__`.
 
         Examples::
@@ -1232,7 +1232,7 @@ else:
             infer_variance: bool = False,
         )
         def has_default(self) -> bool
-        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic) -> (*: dynamic)
+        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic) -> (*dynamic)
         def __or__(self, right: dynamic) -> _SpecialForm:
             """Return self|value."""
 
@@ -1273,7 +1273,7 @@ else:
         @property
         def kwargs(self) -> ParamSpecKwargs
         def has_default(self) -> bool
-        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic) -> (*: dynamic)
+        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic) -> (*dynamic)
 
     ReadOnly: _SpecialForm
     """A special typing construct to mark an item of a TypedDict as read-only.
@@ -1369,7 +1369,7 @@ else:
         if sys.version_info >= (3, 11):
             def __typing_subst__(self, arg: Never, /) -> Never
 
-        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic, /) -> (*: dynamic)
+        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic, /) -> (*dynamic)
         if sys.version_info >= (3, 14):
             @property
             def evaluate_default(self) -> EvaluateFunc?
@@ -1551,7 +1551,7 @@ else:
     def evaluate_forward_ref(
         forward_ref: ForwardRef,
         *,
-        owner: (...) -> object | type[object] | ModuleType | None = None,  # any callable, class, or module
+        owner: Callable[dynamic, object] | type[object] | ModuleType | None = None,  # any callable, class, or module
         globals: Mapping[str, dynamic]? = None,  # value types depend on the key
         locals: Mapping[str, dynamic]? = None,  # value types depend on the key
         type_params: Iterable[TypeVar | ParamSpec | TypeVarTuple]? = None,
@@ -1583,7 +1583,7 @@ else:
     def evaluate_forward_ref(
         forward_ref: ForwardRef,
         *,
-        owner: (...) -> object | type[object] | ModuleType | None = None,  # any callable, class, or module
+        owner: Callable[dynamic, object] | type[object] | ModuleType | None = None,  # any callable, class, or module
         globals: Mapping[str, dynamic]? = None,  # value types depend on the key
         locals: Mapping[str, dynamic]? = None,  # value types depend on the key
         type_params: Iterable[TypeVar | ParamSpec | TypeVarTuple]? = None,
@@ -1593,7 +1593,7 @@ else:
     def evaluate_forward_ref(
         forward_ref: ForwardRef,
         *,
-        owner: (...) -> object | type[object] | ModuleType | None = None,  # any callable, class, or module
+        owner: Callable[dynamic, object] | type[object] | ModuleType | None = None,  # any callable, class, or module
         globals: Mapping[str, dynamic]? = None,  # value types depend on the key
         locals: Mapping[str, dynamic]? = None,  # value types depend on the key
         type_params: Iterable[TypeVar | ParamSpec | TypeVarTuple]? = None,

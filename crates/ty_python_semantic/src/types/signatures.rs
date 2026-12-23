@@ -40,6 +40,7 @@ use crate::types::generics::{
     AliasPolicy, ApplySpecialization, GenericContext, Specialization, SpecializationBuilder,
     TypeVarInference, walk_generic_context,
 };
+use crate::types::gradual::GradualReading;
 use crate::types::infer::{
     TypeExpressionFlags, infer_deferred_types, infer_function_default_types, original_class_type,
 };
@@ -1874,6 +1875,7 @@ impl<'db> Signature<'db> {
             function_node.parameters.as_ref(),
             has_implicitly_positional_first_parameter,
             lowered,
+            GradualReading::of(db, file.file(db)),
             &annotation,
         );
         // basedpython: a `.by` function may add keyword-only parameters to a `ParamSpec`, which
@@ -2079,7 +2081,7 @@ impl<'db> Signature<'db> {
     /// (It permits no calls, and has return type `object`.)
     fn is_top(&self) -> bool {
         self.return_ty.is_object()
-            && self.parameters.is_top()
+            && self.parameters.is_fully_top()
             && self.receiver_constraints().is_none()
     }
 
@@ -4908,7 +4910,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let when = checker.with_signature_recursion_guard(source, target, || {
             // A target that permits no calls imposes no receiver requirements. Still compare
             // return types so that their constraints contribute to inference.
-            if target.parameters.is_top() {
+            if target.parameters.is_fully_top() {
                 return check_parameters_and_return();
             }
 
@@ -5721,8 +5723,19 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             }
         }
 
-        let mut target_parameters = target
-            .parameters
+        let gradual_halves_filled;
+        let target_as_written = if self.relation.is_assignability()
+            && let Some(filled) =
+                target
+                    .parameters
+                    .fill_gradual_halves(db, self.env, &source.parameters)
+        {
+            gradual_halves_filled = filled;
+            &gradual_halves_filled
+        } else {
+            &target.parameters
+        };
+        let mut target_parameters = target_as_written
             .expand_starred_variadic_annotations(db)
             .with_keyword_pack_as_paramspec(db, self.inferable, None);
         let mut source_parameters = source
@@ -5990,12 +6003,17 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let match_variadic_prefix = source_is_gradual
             || target_is_gradual
             || source_parameters.has_unrestricted_variadics(db);
-        let specialize_target_tail = target_is_gradual && self.relation.is_assignability();
+        // Top parameters after fixed ones are every list that starts with those, so the source has
+        // to be one of them, whatever it goes on with.
+        let target_is_top = target_parameters.is_top();
+        let specialize_target_tail =
+            target_is_top || target_is_gradual && self.relation.is_assignability();
         // Keep every fixed parameter for both keyword collisions and ordinary matching. A
         // gradual target can specialize its tail to the source's remaining parameters. Strict
         // subtyping must also hold when the tail accepts unrestricted arguments.
-        let gradual_target = (target_is_gradual
-            && !(specialize_target_tail && target_parameters.is_fully_gradual()))
+        let gradual_target = (target_is_top
+            || target_is_gradual
+                && !(specialize_target_tail && target_parameters.is_fully_gradual()))
         .then(|| {
             if specialize_target_tail {
                 target_parameters.without_variadics()
@@ -6148,7 +6166,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
 
         // The top signature is supertype of (and assignable from) all other signatures. It is a
         // subtype of no signature except itself, and assignable only to the gradual signature.
-        if target_parameters.is_top() {
+        if target_parameters.is_fully_top() {
             return result;
         }
 
@@ -6675,7 +6693,10 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             return result;
         }
 
-        if source_parameters.is_top() {
+        if source_parameters.is_top() && target_is_top {
+            // only the fixed parameters are known of the source
+            source_parameters = source_parameters.without_variadics();
+        } else if source_parameters.is_top() {
             if target_is_gradual {
                 return if self.relation == TypeRelation::Assignability {
                     result
@@ -7453,7 +7474,8 @@ pub(crate) enum ParametersKind<'db> {
     Gradual,
 
     /// Represents the "top" parameters: top materialization of Gradual parameters, or infinite
-    /// union of all possible parameter signatures.
+    /// union of all possible parameter signatures. Any fixed parameters are ones that all of those
+    /// signatures have, as in the top materialization of `Concatenate[int, ...]`.
     Top,
 
     /// Represents a parameter list containing a `ParamSpec` as the _only_ parameter.
@@ -7539,7 +7561,36 @@ impl<'db> Parameters<'db> {
         env: &ProgramEnvironment<'db>,
         parameters: impl IntoIterator<Item = Parameter<'db>>,
     ) -> Self {
-        let parameters: Vec<Parameter<'db>> = parameters.into_iter().collect();
+        Self::from_written(db, env, GradualReading::Spec, parameters)
+    }
+
+    /// basedpython: [`Self::from_annotation`] for a parameter list as a module writes it, which
+    /// `reading` says how to read
+    ///
+    /// The typing spec reads `*args: Any, **kwargs: Any` as `...`. A module that reads only `Any`
+    /// as gradual has these take any arguments, each unchecked, and writes the gradual pair as
+    /// `*args: *dynamic, **kwargs: **dynamic`.
+    pub(crate) fn from_written(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        reading: GradualReading,
+        parameters: impl IntoIterator<Item = Parameter<'db>>,
+    ) -> Self {
+        let mut parameters: Vec<Parameter<'db>> = parameters.into_iter().collect();
+        let mut is_gradual_pair = !reading.is_explicit();
+        if reading.is_explicit()
+            && parameters
+                .iter()
+                .any(|parameter| parameter.is_variadic() && parameter.is_gradual_half(db, env))
+            && parameters.iter().any(|parameter| {
+                parameter.is_keyword_variadic() && parameter.is_gradual_half(db, env)
+            })
+        {
+            is_gradual_pair = true;
+            for parameter in &mut parameters {
+                parameter.make_gradual_half_plain(db);
+            }
+        }
         let mut value: Vec<Parameter<'db>> = Vec::with_capacity(parameters.len());
 
         for (index, parameter) in parameters.iter().enumerate() {
@@ -7565,7 +7616,7 @@ impl<'db> Parameters<'db> {
             }
         }
 
-        Self::from_normalized(db, value)
+        Self::from_normalized(db, value, is_gradual_pair)
     }
 
     /// Whether the type variable annotating `parameters[index]` also appears in another
@@ -7657,7 +7708,9 @@ impl<'db> Parameters<'db> {
         }
     }
 
-    fn from_normalized(db: &'db dyn Db, value: Vec<Parameter<'db>>) -> Self {
+    /// `is_gradual_pair` is whether `*args` and `**kwargs` that are both of a dynamic type stand
+    /// for `...`
+    fn from_normalized(db: &'db dyn Db, value: Vec<Parameter<'db>>, is_gradual_pair: bool) -> Self {
         let mut kind = ParametersKind::Standard;
 
         let variadic_param = value.iter().find_position(|param| param.is_variadic());
@@ -7694,7 +7747,7 @@ impl<'db> Parameters<'db> {
                 // > are retained as part of the signature.
                 //
                 // https://typing.python.org/en/latest/spec/callables.html#meaning-of-in-callable
-                (Type::Dynamic(_), Type::Dynamic(_)) => {
+                (Type::Dynamic(_), Type::Dynamic(_)) if is_gradual_pair => {
                     if keyword_only_params.is_empty()
                         && !prefix_params.is_empty()
                         && prefix_params.iter().all(Parameter::is_positional_only)
@@ -7777,7 +7830,7 @@ impl<'db> Parameters<'db> {
     /// Return a copy of this parameter list with the given prefix parameters.
     fn with_prefix(&self, prefix_parameters: impl IntoIterator<Item = Parameter<'db>>) -> Self {
         let mut prefix_parameters = prefix_parameters.into_iter().collect::<Vec<_>>();
-        if prefix_parameters.is_empty() || self.is_top() {
+        if prefix_parameters.is_empty() {
             return self.clone();
         }
 
@@ -7805,7 +7858,7 @@ impl<'db> Parameters<'db> {
                 ParametersKind::ParamSpecWithSuffix(typevar)
             }
             ParametersKind::ParamSpecWithSuffix(_) => ParametersKind::Standard,
-            ParametersKind::Top => return self.clone(),
+            ParametersKind::Top => ParametersKind::Top,
         };
 
         prefix_parameters.extend(self.iter().cloned());
@@ -7907,7 +7960,7 @@ impl<'db> Parameters<'db> {
     ///
     /// Removing the only prefix parameter from a `Concatenate` form leaves the tail as a plain
     /// gradual or `ParamSpec` parameter list.
-    fn without_first(&self) -> Self {
+    pub(crate) fn without_first(&self) -> Self {
         self.with_transformed_parameters(self.iter().skip(1).cloned())
     }
 
@@ -7920,7 +7973,7 @@ impl<'db> Parameters<'db> {
     }
 
     /// Returns whether the entire parameter list is gradual, with no fixed parameters.
-    pub(super) fn is_fully_gradual(&self) -> bool {
+    pub(crate) fn is_fully_gradual(&self) -> bool {
         self.kind() == ParametersKind::Gradual && self.len() == 2
     }
 
@@ -7965,8 +8018,28 @@ impl<'db> Parameters<'db> {
         self.variadic().is_some_and(is_object) && self.keyword_variadic().is_some_and(is_object)
     }
 
+    /// Returns whether the parameter list is an infinite union of signatures, which no call
+    /// satisfies all of. It may have fixed parameters that every one of them starts with.
     pub(crate) fn is_top(&self) -> bool {
         matches!(self.data.kind, ParametersKind::Top)
+    }
+
+    /// Returns whether this is the union of all parameter lists, with no fixed parameters.
+    pub(crate) fn is_fully_top(&self) -> bool {
+        self.is_top() && self.len() == 2
+    }
+
+    /// Returns the parameters that every signature of [top parameters](Self::top) starts with, or
+    /// `None` if this is not a list of top parameters.
+    pub(crate) fn fixed_before_top(&self) -> Option<&[Parameter<'db>]> {
+        // the last two are the `*args` and `**kwargs` that stand for any parameter list
+        self.is_top()
+            .then(|| &self.data.value[..self.data.value.len().saturating_sub(2)])
+    }
+
+    /// Return the parameters that every signature of [`Self::top`] parameters after `fixed` has.
+    pub(crate) fn top_after(fixed: impl IntoIterator<Item = Parameter<'db>>) -> Self {
+        Self::top().with_prefix(fixed)
     }
 
     /// Returns whether this is the bottom parameter list, `(*args: object, **kwargs: object)`,
@@ -8339,7 +8412,7 @@ impl<'db> Parameters<'db> {
         match self.kind() {
             // `...` says nothing about which keywords it takes
             ParametersKind::Gradual if self.len() == 2 => self.clone(),
-            ParametersKind::Top => self.clone(),
+            ParametersKind::Top => Self::top(),
             ParametersKind::Standard
             | ParametersKind::Gradual
             | ParametersKind::Concatenate(ConcatenateTail::Gradual) => {
@@ -8407,6 +8480,7 @@ impl<'db> Parameters<'db> {
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn from_parameters(
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -8414,6 +8488,7 @@ impl<'db> Parameters<'db> {
         parameters: &ast::Parameters,
         has_implicitly_positional_first_parameter: bool,
         lowered: Option<&LoweredParameters>,
+        reading: GradualReading,
         annotation: &impl Fn(&ast::Expr) -> (Type<'db>, TypeExpressionFlags),
     ) -> Self {
         let ast::Parameters {
@@ -8565,7 +8640,7 @@ impl<'db> Parameters<'db> {
             None => parameters,
         };
 
-        Self::from_annotation(db, env, parameters)
+        Self::from_written(db, env, reading, parameters)
     }
 
     fn apply_type_mapping_impl<'a>(
@@ -8581,7 +8656,28 @@ impl<'db> Parameters<'db> {
         {
             match materialization_kind {
                 // A gradual tail may require additional arguments, so no call is guaranteed.
-                MaterializationKind::Top => return Self::top(),
+                MaterializationKind::Top if self.is_fully_gradual() => return Self::top(),
+                MaterializationKind::Top => {
+                    let type_mapping = type_mapping.flip();
+                    return Self::new(
+                        self.iter()
+                            .map(|param| {
+                                if param.is_variadic() || param.is_keyword_variadic() {
+                                    param.clone().with_annotated_type(Type::object())
+                                } else {
+                                    param.apply_type_mapping_impl(
+                                        db,
+                                        env,
+                                        &type_mapping,
+                                        tcx,
+                                        visitor,
+                                    )
+                                }
+                            })
+                            .collect::<Box<[_]>>(),
+                        ParametersKind::Top,
+                    );
+                }
                 MaterializationKind::Bottom if self.is_fully_gradual() => return Self::bottom(),
                 // Materializing the parameter types below turns the gradual variadics into
                 // `*object, **object` and retains any explicit parameters.
@@ -8951,6 +9047,78 @@ impl<'db> Parameters<'db> {
         }
     }
 
+    /// basedpython: these parameters with one gradual half, `*args: *dynamic` or
+    /// `**kwargs: **dynamic`, written out as the parameters it stands for in `source`, or `None`
+    /// where neither is one.
+    ///
+    /// The half leaves its parameters unknown, so a source with any parameters there is one that
+    /// it may stand for. Both halves together make the list gradual, which this leaves alone.
+    fn fill_gradual_halves(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        source: &Self,
+    ) -> Option<Self> {
+        // a pack that a call has yet to solve is not one whose parameters are left unknown
+        let is_half = |parameter: &Parameter<'db>| {
+            parameter.has_starred_annotation()
+                && parameter.is_gradual_half(db, env)
+                && !parameter
+                    .annotated_type()
+                    .has_unspecialized_type_var(db, env)
+        };
+        if !self.is_standard() || !self.iter().any(is_half) {
+            return None;
+        }
+        let source = source.expand_starred_variadic_annotations(db);
+        let fills_positional = self
+            .iter()
+            .any(|parameter| parameter.is_variadic() && is_half(parameter));
+        let given = self.positional().count();
+        let mut filled = Vec::with_capacity(self.len() + source.len());
+        for parameter in self {
+            if !is_half(parameter) {
+                filled.push(parameter.clone());
+            } else if parameter.is_variadic() {
+                filled.extend(
+                    source
+                        .positional()
+                        .skip(given)
+                        .map(|_| Parameter::positional_only(None).with_annotated_type(Type::any())),
+                );
+                if source.variadic().is_some() {
+                    filled.push(
+                        Parameter::variadic(Name::new_static("args"))
+                            .with_annotated_type(Type::any()),
+                    );
+                }
+            } else {
+                let taken = if fills_positional { usize::MAX } else { given };
+                filled.extend(
+                    source
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, parameter)| {
+                            parameter.is_keyword_only()
+                                || *index >= taken && !parameter.is_variadic()
+                        })
+                        .filter_map(|(_, parameter)| parameter.keyword_name())
+                        .filter(|name| self.keyword_by_name(name.as_str()).is_none())
+                        .map(|name| {
+                            Parameter::keyword_only(name.clone()).with_annotated_type(Type::any())
+                        }),
+                );
+                if source.keyword_variadic().is_some() {
+                    filled.push(
+                        Parameter::keyword_variadic(Name::new_static("kwargs"))
+                            .with_annotated_type(Type::any()),
+                    );
+                }
+            }
+        }
+        Some(Self::standard(filled))
+    }
+
     /// Expands an unpacked `*args` annotation into its logical callable parameters.
     ///
     /// Preserve the original `*args` definition and source position on every expanded parameter
@@ -8990,12 +9158,13 @@ impl<'db> Parameters<'db> {
             // stays put, so call binding can infer the pack from the keyword arguments
             if parameter.is_keyword_variadic()
                 && parameter.has_starred_annotation()
-                && let Some(fields) = parameter.annotated_type().keyword_pack_fields(db)
+                && let Some(pack) = parameter.annotated_type().keyword_pack(db)
             {
                 expanded = true;
-                parameters.extend(fields.into_iter().map(|(name, field_type)| {
+                parameters.extend(pack.fields.into_iter().map(|(name, field_type)| {
                     Parameter::keyword_only(name.clone()).with_annotated_type(field_type)
                 }));
+                parameters.extend(pack.rest.cloned());
             } else if parameter.is_variadic()
                 && parameter.has_starred_annotation()
                 && let Some(tuple) = parameter.annotated_type().exact_tuple_instance_spec(db)
@@ -9021,17 +9190,19 @@ impl<'db> Parameters<'db> {
                             // Materializing `*Ts` can introduce a bottom tuple after the signature
                             // was created. Even a call supplying every fixed argument is unsafe.
                             VariableSegment::Bottom => return Self::top(),
-                            VariableSegment::Homogeneous(element) => {
+                            VariableSegment::Homogeneous(element)
+                            | VariableSegment::Exact(element) => {
                                 variadic.with_annotated_type(element)
                             }
                             VariableSegment::TypeVarTuple(typevartuple) => variadic
                                 .with_annotated_type(Type::TypeVar(typevartuple))
                                 .with_starred_annotation(),
                             // basedpython: a parameter list has no way to say that its
-                            // variadic parameter takes whole repetitions of several types, so
-                            // `*args: *((int, str) * int)` stays a single parameter, which call
+                            // variadic parameter takes whole repetitions of several types, or one
+                            // run and then another, so `*args: *((int, str) * int)` and
+                            // `*args: *(*: int, *: str)` stay a single parameter, which call
                             // binding matches against the tuple as a whole.
-                            VariableSegment::Repeated(_) => {
+                            VariableSegment::Repeated(_) | VariableSegment::Several(_) => {
                                 parameters.push(parameter.clone());
                                 continue;
                             }
@@ -9374,9 +9545,50 @@ impl<'db> Parameter<'db> {
             Some(UnpackedKwargs::Protocol(_)) => {
                 self.annotation_kind = ParameterAnnotationKind::UnpackedProtocolKwargs;
             }
-            Some(UnpackedKwargs::ParameterPack) | None => {}
+            Some(UnpackedKwargs::ParameterPack) | None => {
+                if self.annotated_type == Type::any() {
+                    self.annotation_kind = ParameterAnnotationKind::Starred;
+                }
+            }
         }
         self
+    }
+
+    /// basedpython: whether this variadic parameter leaves the parameters it stands for unknown,
+    /// in a module that reads only what is written as gradual as gradual: `*args: *dynamic`,
+    /// `**kwargs: **dynamic`, and one with no annotation. `*args: dynamic` takes any number of
+    /// unchecked arguments, which is a parameter like any other
+    fn is_gradual_half(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> bool {
+        match self.annotated_type {
+            // an annotation that failed to resolve is an error reported where it is written
+            Type::Dynamic(DynamicType::Any) => {
+                self.inferred_annotation || self.has_starred_annotation()
+            }
+            Type::Dynamic(_) => true,
+            annotated => {
+                self.is_variadic()
+                    && self.has_starred_annotation()
+                    && annotated
+                        .exact_tuple_instance_spec(db)
+                        .is_some_and(|tuple| tuple.is_gradual_run(db, env))
+            }
+        }
+    }
+
+    /// basedpython: write a [gradual half](Self::is_gradual_half) of a gradual pair as the pair in
+    /// `...` has it, with the type each argument is checked against
+    fn make_gradual_half_plain(&mut self, db: &'db dyn Db) {
+        if !(self.is_variadic() || self.is_keyword_variadic()) {
+            return;
+        }
+        if let Some(element) = self
+            .annotated_type
+            .exact_tuple_instance_spec(db)
+            .and_then(|tuple| tuple.variable_element_type(db))
+        {
+            self.annotated_type = element;
+        }
+        self.annotation_kind = ParameterAnnotationKind::Normal;
     }
 
     /// basedpython: the protocol whose data members this parameter unpacks into keyword-only
@@ -9626,7 +9838,12 @@ impl<'db> Parameter<'db> {
                     && annotated_type.is_typed_dict_bounded_typevar(db, env)));
         let annotation_kind = if is_unpacked_typed_dict_kwargs {
             ParameterAnnotationKind::UnpackedTypedDictKwargs
-        } else if has_starred_annotation || has_unpacked_variadic_annotation {
+        } else if has_starred_annotation
+            || has_unpacked_variadic_annotation
+            // basedpython: `**kwargs: Unpack[Any]`, the python spelling of `**dynamic`
+            || (annotated_type == Type::any()
+                && annotation_flags.contains(TypeExpressionFlags::UNPACK))
+        {
             ParameterAnnotationKind::Starred
         } else {
             ParameterAnnotationKind::Normal
@@ -10965,7 +11182,7 @@ enum ParametersSide {
 }
 
 /// basedpython: whether a parameter list takes whole repetitions of several types, as
-/// `*args: *((int, str) * int)` does.
+/// `*args: *((int, str) * int)` does, or several runs, as `*args: *(*: int, *: str)` does.
 fn has_repeated_variadic<'db>(db: &'db dyn Db, parameters: &Parameters<'db>) -> bool {
     parameters.variadic().is_some_and(|(_, parameter)| {
         parameter.has_starred_annotation()
@@ -10974,7 +11191,10 @@ fn has_repeated_variadic<'db>(db: &'db dyn Db, parameters: &Parameters<'db>) -> 
                 .exact_tuple_instance_spec(db)
                 .is_some_and(|tuple| match tuple.as_ref() {
                     TupleSpec::Variable(variable) => {
-                        matches!(variable.variable(), VariableSegment::Repeated(_))
+                        matches!(
+                            variable.variable(),
+                            VariableSegment::Repeated(_) | VariableSegment::Several(_)
+                        )
                     }
                     TupleSpec::Fixed(_) => false,
                 })
@@ -11017,7 +11237,7 @@ fn positional_call_tuple<'db>(
                     ),
                     _ => annotation.exact_tuple_instance_spec(db)?,
                 };
-                builder = builder.concat(db, env, &tuple);
+                builder = builder.concat_in_order(db, env, &tuple);
             }
             ParameterKind::KeywordOnly { .. } => {
                 if side == ParametersSide::Target || !parameter.has_default() {

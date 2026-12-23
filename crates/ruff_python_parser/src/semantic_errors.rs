@@ -2826,12 +2826,14 @@ where
                 return;
             }
             // basedpython keyword type-arg in subscript (`A[T=int]`) stores
-            // the binding as `ExprNamed` with `Invalid`-ctx target. don't
-            // diagnose it as a walrus.
+            // the binding as `ExprNamed` with `Invalid`-ctx target, and the run
+            // `A[*=*Ts]` as one with a starred target. don't diagnose either as
+            // a walrus.
             Expr::Named(ast::ExprNamed { target, value, .. })
                 if matches!(
                     target.as_ref(),
-                    Expr::Name(n) if matches!(n.ctx, ast::ExprContext::Invalid)
+                    Expr::Name(ast::ExprName { ctx: ast::ExprContext::Invalid, .. })
+                        | Expr::Starred(_)
                 ) =>
             {
                 self.visit_expr(value);

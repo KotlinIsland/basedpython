@@ -19,12 +19,12 @@ _global_shutdown_lock: Lock
 def _python_exit()
 
 
-private type Task = ((...) -> dynamic, (*: dynamic), dict[str, dynamic])
+private type Task = (Callable[dynamic, dynamic], (*dynamic), dict[str, dynamic])
 
 
 @type_check_only
 private protocol ResolveTaskFunc:
-    def __call__[C: (...) -> object, *Args, Key: str, Value](
+    def __call__[C: Callable[dynamic, object], *Args, Key: str, Value](
         self, func: C, args: (Unpack[Args],), kwargs: dict[Key, Value]
     ) -> (C, (Unpack[Args],), dict[Key, Value])
 
@@ -62,10 +62,10 @@ if sys.version_info >= (3, 14):
 else:
     class _WorkItem[in out Other]:
         future: Future[Other]
-        fn: (...) -> Other
+        fn: Callable[dynamic, Other]
         args: Iterable[dynamic]
         kwargs: Mapping[str, dynamic]
-        init(self, future: Future[Other], fn: (...) -> Other, args: Iterable[dynamic], kwargs: Mapping[str, dynamic])
+        init(self, future: Future[Other], fn: Callable[dynamic, Other], args: Iterable[dynamic], kwargs: Mapping[str, dynamic])
         def run(self)
         def __class_getitem__(cls, item: dynamic, /) -> GenericAlias:
             """Represent a PEP 585 generic type
@@ -101,8 +101,8 @@ class ThreadPoolExecutor(Executor):
         _create_worker_context: () -> WorkerContext
         _resolve_work_item_task: ResolveTaskFunc
     else:
-        _initializer: (...) -> object?
-        _initargs: (*: dynamic)
+        _initializer: Callable[dynamic, object]?
+        _initargs: (*dynamic)
     _work_queue: queue.SimpleQueue[_WorkItem[dynamic]]
 
     if sys.version_info >= (3, 14):

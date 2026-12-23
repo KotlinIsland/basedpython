@@ -16,6 +16,7 @@ use std::collections::HashSet;
 
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast as ast;
+use ruff_python_ast::helpers::ParameterField;
 use ruff_python_ast::name::Name;
 use ruff_python_stdlib::identifiers::is_identifier_continuation;
 use ty_python_core::definition::{
@@ -202,43 +203,26 @@ pub fn callable_parameter_slots(
         } else {
             ParameterSlot::PositionalOrKeyword
         };
-        let slot = match element {
-            ast::Expr::Named(parameter) => match parameter.target.as_ref() {
-                ast::Expr::Starred(starred) => match starred.value.as_ref() {
-                    ast::Expr::Starred(inner) => (
-                        ParameterSlot::KeywordVariadic,
-                        inner
-                            .value
-                            .as_name_expr()
-                            .map_or("kwargs", |name| name.id.as_str())
-                            .to_owned(),
-                    ),
-                    value => {
-                        keyword_only = true;
-                        // the anonymous `*: *Ts` carries an empty name
-                        let name = value
-                            .as_name_expr()
-                            .map(|name| name.id.as_str())
-                            .filter(|name| !name.is_empty())
-                            .unwrap_or("args");
-                        (ParameterSlot::Variadic, name.to_owned())
-                    }
-                },
-                target => (
-                    named,
-                    target
-                        .as_name_expr()
-                        .map_or_else(|| "_".to_owned(), |name| name.id.to_string()),
-                ),
-            },
-            ast::Expr::Starred(starred) => match starred.value.as_ref() {
-                ast::Expr::Starred(_) => (ParameterSlot::KeywordVariadic, "kwargs".to_owned()),
-                _ => {
-                    keyword_only = true;
-                    (ParameterSlot::Variadic, "args".to_owned())
-                }
-            },
-            _ => (ParameterSlot::PositionalOnly, format!("_{index}")),
+        let written_or = |name: Option<&ast::ExprName>, anonymous: &str| {
+            name.map_or(anonymous, |name| name.id.as_str()).to_owned()
+        };
+        let slot = match ParameterField::of(element) {
+            ParameterField::Named { name, .. } => (named, name.id.to_string()),
+            ParameterField::Variadic { name, .. } => {
+                keyword_only = true;
+                (ParameterSlot::Variadic, written_or(name, "args"))
+            }
+            ParameterField::Unpack(_) => {
+                keyword_only = true;
+                (ParameterSlot::Variadic, "args".to_owned())
+            }
+            ParameterField::KeywordVariadic { name, .. } => {
+                (ParameterSlot::KeywordVariadic, written_or(name, "kwargs"))
+            }
+            ParameterField::KeywordUnpack(_) => {
+                (ParameterSlot::KeywordVariadic, "kwargs".to_owned())
+            }
+            ParameterField::Positional(_) => (ParameterSlot::PositionalOnly, format!("_{index}")),
         };
         slots.push(slot);
     }

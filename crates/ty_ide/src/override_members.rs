@@ -1025,8 +1025,8 @@ class B(A):
         object.__format__(self, format_spec: "", /) -> str
         object.__getattribute__(self, name: str, /) -> Any
         object.__sizeof__(self) -> int
-        object.__reduce__(self) -> str | (*: Any)
-        object.__reduce_ex__(self, protocol: SupportsIndex, /) -> str | (*: Any)
+        object.__reduce__(self) -> str | (*Any)
+        object.__reduce_ex__(self, protocol: SupportsIndex, /) -> str | (*Any)
         object.__getstate__(self) -> object
         object.__dir__(self) -> Iterable[str]
         object.__subclasshook__(cls, subclass: type, /) -> bool

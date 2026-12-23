@@ -44,7 +44,7 @@ class _AssertRaisesBaseContext(_BaseTestCaseContext):
         arguments.
         """
 
-def addModuleCleanup[Parameters: (*: *, **: *)](function: (**Parameters) -> object, /, *args: *Parameters, **kwargs: **Parameters):
+def addModuleCleanup[Parameters: (...)](function: (**Parameters) -> object, /, *args: *Parameters, **kwargs: **Parameters):
     """Same as addCleanup, except the cleanup items are called even if
     setUpModule fails (unlike tearDownModule).
     """
@@ -58,18 +58,18 @@ if sys.version_info >= (3, 11):
     def enterModuleContext[Element](cm: AbstractContextManager[Element]) -> Element:
         """Same as enterContext, but module-wide."""
 
-def expectedFailure[FT: (...) -> dynamic](test_item: FT) -> FT
-def skip[FT: (...) -> dynamic](reason: str) -> (FT) -> FT:
+def expectedFailure[FT: Callable[dynamic, dynamic]](test_item: FT) -> FT
+def skip[FT: Callable[dynamic, dynamic]](reason: str) -> (FT) -> FT:
     """
     Unconditionally skip a test.
     """
 
-def skipIf[FT: (...) -> dynamic](condition: object, reason: str) -> (FT) -> FT:
+def skipIf[FT: Callable[dynamic, dynamic]](condition: object, reason: str) -> (FT) -> FT:
     """
     Skip a test if the condition is true.
     """
 
-def skipUnless[FT: (...) -> dynamic](condition: object, reason: str) -> (FT) -> FT:
+def skipUnless[FT: Callable[dynamic, dynamic]](condition: object, reason: str) -> (FT) -> FT:
     """
     Skip a test unless the condition is true.
     """
@@ -230,9 +230,9 @@ class TestCase:
     def assertRaises(
         self,
         expected_exception: type[BaseException] | (*: type[BaseException]),
-        callable: (...) -> object,
-        *args: dynamic,
-        **kwargs: dynamic,
+        callable: Callable[dynamic, object],
+        *args: *dynamic,
+        **kwargs: **dynamic,
     ) -> None:
         """Fail unless an exception of class expected_exception is raised
         by the callable when invoked with specified positional and
@@ -267,9 +267,9 @@ class TestCase:
         self,
         expected_exception: type[BaseException] | (*: type[BaseException]),
         expected_regex: str | Pattern[str],
-        callable: (...) -> object,
-        *args: dynamic,
-        **kwargs: dynamic,
+        callable: Callable[dynamic, object],
+        *args: *dynamic,
+        **kwargs: **dynamic,
     ) -> None:
         """Asserts that the message in a raised exception matches a regex.
 
@@ -286,7 +286,7 @@ class TestCase:
         self, expected_exception: type[E] | (*: type[E]), expected_regex: str | Pattern[str], *, msg: dynamic = ...
     ) -> _AssertRaisesContext[E]
 
-    def assertWarns[Parameters: (*: *, **: *)](
+    def assertWarns[Parameters: (...)](
         self,
         expected_warning: type[Warning] | (*: type[Warning]),
         callable: (**Parameters) -> object,
@@ -324,7 +324,7 @@ class TestCase:
         self, expected_warning: type[Warning] | (*: type[Warning]), *, msg: dynamic = ...
     ) -> _AssertWarnsContext
 
-    def assertWarnsRegex[Parameters: (*: *, **: *)](
+    def assertWarnsRegex[Parameters: (...)](
         self,
         expected_warning: type[Warning] | (*: type[Warning]),
         expected_regex: str | Pattern[str],
@@ -495,7 +495,7 @@ class TestCase:
 
         """
 
-    def addTypeEqualityFunc(self, typeobj: type[dynamic], function: (...) -> None):
+    def addTypeEqualityFunc(self, typeobj: type[dynamic], function: Callable[dynamic, None]):
         """Add a type specific assertEqual style function to compare a type.
 
         This method is for use by TestCase subclasses that need to register
@@ -540,7 +540,7 @@ class TestCase:
 
         """
 
-    def assertTupleEqual(self, tuple1: (*: dynamic), tuple2: (*: dynamic), msg: dynamic = None):
+    def assertTupleEqual(self, tuple1: (*dynamic), tuple2: (*dynamic), msg: dynamic = None):
         """A tuple-specific equality assertion.
 
         Args:
@@ -581,7 +581,7 @@ class TestCase:
         the specified test method's docstring.
         """
 
-    def addCleanup[Parameters: (*: *, **: *)](self, function: (**Parameters) -> object, /, *args: *Parameters, **kwargs: **Parameters):
+    def addCleanup[Parameters: (...)](self, function: (**Parameters) -> object, /, *args: *Parameters, **kwargs: **Parameters):
         """Add a function, with arguments, to be called when the test is
         completed. Functions added are called on a LIFO basis and are
         called after tearDown on test failure or success.
@@ -602,7 +602,7 @@ class TestCase:
         tearDown.
         """
 
-    class def addClassCleanup[Parameters: (*: *, **: *)](cls, function: (**Parameters) -> object, /, *args: *Parameters, **kwargs: **Parameters):
+    class def addClassCleanup[Parameters: (...)](cls, function: (**Parameters) -> object, /, *args: *Parameters, **kwargs: **Parameters):
         """Same as addCleanup, except the cleanup items are called even if
         setUpClass fails (unlike tearDownClass).
         """
@@ -627,7 +627,7 @@ class TestCase:
         * If an explicit message is provided, plus ' : ' and the explicit message
         """
 
-    def _getAssertEqualityFunc(self, first: dynamic, second: dynamic) -> (...) -> None:  # undocumented
+    def _getAssertEqualityFunc(self, first: dynamic, second: dynamic) -> Callable[dynamic, None]:  # undocumented
         """Get a detailed comparison function for the types of the two args.
 
         Returns: A callable accepting (first, second, msg=None) that will

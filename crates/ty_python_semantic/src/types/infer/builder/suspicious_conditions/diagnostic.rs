@@ -511,7 +511,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
                 diagnostic
             } else if let Some(tuple_spec) = test_type.tuple_instance_spec(db, env)
-                && tuple_spec.len().minimum() > 0
+                && tuple_spec.minimum_len(db) > 0
             {
                 // This error message might not be 100% accurate for a tuple subclass
                 // that overrides `__len__` or `__bool__` in a way that's inconsistent

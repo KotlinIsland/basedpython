@@ -165,6 +165,22 @@ body the parameter is the upper bound of `T`, which keeps the value it receives 
 being stored where a `T` is. it is only meaningful as the annotation of a parameter
 """
 
+Repeating = Marker
+"""`Repeating[T]` is any number of `T`, including none
+
+it is an element of a `tuple`, or a type argument of a type parameter pack:
+
+    def f(a: tuple[int, Repeating[str]]): ...
+
+    f((1,))           # ok
+    f((1, "a", "b"))  # ok
+    f((1, 2))         # error: `int` is not a `str`
+
+it says what `*tuple[T, ...]` does, and stands in for it where `explicit-gradual` is on,
+which takes `...` to be nothing but an unknown parameter list. a `.by` file writes
+`(int, *: str)`
+"""
+
 Unknown = Marker
 """`Unknown` is the gradual type basedpython infers where nothing says what a type is
 
@@ -588,17 +604,17 @@ class TypeInfo[out T = Any, out V = Any]:
         only_in_a_body()
 
     @property
-    def args(self) -> tuple[Any, ...]:
+    def args(self) -> (*dynamic):
         """its type arguments, as `typing.get_args` gives them"""
         only_in_a_body()
 
     @property
-    def mro(self) -> tuple[TypeInfo, ...]:
+    def mro(self) -> (*: TypeInfo):
         """the classes it inherits from, itself first"""
         only_in_a_body()
 
     @property
-    def union_members(self) -> tuple[TypeInfo, ...] | Any:
+    def union_members(self) -> (*: TypeInfo) | dynamic:
         """its members when it is a union, else `None`"""
         only_in_a_body()
 

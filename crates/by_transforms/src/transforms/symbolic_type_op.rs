@@ -5,6 +5,7 @@
 //! `c: A + B`        → `c: Literal[3]`   (`A`, `B` literal type aliases)
 //! `e: 1 + typeof d` → `e: Literal[3]`
 //! `x: list[1 + 1]`  → `x: list[Literal[2]]`
+//! `x: list[_] = [1]` → `x: list[int] = [1]`
 //!
 //! ty already evaluates arithmetic on literal types in a type expression (see
 //! `infer_type_expression`); this pass reads that resolved type back via
@@ -143,7 +144,9 @@ impl TypeExprVisitor for FoldCollector<'_> {
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
         // which nodes are symbolic operations to fold is the checker's to say, which reports a
         // folded type whose strings the output cannot hold where it is written
-        let foldable = self.types.is_symbolic_type_operation(expr);
+        // a `_` is written as the argument it was given
+        let is_hole = matches!(expr, Expr::Name(name) if name.id.as_str() == "_");
+        let foldable = is_hole || self.types.is_symbolic_type_operation(expr);
         if !foldable {
             return Recurse::Descend;
         }
@@ -162,7 +165,8 @@ impl TypeExprVisitor for FoldCollector<'_> {
         // perfectly good source
         let must_replace = self.types.is_type_fn_application(expr)
             || self.types.is_attribute_type(expr)
-            || expr.is_call_expr();
+            || expr.is_call_expr()
+            || is_hole;
         let spelled = self
             .types
             .symbolic_type_fold(expr, self.min_version)
@@ -509,6 +513,24 @@ mod tests {
             min_version: PythonVersion::PY311,
             ..Config::test_default()
         }
+    }
+
+    /// a `_` is written as what the value or the call gives it, and as `Any` where nothing does
+    #[test]
+    fn holes() {
+        check(
+            "let x: dict[str, _] = {\"a\": [1]}\n",
+            "from typing import Final\nx: Final[dict[str, list[int]]] = {\"a\": [1]}\n",
+        );
+        // a call gives its callee's holes
+        check(
+            "x = dict[str, _]({\"a\": 1})\n",
+            "x = dict[str, int]({\"a\": 1})\n",
+        );
+        check(
+            "f = dict[str, _]\n",
+            "from typing import Any\nf = dict[str, Any]\n",
+        );
     }
 
     /// a fold is written as the type it is, whatever its operands are written as

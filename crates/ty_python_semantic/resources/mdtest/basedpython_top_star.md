@@ -170,17 +170,17 @@ class C[*Ts]: ...
 
 def _[*Ts](a: C[int, *], b: tuple[*Ts, *]):
     reveal_type(a)  # revealed: C[int, object]
-    reveal_type(b)  # revealed: (*: Ts, object)
+    reveal_type(b)  # revealed: (*Ts, object)
 ```
 
-a `*` given to a `ParamSpec` is the top parameter list:
+a `*` given to a `ParamSpec` is the parameter list nothing is known about:
 
 ```by
-class B[P: (*: *, **: *)]:
-    fn: (**P) -> None
+class B[P: (...)]:
+    init(let callback: (**P) -> None)
 
 def _(a: B[*]):
-    reveal_type(a)  # revealed: Top[B[(...)]]
+    reveal_type(a)  # revealed: B[(...)]
 ```
 
 ## type

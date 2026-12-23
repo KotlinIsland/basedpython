@@ -2332,7 +2332,7 @@ def ab(a: int, *, c: int):
             .source(
                 "main.by",
                 r#"
-        class A[P: (*: *, **: *) = (int,), R = int]
+        class A[P: (...) = (int,), R = int]
 
         x: A[<CURSOR>]
         "#,
@@ -2345,7 +2345,7 @@ def ab(a: int, *, c: int):
             .iter()
             .map(|signature| signature.label.as_str())
             .collect();
-        assert_eq!(labels, ["A[P: (*: *, **: *) = (int,), R = int]"]);
+        assert_eq!(labels, ["A[P: (...) = (int,), R = int]"]);
     }
 
     /// a bound on each member of a pack, and a pack's default

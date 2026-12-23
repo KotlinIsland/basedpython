@@ -18,11 +18,13 @@ use crate::types::call::CallArguments;
 use crate::types::callable::CallableType;
 use crate::types::class::NamedTupleField;
 use crate::types::function::FunctionType;
+use crate::types::gradual::GradualReading;
 use crate::types::infer::InferenceFlags;
 use crate::types::list_members::all_members;
 use crate::types::literal::LiteralValueTypeKind;
 use crate::types::signatures::{Parameter, Parameters, Signature};
-use crate::types::tuple::{Tuple, TupleSpec, TupleSpecBuilder, TupleType};
+use crate::types::tuple::{Tuple, TuplePart, TupleSpec, TupleSpecBuilder, TupleType};
+use crate::types::type_arguments::leaves_type_arguments_out;
 use crate::types::type_fn::process::Worker;
 use crate::types::type_fn::program::{Named, TypeFnProgram, type_fn_program};
 use crate::types::type_fn::{
@@ -45,8 +47,8 @@ type Application<'db> = (FunctionType<'db>, Box<[Type<'db>]>);
 /// What a class with no type arguments stands for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BareClass {
-    /// `list` is `list[Unknown]`, as it is in an annotation.
-    Unspecialized,
+    /// `list` is `list[*]`, and a type parameter with a default takes it, as in an annotation.
+    Annotated,
     /// `list` is every `list`, as it is in `isinstance`: `X <= list` holds for `list[int]`.
     EverySpecialization,
 }
@@ -178,7 +180,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
             match message["op"].as_str() {
                 Some("result") => {
                     return Ok(
-                        match self.read_type(&message["type"], BareClass::Unspecialized) {
+                        match self.read_type(&message["type"], BareClass::Annotated) {
                             Ok(ty) => TypeFnOutcome::Type(ty),
                             Err(error) => TypeFnOutcome::Failed(error),
                         },
@@ -265,7 +267,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
                 .subject(question)
                 .map(|ty| self.definer(ty, &text(&question["name"])).into()),
             Some("refusal") => Ok(self
-                .read_type(&question["type"], BareClass::Unspecialized)
+                .read_type(&question["type"], BareClass::Annotated)
                 .err()
                 .into()),
             Some("module_member") => self.module_member(question),
@@ -300,7 +302,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
             }
             _ => {}
         }
-        let ty = self.read_type(written, BareClass::Unspecialized)?;
+        let ty = self.read_type(written, BareClass::Annotated)?;
         let widest = self.read_type(written, BareClass::EverySpecialization)?;
         let id = self.known.len();
         let number = self.introduce_type(ty);
@@ -341,7 +343,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|operand| self.read_type(operand, BareClass::Unspecialized))
+            .map(|operand| self.read_type(operand, BareClass::Annotated))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(self
             .subject(question)?
@@ -472,13 +474,13 @@ impl<'db, 'a> Conversation<'db, 'a> {
     }
 
     fn subject(&self, question: &Value) -> Result<Type<'db>, String> {
-        self.known_type(&question["type"], BareClass::Unspecialized)
+        self.known_type(&question["type"], BareClass::Annotated)
     }
 
     fn known_type(&self, id: &Value, bare: BareClass) -> Result<Type<'db>, String> {
         match self.lookup(id) {
             Some(Named::Type(ty)) => Ok(match bare {
-                BareClass::Unspecialized => ty,
+                BareClass::Annotated => ty,
                 BareClass::EverySpecialization => id
                     .as_u64()
                     .and_then(|id| usize::try_from(id).ok())
@@ -487,14 +489,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
             }),
             Some(Named::Class(class)) => self.class_type(class, bare),
             Some(Named::Alias(alias)) => {
-                let ty =
-                    self.value_type(Type::KnownInstance(KnownInstanceType::TypeAliasType(alias)))?;
-                let is_generic = alias.generic_context(self.db).is_some();
-                Ok(if is_generic && bare == BareClass::EverySpecialization {
-                    ty.top_materialization(self.db, self.env)
-                } else {
-                    ty
-                })
+                self.value_type(Type::KnownInstance(KnownInstanceType::TypeAliasType(alias)))
             }
             Some(Named::TypeFunction(_) | Named::Module(_)) | None => {
                 Err("it used something that is not a type as one".to_string())
@@ -515,7 +510,14 @@ impl<'db, 'a> Conversation<'db, 'a> {
         let (db, env) = (self.db, self.env);
         value
             .in_type_expression(db, self.scope, None, InferenceFlags::empty())
-            .map(|ty| ty.resolve_type_alias(db))
+            .map(|ty| {
+                let ty = ty.resolve_type_alias(db);
+                if leaves_type_arguments_out(db, value) {
+                    ty.top_materialization(db, env)
+                } else {
+                    ty
+                }
+            })
             .map_err(|_| format!("`{}` is not a type", value.display(db, env)))
     }
 
@@ -523,7 +525,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
         let (db, env) = (self.db, self.env);
         let relation = question["relation"].as_str();
         let bare = if relation == Some("equivalent") {
-            BareClass::Unspecialized
+            BareClass::Annotated
         } else {
             BareClass::EverySpecialization
         };
@@ -630,6 +632,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
             "module": module,
             "qualname": qualname,
             "literal": literal,
+            "bare": self.has_no_arguments(ty),
             "structural": matches!(ty, Type::ProtocolInstance(_) | Type::TypedDict(_)),
             // following the arguments of one of these comes back to it, or never ends
             "recursive": any_over_type_including_alias_arguments(db, env, ty, |ty| {
@@ -726,7 +729,8 @@ impl<'db, 'a> Conversation<'db, 'a> {
             return Ok(match &*tuple {
                 Tuple::Variable(variable)
                     if variable.prefix_elements().is_empty()
-                        && variable.suffix_elements().is_empty() =>
+                        && variable.suffix_elements().is_empty()
+                        && !tuple.holds_several_runs() =>
                 {
                     let element = tuple.homogeneous_element_type(db, self.env);
                     json!([self.introduce_type(element), null])
@@ -765,31 +769,17 @@ impl<'db, 'a> Conversation<'db, 'a> {
     /// ones there are any number of.
     fn introduce_elements(&mut self, tuple: &TupleSpec<'db>) -> Vec<Value> {
         let (db, env) = (self.db, self.env);
-        match tuple {
-            Tuple::Fixed(tuple) => tuple
-                .iter_all_elements()
-                .map(|element| self.introduce_type(element))
-                .collect(),
-            Tuple::Variable(tuple) => {
-                let mut elements: Vec<Value> = tuple
-                    .prefix_elements()
-                    .iter()
-                    .map(|element| self.introduce_type(*element))
-                    .collect();
-                let unpacked = Type::tuple(TupleType::mixed_with_segment(
-                    db,
-                    env,
-                    [],
-                    tuple.variable(),
-                    [],
-                ));
-                elements.push(json!({ "unpack": self.introduce_type(unpacked) }));
-                for element in tuple.suffix_elements() {
-                    elements.push(self.introduce_type(*element));
+        tuple
+            .parts(db)
+            .into_iter()
+            .map(|part| match part {
+                TuplePart::Element(element) => self.introduce_type(element),
+                TuplePart::Run(run) => {
+                    let unpacked = Type::tuple(TupleType::mixed_with_segment(db, env, [], run, []));
+                    json!({ "unpack": self.introduce_type(unpacked) })
                 }
-                elements
-            }
-        }
+            })
+            .collect()
     }
 
     /// What `typing.get_args` gives for a `Callable`: the types of the parameters, and the type
@@ -803,8 +793,10 @@ impl<'db, 'a> Conversation<'db, 'a> {
                 ty.display(db, env)
             ));
         };
-        let parameters = if signature.parameters().is_gradual() {
+        let parameters = if signature.parameters().is_fully_top() {
             Value::Null
+        } else if signature.parameters().is_fully_gradual() {
+            "dynamic".into()
         } else {
             let mut parameters = Vec::new();
             for parameter in signature.parameters() {
@@ -815,7 +807,11 @@ impl<'db, 'a> Conversation<'db, 'a> {
                     let unpacked = if parameter.has_starred_annotation() {
                         annotated
                     } else {
-                        Type::homogeneous_tuple(db, env, annotated)
+                        Type::tuple(TupleType::new(
+                            db,
+                            env.program(db),
+                            TupleSpec::run(db, env, annotated),
+                        ))
                     };
                     parameters.push(json!({ "unpack": self.introduce_type(unpacked) }));
                 } else {
@@ -851,7 +847,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
     fn read_type(&self, written: &Value, bare: BareClass) -> Result<Type<'db>, String> {
         let (db, env) = (self.db, self.env);
         let value = &written["v"];
-        let read = |written: &Value| self.read_type(written, BareClass::Unspecialized);
+        let read = |written: &Value| self.read_type(written, BareClass::Annotated);
         let read_all = |written: &Value, bare: BareClass| {
             written
                 .as_array()
@@ -901,7 +897,13 @@ impl<'db, 'a> Conversation<'db, 'a> {
                 env.program(db),
                 self.read_elements(value.as_array().into_iter().flatten())?,
             )),
-            "tuple_of" => Type::homogeneous_tuple(db, env, read(value)?),
+            // `(*: dynamic)` is any number of unchecked elements, where `(*dynamic)` has an
+            // unchecked length too
+            "tuple_of" => Type::tuple(TupleType::new(
+                db,
+                env.program(db),
+                TupleSpec::run(db, env, read(value)?),
+            )),
             "class_of" => {
                 let instance = read(value)?;
                 SubclassOfType::try_from_instance(db, env, instance)
@@ -909,8 +911,12 @@ impl<'db, 'a> Conversation<'db, 'a> {
             }
             "callable" => {
                 let parameters = match &written["parameters"] {
-                    Value::Null => Parameters::gradual_form(),
-                    parameters => Parameters::standard(
+                    Value::Null => Parameters::top(),
+                    Value::String(_) => Parameters::gradual_form(),
+                    parameters => Parameters::from_written(
+                        db,
+                        env,
+                        GradualReading::Explicit,
                         parameters
                             .as_array()
                             .into_iter()
@@ -964,19 +970,51 @@ impl<'db, 'a> Conversation<'db, 'a> {
         let mut elements = TupleSpecBuilder::with_capacity(0);
         for element in written {
             if element["k"] != "unpack" {
-                elements.push(self.read_type(element, BareClass::Unspecialized)?);
+                elements.push(self.read_type(element, BareClass::Annotated)?);
                 continue;
             }
-            let unpacked = self.read_type(&element["v"], BareClass::Unspecialized)?;
+            let unpacked = self.read_unpacked(&element["v"])?;
             let Some(tuple) = unpacked.exact_tuple_instance_spec(db) else {
                 return Err(format!(
                     "`{}` is unpacked, but is not a tuple",
                     unpacked.display(db, env)
                 ));
             };
-            elements = elements.concat(db, env, &tuple);
+            elements = elements.concat(db, env, GradualReading::Explicit, &tuple);
         }
         Ok(elements.build())
+    }
+
+    /// Reads the type a `*` unpacks, where `*dynamic` is an unchecked number of unchecked elements.
+    fn read_unpacked(&self, written: &Value) -> Result<Type<'db>, String> {
+        let (db, env) = (self.db, self.env);
+        let unpacked = self.read_type(written, BareClass::Annotated)?;
+        Ok(if unpacked.is_dynamic() {
+            Type::homogeneous_tuple(db, env, unpacked)
+        } else {
+            unpacked
+        })
+    }
+
+    /// Reads the type a variadic `parameter` unpacks: the `*Xs` of `(*args: *Xs) -> R`.
+    fn unpacked_parameter(
+        &self,
+        parameter: Parameter<'db>,
+        written: &Value,
+    ) -> Result<Parameter<'db>, String> {
+        let (db, env) = (self.db, self.env);
+        let unpacked = self.read_unpacked(written)?;
+        // `*args: *(*: str)` is `*args: str`
+        if let Some(tuple) = unpacked.exact_tuple_instance_spec(db)
+            && let [TuplePart::Run(run)] = tuple.parts(db).as_slice()
+            && !run.has_gradual_length(db, env)
+            && let Some(element) = run.homogeneous_type()
+        {
+            return Ok(parameter.with_annotated_type(element));
+        }
+        Ok(parameter
+            .with_annotated_type(unpacked)
+            .with_starred_annotation())
     }
 
     /// Reads a parameter of a callable: its kind, its name if it has one, and its type.
@@ -987,15 +1025,13 @@ impl<'db, 'a> Conversation<'db, 'a> {
         let (db, env) = (self.db, self.env);
         let name = written[1].as_str().map(Name::new);
         let ty = &written[2];
-        let read = |ty: &Value| self.read_type(ty, BareClass::Unspecialized);
+        let read = |ty: &Value| self.read_type(ty, BareClass::Annotated);
         let parameter = match (written[0].as_str().unwrap_or_default(), name) {
             ("variadic", name) => {
                 let parameter =
                     Parameter::variadic(name.unwrap_or_else(|| Name::new_static("args")));
                 if ty["k"] == "unpack" {
-                    return Ok(parameter
-                        .with_annotated_type(read(&ty["v"])?)
-                        .with_starred_annotation());
+                    return self.unpacked_parameter(parameter, &ty["v"]);
                 }
                 parameter
             }
@@ -1013,9 +1049,8 @@ impl<'db, 'a> Conversation<'db, 'a> {
             ("either", Some(name)) => Parameter::positional_or_keyword(name),
             (_, name) => {
                 if ty["k"] == "unpack" {
-                    return Ok(Parameter::variadic(Name::new_static("args"))
-                        .with_annotated_type(read(&ty["v"])?)
-                        .with_starred_annotation());
+                    let parameter = Parameter::variadic(Name::new_static("args"));
+                    return self.unpacked_parameter(parameter, &ty["v"]);
                 }
                 Parameter::positional_only(name)
             }
@@ -1035,7 +1070,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
                 {
                     return Ok(Type::TypeAlias(specialized?).resolve_type_alias(db));
                 }
-                // `list` passed as an argument is `list[Unknown]`, which can still be given one
+                // `list` passed as an argument is `list[*]`, which can still be given one
                 Some(Named::Type(ty)) if self.has_no_arguments(ty) => self.class_of(ty),
                 _ => None,
             },
@@ -1047,7 +1082,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
         };
         let Some(class) = class else {
             let written = self
-                .read_type(origin, BareClass::Unspecialized)
+                .read_type(origin, BareClass::Annotated)
                 .map_or_else(|error| error, |ty| ty.display(db, env).to_string());
             return Err(format!("`{written}` takes no type arguments"));
         };
@@ -1061,10 +1096,20 @@ impl<'db, 'a> Conversation<'db, 'a> {
     /// Whether `ty` is a generic class whose type arguments have not been given.
     fn has_no_arguments(&self, ty: Type<'db>) -> bool {
         let db = self.db;
+        // `Sequence` is `Sequence[object]` and `frozenset` is `frozenset[Hashable]`
+        if let Some(class) = self.class_of(ty)
+            && let class = Type::ClassLiteral(class)
+            && leaves_type_arguments_out(db, class)
+            && self.value_type(class).is_ok_and(|bare| bare == ty)
+        {
+            return true;
+        }
+        // a python file that names no arguments leaves them unchecked
         if let Some(tuple) = ty.exact_tuple_instance_spec(db) {
-            return tuple
-                .variable_element_type(db)
-                .is_some_and(|element| element.is_unknown());
+            return tuple.fixed_elements().len() == 0
+                && tuple
+                    .variable_element_type(db)
+                    .is_some_and(|element| element.is_unknown());
         }
         ty.class_specialization(db, self.env)
             .is_some_and(|(_, specialization)| {

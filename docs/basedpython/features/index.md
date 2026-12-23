@@ -125,6 +125,8 @@ type syntax, and how types are interpreted
 - [intersection, union and negation types](type-operators.md): `A & B`, `A or B` and `not T`
 - [unsafe unions](unsafe-union.md)
 - [`dynamic` type](dynamic.md)
+- [explicit gradual types](explicit-gradual.md)
+- [type holes (`list[_]`)](type-holes.md)
 - [`typeof` keyword](typeof.md)
 - [star projections (`X[*]`)](star-projection.md)
 - [strict `float` and `complex`](no-number-promotions.md)

@@ -26,8 +26,8 @@ use ruff_python_ast as ast;
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::{definition::Definition, scope::NodeWithScopeKind};
 
-/// basedpython: whether a type parameter's bound is the top parameters form `(*: *, **: *)`,
-/// which makes the type variable range over parameter lists rather than types.
+/// basedpython: whether a type parameter's bound is the top parameters form, `(...)` or
+/// `(*: *, **: *)`, which makes the type variable range over parameter lists rather than types.
 fn is_top_parameters_bound(bound: Option<&ast::Expr>) -> bool {
     bound.is_some_and(ast::helpers::is_top_parameters_form)
 }
@@ -120,6 +120,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // ParamSpec-shaped type variable. detect early so the bound itself isn't evaluated as a
         // type expression — it denotes a parameter list, not a type
         let is_parameters_bound = is_by && is_top_parameters_bound(bound.as_deref());
+        if is_parameters_bound && let Some(ast::Expr::EllipsisLiteral(ellipsis)) = bound.as_deref()
+        {
+            self.check_whole_parameter_list(ellipsis);
+        }
         let bound_or_constraint = if is_parameters_bound {
             None
         } else if let Some(constraints) = constraint_set_nodes(node, is_by) {

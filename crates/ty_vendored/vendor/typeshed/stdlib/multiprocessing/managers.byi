@@ -66,7 +66,7 @@ class BaseProxy:
     )
     def __deepcopy__(self, memo: dynamic?) -> dynamic
     def _callmethod(
-        self, methodname: str, args: (*: dynamic) = (), kwds: dict[str, dynamic] = {}
+        self, methodname: str, args: (*dynamic) = (), kwds: dict[str, dynamic] = {}
     ) -> dynamic:  # returns proxied call's return value or a proxy to a new object
         """
         Try to call a method of the referent and return a copy of the result
@@ -263,7 +263,7 @@ class Server:
     # Registry values are (callable, exposed, method_to_typeid, proxytype)
     init(
         self,
-        registry: dict[str, ((...) -> dynamic, Iterable[str], dict[str, str], dynamic)],
+        registry: dict[str, (Callable[dynamic, dynamic], Iterable[str], dict[str, str], dynamic)],
         address: _Address?,
         authkey: bytes,
         serializer: str,
@@ -303,7 +303,7 @@ class Server:
         Shutdown this process
         """
 
-    def create(self, c: ServerConnection, typeid: str, /, *args: dynamic, **kwds: dynamic) -> (str, (*: str)):
+    def create(self, c: ServerConnection, typeid: str, /, *args: *dynamic, **kwds: **dynamic) -> (str, (*: str)):
         """
         Create a new shared object and return its id
         """
@@ -355,7 +355,7 @@ class BaseManager:
         Connect manager object to the server process
         """
 
-    def start(self, initializer: (...) -> object? = None, initargs: Iterable[dynamic] = ()):
+    def start(self, initializer: Callable[dynamic, object]? = None, initargs: Iterable[dynamic] = ()):
         """
         Spawn a server process for this manager object
         """
@@ -370,7 +370,7 @@ class BaseManager:
     class def register(
         cls,
         typeid: str,
-        callable: (...) -> object? = None,
+        callable: Callable[dynamic, object]? = None,
         proxytype: dynamic = None,
         exposed: Sequence[str]? = None,
         method_to_typeid: Mapping[str, str]? = None,
@@ -407,7 +407,7 @@ class SyncManager(BaseManager):
     def Pool(
         self,
         processes: int? = None,
-        initializer: (...) -> object? = None,
+        initializer: Callable[dynamic, object]? = None,
         initargs: Iterable[dynamic] = (),
         maxtasksperchild: int? = None,
         context: dynamic? = None,

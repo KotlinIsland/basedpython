@@ -12296,7 +12296,7 @@ def make() -> CallSite: ...
         info[inlay-hint-location]: Inlay Hint Target
           --> stdlib/types.byi:LL:9
            |
-        LL |     def __call__(self, *args: dynamic, **kwargs: dynamic) -> dynamic:
+        LL |     def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic:
            |         ^^^^^^^^
         info: Source
           --> main2.py:LL:22
@@ -16126,6 +16126,25 @@ def each(fn: (int) -> None) -> None:
                 a: Cache[Key=str, Value=int],
                 b: Cache[str, Value=int],
             ) -> None: ...
+            ",
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            type_argument_names: true,
+            ..InlayHintSettings::none()
+        }));
+    }
+
+    /// a type parameter that takes any number of arguments is not named: its arguments are not one
+    /// to a parameter
+    #[test]
+    fn basedpython_type_argument_names_of_a_pack() {
+        let mut test = basedpython_inlay_hint_test(
+            "
+            class A[*Ts, **K]: ...
+            class E[T, *Ts]: ...
+
+            def f(a: A[*=int, **=str], b: E[int, *=str], c: A[int, str]) -> None: ...
             ",
         );
 

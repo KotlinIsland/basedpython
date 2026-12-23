@@ -74,7 +74,7 @@ class BaseContext:
             """Returns two connection object connected by a pipe"""
 
     def Barrier(
-        self, parties: int, action: (...) -> object? = None, timeout: FloatInt? = None
+        self, parties: int, action: Callable[dynamic, object]? = None, timeout: FloatInt? = None
     ) -> synchronize.Barrier:
         """Returns a barrier object"""
 
@@ -108,7 +108,7 @@ class BaseContext:
     def Pool(
         self,
         processes: int? = None,
-        initializer: (...) -> object? = None,
+        initializer: Callable[dynamic, object]? = None,
         initargs: Iterable[dynamic] = (),
         maxtasksperchild: int? = None,
     ) -> _Pool:

@@ -196,15 +196,14 @@ every length the two runs reach together is one run's own length plus those elem
 ```by
 def f(pairs: (int, str) * int, one_run: (int, str), part: (int,)):
     reveal_type(pairs + one_run + pairs)  # revealed: (int, str, *(int, str) * int)
-    reveal_type(pairs + part + pairs)  # revealed: (*: int | str)
+    reveal_type(pairs + part + pairs)  # revealed: (*(int, str) * int, int, *(int, str) * int)
 ```
 
-Two different repetitions cannot share one repeated part, so their concatenation is a homogeneous
-tuple of every element either one has.
+Two different repetitions each stay where they are.
 
 ```by
 def f(pairs: (int, str) * int, bytes_: (*: bytes)):
-    reveal_type(pairs + bytes_)  # revealed: (*: int | str | bytes)
+    reveal_type(pairs + bytes_)  # revealed: (*(int, str) * int, *: bytes)
 ```
 
 ## assignability
@@ -277,9 +276,7 @@ A tuple of unknown length and element type is assignable to a repeated tuple, as
 tuple.
 
 ```by
-from typing import Any
-
-def f(anything: (*: Any)):
+def f(anything: (*dynamic)):
     pairs: (int, str) * int = anything
 ```
 

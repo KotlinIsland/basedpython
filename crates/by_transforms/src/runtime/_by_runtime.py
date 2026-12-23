@@ -1540,8 +1540,7 @@ def _by_param_mapping(params, args):
 def _by_tuple_element(args):
     # what a tuple listing `args` specializes its base with: any of its elements
     import typing
-    head, run, tail = _by_tuple_parts(args)
-    elements = (*head, *(() if run is None else (run,)), *tail)
+    elements = tuple(element for element, _ in _by_tuple_parts(args))
     return typing.Union[elements] if elements else typing.NoReturn
 
 def _by_bound_forward(annotation, module, readers=None):
@@ -1704,11 +1703,15 @@ def _parametric_is(value, alias, variances):
         recorded = _by_recorded_alias(value)
         if recorded is None and _by_tuple_args(type(value)) == (None, True):
             return _by_tuple_value_is(value, alias)
-        return _by_tuple_is_sub(recorded if recorded is not None else type(value), alias, None, False)
+        return _by_tuple_is_sub(recorded if recorded is not None else type(value), alias, None)
     # a `*Ts` takes a run of arguments of any length, so only a class without one has as many
     # arguments as it has parameters
-    if len(target_args) != len(variances) and _by_variadic_index(origin) is None:
+    fixed = _by_variadic_index(origin) is None
+    if fixed and len(target_args) != len(variances):
         return False
+    # `Sequence[*]` is `Sequence[object]`, which every sequence is, whatever it recorded
+    if fixed and all(map(_by_asks_nothing, target_args, variances)):
+        return True
     # the base of a tuple is specialized with what its elements are, as a tuple's own target is
     if type(value) is tuple and variances == (1,):
         mapped = _by_specialize(tuple[_ByUnseen], origin)
@@ -1719,17 +1722,15 @@ def _parametric_is(value, alias, variances):
         for reified_args in _by_generic_args(value, origin)
     )
 
+def _by_asks_nothing(argument, variance):
+    # whether every type argument fits `argument`, for a parameter that varies as `variance` says
+    argument = _by_type_normal(argument)
+    return (variance == 1 and argument is object) or (variance == 2 and _by_is_never(argument))
+
 def _by_tuple_value_is(value, alias):
     # a tuple records no arguments, but its elements are there to ask
-    head, run, tail = _by_tuple_parts(alias.__args__)
-    if len(value) < len(head) + len(tail) or (run is None and len(value) != len(head)):
-        return False
-    end = len(value) - len(tail)
-    return (
-        all(map(_by_cell_is, value[:len(head)], head))
-        and all(_by_cell_is(element, run) for element in value[len(head):end])
-        and all(map(_by_cell_is, value[end:], tail))
-    )
+    elements = tuple((element, False) for element in value)
+    return _by_parts_ok(elements, _by_tuple_parts(alias.__args__), _by_cell_is)
 
 def _by_cell_is(value, cell):
     # `value is T`, for a reified `T`. the cell holds whatever the call supplied, and
@@ -2199,10 +2200,12 @@ def _by_forward_value(ref):
     except Exception:
         return _by_absent
 
-def _by_type_normal(t):
+def _by_type_normal(t, keep_top=False):
     # what a type stands for once what only spells it is gone: an alias, a metadata wrapper, the
     # `None` that means `NoneType`, a forward reference, a reified class's specialization. each
-    # step strictly opens one, so the bound only stops an alias that is its own value
+    # step strictly opens one, so the bound only stops an alias that is its own value.
+    # `list[*]` is every list, which is what the `list[Any]` of its `Top[list[Any]]` says of a
+    # value. only as the subtype does it differ, and `keep_top` asks for it as it is
     import typing
     for _ in range(64):
         if t is None:
@@ -2222,9 +2225,31 @@ def _by_type_normal(t):
             t = t.__value__
         elif _by_alias(t) is not t:
             t = _by_alias(t)
+        elif not keep_top and getattr(origin, "__by_top__", False):
+            # asked of the class rather than by identity, as `_by_intersection_args` asks
+            t = t.__args__[0]
         else:
             return t
     return t
+
+# an argument that could be any type, and which one is not known: what each `Any` of a
+# `Top[list[Any]]` is where the top is the subtype. nothing but a gradual type fits it, and it
+# fits only what every type does
+class _by_some: ...
+
+def _by_opened(t):
+    # the subtype `t` with a `Top` around it opened, each `Any` in it a `_by_some`
+    if not getattr(getattr(t, "__origin__", None), "__by_top__", False):
+        return t
+    import typing
+    from types import GenericAlias
+    inner = _by_subst(_by_type_normal(t), {typing.Any: _by_some})
+    origin = getattr(inner, "__origin__", None)
+    args = getattr(inner, "__args__", ())
+    if origin is tuple or not any(arg is Ellipsis for arg in args):
+        return inner
+    # a parameter list of `...` is any parameter list. a tuple's `...` is its run
+    return GenericAlias(origin, tuple(_by_some if arg is Ellipsis else arg for arg in args))
 
 def _by_intersection_args(t):
     # asked of the class rather than by identity: a module with nowhere to import this file from
@@ -2523,30 +2548,23 @@ def _by_class_is_sub(a, b):
     return _by_class_has_members(a, b, attrs)
 
 def _by_tuple_parts(args):
-    # a tuple's elements as what comes before its unbounded run, the run, and what comes after
+    # a tuple's elements in order, each with whether it is an unbounded run of that element
     if args == ((),):
-        args = ()
+        return ()
     if len(args) == 2 and args[1] is Ellipsis:
-        return (), args[0], ()
-    before, run, after = [], None, []
+        return ((args[0], True),)
+    parts = []
     for element in args:
         unpacked = _by_unpacked(element)
         if getattr(unpacked, "__origin__", None) is tuple:
-            head, middle, tail = _by_tuple_parts(unpacked.__args__)
+            parts.extend(_by_tuple_parts(unpacked.__args__))
         else:
-            head, middle, tail = (element,), None, ()
-        if run is None:
-            before.extend(head)
-            run = middle
-            if run is not None:
-                after.extend(tail)
-        else:
-            after.extend(head)
-    return tuple(before), run, tuple(after)
+            parts.append((element, False))
+    return tuple(parts)
 
 def _by_tuple_args(a):
     # the arguments a tuple type lists, and whether it lists them at all: only `tuple` itself
-    # says nothing, and it is `tuple[Any, ...]`. a class the runtime can't map is `None`
+    # says nothing, and it is a tuple of any length of anything. a class the runtime can't map is `None`
     origin = getattr(a, "__origin__", a)
     if origin is tuple:
         return getattr(a, "__args__", None), True
@@ -2563,35 +2581,52 @@ def _by_tuple_args(a):
     return args, args is not None
 
 def _by_elements_ok(actual, expected, is_sub):
-    # whether a list of elements, either of which may hold an unbounded run, fits another
-    head, run, tail = _by_tuple_parts(actual)
-    b_head, b_run, b_tail = _by_tuple_parts(expected)
-    if b_run is None:
-        return (
-            run is None
-            and len(head) == len(b_head)
-            and all(map(is_sub, head, b_head))
-        )
-    if run is None:
-        # a fixed tuple fills the run with what the target's two ends leave of it
-        if len(head) < len(b_head) + len(b_tail):
-            return False
-        split = len(head) - len(b_tail)
-        head, tail = head[:split], head[split:]
-    if len(head) < len(b_head) or len(tail) < len(b_tail):
-        return False
-    left, middle = head[:len(b_head)], head[len(b_head):]
-    right = tail[len(tail) - len(b_tail):]
-    middle += tail[:len(tail) - len(b_tail)]
-    if run is not None:
-        middle += (run,)
-    return (
-        all(map(is_sub, left, b_head))
-        and all(map(is_sub, right, b_tail))
-        and all(is_sub(element, b_run) for element in middle)
-    )
+    # whether a list of elements, either of which may hold unbounded runs, fits another
+    return _by_parts_ok(_by_tuple_parts(actual), _by_tuple_parts(expected), is_sub)
 
-def _by_tuple_is_sub(a, b, seen, gradual=True):
+def _by_parts_ok(actual, expected, is_sub):
+    # whether every list of elements that `actual`'s parts stand for is one `expected`'s do.
+    # what has been read of `actual` can have reached several places in `expected`, as a run may
+    # end before any element it takes
+    fits = {}
+
+    def takes(index, place):
+        key = index, place
+        if key not in fits:
+            fits[key] = is_sub(actual[index][0], expected[place][0])
+        return fits[key]
+
+    def skipping_runs(places):
+        reached = set()
+        for place in places:
+            reached.add(place)
+            while place < len(expected) and expected[place][1]:
+                place += 1
+                reached.add(place)
+        return frozenset(reached)
+
+    start = 0, skipping_runs((0,))
+    seen, pending = {start}, [start]
+    while pending:
+        index, places = pending.pop()
+        if index == len(actual):
+            if len(expected) not in places:
+                return False
+            continue
+        after = skipping_runs(
+            place if expected[place][1] else place + 1
+            for place in places
+            if place < len(expected) and takes(index, place)
+        )
+        # a run may have no more elements, or one more of them
+        states = ((index + 1, places), (index, after)) if actual[index][1] else ((index + 1, after),)
+        for state in states:
+            if state not in seen:
+                seen.add(state)
+                pending.append(state)
+    return True
+
+def _by_tuple_is_sub(a, b, seen):
     origin = getattr(a, "__origin__", a)
     if not (isinstance(origin, type) and issubclass(origin, tuple)):
         return False
@@ -2599,20 +2634,24 @@ def _by_tuple_is_sub(a, b, seen, gradual=True):
     if not known:
         return False
     if a_args is None:
-        return gradual and origin is tuple
+        if origin is not tuple:
+            return False
+        a_args = (_by_some, Ellipsis)
     return _by_elements_ok(a_args, b.__args__, lambda x, y: _by_is_sub(x, y, seen))
 
 def _by_callable_is_sub(a, b, seen):
     from collections.abc import Callable
     if getattr(a, "__origin__", a) is not Callable:
         return False
-    a_args = getattr(a, "__args__", None)
-    if a_args is None:
-        return True
+    # `Callable` on its own is `(...) -> object`
+    a_args = getattr(a, "__args__", (_by_some, object))
     a_params, a_return = a_args[:-1], a_args[-1]
     b_params, b_return = b.__args__[:-1], b.__args__[-1]
     if not _by_is_sub(a_return, b_return, seen):
         return False
+    # nothing says how a `(...) -> R` is called, so it has no parameters to give another
+    if a_params == (_by_some,):
+        return b_params == (Ellipsis,)
     if a_params == (Ellipsis,) or b_params == (Ellipsis,):
         return True
     return len(a_params) == len(b_params) and all(
@@ -2675,9 +2714,15 @@ def _by_is_sub(a, b, seen=None):
             # nesting no stack can hold, or an alias that grows each time it is opened
             return False
     import typing
-    a = _by_type_normal(a)
+    a = _by_opened(_by_type_normal(a, keep_top=True))
     b = _by_type_normal(b)
-    if a is b or b is object or a is typing.Any or b is typing.Any or _by_is_never(a):
+    # a parameter list of `...` is to a parameter list as `Any` is to a type
+    gradual = (typing.Any, Ellipsis)
+    if any(a is unchecked or b is unchecked for unchecked in gradual) or _by_is_never(a):
+        return True
+    if b is _by_some:
+        return False
+    if a is b or b is object:
         return True
     if _by_is_never(b):
         return False
@@ -2744,7 +2789,9 @@ def _by_is_sub(a, b, seen=None):
     args = b.__args__
     if mapped is None:
         if _by_is_bare_generic(a, a_origin) and _by_class_is_sub(a_origin, b_origin):
-            return True
+            # `list` on its own is `list[*]`, so what it holds could be anything
+            unknown = (_by_some,) * len(args)
+            return _by_arguments_ok(b_origin, unknown, args, _by_told_variance(b_origin, len(args)), seen)
         attrs = _by_protocol_attrs(b_origin)
         if attrs is None:
             return False
@@ -2793,10 +2840,15 @@ def _by_arguments_ok(origin, actual, expected, codes, seen=None):
     )
 
 def _by_is_bare_generic(a, origin):
-    # a generic class with no arguments has unknown ones. a class that only inherits from a
+    # a generic class with no arguments has any at all. a class that only inherits from a
     # generic one has whatever its stub fixes them to, which the runtime can't see
     if hasattr(a, "__args__"):
         return False
+    # a stub says which of the two a class is: `collections.abc.Sequence` inherits what makes it
+    # subscriptable, and has a parameter of its own
+    row = _by_told_row(origin)
+    if row is not None:
+        return bool(row[1])
     own = origin.__dict__
     return "__class_getitem__" in own or bool(own.get("__parameters__") or own.get("__type_params__"))
 
@@ -2812,7 +2864,8 @@ def _by_projected_variance(declared, source, target):
 def _by_variance_ok(actual, expected, variance, seen=None):
     # 0 invariant, 1 covariant (actual <: expected), 2 contravariant (expected <: actual),
     # 3 bivariant (any)
-    actual, expected = _by_type_normal(actual), _by_type_normal(expected)
+    # a `list[*]` stays one, as which side of the relation it is on is not settled yet
+    actual, expected = _by_type_normal(actual, keep_top=True), _by_type_normal(expected, keep_top=True)
     source = target = None
     if isinstance(actual, _ByProjection):
         source, actual = actual.__by_variance__, actual.__by_projected__

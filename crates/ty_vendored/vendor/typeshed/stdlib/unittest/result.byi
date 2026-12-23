@@ -12,7 +12,7 @@ final STDOUT_LINE: str
 final STDERR_LINE: str
 
 # undocumented
-def failfast[F: (...) -> dynamic](method: F) -> F
+def failfast[F: Callable[dynamic, dynamic]](method: F) -> F
 
 class TestResult:
     """Holder for test result information.

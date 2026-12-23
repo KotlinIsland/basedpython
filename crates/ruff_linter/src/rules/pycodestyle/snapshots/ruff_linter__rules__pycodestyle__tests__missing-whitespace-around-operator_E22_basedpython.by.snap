@@ -1,0 +1,15 @@
+---
+source: crates/ruff_linter/src/rules/pycodestyle/mod.rs
+---
+E225 [*] Missing whitespace around operator
+ --> E22_basedpython.by:6:6
+  |
+5 | # E225
+6 | total*=2
+  |      ^^
+help: Add missing whitespace
+  |
+5 | # E225
+  - total*=2
+6 + total *= 2
+  |

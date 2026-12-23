@@ -49,6 +49,7 @@ ModModule {
                                                 },
                                             ),
                                             ctx: Load,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Name(

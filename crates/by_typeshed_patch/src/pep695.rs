@@ -1395,7 +1395,7 @@ class C(Generic[_P, _Ts]):
     args: _Ts
 ";
         let expected = "\
-class C[Parameters: (*: *, **: *), *Args]:
+class C[Parameters: (...), *Args]:
     args: Args
 ";
         assert_eq!(convert(src), expected);
@@ -1598,7 +1598,7 @@ _R = TypeVar(\"_R\")
 def wrap(f: Callable[_P, _R]) -> Callable[_P, _R]: ...
 ";
         let expected = "\
-def wrap[Parameters: (*: *, **: *), R](f: Callable[Parameters, R]) -> Callable[Parameters, R]: ...
+def wrap[Parameters: (...), R](f: Callable[Parameters, R]) -> Callable[Parameters, R]: ...
 ";
         assert_eq!(convert(src), expected);
     }

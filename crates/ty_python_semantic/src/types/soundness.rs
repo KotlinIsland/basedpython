@@ -19,7 +19,7 @@ use crate::types::ProgramEnvironment;
 use crate::types::instance::Protocol;
 use crate::types::literal::LiteralValueTypeKind;
 use crate::types::reified_infer::{
-    ArgVariance, parametric_soundness_spelling, protocol_structural_members,
+    ArgVariance, asks_only_about_class, parametric_soundness_spelling, protocol_structural_members,
 };
 use crate::types::runtime_spelling::{RuntimeSite, RuntimeSpelling, SpellingHelper};
 use crate::types::signatures::CallableSignature;
@@ -254,7 +254,7 @@ fn cast_check_plan_anywhere<'db>(
     ty: Type<'db>,
 ) -> Option<CastCheck> {
     if let Type::ProtocolInstance(instance) = ty {
-        if let Protocol::FromClass(protocol_class) = instance.inner
+        if let Some(protocol_class) = instance.runtime_test_class(db)
             && protocol_structural_members(db, env, file, *protocol_class).is_some()
         {
             return Some(CastCheck::Protocol);
@@ -440,13 +440,8 @@ pub(crate) fn erases_type_arguments<'db>(
             let ClassType::Generic(alias) = instance.class(db, env) else {
                 return false;
             };
-            // a bare `list` infers as `list[Unknown]`: no argument was written,
-            // so there is no claim to drop
-            alias
-                .specialization(db)
-                .types(db)
-                .iter()
-                .any(|argument| !argument.is_dynamic())
+            // a bare `list` says nothing of its argument, so there is no claim to drop
+            !asks_only_about_class(db, env, alias)
                 && parametric_soundness_spelling(db, env, file, ty).is_none()
         }
         Type::Union(union) => union

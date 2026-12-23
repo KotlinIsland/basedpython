@@ -168,7 +168,7 @@ class DatagramProtocol(BaseProtocol):
 
     # addr is a tuple[str, int] for IPv4 or tuple[str, int, int, int] for IPv6.
     # It can also be a tuple[int, int] for unusual protocols like socket.AF_NETLINK.
-    def datagram_received(self, data: bytes, addr: (*: dynamic)):
+    def datagram_received(self, data: bytes, addr: (*dynamic)):
         """Called when some datagram is received."""
 
     def error_received(self, exc: Exception):

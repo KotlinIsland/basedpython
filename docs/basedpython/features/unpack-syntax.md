@@ -3,7 +3,7 @@
 `*T` in a type can be used for a target before python 3.11, where python does not support it:
 
 ```by
-def f(*args: *tuple[int, ...]):
+def f(*args: *(int, *: str)):
     pass
 ```
 
@@ -11,7 +11,7 @@ transpiles to:
 
 ```python
 from typing_extensions import Unpack
-def f(*args: Unpack[tuple[int, ...]]):
+def f(*args: Unpack[tuple[int, Unpack[tuple[str, ...]]]]):
     pass
 ```
 

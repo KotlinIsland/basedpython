@@ -332,6 +332,7 @@ impl<'db> ClassBase<'db> {
                 | SpecialFormType::Intersection
                 | SpecialFormType::UnsafeUnion
                 | SpecialFormType::LiteralRange
+                | SpecialFormType::Repeating
                 | SpecialFormType::TypeOf
                 | SpecialFormType::CallableTypeOf
                 | SpecialFormType::RegularCallableTypeOf

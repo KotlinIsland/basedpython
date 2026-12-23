@@ -10,14 +10,14 @@ private type Task = (bytes, "function" | "script")
 
 @type_check_only
 private protocol TaskFunc:
-    def __call__[Parameters: (*: *, **: *), R](self, fn: (**Parameters) -> R, *args: *Parameters, **kwargs: **Parameters) -> (bytes, "function")
+    def __call__[Parameters: (...), R](self, fn: (**Parameters) -> R, *args: *Parameters, **kwargs: **Parameters) -> (bytes, "function")
     def __call__(self, fn: str) -> (bytes, "script")
 
 if sys.version_info >= (3, 14):
     from concurrent.futures.thread import BrokenThreadPool, WorkerContext as ThreadWorkerContext
     from concurrent.interpreters import Interpreter, Queue
 
-    def do_call[R](results: Queue, func: (...) -> R, args: (*: dynamic), kwargs: dict[str, dynamic]) -> R
+    def do_call[R](results: Queue, func: Callable[dynamic, R], args: (*dynamic), kwargs: dict[str, dynamic]) -> R
 
     class WorkerContext(ThreadWorkerContext):
         interp: Interpreter?

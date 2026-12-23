@@ -2,6 +2,8 @@
 //!   `Callable[[int], int]`       → `(int) -> int`
 //!   `Callable[[int, str], bool]` → `(int, str) -> bool`
 //!   `Callable[[], None]`         → `() -> None`
+//!   `Callable[..., int]`         → `Callable[dynamic, int]`
+//!   `Callable[Concatenate[int, ...], int]` → `(int, *: *dynamic, **: **dynamic) -> int`
 //!
 //! only fires in annotation positions when `Callable` resolves to the typing import.
 //!
@@ -18,7 +20,7 @@
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::visitor::Visitor;
-use ruff_python_ast::{Expr, Stmt};
+use ruff_python_ast::{Expr, ExprSubscript, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::type_info::{TypeInfo, trailing_name};
@@ -30,7 +32,7 @@ pub(crate) struct CallableReverse<'src> {
     /// but also parenthesises by precedence and handles `ParamSpec`,
     /// `Concatenate` and variadic parameter lists. the gradual
     /// `Callable[..., R]` form has no parameter list to get wrong and is always
-    /// rewritten to `(...) -> R`
+    /// rewritten to `Callable[dynamic, R]`
     stub: bool,
     pub(crate) edits: Vec<Fix>,
 }
@@ -59,11 +61,26 @@ impl<'src> CallableReverse<'src> {
     }
 
     fn is_callable_name(&self, expr: &Expr) -> bool {
-        trailing_name(expr) == Some("Callable") && self.types.subscript_is_type_context(expr)
+        is_callable_name(self.types, expr)
     }
 
     fn is_type_context_subscript(&self, value: &Expr) -> bool {
         trailing_name(value).is_some() && self.types.subscript_is_type_context(value)
+    }
+
+    /// the `...` that ends `subscript`, a `Concatenate[int, ...]`
+    fn gradual_tail<'a>(&self, subscript: &'a ExprSubscript) -> Option<&'a Expr> {
+        if trailing_name(&subscript.value) != Some("Concatenate")
+            || !self.types.subscript_is_type_context(&subscript.value)
+        {
+            return None;
+        }
+        subscript
+            .slice
+            .as_tuple_expr()?
+            .elts
+            .last()
+            .filter(|tail| tail.is_ellipsis_literal_expr())
     }
 
     /// rewrite the punctuation of `Callable[<params>, <ret>]` into the arrow
@@ -87,18 +104,28 @@ impl<'src> CallableReverse<'src> {
     fn visit_type_expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Subscript(s) if self.is_callable_name(&s.value) => {
-                let Some((params, ret)) = callable_parts(&s.slice) else {
+                let Some((params, ret)) = callable_parts(self.types, s) else {
                     return;
                 };
                 match params {
-                    // `Callable[..., R]` — "any arguments" — reverses to
-                    // `(...) -> R`. safe in stub mode: there is no parameter
-                    // list to lose
+                    // `Callable[..., R]` takes any arguments, where `(...) -> R` is a callable
+                    // whose parameters are unknown
                     Expr::EllipsisLiteral(ellipsis) => {
-                        let dots = ellipsis.range();
-                        self.replace(TextRange::new(s.start(), dots.start()), "(");
-                        self.replace(TextRange::new(dots.end(), ret.start()), ") -> ");
-                        self.replace(TextRange::new(ret.end(), s.end()), "");
+                        self.replace(ellipsis.range(), "dynamic");
+                    }
+                    Expr::Subscript(concatenate)
+                        if let Some(tail) = self.gradual_tail(concatenate) =>
+                    {
+                        let open =
+                            TextRange::new(concatenate.value.start(), concatenate.slice.start());
+                        self.arrow_punctuation(
+                            s.range(),
+                            open,
+                            TextRange::new(tail.end(), concatenate.end()),
+                            ret,
+                        );
+                        self.replace(tail.range(), "*: *dynamic, **: **dynamic");
+                        self.visit_type_expr(&concatenate.slice);
                     }
                     // the list form: in stub mode leave the `Callable[...]`
                     // wrapper intact but still descend, so a nested
@@ -125,7 +152,31 @@ impl<'src> CallableReverse<'src> {
                 self.visit_type_expr(ret);
             }
 
+            // `Concatenate[int, ...]` is a parameter list that starts with an `int`
+            Expr::Subscript(s) if let Some(tail) = self.gradual_tail(s) => {
+                self.replace(TextRange::new(s.start(), s.slice.start()), "(");
+                self.replace(tail.range(), "*: *dynamic, **: **dynamic");
+                self.replace(TextRange::new(tail.end(), s.end()), ")");
+                self.visit_type_expr(&s.slice);
+            }
+
             Expr::Subscript(s) if self.is_type_context_subscript(&s.value) => {
+                // a `...` given to a parameter pack leaves the parameters unchecked, where one
+                // in a tuple type is a part of its spelling
+                if !matches!(
+                    trailing_name(&s.value),
+                    Some("tuple" | "Tuple" | "Concatenate")
+                ) {
+                    let arguments = match s.slice.as_ref() {
+                        Expr::Tuple(arguments) if !arguments.parenthesized => &arguments.elts,
+                        argument => std::slice::from_ref(argument),
+                    };
+                    for argument in arguments {
+                        if argument.is_ellipsis_literal_expr() {
+                            self.replace(argument.range(), "dynamic");
+                        }
+                    }
+                }
                 self.visit_type_expr(&s.slice);
             }
 
@@ -161,15 +212,26 @@ impl<'ast> Visitor<'ast> for CallableReverse<'_> {
     }
 }
 
-/// the `(parameters, return)` of a `Callable[P, R]` slice
-fn callable_parts(slice: &Expr) -> Option<(&Expr, &Expr)> {
-    let Expr::Tuple(t) = slice else {
+/// the `(parameters, return)` of `subscript`, a `Callable[P, R]`
+pub(super) fn callable_parts<'a>(
+    types: &dyn TypeInfo,
+    subscript: &'a ExprSubscript,
+) -> Option<(&'a Expr, &'a Expr)> {
+    if !is_callable_name(types, &subscript.value) {
+        return None;
+    }
+    let Expr::Tuple(t) = subscript.slice.as_ref() else {
         return None;
     };
     match t.elts.as_slice() {
         [params, ret] if !t.parenthesized => Some((params, ret)),
         _ => None,
     }
+}
+
+/// whether `expr` names `Callable`, where it is subscripted
+fn is_callable_name(types: &dyn TypeInfo, expr: &Expr) -> bool {
+    trailing_name(expr) == Some("Callable") && types.subscript_is_type_context(expr)
 }
 
 #[cfg(test)]
@@ -196,10 +258,10 @@ mod tests {
     fn stub_keeps_list_form_but_rewrites_ellipsis() {
         // in stub mode the `Callable[[A], R]` list form is preserved (can't
         // carry `Unpack[Ts]`/`*Ts` through the arrow), but the gradual
-        // `Callable[..., R]` form is still rewritten to `(...) -> R`
+        // `Callable[..., R]` form is still rewritten to `Callable[dynamic, R]`
         check_stub(
             "from typing import Callable\na: Callable[..., int]\nb: Callable[[int], str]\n",
-            "from typing import Callable\na: (...) -> int\nb: Callable[[int], str]\n",
+            "from typing import Callable\na: Callable[dynamic, int]\nb: Callable[[int], str]\n",
         );
     }
 
@@ -207,7 +269,7 @@ mod tests {
     fn stub_rewrites_nested_ellipsis_inside_list_form() {
         check_stub(
             "from typing import Callable\na: Callable[[Callable[..., int]], str]\n",
-            "from typing import Callable\na: Callable[[(...) -> int], str]\n",
+            "from typing import Callable\na: Callable[[Callable[dynamic, int]], str]\n",
         );
     }
 
@@ -239,7 +301,7 @@ mod tests {
     fn ellipsis_args() {
         check(
             "from typing import Callable\na: Callable[..., int]\n",
-            "from typing import Callable\na: (...) -> int\n",
+            "from typing import Callable\na: Callable[dynamic, int]\n",
         );
     }
 
@@ -247,7 +309,7 @@ mod tests {
     fn ellipsis_args_nested_return() {
         check(
             "from typing import Callable\na: Callable[..., Callable[[int], str]]\n",
-            "from typing import Callable\na: (...) -> (int) -> str\n",
+            "from typing import Callable\na: Callable[dynamic, (int) -> str]\n",
         );
     }
 

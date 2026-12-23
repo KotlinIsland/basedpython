@@ -196,7 +196,7 @@ final class attrgetter[out Element]:
     def __new__(cls, attr: str, attr2: str, /) -> attrgetter[(dynamic, dynamic)]
     def __new__(cls, attr: str, attr2: str, attr3: str, /) -> attrgetter[(dynamic, dynamic, dynamic)]
     def __new__(cls, attr: str, attr2: str, attr3: str, attr4: str, /) -> attrgetter[(dynamic, dynamic, dynamic, dynamic)]
-    def __new__(cls, attr: str, /, *attrs: str) -> attrgetter[(*: dynamic)]
+    def __new__(cls, attr: str, /, *attrs: str) -> attrgetter[(*dynamic)]
 
     def __call__(self, obj: dynamic, /) -> Element:
         """Call self as a function."""
@@ -229,6 +229,6 @@ final class methodcaller:
     r.name('date', foo=1).
     """
 
-    def __new__(cls, name: str, /, *args: dynamic, **kwargs: dynamic) -> Self
+    def __new__(cls, name: str, /, *args: *dynamic, **kwargs: **dynamic) -> Self
     def __call__(self, obj: dynamic) -> dynamic:
         """Call self as a function."""

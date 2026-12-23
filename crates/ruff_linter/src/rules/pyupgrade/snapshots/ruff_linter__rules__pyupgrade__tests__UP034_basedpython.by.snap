@@ -1,0 +1,15 @@
+---
+source: crates/ruff_linter/src/rules/pyupgrade/mod.rs
+---
+UP034 [*] Avoid extraneous parentheses
+ --> UP034_basedpython.by:6:9
+  |
+5 | # UP034
+6 | class C((int)): ...
+  |         ^^^^^
+help: Remove extraneous parentheses
+  |
+5 | # UP034
+  - class C((int)): ...
+6 + class C(int): ...
+  |

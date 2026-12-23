@@ -101,6 +101,7 @@ Module(
                                 },
                             ),
                             ctx: Store,
+                            is_annotated: false,
                         },
                     ),
                     op: Add,

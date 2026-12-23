@@ -746,7 +746,7 @@ class Misc:
     if sys.version_info >= (3, 14):
         # .after() can be called without the "func" argument, but it is basically never what you want.
         # It behaves like time.sleep() and freezes the GUI app.
-        def after[Parameters: (*: *, **: *)](self, ms: int | "idle", func: (**Parameters) -> object, *args: *Parameters, **kwargs: **Parameters) -> str:
+        def after[Parameters: (...)](self, ms: int | "idle", func: (**Parameters) -> object, *args: *Parameters, **kwargs: **Parameters) -> str:
             """Call function once after given time.
 
             MS specifies the time in milliseconds. FUNC gives the
@@ -756,7 +756,7 @@ class Misc:
             """
 
         # after_idle is essentially partialmethod(after, "idle")
-        def after_idle[Parameters: (*: *, **: *)](self, func: (**Parameters) -> object, *args: *Parameters, **kwargs: **Parameters) -> str:
+        def after_idle[Parameters: (...)](self, func: (**Parameters) -> object, *args: *Parameters, **kwargs: **Parameters) -> str:
             """Call FUNC once if the Tcl main loop has no event to
             process.
 
@@ -1349,7 +1349,7 @@ class Misc:
         """
 
     def register(
-        self, func: (...) -> object, subst: (...) -> Sequence[dynamic]? = None, needcleanup: int = 1
+        self, func: Callable[dynamic, object], subst: Callable[dynamic, Sequence[dynamic]]? = None, needcleanup: int = 1
     ) -> str:
         """Return a newly created Tcl function. If this
         function is called, the Python function FUNC will
@@ -1668,7 +1668,7 @@ class Wm:
 
     # wm_attributes: Get all attributes
     if sys.version_info >= (3, 13):
-        def wm_attributes(self, *, return_python_dict: False = False) -> (*: dynamic):
+        def wm_attributes(self, *, return_python_dict: False = False) -> (*dynamic):
             """Return or sets platform specific attributes.
 
             When called with a single argument return_python_dict=True,
@@ -1683,7 +1683,7 @@ class Wm:
             """
         def wm_attributes(self, *, return_python_dict: True) -> _WmAttributes
     else:
-        def wm_attributes(self) -> (*: dynamic):
+        def wm_attributes(self) -> (*dynamic):
             """This subcommand returns or sets platform specific attributes
 
             The first form returns a list of the platform specific flags and
@@ -2278,12 +2278,12 @@ class Tk(Misc, Wm):
     def adderrorinfo(self, msg: str, /)
     def call(self, command: dynamic, /, *args: dynamic) -> dynamic
     # TODO: Figure out what arguments the following `func` callbacks should accept
-    def createcommand(self, name: str, func: (...) -> object, /)
+    def createcommand(self, name: str, func: Callable[dynamic, object], /)
     if sys.platform != "win32":
-        def createfilehandler(self, file: FileDescriptorLike, mask: int, func: (...) -> object, /)
+        def createfilehandler(self, file: FileDescriptorLike, mask: int, func: Callable[dynamic, object], /)
         def deletefilehandler(self, file: FileDescriptorLike, /)
 
-    def createtimerhandler(self, milliseconds: int, func: (...) -> object, /)
+    def createtimerhandler(self, milliseconds: int, func: Callable[dynamic, object], /)
     def dooneevent(self, flags: int = 0, /) -> int
     def eval(self, script: str, /) -> str
     def evalfile(self, fileName: str, /) -> str
@@ -5181,7 +5181,7 @@ class Scrollbar(Widget):
         # 'SCROLLING COMMANDS' in scrollbar man page. There doesn't seem to
         # be any way to specify an overloaded callback function, so we say
         # that it can take any args while it can't in reality.
-        command: (...) -> (int | float, int | float)? | str = "",
+        command: Callable[dynamic, (int | float, int | float)]? | str = "",
         cursor: _Cursor = "",
         elementborderwidth: float | int | str = -1,
         highlightbackground: str = ...,
@@ -5218,7 +5218,7 @@ class Scrollbar(Widget):
         bg: str = ...,
         border: FloatInt | str = ...,
         borderwidth: FloatInt | str = ...,
-        command: (...) -> (int | float, int | float)? | str = ...,
+        command: Callable[dynamic, (int | float, int | float)]? | str = ...,
         cursor: _Cursor = ...,
         elementborderwidth: FloatInt | str = ...,
         highlightbackground: str = ...,

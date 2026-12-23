@@ -30,6 +30,7 @@ private class Marker:
         return cls
 
 UnsafeUnion = Marker
+Repeating = Marker
 Unknown = Marker
 
 private class LiteralRangeForm:
@@ -47,18 +48,20 @@ class Character(str):
 `main.py`:
 
 ```py
-from basedpython_extensions import Character, LiteralRange, Unknown, UnsafeUnion
+from basedpython_extensions import Character, LiteralRange, Repeating, Unknown, UnsafeUnion
 
 def f(
     a: LiteralRange[0, 3],
     b: UnsafeUnion[int, str],
     c: Unknown,
     d: Character,
+    e: tuple[int, Repeating[str]],
 ):
     reveal_type(a)  # revealed: LiteralRange[0, 3]
     reveal_type(b)  # revealed: UnsafeUnion[int, str]
     reveal_type(c)  # revealed: Unknown
     reveal_type(d)  # revealed: Character
+    reveal_type(e)  # revealed: tuple[int, *tuple[str, ...]]
 ```
 
 A name read through the module is the same:
@@ -349,6 +352,9 @@ from ty_extensions import UnsafeUnion
 
 # error: [missing-module-member] "Module `ty_extensions` has no member `LiteralRange`"
 from ty_extensions import LiteralRange
+
+# error: [missing-module-member] "Module `ty_extensions` has no member `Repeating`"
+from ty_extensions import Repeating
 
 # error: [missing-module-member] "Module `ty_extensions` has no member `Character`"
 from ty_extensions import Character

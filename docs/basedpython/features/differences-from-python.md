@@ -166,7 +166,7 @@ specification is an ordinary type parameter bounded by `(*: *, **: *)`, and `**`
 declares a pack of keyword type arguments:
 
 ```by
-def f[P: (*: *, **: *)](fn: (**P) -> None): ...
+def f[P: (...)](fn: (**P) -> None): ...
 
 f[(int, str, foo: bool)]
 
@@ -180,7 +180,7 @@ the brackets around the list, so `A[int, str]` there means `A[[int, str]]`. base
 reads two type arguments, which is an error, and the list is written in parentheses:
 
 ```by
-class A[P: (*: *, **: *)]
+class A[P: (...)]
 
 A[(int, str)]
 A[(int,)]
@@ -197,7 +197,7 @@ python writes `*args: P.args` and `**kwargs: P.kwargs`. basedpython writes `*arg
 `**kwargs: **P`, and the attribute spelling is an error:
 
 ```by
-def deco[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P) -> R:
+def deco[P: (...), R](fn: (**P) -> R) -> (**P) -> R:
     def inner(*args: *P, **kwargs: **P) -> R:
         return fn(*args, **kwargs)
 
@@ -209,6 +209,26 @@ see [forwarding](generics.md#forwarding)
 ## type checking
 
 the code runs the same, but the type checker reports different errors
+
+### `...` is any parameters, and doesn't turn checking off
+
+python's typing reads `Callable[..., R]` as a callable that can be called with anything. in
+basedpython `(...) -> R` is a callable with some parameters that nobody knows, so it can't be
+called. the unchecked one is `Callable[dynamic, R]`, and `tuple[int, ...]` is written `(*: int)`:
+
+```by
+def run(callback: (...) -> object):
+    callback()  # error
+```
+
+see [explicit gradual types](explicit-gradual.md)
+
+### a generic with no type arguments is its top
+
+a `list` annotation is `list[*]`, a list of something that isn't known, where python's typing makes
+it a list of unchecked elements. the unchecked one is `list[dynamic]`
+
+see [generics with no arguments](explicit-gradual.md#generics-with-no-arguments)
 
 ### an unsolved type variable is `Never`
 

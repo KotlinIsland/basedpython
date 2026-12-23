@@ -3428,6 +3428,37 @@ pub struct AnalysisOptions {
     )]
     pub sound_types: Option<bool>,
 
+    /// Whether only a type written as `Any` is gradual in a python file. This is a basedpython
+    /// feature, and always on in a `.by` file.
+    ///
+    /// The typing spec reads several other forms as gradual, so a checker accepts anything for
+    /// them. With this on, each says what it spells:
+    ///
+    /// - **`Callable[..., R]`** is the type of every callable returning `R`. Nothing is known about
+    ///   its parameters, so it can't be called. `Callable[Any, R]` is the gradual form.
+    /// - **`*args: Any, **kwargs: Any`** takes any arguments, each unchecked, so a function that
+    ///   takes fewer can't stand in for it. `*args: *Any, **kwargs: Unpack[Any]` is the gradual
+    ///   form.
+    /// - **`basedpython_extensions.Repeating[T]`** is any number of `T`, as an element of a tuple type or
+    ///   a type argument. `*Any` is a run of unknown length, and `tuple[int, ...]` is an error.
+    /// - **A generic without its arguments**, as in `x: list`, is the type of every
+    ///   specialization of it. `list[Any]` is the gradual form.
+    ///
+    /// The setting of the module that declares a type decides how the type is read, wherever it
+    /// is used.
+    ///
+    /// Defaults to `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"false"#,
+        value_type = "bool",
+        example = r#"
+        # Only `Any` is gradual
+        explicit-gradual = true
+        "#
+    )]
+    pub explicit_gradual: Option<bool>,
+
     /// Whether a function's unannotated parameters are given the types its body determines. This is
     /// a basedpython feature.
     ///
@@ -4110,6 +4141,7 @@ impl Combine for AnalysisOptions {
             strict_float,
             disable_fluid_specializations,
             sound_types,
+            explicit_gradual,
             infer_unannotated_signatures,
             bivariant_private_attributes,
             bivariant_unused_type_parameters,
@@ -4151,6 +4183,7 @@ impl Combine for AnalysisOptions {
         self.disable_fluid_specializations
             .combine_with(disable_fluid_specializations);
         self.sound_types.combine_with(sound_types);
+        self.explicit_gradual.combine_with(explicit_gradual);
         self.infer_unannotated_signatures
             .combine_with(infer_unannotated_signatures);
         self.bivariant_private_attributes
@@ -4251,6 +4284,7 @@ impl AnalysisOptions {
             strict_float,
             disable_fluid_specializations,
             sound_types,
+            explicit_gradual,
             infer_unannotated_signatures,
             bivariant_private_attributes,
             bivariant_unused_type_parameters,
@@ -4295,6 +4329,7 @@ impl AnalysisOptions {
             strict_float: strict_float_default,
             disable_fluid_specializations: disable_fluid_specializations_default,
             sound_types: sound_types_default,
+            explicit_gradual: explicit_gradual_default,
             infer_unannotated_signatures: infer_unannotated_signatures_default,
             bivariant_private_attributes: bivariant_private_attributes_default,
             bivariant_unused_type_parameters: bivariant_unused_type_parameters_default,
@@ -4370,6 +4405,7 @@ impl AnalysisOptions {
             disable_fluid_specializations: disable_fluid_specializations
                 .unwrap_or(disable_fluid_specializations_default),
             sound_types: sound_types.unwrap_or(sound_types_default),
+            explicit_gradual: explicit_gradual.unwrap_or(explicit_gradual_default),
             infer_unannotated_signatures: infer_unannotated_signatures
                 .unwrap_or(infer_unannotated_signatures_default),
             bivariant_private_attributes: bivariant_private_attributes

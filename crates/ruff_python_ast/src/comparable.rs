@@ -1430,14 +1430,24 @@ fn subscript_fields(node: &ast::ExprSubscript) -> SubscriptFields<'_> {
     }
 }
 
-fn starred_fields(node: &ast::ExprStarred) -> ComparableExpr<'_> {
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct StarredFields<'a> {
+    value: ComparableExpr<'a>,
+    is_annotated: bool,
+}
+
+fn starred_fields(node: &ast::ExprStarred) -> StarredFields<'_> {
     let ast::ExprStarred {
         value,
+        is_annotated,
         ctx: _,
         range: _,
         node_index: _,
     } = node;
-    value.into()
+    StarredFields {
+        value: value.into(),
+        is_annotated: *is_annotated,
+    }
 }
 
 fn name_fields(node: &ast::ExprName) -> &str {

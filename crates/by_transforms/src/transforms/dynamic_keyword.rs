@@ -7,7 +7,7 @@
 //! `def f() -> dynamic`  → `def f() -> Any`
 //! `x: list[dynamic]`    → `x: list[Any]`
 //!
-//! `x: A[dynamic]`       → `x: A[...]`, where `A`'s only type parameter is a `ParamSpec`
+//! `x: A[dynamic]`       → `x: A[...]`, where `A`'s type parameter is a `ParamSpec`
 //!
 //! emits a *minimal* edit per occurrence (just the name range), so it composes
 //! with overlapping rewrites from `literal_types`, `intersection`, etc. only
@@ -28,6 +28,7 @@ use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::transforms::ast_driver::{PassContext, TypeAwarePass};
+use crate::transforms::callable::unsaid_parameter_lists;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::{
     Recurse, TypeExprVisitor, TypePos, walk_one_type_expr, walk_type_positions,
@@ -63,16 +64,17 @@ impl<'src> DynamicKeyword<'src> {
 
 impl TypeExprVisitor for DynamicKeyword<'_> {
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
-        // a `*` there is lowered with the `Top[…]` around its subscript
-        if let Expr::Subscript(subscript) = expr
-            && let Some(argument) = self.types.unspecified_parameter_list(subscript)
-            && !is_top_star_marker(argument)
-        {
-            self.edits.push(Fix::safe_edit(Edit::range_replacement(
-                "...".to_owned(),
-                argument.range(),
-            )));
-            return Recurse::Stop;
+        // the walk goes past a type that stands for a whole parameter list. a `*` there is lowered
+        // with the `Top[…]` around its subscript, and a list written out with the other tuples
+        if let Expr::Subscript(subscript) = expr {
+            for argument in unsaid_parameter_lists(subscript, self.types) {
+                if !is_top_star_marker(argument) && !argument.is_tuple_expr() {
+                    self.edits.push(Fix::safe_edit(Edit::range_replacement(
+                        "...".to_owned(),
+                        argument.range(),
+                    )));
+                }
+            }
         }
         if let Expr::Name(n) = expr
             && n.id.as_str() == "dynamic"

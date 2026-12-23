@@ -211,7 +211,7 @@ writes them or the declared type supplies them — a variadic binds a *run*, not
 
 ```by
 class Row[T, *Rest]:
-    def shape(self) -> tuple[object, tuple[object, ...]]:
+    def shape(self) -> (object, (*: object)):
         return (T, Rest)
 
 assert Row[int, str, bytes]().shape() == (int, (str, bytes))

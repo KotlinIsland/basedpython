@@ -422,6 +422,53 @@ Defaults to `false`, and to `true` under the `ty-compatible` type checking prese
 
 ---
 
+### `explicit-gradual`
+
+Whether only a type written as `Any` is gradual in a python file. This is a basedpython
+feature, and always on in a `.by` file.
+
+The typing spec reads several other forms as gradual, so a checker accepts anything for
+them. With this on, each says what it spells:
+
+- **`Callable[..., R]`** is the type of every callable returning `R`. Nothing is known about
+  its parameters, so it can't be called. `Callable[Any, R]` is the gradual form.
+- **`*args: Any, **kwargs: Any`** takes any arguments, each unchecked, so a function that
+  takes fewer can't stand in for it. `*args: *Any, **kwargs: Unpack[Any]` is the gradual
+  form.
+- **`basedpython_extensions.Repeating[T]`** is any number of `T`, as an element of a tuple type or
+  a type argument. `*Any` is a run of unknown length, and `tuple[int, ...]` is an error.
+- **A generic without its arguments**, as in `x: list`, is the type of every
+  specialization of it. `list[Any]` is the gradual form.
+
+The setting of the module that declares a type decides how the type is read, wherever it
+is used.
+
+Defaults to `false`.
+
+**Default value**: `false`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.analysis]
+    # Only `Any` is gradual
+    explicit-gradual = true
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [analysis]
+    # Only `Any` is gradual
+    explicit-gradual = true
+    ```
+
+---
+
 ### `exported-dependencies`
 
 The dependencies this project hands to its own users.
@@ -2970,6 +3017,59 @@ Defaults to `false`, and to `true` under the `ty-compatible` type checking prese
     [overrides.analysis]
     # Turn off fluid specializations
     disable-fluid-specializations = true
+    ```
+
+---
+
+#### `explicit-gradual`
+
+Whether only a type written as `Any` is gradual in a python file. This is a basedpython
+feature, and always on in a `.by` file.
+
+The typing spec reads several other forms as gradual, so a checker accepts anything for
+them. With this on, each says what it spells:
+
+- **`Callable[..., R]`** is the type of every callable returning `R`. Nothing is known about
+  its parameters, so it can't be called. `Callable[Any, R]` is the gradual form.
+- **`*args: Any, **kwargs: Any`** takes any arguments, each unchecked, so a function that
+  takes fewer can't stand in for it. `*args: *Any, **kwargs: Unpack[Any]` is the gradual
+  form.
+- **`basedpython_extensions.Repeating[T]`** is any number of `T`, as an element of a tuple type or
+  a type argument. `*Any` is a run of unknown length, and `tuple[int, ...]` is an error.
+- **A generic without its arguments**, as in `x: list`, is the type of every
+  specialization of it. `list[Any]` is the gradual form.
+
+The setting of the module that declares a type decides how the type is read, wherever it
+is used.
+
+Defaults to `false`.
+
+**Default value**: `false`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.analysis]
+    # Only `Any` is gradual
+    explicit-gradual = true
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.analysis]
+    # Only `Any` is gradual
+    explicit-gradual = true
     ```
 
 ---

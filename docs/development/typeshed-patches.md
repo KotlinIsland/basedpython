@@ -53,7 +53,7 @@ curated table is keyed by kind as well as name, so `_P` is `Parameters` only
 when it really is a `ParamSpec`
 
 a `ParamSpec` becomes a type variable bound by the *top parameters* form —
-`_P = ParamSpec("_P")` gives `[Parameters: (*: *, **: *)]`, not `[**Parameters]`,
+`_P = ParamSpec("_P")` gives `[Parameters: (...)]`, not `[**Parameters]`,
 which in basedpython declares a keyword-variadic pack instead
 
 it is deliberately conservative. a class is only rewritten when every type

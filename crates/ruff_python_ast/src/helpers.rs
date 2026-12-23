@@ -2633,43 +2633,124 @@ pub fn is_top_star_marker(expr: &Expr) -> bool {
     name.id.is_empty() && matches!(name.ctx, ExprContext::Invalid)
 }
 
+/// basedpython: what an element of a parameter shape, a tuple type or a subscript declares
+///
+/// The elements share one encoding, which only [`ast::ExprStarred::is_annotated`] makes
+/// unambiguous, so read them through [`ParameterField::of`] rather than by matching on it.
+#[derive(Clone, Copy, Debug)]
+pub enum ParameterField<'a> {
+    /// `T`
+    Positional(&'a Expr),
+    /// `name: T`, or `name=T` in a subscript
+    Named {
+        name: &'a ast::ExprName,
+        annotation: &'a Expr,
+    },
+    /// any number of positional items: `*: T` or `*name: T`, or `*=T` in a subscript
+    ///
+    /// The annotation of `*: *Ts` is itself starred: it names the whole run of items.
+    Variadic {
+        name: Option<&'a ast::ExprName>,
+        annotation: &'a Expr,
+    },
+    /// any number of keyword items: `**: T` or `**name: T`, or `**=T` in a subscript
+    ///
+    /// The annotation of `**: **P` is itself doubly starred.
+    KeywordVariadic {
+        name: Option<&'a ast::ExprName>,
+        annotation: &'a Expr,
+    },
+    /// `*X`, the items `X` holds
+    Unpack(&'a Expr),
+    /// `**X`, the keyword items `X` holds
+    KeywordUnpack(&'a Expr),
+}
+
+impl<'a> ParameterField<'a> {
+    pub fn of(element: &'a Expr) -> Self {
+        fn name_of(expr: &Expr) -> Option<&ast::ExprName> {
+            expr.as_name_expr().filter(|name| !name.id.is_empty())
+        }
+
+        match element {
+            Expr::Named(named) => match named.target.as_ref() {
+                Expr::Starred(starred) => match starred.value.as_ref() {
+                    Expr::Starred(inner) => Self::KeywordVariadic {
+                        name: name_of(&inner.value),
+                        annotation: &named.value,
+                    },
+                    name => Self::Variadic {
+                        name: name_of(name),
+                        annotation: &named.value,
+                    },
+                },
+                Expr::Name(name) => Self::Named {
+                    name,
+                    annotation: &named.value,
+                },
+                _ => Self::Positional(element),
+            },
+            // the bare `*` is a type of its own
+            Expr::Starred(_) if is_top_star_marker(element) => Self::Positional(element),
+            Expr::Starred(starred) => match starred.value.as_ref() {
+                Expr::Starred(inner) if !is_top_star_marker(&starred.value) => {
+                    if starred.is_annotated {
+                        Self::KeywordVariadic {
+                            name: None,
+                            annotation: &inner.value,
+                        }
+                    } else {
+                        Self::KeywordUnpack(&inner.value)
+                    }
+                }
+                value if starred.is_annotated => Self::Variadic {
+                    name: None,
+                    annotation: value,
+                },
+                value => Self::Unpack(value),
+            },
+            _ => Self::Positional(element),
+        }
+    }
+}
+
 /// basedpython: the source spelling of the *top parameters* form, for code that emits it.
 ///
 /// See [`is_top_parameters_form`] for what it means.
-pub const TOP_PARAMETERS_FORM: &str = "(*: *, **: *)";
+pub const TOP_PARAMETERS_FORM: &str = "(...)";
 
-/// basedpython: returns `true` if `expr` is the *top parameters* form `(*: *, **: *)` — an
-/// anonymous variadic and an anonymous keyword-variadic, both admitting anything.
+/// basedpython: returns `true` if `expr`, written where a whole parameter list goes, is the *top
+/// parameters* form: `(...)`, or `(*: *, **: *)` written out, an anonymous variadic and an
+/// anonymous keyword-variadic that both admit anything.
 ///
 /// Every parameter list is a subtype of this one, so a type variable bound by it ranges over all
 /// parameter lists: it is the surface spelling of a `ParamSpec`.
 ///
-/// The encodings are those the parameter-shaped tuple parser produces: `*: T` is `Starred(T)`,
-/// `**: T` is `Starred(Starred(T))`, and the `*` type is a
-/// [top-star marker](is_top_star_marker).
+/// The `*` type is a [top-star marker](is_top_star_marker).
 pub fn is_top_parameters_form(expr: &Expr) -> bool {
-    fn is_top_star_annotated(expr: &Expr, stars: usize) -> bool {
-        let mut current = expr;
-        for _ in 0..stars {
-            let Expr::Starred(starred) = current else {
-                return false;
-            };
-            current = starred.value.as_ref();
-        }
-        is_top_star_marker(current)
-    }
-
-    let Expr::Tuple(tuple) = expr else {
-        return false;
+    let tuple = match expr {
+        Expr::EllipsisLiteral(_) => return true,
+        Expr::Tuple(tuple) => tuple,
+        _ => return false,
     };
-    tuple.parenthesized
-        && tuple.has_parameter_shape()
-        && matches!(
-            tuple.elts.as_slice(),
-            [variadic, keyword_variadic]
-                if is_top_star_annotated(variadic, 1)
-                    && is_top_star_annotated(keyword_variadic, 2)
-        )
+    tuple.parenthesized && tuple.has_parameter_shape() && is_top_parameters(&tuple.elts)
+}
+
+/// basedpython: returns `true` if `parameters`, the elements of a parameter list, are
+/// `*: *, **: *`, which leaves everything about the list open.
+pub fn is_top_parameters(parameters: &[Expr]) -> bool {
+    matches!(
+        parameters,
+        [variadic, keyword_variadic]
+            if matches!(
+                ParameterField::of(variadic),
+                ParameterField::Variadic { annotation, .. } if is_top_star_marker(annotation)
+            ) && matches!(
+                ParameterField::of(keyword_variadic),
+                ParameterField::KeywordVariadic { annotation, .. }
+                    if is_top_star_marker(annotation)
+            )
+    )
 }
 
 /// basedpython: returns `true` if `expr` is the parser-synthesized marker for a
@@ -2887,9 +2968,20 @@ fn collect_top_star_markers(expr: &Expr, out: &mut Vec<TextRange>) {
             collect_top_star_markers(left, out);
             collect_top_star_markers(right, out);
         }
-        Expr::Tuple(ast::ExprTuple { elts, .. }) => {
+        Expr::Tuple(ast::ExprTuple {
+            elts,
+            parenthesized,
+            ..
+        }) => {
             for elt in elts {
-                collect_top_star_markers(elt, out);
+                match elt {
+                    // an argument `*=*` is a run of the subscript's own arguments. in a parameter
+                    // list of its own, `(*: *, **: *)`, the marker belongs to the list
+                    Expr::Starred(starred) if starred.is_annotated && !parenthesized => {
+                        collect_top_star_markers(&starred.value, out);
+                    }
+                    elt => collect_top_star_markers(elt, out),
+                }
             }
         }
         Expr::UnaryOp(ast::ExprUnaryOp { operand, .. }) => {

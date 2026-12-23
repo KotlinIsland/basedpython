@@ -32,7 +32,7 @@ class DecompressReader(RawIOBase):
     init(
         self,
         fp: _Reader,
-        decomp_factory: (...) -> Decompressor,
+        decomp_factory: Callable[dynamic, Decompressor],
         trailing_error: type[Exception] | (*: type[Exception]) = (),
         **decomp_args: dynamic,  # These are passed to decomp_factory.
     )

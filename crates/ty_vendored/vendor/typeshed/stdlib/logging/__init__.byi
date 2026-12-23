@@ -168,7 +168,7 @@ class Manager:  # undocumented
     emittedNoHandlerWarning: bool
     loggerDict: dict[str, Logger | PlaceHolder]
     loggerClass: type[Logger]?
-    logRecordFactory: (...) -> LogRecord?
+    logRecordFactory: Callable[dynamic, LogRecord]?
     init(self, rootnode: RootLogger):
         """
         Initialize the manager with the root node of the logger hierarchy.
@@ -191,7 +191,7 @@ class Manager:  # undocumented
         Set the class to be used when instantiating a logger with this Manager.
         """
 
-    def setLogRecordFactory(self, factory: (...) -> LogRecord):
+    def setLogRecordFactory(self, factory: Callable[dynamic, LogRecord]):
         """
         Set the factory to be used when instantiating a log record with this
         Manager.
@@ -1122,7 +1122,7 @@ def getLoggerClass() -> type[Logger]:
     Return the class to be used when instantiating a logger.
     """
 
-def getLogRecordFactory() -> (...) -> LogRecord:
+def getLogRecordFactory() -> Callable[dynamic, LogRecord]:
     """
     Return the factory to be used when instantiating a log record.
     """
@@ -1415,7 +1415,7 @@ def captureWarnings(capture: bool):
     but to their original destinations.
     """
 
-def setLogRecordFactory(factory: (...) -> LogRecord):
+def setLogRecordFactory(factory: Callable[dynamic, LogRecord]):
     """
     Set the factory to be used when instantiating a log record.
 

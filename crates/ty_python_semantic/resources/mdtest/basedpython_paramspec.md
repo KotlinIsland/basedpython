@@ -5,9 +5,8 @@ basedpython spells a `ParamSpec` callable `Callable[P, R]` with the arrow form `
 
 in a `.by` file the PEP-695 spelling `[**P]` declares a
 [keyword-variadic pack](basedpython_keyword_variadic.md), not a `ParamSpec`. a `ParamSpec` is a type
-variable bound by the *top parameters* form `(*: *, **: *)` — the parameter list every other
-parameter list is a subtype of — or the legacy `P = ParamSpec("P")`. the arrow syntax unpacks any of
-them
+variable bound by the *top parameters* form `(...)` — the parameter list every other parameter list
+is a subtype of — or the legacy `P = ParamSpec("P")`. the arrow syntax unpacks any of them
 
 a function forwards a `ParamSpec` with `*args: *P` and `**kwargs: **P`; python's `P.args` /
 `P.kwargs` is not valid in a basedpython file
@@ -34,7 +33,7 @@ def f(arrow: (**P) -> int, callable: Callable[P, int]):
 ## a top-parameters bound declares a `ParamSpec`
 
 ```by
-class A[P: (*: *, **: *)]:
+class A[P: (...)]:
     def get(self) -> (**P) -> None:
         raise NotImplementedError
 
@@ -46,7 +45,7 @@ def f(a: A[(int, str)]):
 ```
 
 this is what a python `ParamSpec` reverse-transpiles to, so `class A[**P]` in a `.py` file
-round-trips to `class A[P: (*: *, **: *)]` and back
+round-trips to `class A[P: (...)]` and back
 
 ## a named field keeps its name
 
@@ -55,7 +54,7 @@ parameters are the ones written. a bare type has no name to be passed by, so it 
 without a `/` after it
 
 ```by
-class A[P: (*: *, **: *)]:
+class A[P: (...)]:
     def get(self) -> (**P) -> None:
         raise NotImplementedError
 
@@ -73,7 +72,7 @@ def use(a: A[(int, foo: str)]):
 ## the `*` marker makes the fields after it keyword-only
 
 ```by
-class A[P: (*: *, **: *)]:
+class A[P: (...)]:
     def get(self) -> (**P) -> None:
         raise NotImplementedError
 
@@ -88,7 +87,7 @@ def use(b: A[(int, *, foo: str)]):
 ## the `/` marker makes the fields before it positional-only
 
 ```by
-class A[P: (*: *, **: *)]:
+class A[P: (...)]:
     def get(self) -> (**P) -> None:
         raise NotImplementedError
 
@@ -105,7 +104,7 @@ a `def`, and makes the list a parameter list rather than an
 [anonymous named tuple](anonymous_named_tuple.md)
 
 ```by
-class A[P: (*: *, **: *)]:
+class A[P: (...)]:
     def get(self) -> (**P) -> None:
         raise NotImplementedError
 
@@ -117,7 +116,7 @@ def use(c: A[(a: int, /, b: str)], f: (fn: int, *, name: str) -> None):
 ## variadic fields
 
 ```by
-class A[P: (*: *, **: *)]:
+class A[P: (...)]:
     def get(self) -> (**P) -> None:
         raise NotImplementedError
 
@@ -132,9 +131,9 @@ list, and reads `A[int, str]` as `A[[int, str]]`. basedpython doesn't: `A[int, s
 arguments, as it does for every other generic, and a list is written in parentheses
 
 ```by
-class A[P: (*: *, **: *)]: ...
+class A[P: (...)]: ...
 
-def ok(two: A[(int, str)], one: A[(int,)], none: A[()], any_list: A[...]):
+def ok(two: A[(int, str)], one: A[(int,)], none: A[()], any_list: A[(...)]):
     reveal_type(two)  # revealed: A[(int, str)]
     reveal_type(one)  # revealed: A[(int,)]
     reveal_type(none)  # revealed: A[()]
@@ -143,17 +142,17 @@ def ok(two: A[(int, str)], one: A[(int,)], none: A[()], any_list: A[...]):
 # error: [invalid-type-arguments] "Too many type arguments to class `A`: expected 1, got 2"
 def two(a: A[int, str]): ...
 
-# error: [invalid-type-arguments] "Type argument for `ParamSpec` must be a parameter list, such as `(int, str)`, another `ParamSpec`, or `...`"
+# error: [invalid-type-arguments] "Type argument for `ParamSpec` must be a parameter list, such as `(int, str)`, another `ParamSpec`, or `dynamic`"
 def one(a: A[int]): ...
 
-# error: [invalid-type-arguments] "Type argument for `ParamSpec` must be a parameter list, such as `(int, str)`, another `ParamSpec`, or `...`"
+# error: [invalid-type-arguments] "Type argument for `ParamSpec` must be a parameter list, such as `(int, str)`, another `ParamSpec`, or `dynamic`"
 def generic(a: A[list[int]]): ...
 ```
 
 the same goes for a function given its type arguments
 
 ```by
-def f[P: (*: *, **: *)](fn: (int, **P) -> None): ...
+def f[P: (...)](fn: (int, **P) -> None): ...
 
 f[(int, str)](lambda x, y, z: None)
 # error: [invalid-type-arguments] "expected 1, got 2"
@@ -163,12 +162,12 @@ f[int, str](lambda x, y, z: None)
 and for an alias, a method and a base class
 
 ```by
-type X[P: (*: *, **: *)] = (**P) -> int
+type X[P: (...)] = (**P) -> int
 
 def alias(x: X[int, str]): ...  # error: [invalid-type-arguments] "expected 1, got 2"
 
 class HasMethod:
-    def m[P: (*: *, **: *)](self, fn: (**P) -> None): ...
+    def m[P: (...)](self, fn: (**P) -> None): ...
 
 HasMethod().m[int, str](lambda x, y: None)  # error: [invalid-type-arguments] "expected 1, got 2"
 
@@ -180,7 +179,7 @@ class Base(A[int, str]): ...  # error: [invalid-type-arguments] "expected 1, got
 each argument is written as it stands, without the comments between them
 
 ```by
-class A[P: (*: *, **: *)]: ...
+class A[P: (...)]: ...
 
 def f(
     a: A[
@@ -205,15 +204,15 @@ another `ParamSpec` is no element of a list, so no list is suggested
 
 ```by
 # error: [invalid-type-form]
-def g[Q: (*: *, **: *)](a: A[int, Q]): ...  # snapshot: invalid-type-arguments
+def g[Q: (...)](a: A[int, Q]): ...  # snapshot: invalid-type-arguments
 ```
 
 ```snapshot
 error[invalid-type-arguments]: Too many type arguments to class `A`: expected 1, got 2
-  --> src/mdtest_snippet.by:11:30
+  --> src/mdtest_snippet.by:11:22
    |
-11 | def g[Q: (*: *, **: *)](a: A[int, Q]): ...  # snapshot: invalid-type-arguments
-   |                              ^^^^^^
+11 | def g[Q: (...)](a: A[int, Q]): ...  # snapshot: invalid-type-arguments
+   |                      ^^^^^^
 ```
 
 ## the shorthand is an error in a stub too
@@ -230,15 +229,15 @@ def g(a: A[int, str]) -> None: ...  # error: [invalid-type-arguments] "expected 
 ## `dynamic` is any parameter list
 
 ```by
-class A[P: (*: *, **: *)]: ...
-class C[P: (*: *, **: *), R]: ...
+class A[P: (...)]: ...
+class C[P: (...), R]: ...
 
 type Alias = dynamic
 
 def f(alone: A[dynamic], beside: C[dynamic, int], alias: A[Alias]):
-    reveal_type(alone)  # revealed: A[(...)]
-    reveal_type(beside)  # revealed: C[(...), int]
-    reveal_type(alias)  # revealed: A[(...)]
+    reveal_type(alone)  # revealed: A[(*: *Any, **: **Any)]
+    reveal_type(beside)  # revealed: C[(*: *Any, **: **Any), int]
+    reveal_type(alias)  # revealed: A[(*: *Any, **: **Any)]
 ```
 
 ## the shorthand keeps its python meaning in a `.py` file
@@ -258,7 +257,7 @@ def f(two: A[int, str], one: A[int]):
 a parenthesized list is the `ParamSpec`'s wherever it stands, and a tuple type everywhere else
 
 ```by
-class C[P: (*: *, **: *), R]:
+class C[P: (...), R]:
     def get(self) -> (**P) -> R:
         raise NotImplementedError
 
@@ -270,14 +269,14 @@ def f(plain: C[(int, str), str], named: C[(int, name: str), str], tuples: C[((in
 # error: [invalid-type-arguments] "Type argument for `ParamSpec` must be a parameter list"
 def g(c: C[int, str]): ...
 
-class Last[T, P: (*: *, **: *)]:
+class Last[T, P: (...)]:
     def get(self) -> (**P) -> T:
         raise NotImplementedError
 
 def h(last: Last[(int, str), (int, str)]):
     reveal_type(last.get())  # revealed: (int, str) -> (int, str)
 
-class AfterPack[*Ts, P: (*: *, **: *)]:
+class AfterPack[*Ts, P: (...)]:
     def get(self) -> (**P) -> (*Ts,):
         raise NotImplementedError
 
@@ -288,7 +287,7 @@ def i(after: AfterPack[int, (int, str), (bool, str)]):
 an unpacked tuple can shift which parameter takes the list
 
 ```by
-class Between[*Ts, P: (*: *, **: *), R]:
+class Between[*Ts, P: (...), R]:
     def get(self) -> (**P) -> R:
         raise NotImplementedError
 
@@ -301,7 +300,7 @@ def j(empty: Between[(int, str), *Nothing, bool]):
 ## a `ParamSpec` given by keyword
 
 ```by
-class C[P: (*: *, **: *), R]:
+class C[P: (...), R]:
     def get(self) -> (**P) -> R:
         raise NotImplementedError
 
@@ -317,9 +316,9 @@ def g(c: C[P=int, R=str]): ...
 the bound is part of the declaration, as `[**P]` declares a keyword-variadic pack
 
 ```by
-def f[P: (*: *, **: *)](fn: (int, **P) -> None): ...
+def f[P: (...)](fn: (int, **P) -> None): ...
 
-# revealed: def f[P: (*: *, **: *)](fn: (int, **P) -> None)
+# revealed: def f[P: (...)](fn: (int, **P) -> None)
 reveal_type(f)
 ```
 
@@ -342,7 +341,7 @@ parameters written after the pack are keyword-only, and are added to whatever th
 `Concatenate` has no spelling for
 
 ```by
-def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: str) -> R:
+def traced[P: (...), R](fn: (**P) -> R) -> (**P, context trace: str) -> R:
     def inner(*args: *P, context trace: str, **kwargs: **P) -> R:
         return fn(*args, **kwargs)
     return inner
@@ -350,7 +349,7 @@ def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: str) -> 
 def fetch(url: str, retries: int = 0) -> bytes:
     return b""
 
-reveal_type(traced)  # revealed: def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> ((**P, context trace: str) -> R)
+reveal_type(traced)  # revealed: def traced[P: (...), R](fn: (**P) -> R) -> ((**P, context trace: str) -> R)
 reveal_type(traced(fetch))  # revealed: (url: str, retries: int = 0, *, context trace: str) -> bytes
 
 def call():
@@ -382,19 +381,19 @@ take, so a parameter after it needs a name, and neither a `/` marker nor a varia
 
 ```by
 # error: [invalid-type-form] "A parameter after a parameter pack is keyword-only, so it needs a name"
-def unnamed[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, int) -> R:
+def unnamed[P: (...), R](fn: (**P) -> R) -> (**P, int) -> R:
     raise NotImplementedError
 
 # error: [invalid-type-form] "A `/` marker cannot follow a parameter pack: the parameters after the pack are keyword-only"
-def slashed[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, k: str, /) -> R:
+def slashed[P: (...), R](fn: (**P) -> R) -> (**P, k: str, /) -> R:
     raise NotImplementedError
 
 # error: [invalid-type-form] "A `*args` parameter cannot follow a parameter pack, which takes the positional arguments"
-def starred[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, *args: int) -> R:
+def starred[P: (...), R](fn: (**P) -> R) -> (**P, *args: int) -> R:
     raise NotImplementedError
 
 # error: [invalid-type-form] "A `**kwargs` parameter cannot follow a parameter pack, which takes the keyword arguments its parameters don't"
-def double_starred[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, **kwargs: int) -> R:
+def double_starred[P: (...), R](fn: (**P) -> R) -> (**P, **kwargs: int) -> R:
     raise NotImplementedError
 ```
 
@@ -402,7 +401,7 @@ a parameter after the pack that the captured function already takes would be pas
 call solving the pack reports it
 
 ```by
-def adds_trace[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: str) -> R:
+def adds_trace[P: (...), R](fn: (**P) -> R) -> (**P, context trace: str) -> R:
     raise NotImplementedError
 
 def fetch_traced(url: str, *, trace: int) -> bytes:
@@ -423,7 +422,7 @@ a function passed where the pack and the parameters after it are expected solves
 rest of its parameters, once each parameter after the pack is matched by name and type
 
 ```by
-def strip[P: (*: *, **: *), R](fn: (**P, context trace: str) -> R) -> (**P) -> R:
+def strip[P: (...), R](fn: (**P, context trace: str) -> R) -> (**P) -> R:
     raise NotImplementedError
 
 def needs(x: int, *, context trace: str) -> int:
@@ -448,7 +447,7 @@ function's body does with the argument, which the wrapper the decorator returns 
 the pack leaves them out
 
 ```by
-def deco[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P) -> R:
+def deco[P: (...), R](fn: (**P) -> R) -> (**P) -> R:
     def inner(*args: *P, **kwargs: **P) -> R:
         return fn(*args, **kwargs)
     return inner
@@ -473,7 +472,7 @@ an explicit specialization keeps the modifiers its parameters are written with, 
 the specialized pack fills the `context` parameter
 
 ```by
-class W[P: (*: *, **: *)]:
+class W[P: (...)]:
     def __init__(self, fn: (**P) -> None) -> None:
         self.fn = fn
 
@@ -492,11 +491,11 @@ a type parameter's default is a parameter list as a type argument is, so it keep
 parameters are written with too
 
 ```by
-class Deferred[P: (*: *, **: *) = (str, context level: str)]:
+class Deferred[P: (...) = (str, context level: str)]:
     def call(self) -> (**P) -> None:
         raise NotImplementedError
 
-type Handler[P: (*: *, **: *) = (context level: str,)] = (**P) -> None
+type Handler[P: (...) = (context level: str,)] = (**P) -> None
 
 def use(d: Deferred, h: Handler):
     reveal_type(d.call())  # revealed: (str, context level: str) -> None
@@ -509,7 +508,7 @@ def use(d: Deferred, h: Handler):
 a prefix keeps the captured `context` modifier too
 
 ```by
-def prefixed[P: (*: *, **: *), R](fn: (**P) -> R) -> (int, **P) -> R:
+def prefixed[P: (...), R](fn: (**P) -> R) -> (int, **P) -> R:
     def inner(prefix: int, /, *args: *P, **kwargs: **P) -> R:
         return fn(*args, **kwargs)
     return inner
@@ -557,7 +556,7 @@ this is the form the vendored typeshed uses
 `stub.byi`:
 
 ```byi
-class C[P: (*: *, **: *), out R]:
+class C[P: (...), out R]:
     def __call__(self, *args: *P, **kwargs: **P) -> R: ...
 ```
 
@@ -580,7 +579,7 @@ positional and the keyword parameters. the star count follows the half being tak
 `*args: *Ts` and `**kwargs: **Kwargs` do
 
 ```by
-def deco[Parameters: (*: *, **: *), R](fn: (**Parameters) -> R) -> (**Parameters) -> R:
+def deco[Parameters: (...), R](fn: (**Parameters) -> R) -> (**Parameters) -> R:
     def inner(*args: *Parameters, **kwargs: **Parameters) -> R:
         return fn(*args, **kwargs)
 
@@ -601,10 +600,10 @@ h("x", 1)
 ## the prefix parameters make it a `Concatenate`
 
 ```by
-def f[Parameters: (*: *, **: *)](first: int, *args: *Parameters, **kwargs: **Parameters) -> None:
+def f[Parameters: (...)](first: int, *args: *Parameters, **kwargs: **Parameters) -> None:
     ...
 
-reveal_type(f)  # revealed: def f[Parameters: (*: *, **: *)](first: int, **Parameters)
+reveal_type(f)  # revealed: def f[Parameters: (...)](first: int, **Parameters)
 ```
 
 ## `P.args` / `P.kwargs` is the python spelling
@@ -613,7 +612,7 @@ it names an attribute of the type variable, which is not something a type expres
 stays confined to `.py` files
 
 ```by
-def f[Parameters: (*: *, **: *)](
+def f[Parameters: (...)](
     # error: [invalid-paramspec] "`Parameters.args` is the python spelling of a parameter pack's args and is not valid in a `.by` file"
     *args: Parameters.args,
     # error: [invalid-paramspec] "`Parameters.kwargs` is the python spelling of a parameter pack's kwargs and is not valid in a `.by` file"
@@ -625,14 +624,14 @@ def f[Parameters: (*: *, **: *)](
 
 ```by
 # error: [invalid-paramspec] "`*args: *P` must be accompanied by `**kwargs: **P`"
-def a[P: (*: *, **: *)](*args: *P) -> None: ...
+def a[P: (...)](*args: *P) -> None: ...
 ```
 
 ## neither half stands on its own
 
 ```by
 # error: [invalid-paramspec] "`**kwargs: **P` must be accompanied by `*args: *P`"
-def b[P: (*: *, **: *)](**kwargs: **P) -> None: ...
+def b[P: (...)](**kwargs: **P) -> None: ...
 ```
 
 ## keyword-only parameters between the two halves
@@ -641,9 +640,9 @@ keyword-only parameters may sit between the two halves, which adds them to what 
 the parameters written after the pack of a callable type are
 
 ```by
-def c[P: (*: *, **: *)](*args: *P, x: int, **kwargs: **P) -> None: ...
+def c[P: (...)](*args: *P, x: int, **kwargs: **P) -> None: ...
 
-reveal_type(c)  # revealed: def c[P: (*: *, **: *)](**P, x: int)
+reveal_type(c)  # revealed: def c[P: (...)](**P, x: int)
 ```
 
 PEP 612 has no such parameter list, so a `.py` file reports one
@@ -672,7 +671,7 @@ def f[**Kwargs](
 ## an unpacked pack is only the whole annotation
 
 ```by
-def f[Parameters: (*: *, **: *)](
+def f[Parameters: (...)](
     # error: [invalid-type-form] "Bare ParamSpec `Parameters` is not valid in this context in a parameter annotation"
     *args: list[*Parameters],
 ) -> None: ...

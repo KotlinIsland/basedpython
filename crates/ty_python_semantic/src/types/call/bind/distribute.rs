@@ -328,6 +328,9 @@ impl<'db> BindingsElement<'db> {
                             && !narrows(signature)
                             && signature.signature.generic_context.is_none_or(|context| {
                                 !generic_context_has_parameter_pack(db, context)
+                                    // `_` leaves out one type argument, so `f[_](x)` calls one
+                                    // specialization whatever `x` is
+                                    && !context.variables(db).any(|typevar| typevar.is_hole(db))
                             })
                     })
             }

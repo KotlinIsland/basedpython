@@ -1,4 +1,4 @@
-//! Pass that lowers basedpython `X[..., *, ...]` to
+//! type-aware pass that lowers basedpython `X[..., *, ...]` to
 //! `ty_extensions.Top[X[..., Any, ...]]`.
 //!
 //! The parser produces `ExprSubscript` slices with one or more
@@ -8,12 +8,13 @@
 //! `Top[list[int | Any]]`) are also rewritten — the walk stops at nested
 //! `Subscript` boundaries so the marker binds to its enclosing subscript.
 //!
-//! A marker given to a generic whose only type parameter is a `ParamSpec` is any parameter
-//! list, which python writes `...`: `A[*]` → `Top[A[...]]`.
-//!
 //! the subscript is wrapped and each marker is replaced by an edit of its own, so a lowering of
 //! an operator the marker is written in (`int & *`) writes the marker itself, as the shared
 //! type-expression lowerer does through [`marker_rewrites`]
+//!
+//! a generic written without the arguments it needs, the `list` of `x: list`, is the same type
+//! as `list[*]`, and stays as written: it is python's own spelling, which what reads annotations
+//! at runtime understands
 //!
 //! traversal is delegated to [`type_expr_walker`], so the marker is
 //! recognised in every type position consistently with other type-position
@@ -29,6 +30,7 @@ use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ast_driver::{Fragment, Lowering, PassContext, TypeAwarePass};
+use super::callable::unsaid_parameter_lists;
 use super::repeated_underscore::WrittenNames;
 use super::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_type_positions};
 use crate::type_info::TypeInfo;
@@ -53,7 +55,7 @@ impl TypeAwarePass for TopStar<'_> {
             top: self.written.imported("ty_extensions", "Top"),
             any: self.written.imported("typing", "Any"),
             types,
-            needs_any_import: false,
+            reads_any: false,
             templates: Vec::new(),
             markers: Vec::new(),
             lowered: HashSet::new(),
@@ -63,7 +65,7 @@ impl TypeAwarePass for TopStar<'_> {
             ctx.required_imports
                 .push(self.written.import_from("ty_extensions", &["Top"]));
         }
-        if state.needs_any_import {
+        if state.reads_any {
             ctx.required_imports
                 .push(self.written.import_from("typing", &["Any"]));
         }
@@ -73,11 +75,12 @@ impl TypeAwarePass for TopStar<'_> {
 }
 
 struct State<'a> {
+    types: &'a dyn TypeInfo,
+    /// whether a marker is written as `Any`
+    reads_any: bool,
     /// the names `ty_extensions.Top` and `typing.Any` are written under
     top: String,
     any: String,
-    types: &'a dyn TypeInfo,
-    needs_any_import: bool,
     templates: Vec<(TextRange, Vec<Fragment>)>,
     markers: Vec<(TextRange, String)>,
     /// what is lowered already: the parser can make several nodes of one annotation, the
@@ -88,19 +91,14 @@ struct State<'a> {
 impl TypeExprVisitor for State<'_> {
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
         if let Expr::Subscript(subscript) = expr {
-            let unspecified = self
-                .types
-                .unspecified_parameter_list(subscript)
-                .map(Ranged::range);
+            let unsaid = unsaid_parameter_lists(subscript, self.types);
             for marker in top_star_marker_ranges_in_slice(&subscript.slice) {
                 if self.lowered.insert(marker) {
-                    let written = if unspecified == Some(marker) {
-                        "...".to_owned()
-                    } else {
-                        self.needs_any_import = true;
-                        self.any.clone()
-                    };
-                    self.markers.push((marker, written));
+                    // given to a `ParamSpec`, it is any parameter list
+                    let is_list = unsaid.iter().any(|unsaid| unsaid.range() == marker);
+                    self.reads_any |= !is_list;
+                    let written = if is_list { "..." } else { &self.any };
+                    self.markers.push((marker, written.to_owned()));
                 }
             }
         }
@@ -270,6 +268,12 @@ mod tests {
                 a: Top[collections.abc.Mapping[Any]]
             "},
         );
+    }
+
+    /// `list` is the same type as `list[*]`, and python's own spelling
+    #[test]
+    fn a_bare_generic_is_unchanged() {
+        unchanged("def f(a: list, b: dict | None) -> tuple: ...\n");
     }
 
     #[test]

@@ -47,6 +47,28 @@ type Same = (*Pair)          # (int, str)
 `*: *Pair` means the same as `*Pair`, as it does for [callable types](callable.md#variadic-args).
 `*: Pair` is any number of `Pair`s
 
+## several runs
+
+a tuple holds any number of runs, each where it is written, so joining two tuples
+keeps the order of what they hold:
+
+```by
+def f(numbers: (*: int), names: (*: str)):
+    both = numbers + names  # (*: int, *: str)
+```
+
+a value is assignable where its elements can be shared out between the runs in
+order. `(1, 2, "a")` is a `(*: int, *: str)`, and `("a", 1)` is not. a function
+joins two packs the same way:
+
+```by
+def concat[*A, *B](a: (*A), b: (*B)) -> (*A, *B):
+    return (*a, *b)
+```
+
+python's typing spec allows a tuple one run at most, so a python type checker
+reports the lowered `tuple[*tuple[int, ...], *tuple[str, ...]]`
+
 ## repetition
 
 a tuple type multiplied by `int` is the tuple repeated any number of times, including none. it is

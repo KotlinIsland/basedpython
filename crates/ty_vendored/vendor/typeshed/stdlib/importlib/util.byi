@@ -24,7 +24,7 @@ if sys.version_info < (3, 12):
         "Deprecated since Python 3.4; removed in Python 3.12. "
         "`__name__`, `__package__` and `__loader__` are now set automatically."
     )
-    def module_for_loader[Parameters: (*: *, **: *)](fxn: (**Parameters) -> types.ModuleType) -> (**Parameters) -> types.ModuleType:
+    def module_for_loader[Parameters: (...)](fxn: (**Parameters) -> types.ModuleType) -> (**Parameters) -> types.ModuleType:
         """Decorator to handle selecting the proper module for loaders.
 
         The decorated function is passed the module to use instead of the module
@@ -47,7 +47,7 @@ if sys.version_info < (3, 12):
         "Deprecated since Python 3.4; removed in Python 3.12. "
         "`__name__`, `__package__` and `__loader__` are now set automatically."
     )
-    def set_loader[Parameters: (*: *, **: *)](fxn: (**Parameters) -> types.ModuleType) -> (**Parameters) -> types.ModuleType:
+    def set_loader[Parameters: (...)](fxn: (**Parameters) -> types.ModuleType) -> (**Parameters) -> types.ModuleType:
         """Set __loader__ on the returned module.
 
         This function is deprecated.
@@ -58,7 +58,7 @@ if sys.version_info < (3, 12):
         "Deprecated since Python 3.4; removed in Python 3.12. "
         "`__name__`, `__package__` and `__loader__` are now set automatically."
     )
-    def set_package[Parameters: (*: *, **: *)](fxn: (**Parameters) -> types.ModuleType) -> (**Parameters) -> types.ModuleType:
+    def set_package[Parameters: (...)](fxn: (**Parameters) -> types.ModuleType) -> (**Parameters) -> types.ModuleType:
         """Set __package__ on the returned module.
 
         This function is deprecated.
@@ -90,7 +90,7 @@ class LazyLoader(Loader):
     """A loader that creates a module which defers loading until attribute access."""
 
     init(self, loader: Loader)
-    class def factory(cls, loader: Loader) -> (...) -> LazyLoader:
+    class def factory(cls, loader: Loader) -> Callable[dynamic, LazyLoader]:
         """Construct a callable which returns the eager loader made lazy."""
 
     override def exec_module(self, module: types.ModuleType):

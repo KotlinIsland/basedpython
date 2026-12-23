@@ -63,3 +63,19 @@ def f(row: Row):
     reveal_type(row.describe())  # revealed: str
     reveal_type(row[0])  # revealed: str
 ```
+
+## a gradual run as a base
+
+```by
+class Loose((*dynamic)):
+    pass
+
+class Tagged((str, *dynamic)):
+    pass
+
+def f(loose: Loose, tagged: Tagged):
+    reveal_type(loose[0])  # revealed: Any
+    reveal_type(tagged[0])  # revealed: str
+    # error: [invalid-assignment] "Object of type `Loose` is not assignable to `int`"
+    x: int = loose
+```

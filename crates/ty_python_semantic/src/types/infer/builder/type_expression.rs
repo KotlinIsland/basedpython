@@ -4,16 +4,17 @@ use ruff_db::diagnostic::{Annotation, Diagnostic, SubDiagnostic, SubDiagnosticSe
 use ruff_db::source::source_text;
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{
-    TypeModifier, UseSiteVariance, is_dotted_name, is_top_star_marker,
-    top_star_marker_ranges_in_slice, type_modifier_marker, use_site_variance_marker,
+    ParameterField, TypeModifier, UseSiteVariance, is_dotted_name, is_top_parameters,
+    is_top_star_marker, top_star_marker_ranges_in_slice, type_modifier_marker,
+    use_site_variance_marker,
 };
 use ruff_python_ast::name::{Name, UnqualifiedName};
-use ruff_python_ast::token::parenthesized_range;
+use ruff_python_ast::token::{Token, TokenKind, parenthesized_range};
 use ruff_python_ast::{self as ast, CallableParameterModifiers, PythonVersion};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange};
 
-use super::{DeferredExpressionState, InferenceRegion, TypeInferenceBuilder};
+use super::{DeferredExpressionState, InferenceRegion, TypeHoles, TypeInferenceBuilder};
 use crate::types::ClassType;
 use crate::types::call::{CallArguments, CallError};
 use crate::types::dedicated::django;
@@ -29,6 +30,7 @@ use crate::types::diagnostic::{
 use crate::types::exceptions::check_callable_raises_clause;
 use crate::types::function::{FunctionDecorators, FunctionType};
 use crate::types::generics::callable_type_binding_context;
+use crate::types::gradual::GradualReading;
 use crate::types::infer::builder::TypeParamReification;
 use crate::types::infer::builder::binary_expressions::BinaryInferenceState;
 use crate::types::infer::infer_scope_types;
@@ -56,6 +58,9 @@ use crate::types::template::{
     is_symbolic_type_operation,
 };
 use crate::types::tuple::{TupleSpec, TupleSpecBuilder, TupleType};
+use crate::types::type_arguments::{
+    lacks_a_default, leaves_type_arguments_out, top_of_left_out_arguments,
+};
 use crate::types::type_fn::{
     TypeArgumentsError, TypeFnArguments, TypeFnOutcome, bind_type_arguments, evaluate_type_fn,
     not_evaluated, unevaluated_type,
@@ -454,7 +459,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             LegacyTypeAliasReference::Alias(alias, parameters) => {
                 let specialization =
                     parameters.map(|params| params.default_specialization(db, None));
-                let ty = alias.apply_optional_specialization(db, specialization);
+                let mut ty = alias.apply_optional_specialization(db, specialization);
+                if self.gradual_reading().is_explicit()
+                    && !self.in_class_object_type
+                    && parameters.is_some_and(|parameters| lacks_a_default(db, parameters))
+                {
+                    ty = ty.top_materialization(db, env);
+                    self.store_type_expression_flags(annotation, TypeExpressionFlags::BARE_GENERIC);
+                }
                 return self.check_type_variable_scope(annotation, ty);
             }
             LegacyTypeAliasReference::Invalid => return Type::unknown(),
@@ -509,7 +521,23 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             && !self
                 .inference_flags()
                 .contains(InferenceFlags::IN_NESTED_TYPE_EXPRESSION);
-        if !bare_target_is_complete {
+        if self.gradual_reading().is_explicit() {
+            if !self.in_class_object_type
+                && leaves_type_arguments_out(db, ty)
+                && let Ok(bare) = &result
+                // `x is Callable` asks what `callable(x)` does, which is no question about the
+                // parameters
+                && !(bare_target_is_complete && bare.class_specialization(db, env).is_none())
+            {
+                let top = top_of_left_out_arguments(db, env, *bare)
+                    .unwrap_or_else(|| bare.top_materialization(db, env));
+                self.store_type_expression_flags(annotation, TypeExpressionFlags::BARE_GENERIC);
+                return top;
+            }
+        } else if !bare_target_is_complete {
+            if !self.in_class_object_type && leaves_type_arguments_out(db, ty) {
+                self.store_type_expression_flags(annotation, TypeExpressionFlags::BARE_GENERIC);
+            }
             report_missing_type_arguments(&self.context, ty, annotation);
         }
         let result_ty = result.unwrap_or_else(|error| {
@@ -868,6 +896,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         // https://typing.python.org/en/latest/spec/annotations.html#grammar-token-expression-grammar-type_expression
         match expression {
             ast::Expr::Name(name) => match name.ctx {
+                ast::ExprContext::Load if self.is_type_hole(name) => self.infer_type_hole(name),
                 ast::ExprContext::Load => {
                     let (ty, definition) = self.infer_type_expression_reference(expression);
                     if let Some(materialized) = self.intercept_nested_top_bottom(ty) {
@@ -1501,6 +1530,16 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 {
                     return self.infer_type_expression(&named.value);
                 }
+                // `*=*Ts` names a whole run of arguments, as `*Ts` does
+                if self.is_basedpython_file()
+                    && let ParameterField::Variadic { annotation, .. } =
+                        ParameterField::of(expression)
+                {
+                    let run = self.infer_type_expression(annotation);
+                    let flags = self.type_expression_flags(annotation);
+                    self.store_type_expression_flags(ast::ExprRef::from(expression), flags);
+                    return run;
+                }
                 if !self.in_string_annotation() {
                     self.infer_named_expression(named);
                 }
@@ -1612,10 +1651,11 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     );
                     // `Self` is the one type variable that can never bind to an
                     // optional: it stands for the enclosing class, so `Self?` has
-                    // no inner layer to keep apart and is the plain union
+                    // no inner layer to keep apart and is the plain union. a `_` is filled by
+                    // the value, whose own type says what is optional about it
                     if operand_is_optional
                         || matches!(inner, Type::TypeVar(typevar)
-                            if !typevar.is_typing_self(self.db()))
+                            if !typevar.is_typing_self(self.db()) && !typevar.is_hole(self.db()))
                     {
                         return Type::wrapped_optional(self.db(), env, inner);
                     }
@@ -2268,6 +2308,20 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 Type::unknown()
             }
 
+            ast::Expr::EllipsisLiteral(_) if self.gradual_reading().is_explicit() => {
+                if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, expression) {
+                    let mut diagnostic =
+                        builder.into_diagnostic("`...` is a whole parameter list, not a type");
+                    if self.is_basedpython_file() {
+                        diagnostic.help(
+                            "any number of `T` is `*: T`, and any parameters at all are \
+                             `*: *, **: *`",
+                        );
+                    }
+                }
+                Type::unknown()
+            }
+
             ast::Expr::EllipsisLiteral(_) => {
                 self.report_invalid_type_expression(
                     expression,
@@ -2323,7 +2377,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     // an optimizing build would inline it back into that frame
     #[inline(never)]
     fn infer_parameter_shape_tuple_type_expression(&mut self, tuple: &ast::ExprTuple) -> Type<'db> {
-        if let Some(keyword_variadic) = tuple.elts.iter().find(|elt| is_keyword_variadic(elt)) {
+        if let Some(keyword_variadic) = tuple.elts.iter().find(|elt| {
+            matches!(
+                ParameterField::of(elt),
+                ParameterField::KeywordVariadic { .. } | ParameterField::KeywordUnpack(_)
+            )
+        }) {
             if let Some(builder) = self
                 .context
                 .report_lint(&INVALID_TYPE_FORM, keyword_variadic)
@@ -2334,13 +2393,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 );
             }
             for elt in &tuple.elts {
-                let annotation = match elt {
-                    ast::Expr::Named(named) => &*named.value,
-                    ast::Expr::Starred(starred) => match &*starred.value {
-                        ast::Expr::Starred(inner) => &*inner.value,
-                        value => value,
-                    },
-                    _ => elt,
+                let annotation = match ParameterField::of(elt) {
+                    ParameterField::Named { annotation, .. }
+                    | ParameterField::Variadic { annotation, .. }
+                    | ParameterField::KeywordVariadic { annotation, .. }
+                    | ParameterField::Unpack(annotation)
+                    | ParameterField::KeywordUnpack(annotation)
+                    | ParameterField::Positional(annotation) => annotation,
                 };
                 self.infer_type_expression(annotation);
             }
@@ -2460,7 +2519,6 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         callable: &ast::ExprCallableType,
         receiver: Option<&ast::ExprName>,
     ) -> Type<'db> {
-        let env = self.program_environment();
         let db = self.db();
         let receiver_offset = usize::from(receiver.is_some());
         let args = &callable.args[receiver_offset..];
@@ -2471,16 +2529,19 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         // Inferred before any early return so its type expression always gets a type
         let implicit_receiver = self.infer_receiver_parameter(callable);
 
-        // `(...) -> R` — a single bare ellipsis parameter list is the gradual "any arguments"
-        // callable, equivalent to `Callable[..., R]`. It already accepts the receiver
-        if matches!(args, [ast::Expr::EllipsisLiteral(_)]) {
+        // `(...) -> R` takes parameters nothing is known about, so it is the type of every
+        // callable returning `R` and can't be called. a module that follows the typing spec, as the
+        // bundled stubs do, has it accept any arguments instead, as `Callable[..., R]` does
+        if let [ast::Expr::EllipsisLiteral(ellipsis)] = args {
+            self.check_whole_parameter_list(ellipsis);
             let return_type = self.infer_type_expression(&callable.returns);
-            // an implicit receiver survives the gradual rest as a concatenated prefix
+            // an implicit receiver survives the gradual rest as a concatenated prefix, while the
+            // top parameters already stand for a list that starts with one
             let parameters = match implicit_receiver {
-                Some(implicit_receiver) => {
+                Some(implicit_receiver) if !self.gradual_reading().is_explicit() => {
                     Parameters::concatenate(db, vec![implicit_receiver], ConcatenateTail::Gradual)
                 }
-                None => Parameters::gradual_form(),
+                _ => self.ellipsis_parameters(),
             };
             let signature =
                 self.finish_callable_signature(callable, Signature::new(parameters, return_type));
@@ -2493,19 +2554,16 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         // keyword-variadic pack, whose value contributes keyword-only
         // parameters instead of positional ones. what follows the pack is
         // keyword-only, added to whatever it stands for: `(**P, k: K) -> R`.
-        // `**P` parses to `Starred(Starred(Name))`; an annotated `**kwargs: T`
-        // is a `Named` node and is left to the ordinary variadic handling
+        // an annotated `**kwargs: T` is left to the ordinary variadic handling
         if let Some((pack_index, paramspec_expr)) =
-            args.iter().enumerate().find_map(|(index, arg)| {
-                if let ast::Expr::Starred(outer) = arg
-                    && let ast::Expr::Starred(inner) = outer.value.as_ref()
-                    && inner.value.is_name_expr()
-                {
-                    Some((index, inner.value.as_ref()))
-                } else {
-                    None
-                }
-            })
+            args.iter()
+                .enumerate()
+                .find_map(|(index, arg)| match ParameterField::of(arg) {
+                    ParameterField::KeywordUnpack(pack) if pack.is_name_expr() => {
+                        Some((index, pack))
+                    }
+                    _ => None,
+                })
         {
             let (prefix, rest) = args.split_at(pack_index);
             let suffix = &rest[1..];
@@ -2584,7 +2642,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             ))
             .collect();
         let params = self.lower_callable_repeated_underscores(callable, receiver.is_some(), params);
-        let parameters = Parameters::from_annotation(db, env, params);
+        let parameters = self.written_parameters(args, params);
         let return_type = self.infer_type_expression(&callable.returns);
         let previous = self
             .inference_flags()
@@ -2785,49 +2843,43 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         for (index, element) in elements.iter().enumerate() {
             let after_star = star.is_some_and(|star| index >= star);
             let before_slash = slash.is_some_and(|slash| index < slash);
-            match element {
-                // `*name: T` / `**name: T` — a named variadic
-                ast::Expr::Named(named) => {
-                    if let ast::Expr::Starred(starred) = named.target.as_ref() {
-                        if let ast::Expr::Starred(inner) = starred.value.as_ref() {
-                            // `**kwargs: Unpack[TD]` unpacks the `TypedDict`'s keys into
-                            // keyword parameters exactly as it does on a `def`; a plain
-                            // `**kwargs: T` types each keyword's value instead
-                            let (ty, unpacks) =
-                                self.infer_kwargs_annotation_type_expression(&named.value);
-                            let parameter = Parameter::keyword_variadic(Name::new(
-                                inner
-                                    .value
-                                    .as_name_expr()
-                                    .map_or("kwargs", |n| n.id.as_str()),
-                            ))
-                            .with_annotated_type(ty);
-                            params.push(if unpacks {
-                                parameter.with_unpacked_kwargs(db, env)
-                            } else {
-                                parameter
-                            });
-                            continue;
-                        }
-                        // `*args: *Ts` / `*args: Unpack[Ts]` — the annotation is the unpacked
-                        // type the variadic stands for, not the type of each argument
-                        let (ty, unpacks) = self.infer_unpackable_type_expression(&named.value);
-                        let parameter = Parameter::variadic(Name::new(
-                            starred
-                                .value
-                                .as_name_expr()
-                                .map_or("args", |n| n.id.as_str()),
-                        ))
-                        .with_annotated_type(ty);
-                        params.push(if unpacks {
-                            parameter.with_starred_annotation()
-                        } else {
-                            parameter
-                        });
-                        continue;
+            let name_or = |name: Option<&ast::ExprName>, default: &'static str| {
+                name.map_or_else(|| Name::new_static(default), |name| name.id.clone())
+            };
+            let parameter = match ParameterField::of(element) {
+                // `**kwargs: Unpack[TD]` unpacks the `TypedDict`'s keys into keyword parameters
+                // exactly as it does on a `def`; a plain `**kwargs: T` types each keyword's value
+                // instead
+                ParameterField::KeywordVariadic { name, annotation } => {
+                    self.infer_keyword_variadic_parameter(name_or(name, "kwargs"), annotation)
+                }
+                // `(**TD)` / `(**P)` contribute the `TypedDict`'s keys or the protocol's data
+                // members as keyword parameters
+                ParameterField::KeywordUnpack(operand) => {
+                    let (ty, _) = self.infer_kwargs_annotation_type_expression(operand);
+                    Parameter::keyword_variadic(Name::new_static("kwargs"))
+                        .with_annotated_type(ty)
+                        .with_unpacked_kwargs(db, env)
+                }
+                // `*args: *Ts` / `*args: Unpack[Ts]` — the annotation is the unpacked type the
+                // variadic stands for, not the type of each argument
+                ParameterField::Variadic { name, annotation } => {
+                    let (ty, unpacks) = if is_top_star_marker(annotation) {
+                        (self.infer_top_annotation(annotation), false)
+                    } else {
+                        self.infer_unpackable_type_expression(annotation)
+                    };
+                    let parameter =
+                        Parameter::variadic(name_or(name, "args")).with_annotated_type(ty);
+                    if unpacks {
+                        parameter.with_starred_annotation()
+                    } else {
+                        parameter
                     }
-                    let ty = self.infer_type_expression(&named.value);
-                    let name = Name::new(named.target.as_name_expr().map_or("", |n| n.id.as_str()));
+                }
+                ParameterField::Named { name, annotation } => {
+                    let ty = self.infer_type_expression(annotation);
+                    let name = name.id.clone();
                     let parameter = if after_star {
                         Parameter::keyword_only(name)
                     } else if before_slash {
@@ -2835,63 +2887,22 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     } else {
                         Parameter::positional_or_keyword(name)
                     };
-                    params.push(parameter.with_annotated_type(ty));
-                }
-                // `*: T` / `**: T` — an anonymous variadic. a basedpython top-star marker is the
-                // type `*` written in a slice (`P[int, *]`), so it is a bare type below
-                ast::Expr::Starred(starred) if !is_top_star_marker(element) => {
-                    let (ty, parameter) = match starred.value.as_ref() {
-                        ast::Expr::Starred(inner) => {
-                            // `(**TD)` / `(**P)` contribute the `TypedDict`'s keys or the
-                            // protocol's data members as keyword parameters. a bare name in
-                            // the `**` position is always an unpack — it already is for a
-                            // parameter pack — so only the labelled `**kwargs: T` above types
-                            // each keyword's value
-                            let (ty, unpacks) =
-                                self.infer_kwargs_annotation_type_expression(&inner.value);
-                            let parameter = Parameter::keyword_variadic(Name::new_static("kwargs"))
-                                .with_annotated_type(ty);
-                            let parameter = if unpacks || inner.value.is_name_expr() {
-                                parameter.with_unpacked_kwargs(db, env)
-                            } else {
-                                parameter
-                            };
-                            params.push(parameter);
-                            continue;
-                        }
-                        value => {
-                            // `*Ts` shares this shape with the anonymous variadic `*: T`, so the
-                            // unpacking reading is taken only for a `TypeVarTuple`, which is never
-                            // a valid annotation for the individual arguments of a `*args`
-                            let ty = self.infer_unpack_operand_type_expression(value);
-                            if let Type::TypeVar(typevar) = ty
-                                && typevar.is_typevartuple(db)
-                            {
-                                params.push(
-                                    Parameter::variadic(Name::new_static("args"))
-                                        .with_annotated_type(ty)
-                                        .with_starred_annotation(),
-                                );
-                                continue;
-                            }
-                            (ty, Parameter::variadic(Name::new_static("args")))
-                        }
-                    };
-                    params.push(parameter.with_annotated_type(ty));
+                    parameter.with_annotated_type(ty)
                 }
                 // a bare type has no name, so it can only be passed positionally — unless it
                 // unpacks a variadic type, which contributes the parameters it expands to
-                _ => {
+                ParameterField::Unpack(_) | ParameterField::Positional(_) => {
                     let (ty, unpacks) = self.infer_unpackable_type_expression(element);
-                    params.push(if unpacks {
+                    if unpacks {
                         Parameter::variadic(Name::new_static("args"))
                             .with_annotated_type(ty)
                             .with_starred_annotation()
                     } else {
                         Parameter::positional_only(None).with_annotated_type(ty)
-                    });
+                    }
                 }
-            }
+            };
+            params.push(parameter);
         }
         // every element contributes exactly one parameter, so the modifiers the
         // parser recorded against the elements apply by position
@@ -2921,6 +2932,43 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             && (matches!(ty, Type::TypeVar(typevar) if typevar.is_typevartuple(self.db()))
                 || ty.exact_tuple_instance_spec(self.db()).is_some());
         (ty, unpacks)
+    }
+
+    /// basedpython: the type that `*` is by itself, as the annotation of a parameter: any value
+    ///
+    /// Within a subscript, `*` is an argument, which the subscript is the top materialization of.
+    fn infer_top_annotation(&mut self, marker: &ast::Expr) -> Type<'db> {
+        self.store_expression_type(marker, Type::object());
+        Type::object()
+    }
+
+    /// basedpython: the `**name: annotation` parameter
+    fn infer_keyword_variadic_parameter(
+        &mut self,
+        name: Name,
+        annotation: &ast::Expr,
+    ) -> Parameter<'db> {
+        let (ty, unpacks) = if is_top_star_marker(annotation) {
+            (self.infer_top_annotation(annotation), false)
+        } else {
+            self.infer_kwargs_annotation_type_expression(annotation)
+        };
+        let parameter = Parameter::keyword_variadic(name).with_annotated_type(ty);
+        if unpacks {
+            parameter.with_unpacked_kwargs(self.db(), self.program_environment())
+        } else {
+            parameter
+        }
+    }
+
+    /// basedpython: the parameter that a `**=T` argument of a subscript stands for, or `None` if
+    /// `argument` is not one
+    pub(super) fn infer_keyword_rest(&mut self, argument: &ast::Expr) -> Option<Parameter<'db>> {
+        let ParameterField::KeywordVariadic { annotation, .. } = ParameterField::of(argument)
+        else {
+            return None;
+        };
+        Some(self.infer_keyword_variadic_parameter(Name::new_static("kwargs"), annotation))
     }
 
     /// Infers a `**kwargs` annotation, reporting whether it was written as an `Unpack[...]`.
@@ -2965,21 +3013,6 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .type_expression_flags(expression)
             .contains(TypeExpressionFlags::UNPACK);
         (ty, unpacks)
-    }
-
-    /// Infers the operand of a `*` unpack without reporting a bare `TypeVarTuple` as invalid —
-    /// the enclosing `*` is what makes naming it here legal.
-    fn infer_unpack_operand_type_expression(&mut self, expression: &ast::Expr) -> Type<'db> {
-        let previously_in_unpack_type_argument = self
-            .context
-            .inference_flags
-            .replace(InferenceFlags::IN_UNPACK_TYPE_ARGUMENT, true);
-        let ty = self.infer_type_expression(expression);
-        self.context.inference_flags.set(
-            InferenceFlags::IN_UNPACK_TYPE_ARGUMENT,
-            previously_in_unpack_type_argument,
-        );
-        ty
     }
 
     fn infer_eager_union_operand(&mut self, expr: &ast::Expr) -> InferredUnionOperand<'db> {
@@ -3178,6 +3211,30 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         }
     }
 
+    /// basedpython: the tuple that `*=T` unpacks into the arguments of a subscript
+    fn infer_written_run(&mut self, starred: &ast::ExprStarred) -> Type<'db> {
+        // `**=T` gives fields to a keyword pack, which binds it, so one that is inferred by itself
+        // has no pack to be given to
+        if let ast::Expr::Starred(inner) = starred.value.as_ref()
+            && !is_top_star_marker(&starred.value)
+        {
+            if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, starred) {
+                builder.into_diagnostic(
+                    "`**=` is only valid as an argument for a keyword-variadic pack",
+                );
+            }
+            self.infer_type_expression(&inner.value);
+            return Type::unknown();
+        }
+        self.store_type_expression_flags(ast::ExprRef::from(starred), TypeExpressionFlags::UNPACK);
+        let element = self.infer_type_expression(&starred.value);
+        Type::tuple(TupleType::new(
+            self.db(),
+            self.program_environment().program(self.db()),
+            self.written_run(element),
+        ))
+    }
+
     fn infer_starred_type_expression(&mut self, starred: &ast::ExprStarred) -> Type<'db> {
         let env = self.program_environment();
         let db = self.db();
@@ -3186,7 +3243,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             node_index: _,
             value,
             ctx: _,
+            is_annotated,
         } = starred;
+
+        // basedpython: `*=T` in a subscript is a run of any number of `T`
+        if *is_annotated {
+            return self.infer_written_run(starred);
+        }
 
         // basedpython top-star marker `Starred(Name(""))` in nested position
         // (e.g. inside `int | *`) resolves to `Any`. the surrounding subscript
@@ -3299,6 +3362,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         if let Some(target) = unpack_target(self.db(), starred_type) {
             target
+        } else if starred_type == Type::any() && self.gradual_reading().is_explicit() {
+            // `*dynamic` is a run of gradual elements whose number is gradual too
+            Type::homogeneous_tuple(db, env, starred_type)
         } else {
             self.store_type_expression_flags(
                 ast::ExprRef::from(starred),
@@ -3347,6 +3413,11 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 .inference_flags()
                 .contains(InferenceFlags::IN_TYPE_ALIAS)
             && crate::types::subscript::defers_type_arguments(self.db(), value_ty);
+        let was_in_class_object_type = std::mem::replace(&mut self.in_class_object_type, false);
+        let outer_holes = self.type_holes;
+        if outer_holes == TypeHoles::Binding {
+            self.type_holes = TypeHoles::Given;
+        }
         let previous_states = defer.then(|| {
             let evaluated = self.replace_deferred_state(DeferredExpressionState::Deferred);
             let previous_evaluation = self.specialization_evaluation_state.replace(evaluated);
@@ -3354,6 +3425,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         });
         let result = self
             .infer_subscript_type_expression_no_store_inner(subscript, slice, value_ty, definition);
+        self.in_class_object_type = was_in_class_object_type;
+        self.type_holes = outer_holes;
         if let Some((evaluated, previous_evaluation)) = previous_states {
             self.deferred_state = evaluated;
             self.specialization_evaluation_state = previous_evaluation;
@@ -3491,12 +3564,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 .contains(TypeExpressionFlags::UNPACK);
             // `F[*tuple[int, str]]` is `F[int, str]`
             if is_unpack && let Some(unpacked) = argument.exact_tuple_instance_spec(db) {
-                given = given.concat(db, env, &unpacked);
+                given = given.concat(db, env, self.gradual_reading(), &unpacked);
             } else if is_unpack
                 && let Type::TypeVar(typevar) = argument
                 && typevar.is_typevartuple(db)
             {
-                given = given.concat_variadic_typevar(db, env, typevar);
+                given = given.concat_variadic_typevar(db, env, self.gradual_reading(), typevar);
             } else {
                 given.push(argument);
             }
@@ -3671,6 +3744,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         specialization: bool,
     ) -> TupleSpec<'db> {
         let env = self.program_environment();
+        let reading = self.gradual_reading();
         let mut element_types = TupleSpecBuilder::with_capacity(0);
         let mut first_unpacked_variadic_tuple = None;
 
@@ -3702,12 +3776,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 || matches!(
                     element,
                     ast::Expr::Subscript(ast::ExprSubscript { value, .. })
-                        if self.expression_type(value)
-                            == Type::SpecialForm(SpecialFormType::Unpack)
+                        if is_unpack_form(self.expression_type(value))
                 );
 
             if is_unpack {
                 let mut report_too_many_unpacked_tuples = || {
+                    // read explicitly, a tuple holds any number of runs, in order
+                    if reading.is_explicit() {
+                        return;
+                    }
                     if let Some(first_unpacked_variadic_tuple) = first_unpacked_variadic_tuple {
                         if let Some(builder) =
                             self.context.report_lint(&INVALID_TYPE_FORM, report_at)
@@ -3733,7 +3810,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 };
 
                 if let Some(inner_tuple) = element_ty.exact_tuple_instance_spec(self.db()) {
-                    element_types = element_types.concat(self.db(), env, &inner_tuple);
+                    element_types = element_types.concat(self.db(), env, reading, &inner_tuple);
 
                     if inner_tuple.is_variadic() {
                         report_too_many_unpacked_tuples();
@@ -3742,7 +3819,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     && typevar.is_typevartuple(self.db())
                 {
                     report_too_many_unpacked_tuples();
-                    element_types = element_types.concat_variadic_typevar(self.db(), env, typevar);
+                    element_types =
+                        element_types.concat_variadic_typevar(self.db(), env, reading, typevar);
                 } else {
                     // TODO: emit a diagnostic
                 }
@@ -3751,8 +3829,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 .contains(TypeExpressionFlags::INVALID_BARE_TYPE_VAR_TUPLE)
             {
                 // Do not count recovery as another explicit unpack.
-                element_types =
-                    element_types.concat(self.db(), env, &TupleSpec::homogeneous(Type::unknown()));
+                element_types = element_types.concat(
+                    self.db(),
+                    env,
+                    reading,
+                    &TupleSpec::homogeneous(Type::unknown()),
+                );
             } else {
                 element_types.push(element_ty);
             }
@@ -3778,6 +3860,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             ast::Expr::Tuple(elements) => {
                 if let [element, ellipsis @ ast::Expr::EllipsisLiteral(_)] = &*elements.elts {
                     self.infer_expression(ellipsis, TypeContext::default());
+                    self.report_lone_ellipsis(element, ellipsis);
                     let previously_in_valid_unpack_context = self
                         .context
                         .inference_flags
@@ -3854,8 +3937,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     || matches!(
                         single_element,
                         ast::Expr::Subscript(ast::ExprSubscript { value, .. })
-                            if self.expression_type(value)
-                                == Type::SpecialForm(SpecialFormType::Unpack)
+                            if is_unpack_form(self.expression_type(value))
                     );
                 if single_element_is_unpack {
                     if let Some(inner_tuple) =
@@ -3902,7 +3984,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         };
 
         let infer_type_argument = |builder: &mut Self, slice: &ast::Expr| {
+            let was_in_class_object_type =
+                std::mem::replace(&mut builder.in_class_object_type, true);
             let slice_ty = builder.infer_type_expression(slice);
+            builder.in_class_object_type = was_in_class_object_type;
             subclass_of_type_argument(builder, slice, slice_ty)
         };
 
@@ -4612,9 +4697,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
             // `Signature` / `Parameters` are not a `Type` variant, so we're storing
             // the outer callable type on these expressions instead.
-            builder.store_expression_type(arguments_slice, callable_type);
-            if let Some(first_argument) = first_argument {
-                builder.store_expression_type(first_argument, callable_type);
+            //
+            // basedpython: except on the `dynamic` of `Callable[dynamic, R]`, which is a type
+            for expression in std::iter::once(arguments_slice).chain(first_argument) {
+                if builder.expressions.get(expression.into()).is_none() {
+                    builder.store_expression_type(expression, callable_type);
+                }
             }
 
             callable_type
@@ -4701,6 +4789,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             },
             SpecialFormType::Optional => {
                 let param_type = self.infer_type_expression(arguments_slice);
+                // a subscript that holds a run is a tuple, however many items it has
+                if let ast::Expr::Tuple(arguments) = arguments_slice
+                    && !arguments.parenthesized
+                    && arguments
+                        .iter()
+                        .any(|argument| self.report_run_of_operands(argument, special_form))
+                {
+                    return Type::unknown();
+                }
                 UnionType::from_two_elements_leave_aliases(db, env, param_type, Type::none(db, env))
             }
             SpecialFormType::Union => {
@@ -4717,6 +4814,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     env,
                     arguments.iter().map(|argument| {
                         let ty = self.infer_type_expression(argument);
+                        if self.report_run_of_operands(argument, special_form) {
+                            return Type::unknown();
+                        }
                         if self
                             .type_expression_flags(argument)
                             .contains(TypeExpressionFlags::UNPACK)
@@ -5141,6 +5241,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 // argument-binding path as an equivalent starred annotation.
                 if let Some(target) = unpack_target(self.db(), inner_ty) {
                     target
+                } else if inner_ty == Type::any() && self.gradual_reading().is_explicit() {
+                    // `Unpack[Any]` is the `*dynamic` of a python version without `*Any`
+                    Type::homogeneous_tuple(db, env, inner_ty)
                 } else {
                     self.store_type_expression_flags(
                         ast::ExprRef::from(subscript),
@@ -5156,6 +5259,30 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     }
                     Type::homogeneous_tuple(db, env, Type::unknown())
                 }
+            }
+            SpecialFormType::Repeating => {
+                self.store_type_expression_flags(
+                    ast::ExprRef::from(subscript),
+                    TypeExpressionFlags::UNPACK,
+                );
+                let is_valid_context = self
+                    .inference_flags()
+                    .contains(InferenceFlags::IN_VALID_UNPACK_CONTEXT);
+                let element = self.infer_type_expression(arguments_slice);
+                if is_valid_context {
+                    return Type::tuple(TupleType::new(
+                        db,
+                        env.program(db),
+                        TupleSpec::run(db, env, element),
+                    ));
+                }
+                if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
+                    diagnostic::add_type_expression_reference_link(builder.into_diagnostic(
+                        "`Repeating` is only valid as an element of a `tuple` or as a type \
+                         argument of a type parameter pack",
+                    ));
+                }
+                Type::unknown()
             }
             SpecialFormType::NoReturn
             | SpecialFormType::Never
@@ -5541,6 +5668,163 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         })
     }
 
+    /// basedpython: how this module reads the forms the typing spec gives a gradual meaning to
+    pub(super) fn gradual_reading(&self) -> GradualReading {
+        GradualReading::of(self.db(), self.file())
+    }
+
+    /// basedpython: whether `name` is the `_` that leaves a type argument out
+    pub(super) fn is_type_hole(&self, name: &ast::ExprName) -> bool {
+        name.id.as_str() == "_" && self.gradual_reading().is_explicit()
+    }
+
+    fn infer_type_hole(&mut self, name: &ast::ExprName) -> Type<'db> {
+        let db = self.db();
+        let env = self.program_environment();
+        let is_filled = match self.type_holes {
+            TypeHoles::Rejected | TypeHoles::Called(_) => false,
+            TypeHoles::Binding => self
+                .inference_flags()
+                .contains(InferenceFlags::IN_NESTED_TYPE_EXPRESSION),
+            TypeHoles::Given => true,
+        };
+        if is_filled {
+            return Type::TypeVar(BoundTypeVarInstance::hole(
+                db,
+                env,
+                self.file(),
+                name.node_index.load(),
+            ));
+        }
+        if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, name) {
+            if self.type_holes == TypeHoles::Binding {
+                let mut diagnostic =
+                    builder.into_diagnostic("`_` leaves out a type argument, not a whole type");
+                diagnostic.help("a declaration with no annotation takes the type of its value");
+            } else {
+                let mut diagnostic =
+                    builder.into_diagnostic("Nothing here gives the type argument `_` leaves out");
+                diagnostic.info(
+                    "the value a declaration binds gives it, as in `x: list[_] = [1]`, and so \
+                     does a call, as in `f[_, str](1, \"a\")`",
+                );
+                if self
+                    .inference_flags()
+                    .contains(InferenceFlags::IN_PARAMETER_ANNOTATION)
+                    && self.is_basedpython_file()
+                {
+                    diagnostic
+                        .help("a parameter that takes any argument says `*`, as in `list[*]`");
+                }
+            }
+        }
+        Type::unknown()
+    }
+
+    /// basedpython: report the `...` of `tuple[element, ...]` in a module that reads `...` as
+    /// nothing but a whole parameter list
+    fn report_lone_ellipsis(&self, element: &ast::Expr, ellipsis: &ast::Expr) {
+        if !self.gradual_reading().is_explicit() {
+            return;
+        }
+        let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, ellipsis) else {
+            return;
+        };
+        let mut diagnostic =
+            builder.into_diagnostic("`...` is a whole parameter list, not an element of a tuple");
+        let source = source_text(self.db(), self.file());
+        let element = &source[element.range()];
+        if self.is_basedpython_file() {
+            diagnostic.help(format_args!(
+                "any number of `{element}` is `(*: {element})`"
+            ));
+        } else {
+            diagnostic.help(format_args!(
+                "any number of `{element}` is `tuple[Repeating[{element}]]`, with `Repeating` from \
+                 `basedpython_extensions`"
+            ));
+        }
+    }
+
+    /// basedpython: reports `operand` where it is a run, the `*=int` of `Union[*=int]`, which
+    /// stands for any number of types rather than for one, and returns whether it is
+    fn report_run_of_operands(&self, operand: &ast::Expr, form: SpecialFormType) -> bool {
+        if !matches!(ParameterField::of(operand), ParameterField::Variadic { .. }) {
+            return false;
+        }
+        if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, operand) {
+            builder.into_diagnostic(format_args!(
+                "`{form}` does not take any number of type arguments"
+            ));
+        }
+        true
+    }
+
+    /// basedpython: reports `ellipsis`, written where a whole parameter list goes, unless it is
+    /// the parameter list `(...)`. a `...` on its own is how python writes unchecked parameters,
+    /// which is `dynamic` here
+    pub(super) fn check_whole_parameter_list(&self, ellipsis: &ast::ExprEllipsisLiteral) {
+        if !self.is_basedpython_file()
+            || !self.gradual_reading().is_explicit()
+            || self.in_string_annotation()
+        {
+            return;
+        }
+        let tokens = self.module().tokens(self.db());
+        let is_next = |token: Option<&Token>, kind| token.is_some_and(|token| token.kind() == kind);
+        let before = tokens.before(ellipsis.start());
+        let after = tokens.after(ellipsis.end());
+        if is_next(
+            before.iter().rfind(|token| !token.kind().is_trivia()),
+            TokenKind::Lpar,
+        ) && is_next(
+            after.iter().find(|token| !token.kind().is_trivia()),
+            TokenKind::Rpar,
+        ) {
+            return;
+        }
+        if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, ellipsis) {
+            let mut diagnostic =
+                builder.into_diagnostic("`...` on its own is not a parameter list");
+            diagnostic.help(
+                "write `(...)` for parameters nothing is known about, or `dynamic` to leave them \
+                 unchecked",
+            );
+        }
+    }
+
+    /// basedpython: the parameters that `...` stands for where a whole parameter list goes, as in
+    /// `(...) -> R`, `Callable[..., R]` and an argument for a `ParamSpec`
+    pub(super) fn ellipsis_parameters(&self) -> Parameters<'db> {
+        if self.gradual_reading().is_explicit() {
+            Parameters::top()
+        } else {
+            Parameters::gradual_form()
+        }
+    }
+
+    /// basedpython: the parameter list that `elements` write, where `params` are the parameters
+    /// they were inferred as
+    pub(super) fn written_parameters(
+        &self,
+        elements: &[ast::Expr],
+        params: Vec<Parameter<'db>>,
+    ) -> Parameters<'db> {
+        // `*: *, **: *` leaves the rest of the list open, and no call satisfies every list it
+        // stands for
+        if let Some(fixed) = elements.len().checked_sub(2)
+            && is_top_parameters(&elements[fixed..])
+        {
+            return Parameters::top_after(params.into_iter().take(fixed));
+        }
+        Parameters::from_written(
+            self.db(),
+            self.program_environment(),
+            self.gradual_reading(),
+            params,
+        )
+    }
+
     /// Infer the first argument to a `typing.Callable` type expression and returns the
     /// corresponding [`Parameters`].
     ///
@@ -5553,8 +5837,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let env = self.program_environment();
         let db = self.db();
         match parameters {
-            ast::Expr::EllipsisLiteral(ast::ExprEllipsisLiteral { .. }) => {
-                return Some(Parameters::gradual_form());
+            ast::Expr::EllipsisLiteral(ellipsis) => {
+                self.check_whole_parameter_list(ellipsis);
+                return Some(self.ellipsis_parameters());
             }
             // basedpython: `Callable[(int, str), R]` — tuples and parameter
             // lists are interchangeable. lower the parenthesized tuple to
@@ -5562,96 +5847,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             // fields, named fields, variadic (`*name: T`), and kwargs
             // catch-all (`**name: T`) all map onto Parameter slots
             ast::Expr::Tuple(tuple) if tuple.parenthesized => {
-                let mut params: Vec<Parameter<'db>> = Vec::with_capacity(tuple.elts.len());
-                let parameter_star = tuple.parameter_star().map(|i| i as usize);
-                for (i, elt) in tuple.elts.iter().enumerate() {
-                    let after_star = parameter_star.is_some_and(|s| i >= s);
-                    match elt {
-                        // `*: T` or `**: T`
-                        ast::Expr::Starred(s) => match s.value.as_ref() {
-                            // `**: T` — anonymous kwargs catch-all
-                            ast::Expr::Starred(inner) => {
-                                let ty = self.infer_type_expression(&inner.value);
-                                params.push(
-                                    Parameter::keyword_variadic(
-                                        ruff_python_ast::name::Name::new_static("kwargs"),
-                                    )
-                                    .with_annotated_type(ty),
-                                );
-                            }
-                            // `*: T` — anonymous variadic
-                            _ => {
-                                let ty = self.infer_type_expression(&s.value);
-                                params.push(
-                                    Parameter::variadic(ruff_python_ast::name::Name::new_static(
-                                        "args",
-                                    ))
-                                    .with_annotated_type(ty),
-                                );
-                            }
-                        },
-                        ast::Expr::Named(named) => match named.target.as_ref() {
-                            ast::Expr::Starred(starred) => {
-                                let name_str = match starred.value.as_ref() {
-                                    ast::Expr::Starred(inner_inner) => {
-                                        // `**name: T`
-                                        inner_inner
-                                            .value
-                                            .as_name_expr()
-                                            .map(|n| n.id.as_str())
-                                            .unwrap_or("kwargs")
-                                            .to_owned()
-                                    }
-                                    // the anonymous `*: *Ts` carries the empty
-                                    // name marker, and reads as the `*: T` it is
-                                    // the starred spelling of
-                                    _ => starred
-                                        .value
-                                        .as_name_expr()
-                                        .map(|n| n.id.as_str())
-                                        .filter(|name| !name.is_empty())
-                                        .unwrap_or("args")
-                                        .to_owned(),
-                                };
-                                let ty = self.infer_type_expression(&named.value);
-                                let is_kwvariadic =
-                                    matches!(starred.value.as_ref(), ast::Expr::Starred(_));
-                                let p = if is_kwvariadic {
-                                    Parameter::keyword_variadic(ruff_python_ast::name::Name::new(
-                                        &name_str,
-                                    ))
-                                } else {
-                                    Parameter::variadic(ruff_python_ast::name::Name::new(&name_str))
-                                };
-                                params.push(p.with_annotated_type(ty));
-                            }
-                            _ => {
-                                // `name: T`
-                                let name_str = named
-                                    .target
-                                    .as_name_expr()
-                                    .map(|n| n.id.as_str().to_owned())
-                                    .unwrap_or_default();
-                                let ty = self.infer_type_expression(&named.value);
-                                let p = if after_star {
-                                    Parameter::keyword_only(ruff_python_ast::name::Name::new(
-                                        &name_str,
-                                    ))
-                                } else {
-                                    Parameter::positional_or_keyword(
-                                        ruff_python_ast::name::Name::new(&name_str),
-                                    )
-                                };
-                                params.push(p.with_annotated_type(ty));
-                            }
-                        },
-                        _ => {
-                            let ty = self.infer_type_expression(elt);
-                            params.push(Parameter::positional_only(None).with_annotated_type(ty));
-                        }
-                    }
-                }
-                return Some(Parameters::from_annotation(self.db(), env, params));
+                let params = self.infer_parameter_spec_elements(
+                    &tuple.elts,
+                    tuple.parameter_slash().map(|index| index as usize),
+                    tuple.parameter_star().map(|index| index as usize),
+                    |index| tuple.parameter_modifiers(index),
+                );
+                return Some(self.written_parameters(&tuple.elts, params));
             }
             ast::Expr::List(ast::ExprList { elts: params, .. }) => {
                 if let [ast::Expr::EllipsisLiteral(_)] = &params[..] {
@@ -5729,7 +5931,16 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     .context
                     .inference_flags
                     .replace(InferenceFlags::ALLOW_PARAMSPEC_TYPE_EXPR, true);
+                // basedpython: `dynamic` is a name only a type expression has
+                let previously_in_type_expression = self
+                    .context
+                    .inference_flags
+                    .replace(InferenceFlags::IN_TYPE_EXPRESSION, true);
                 let parameters_type = self.infer_type_expression_no_store(parameters);
+                self.context.inference_flags.set(
+                    InferenceFlags::IN_TYPE_EXPRESSION,
+                    previously_in_type_expression,
+                );
                 self.context.inference_flags.set(
                     InferenceFlags::ALLOW_PARAMSPEC_TYPE_EXPR,
                     previously_allowed_paramspec,
@@ -5738,6 +5949,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     && tvar.is_paramspec(self.db())
                 {
                     return Some(Parameters::paramspec(db, tvar));
+                }
+                // `Callable[dynamic, R]` accepts any arguments, where `...` accepts none
+                if parameters_type.resolve_type_alias(db) == Type::any()
+                    && self.gradual_reading().is_explicit()
+                {
+                    self.store_expression_type(parameters, parameters_type);
+                    return Some(Parameters::gradual_form());
                 }
                 if parameters_type == Type::Dynamic(DynamicType::InvalidConcatenateUnknown) {
                     // Avoid emitting a confusing error here saying that the first argument to
@@ -5862,7 +6080,17 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         let parameters = self
             .infer_concatenate_tail(last_arg)
-            .map(|tail| Parameters::concatenate(db, prefix_params, tail));
+            .map(|tail| match tail {
+                // `...` leaves the parameters after the prefix unknown, and no call satisfies
+                // every list they could be
+                ConcatenateTail::Gradual
+                    if last_arg.is_ellipsis_literal_expr()
+                        && self.gradual_reading().is_explicit() =>
+                {
+                    Parameters::top_after(prefix_params)
+                }
+                tail => Parameters::concatenate(db, prefix_params, tail),
+            });
 
         if arguments_slice.is_tuple_expr() {
             // TODO: What type to store for the argument slice in `Concatenate` because
@@ -5893,11 +6121,26 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     .context
                     .inference_flags
                     .replace(InferenceFlags::ALLOW_PARAMSPEC_TYPE_EXPR, true);
+                let previously_in_type_expression = self
+                    .context
+                    .inference_flags
+                    .replace(InferenceFlags::IN_TYPE_EXPRESSION, true);
                 let expr_type = self.infer_type_expression_no_store(expr);
+                self.context.inference_flags.set(
+                    InferenceFlags::IN_TYPE_EXPRESSION,
+                    previously_in_type_expression,
+                );
                 self.context.inference_flags.set(
                     InferenceFlags::ALLOW_PARAMSPEC_TYPE_EXPR,
                     previously_allowed_paramspec,
                 );
+                // `Concatenate[int, dynamic]` ends in a gradual list, as `Callable[dynamic, R]` is one
+                if expr_type.resolve_type_alias(self.db()) == Type::any()
+                    && self.gradual_reading().is_explicit()
+                {
+                    self.store_expression_type(expr, expr_type);
+                    return Some(ConcatenateTail::Gradual);
+                }
                 let Type::TypeVar(typevar) = expr_type else {
                     // `Concatenate` *is* allowed inside `Concatenate`, so avoid emitting here a diagnostic
                     // saying that the argument is invalid if the inner type is an invalid use of the
@@ -6182,22 +6425,6 @@ fn is_narrowing_predicate_place(expr: &ast::Expr) -> bool {
     }
 }
 
-/// basedpython: whether `elt`, an element of a parameter-shape tuple, is a keyword variadic —
-/// `**name: T`, `**: T` or a bare `**P` — rather than the bare-star `*: *`, which shares the
-/// outer shape of the last two
-fn is_keyword_variadic(elt: &ast::Expr) -> bool {
-    match elt {
-        ast::Expr::Named(named) => matches!(
-            &*named.target,
-            ast::Expr::Starred(starred) if starred.value.is_starred_expr()
-        ),
-        ast::Expr::Starred(starred) => {
-            starred.value.is_starred_expr() && !is_top_star_marker(&starred.value)
-        }
-        _ => false,
-    }
-}
-
 /// basedpython: one end of a `LiteralRange[start, stop]` as written, before it is checked against
 /// what a range can spell
 #[derive(Copy, Clone, Debug)]
@@ -6208,4 +6435,13 @@ enum RangeEnd {
     Closed(i128),
     /// an int literal past `u64`, which no end can be
     OutOfRange,
+}
+
+/// Whether `X[...]` contributes the elements of a tuple where `value` is the type of `X`, as
+/// `Unpack` and `Repeating` do
+fn is_unpack_form(value: Type<'_>) -> bool {
+    matches!(
+        value,
+        Type::SpecialForm(SpecialFormType::Unpack | SpecialFormType::Repeating)
+    )
 }

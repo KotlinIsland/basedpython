@@ -24,7 +24,7 @@ class BaseProcess:
         def __init__(
             self,
             group: None = None,
-            target: (...) -> object? = None,
+            target: Callable[dynamic, object]? = None,
             name: str? = None,
             args: Iterable[dynamic] = (),
             kwargs: Mapping[str, dynamic]? = None,
@@ -35,7 +35,7 @@ class BaseProcess:
         def __init__(
             self,
             group: None = None,
-            target: (...) -> object? = None,
+            target: Callable[dynamic, object]? = None,
             name: str? = None,
             args: Iterable[dynamic] = (),
             kwargs: Mapping[str, dynamic] = {},

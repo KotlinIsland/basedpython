@@ -1,6 +1,6 @@
 use ruff_formatter::{FormatRuleWithOptions, format_args};
 use ruff_python_ast::AnyNodeRef;
-use ruff_python_ast::helpers::is_top_star_marker;
+use ruff_python_ast::helpers::ParameterField;
 use ruff_python_ast::{CallableParameterModifiers, Expr, ExprTuple};
 use ruff_text_size::{Ranged, TextRange};
 
@@ -336,8 +336,8 @@ impl Format<PyFormatContext<'_>> for AnonNamedTupleFields<'_> {
     }
 }
 
-/// basedpython: a labelled field of a named tuple or of a parameter list, `name: T`, `name=v`,
-/// `*: T` or `**name: T`, with the comments of its node
+/// basedpython: a field of a named tuple or of a parameter list that is more than a type,
+/// `name: T`, `name=v`, `*: T`, `**name: T` or `*Ts`, with the comments of its node
 ///
 /// `label` writes the field up to its value. a comment written before the value has no place in
 /// that, so a field holding one is written as it is in the source
@@ -360,16 +360,14 @@ impl<'a, 'ast> TupleField<'a, 'ast> {
         }
     }
 
-    /// the value after the label, which the bare star `*: *` has none of
+    /// the value after the label
     fn value(&self) -> Option<&'a Expr> {
-        match self.field {
-            Expr::Named(named) => Some(&named.value),
-            Expr::Starred(starred) if is_top_star_marker(&starred.value) => None,
-            Expr::Starred(starred) => match starred.value.as_ref() {
-                Expr::Starred(inner) => Some(&inner.value),
-                value => Some(value),
-            },
-            _ => None,
+        match ParameterField::of(self.field) {
+            ParameterField::Positional(_) => None,
+            ParameterField::Named { annotation, .. }
+            | ParameterField::Variadic { annotation, .. }
+            | ParameterField::KeywordVariadic { annotation, .. } => Some(annotation),
+            ParameterField::Unpack(value) | ParameterField::KeywordUnpack(value) => Some(value),
         }
     }
 
@@ -422,12 +420,8 @@ impl<'ast> Format<PyFormatContext<'ast>> for TupleField<'_, 'ast> {
     }
 }
 
-/// Formatter for parameter-shape tuples. Handles markers (`/`, `*`),
-/// variadic (`*: T` / `*name: T`) encoded as `Expr::Starred` /
-/// `Expr::Named(target=Starred(...), value=T)`, and kwargs catch-all
-/// (`**: T` / `**name: T`) encoded as `Expr::Starred(Starred(...))` /
-/// `Expr::Named(target=Starred(Starred(...)), value=T)`. Markers are
-/// re-inserted at their `parameter_slash` / `parameter_star` indices
+/// Formatter for parameter-shape tuples. The `/` and `*` markers are re-inserted at their
+/// `parameter_slash` / `parameter_star` indices
 struct ParameterShapeFields<'a> {
     tuple: &'a ExprTuple,
 }
@@ -447,60 +441,41 @@ impl Format<PyFormatContext<'_>> for ParameterShapeFields<'_> {
             if Some(i) == slash {
                 joiner.entry(elt, &format_with(|f| token("/").fmt(f)));
             }
+            let field = ParameterField::of(elt);
+            // a variadic makes what follows it keyword-only without a marker
             if Some(i) == star
-                && !matches!(elt, Expr::Starred(_))
-                && !matches!(elt, Expr::Named(n) if matches!(n.target.as_ref(), Expr::Starred(_)))
+                && matches!(
+                    field,
+                    ParameterField::Positional(_) | ParameterField::Named { .. }
+                )
             {
                 joiner.entry(elt, &format_with(|f| token("*").fmt(f)));
             }
             let modifiers = ParameterModifiers::of(self.tuple, i);
-            let label = format_with(|f| match elt {
-                Expr::Named(named) => {
-                    let (stars, name) = match named.target.as_ref() {
-                        Expr::Starred(starred) => match starred.value.as_ref() {
-                            // `**name: T`
-                            Expr::Starred(inner) => ("**", inner.value.as_ref()),
-                            // `*name: T`
-                            name => ("*", name),
-                        },
-                        // `name: T`
-                        name => ("", name),
-                    };
-                    if !stars.is_empty() {
-                        token(stars).fmt(f)?;
-                    }
-                    // the anonymous `*: *Ts` has the empty marker for a name, so there is
-                    // nothing to write between the star and the colon
-                    if !matches!(name, Expr::Name(name) if name.id.is_empty() && name.ctx.is_invalid())
-                    {
-                        name.format().fmt(f)?;
-                    }
-                    ruff_formatter::write!(f, [token(":"), space()])
+            let (stars, name, has_colon) = match field {
+                ParameterField::Positional(_) => {
+                    joiner.entry(elt, &format_args![modifiers, elt.format()]);
+                    continue;
                 }
-                // an anonymous variadic whose annotation is the bare star
-                // (`*: *`) encodes as `Starred(Starred(Name("")))` — the same
-                // outer shape as the kwargs catch-all `**: T`. the empty
-                // `Invalid`-context name is unique to the bare-star synthesis,
-                // so test for it before reading the shape as a double star
-                Expr::Starred(starred) if is_top_star_marker(&starred.value) => {
-                    ruff_formatter::write!(f, [token("*"), token(":"), space(), token("*")])
+                ParameterField::Named { name, .. } => ("", Some(name), true),
+                ParameterField::Variadic { name, .. } => ("*", name, true),
+                ParameterField::KeywordVariadic { name, .. } => ("**", name, true),
+                ParameterField::Unpack(_) => ("*", None, false),
+                ParameterField::KeywordUnpack(_) => ("**", None, false),
+            };
+            let label = format_with(|f| {
+                if !stars.is_empty() {
+                    token(stars).fmt(f)?;
                 }
-                // `**: T`, and `*: T`
-                Expr::Starred(starred) => {
-                    let stars = if starred.value.is_starred_expr() {
-                        "**"
-                    } else {
-                        "*"
-                    };
-                    ruff_formatter::write!(f, [token(stars), token(":"), space()])
+                if let Some(name) = name {
+                    name.format().fmt(f)?;
                 }
-                _ => Ok(()),
+                if has_colon {
+                    ruff_formatter::write!(f, [token(":"), space()])?;
+                }
+                Ok(())
             });
-            if matches!(elt, Expr::Named(_) | Expr::Starred(_)) {
-                joiner.entry(elt, &TupleField::new(elt, modifiers, &label));
-            } else {
-                joiner.entry(elt, &format_args![modifiers, elt.format()]);
-            }
+            joiner.entry(elt, &TupleField::new(elt, modifiers, &label));
         }
         // markers can also appear at the very end (after last elt)
         let after_last = self.tuple.elts.len();

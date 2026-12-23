@@ -51,7 +51,7 @@ def pack_into(format: str | bytes, buffer: WriteableBuffer, offset: int, /, *val
     """
 
 @builtin_function
-def unpack(format: str | bytes, buffer: ReadableBuffer, /) -> (*: dynamic):
+def unpack(format: str | bytes, buffer: ReadableBuffer, /) -> (*dynamic):
     """Return a tuple containing values unpacked according to the format string.
 
     The buffer's size in bytes must be calcsize(format).  See help(struct)
@@ -59,7 +59,7 @@ def unpack(format: str | bytes, buffer: ReadableBuffer, /) -> (*: dynamic):
     """
 
 @builtin_function
-def unpack_from(format: str | bytes, /, buffer: ReadableBuffer, offset: int = 0) -> (*: dynamic):
+def unpack_from(format: str | bytes, /, buffer: ReadableBuffer, offset: int = 0) -> (*dynamic):
     """Return a tuple containing values unpacked according to the format string.
 
     The buffer must contain at least calcsize(format) bytes starting at
@@ -68,7 +68,7 @@ def unpack_from(format: str | bytes, /, buffer: ReadableBuffer, offset: int = 0)
     """
 
 @builtin_function
-def iter_unpack(format: str | bytes, buffer: ReadableBuffer, /) -> Iterator[(*: dynamic)]:
+def iter_unpack(format: str | bytes, buffer: ReadableBuffer, /) -> Iterator[(*dynamic)]:
     """Return an iterator yielding tuples unpacked from the given bytes.
 
     The bytes are unpacked according to the format string, like a repeated
@@ -111,7 +111,7 @@ class Struct:
         more on format strings.
         """
 
-    def unpack(self, buffer: ReadableBuffer, /) -> (*: dynamic):
+    def unpack(self, buffer: ReadableBuffer, /) -> (*dynamic):
         """Return a tuple containing unpacked values.
 
         Unpack according to the struct format string.  The buffer's
@@ -119,7 +119,7 @@ class Struct:
         format strings.
         """
 
-    def unpack_from(self, buffer: ReadableBuffer, offset: int = 0) -> (*: dynamic):
+    def unpack_from(self, buffer: ReadableBuffer, offset: int = 0) -> (*dynamic):
         """Return a tuple containing unpacked values.
 
         Values are unpacked according to the struct format string.  The
@@ -128,7 +128,7 @@ class Struct:
         the buffer.  See help(struct) for more on format strings.
         """
 
-    def iter_unpack(self, buffer: ReadableBuffer, /) -> Iterator[(*: dynamic)]:
+    def iter_unpack(self, buffer: ReadableBuffer, /) -> Iterator[(*dynamic)]:
         """Return an iterator yielding tuples.
 
         Tuples are unpacked from the given bytes source, like a repeated

@@ -102,8 +102,10 @@ def f(x: "map[int]"): ...
 class Box[out T]:
     def __init__(self): ...
 
-b: Box[int] = Box[int]()
-b is Box[object]  # True, because `Box` is covariant and `int` is a subtype of `object`
+def holds_objects(value: object) -> bool:
+    return value is Box[object]
+
+held = holds_objects(Box[int]())  # True, because `Box` is covariant and `int` is a subtype of `object`
 ```
 
 `isinstance(b, Box[object])` raises `TypeError` in python. see [`is`](identity-swap.md) for tests

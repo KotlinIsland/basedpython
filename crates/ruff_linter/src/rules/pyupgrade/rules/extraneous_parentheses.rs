@@ -72,6 +72,10 @@ fn match_extraneous_parentheses(tokens: &mut Iter<'_, Token>) -> Option<(TextRan
         match token.kind() {
             // If we find a comma or a yield at depth 1 or 2, it's a tuple or coroutine.
             TokenKind::Comma | TokenKind::Yield if depth == 1 => return None,
+            // A star that opens the parentheses can't stand without them, or means something else
+            // there: `class A((*Ts))` has a tuple type as its base in a `.by` file, and
+            // `class A(*bases)` unpacks its bases.
+            TokenKind::Star | TokenKind::DoubleStar if depth == 1 && empty_tuple => return None,
             TokenKind::Lpar | TokenKind::Lbrace | TokenKind::Lsqb => {
                 depth = depth.saturating_add(1);
             }

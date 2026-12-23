@@ -367,10 +367,10 @@ apply:
 
 ## gradual receiver callable
 
-`T.(...) -> R` keeps the receiver, with the rest of the parameter list gradual
+the parameters after the receiver may be left unchecked
 
 ```by
-def apply(fn: int.(...) -> str) -> None:
+def apply(fn: int.(*: *dynamic, **: **dynamic) -> str) -> None:
     receiver = 1
     reveal_type(receiver.fn("anything", keyword=1))  # revealed: str
 ```

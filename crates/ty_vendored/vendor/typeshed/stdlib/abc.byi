@@ -49,7 +49,7 @@ class ABCMeta(type):
         Returns the subclass, to allow usage as a class decorator.
         """
 
-def abstractmethod[FuncT: (...) -> dynamic](funcobj: FuncT) -> FuncT:
+def abstractmethod[FuncT: Callable[dynamic, dynamic]](funcobj: FuncT) -> FuncT:
     """A decorator indicating abstract methods.
 
     Requires that the metaclass is ABCMeta or derived from it.  A
@@ -68,7 +68,7 @@ def abstractmethod[FuncT: (...) -> dynamic](funcobj: FuncT) -> FuncT:
     """
 
 @deprecated("Deprecated since Python 3.3. Use `@classmethod` stacked on top of `@abstractmethod` instead.")
-class abstractclassmethod[in out Element, Parameters: (*: *, **: *), out R](classmethod[Element, Parameters, R]):
+class abstractclassmethod[in out Element, Parameters: (...), out R](classmethod[Element, Parameters, R]):
     """A decorator indicating abstract classmethods.
 
     Deprecated, use 'classmethod' with 'abstractmethod' instead:
@@ -85,7 +85,7 @@ class abstractclassmethod[in out Element, Parameters: (*: *, **: *), out R](clas
     init(self, callable: (type[Element], **Parameters) -> R)
 
 @deprecated("Deprecated since Python 3.3. Use `@staticmethod` stacked on top of `@abstractmethod` instead.")
-class abstractstaticmethod[Parameters: (*: *, **: *), out R](staticmethod[Parameters, R]):
+class abstractstaticmethod[Parameters: (...), out R](staticmethod[Parameters, R]):
     """A decorator indicating abstract staticmethods.
 
     Deprecated, use 'staticmethod' with 'abstractmethod' instead:

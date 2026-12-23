@@ -113,8 +113,8 @@ class object:
     def __sizeof__(self) -> int
     # return type of pickle methods is rather hard to express in the current type system
     # see #6661 and https://docs.python.org/3/library/pickle.html#object.__reduce__
-    def __reduce__(self) -> str | (*: dynamic)
-    def __reduce_ex__(self, protocol: SupportsIndex, /) -> str | (*: dynamic)
+    def __reduce__(self) -> str | (*dynamic)
+    def __reduce_ex__(self, protocol: SupportsIndex, /) -> str | (*dynamic)
     if sys.version_info >= (3, 11):
         def __getstate__(self) -> object
 
@@ -123,7 +123,7 @@ class object:
     class def __subclasshook__(cls, subclass: type, /) -> bool
 
 @disjoint_base
-class staticmethod[Parameters: (*: *, **: *), out R]:
+class staticmethod[Parameters: (...), out R]:
     """Convert a function to be a static method.
 
     A static method does not receive an implicit first argument.
@@ -161,7 +161,7 @@ class staticmethod[Parameters: (*: *, **: *), out R]:
         __annotate__: AnnotateFunc?
 
 @disjoint_base
-class classmethod[in out Element, Parameters: (*: *, **: *), out R]:
+class classmethod[in out Element, Parameters: (...), out R]:
     """Convert a function to be a class method.
 
     A class method receives the class as implicit first argument,
@@ -241,7 +241,7 @@ class type:
         cls: type[_typeshed.Self], name: str, bases: (*: type), namespace: _TypeNamespace, /, **kwds: dynamic
     ) -> _typeshed.Self
 
-    def __call__(self, *args: dynamic, **kwds: dynamic) -> dynamic:
+    def __call__(self, *args: *dynamic, **kwds: **dynamic) -> dynamic:
         """Call self as a function."""
 
     def __subclasses__[Element](self: type[Element]) -> list[type[Element]]:
@@ -2831,7 +2831,7 @@ class dict[in out Key: Hashable, in out Value](MutableMapping[Key, Value]):
     init(self: dict[str, str], iterable: Iterable[list[str]], /)
     init(self: dict[bytes, bytes], iterable: Iterable[list[bytes]], /)
 
-    def __new__(cls, /, *args: dynamic, **kwargs: dynamic) -> Self
+    def __new__(cls, /, *args: *dynamic, **kwargs: **dynamic) -> Self
     def copy[WidenKey = Never, WidenValue = Never](self) -> dict[Key | WidenKey, Value | WidenValue]:
         """Return a shallow copy of the dict."""
 
@@ -3381,7 +3381,7 @@ else:
         """
 
 @builtin_function
-def breakpoint(*args: dynamic, **kws: dynamic):
+def breakpoint(*args: *dynamic, **kws: **dynamic):
     """Call sys.breakpointhook(*args, **kws).  sys.breakpointhook() must accept
     whatever arguments are passed.
 
@@ -3389,7 +3389,7 @@ def breakpoint(*args: dynamic, **kws: dynamic):
     """
 
 @builtin_function
-def callable(obj: object, /) -> obj is (...) -> object:
+def callable(obj: object, /) -> obj is Callable[dynamic, object]:
     """Return whether the object is callable (i.e., some kind of function).
 
     Note that classes are callable, as are instances of classes with a
@@ -3926,7 +3926,7 @@ class map[in out Other]:
         ) -> Self
         def __new__(
             cls,
-            func: (...) -> Other,
+            func: Callable[dynamic, Other],
             iterable: Iterable[dynamic],
             iter2: Iterable[dynamic],
             iter3: Iterable[dynamic],
@@ -3964,7 +3964,7 @@ class map[in out Other]:
         ) -> Self
         def __new__(
             cls,
-            func: (...) -> Other,
+            func: Callable[dynamic, Other],
             iterable: Iterable[dynamic],
             iter2: Iterable[dynamic],
             iter3: Iterable[dynamic],
@@ -4540,7 +4540,7 @@ class zip[out Element]:
         /,
         *iterables: Iterable[dynamic],
         strict: bool = False,
-    ) -> zip[(*: dynamic)]
+    ) -> zip[(*dynamic)]
 
     def __iter__(self) -> Self:
         """Implement iter(self)."""
@@ -4592,7 +4592,7 @@ if sys.version_info >= (3, 15):
         """
 
 @builtin_function
-def __build_class__(func: () -> (CellType | dynamic), name: str, /, *bases: dynamic, metaclass: dynamic = ..., **kwds: dynamic) -> dynamic:
+def __build_class__(func: () -> (CellType | dynamic), name: str, /, *bases: *dynamic, metaclass: dynamic = ..., **kwds: **dynamic) -> dynamic:
     """__build_class__(func, name, /, *bases, [metaclass], **kwds) -> class
 
     Internal helper function used by the class statement.
@@ -4609,7 +4609,7 @@ NotImplemented: NotImplementedType
 class BaseException:
     """Common base class for all exceptions"""
 
-    args: (*: dynamic)
+    args: (*dynamic)
     __cause__: BaseException?
     """exception cause"""
 
@@ -4619,7 +4619,7 @@ class BaseException:
     __suppress_context__: bool
     __traceback__: TracebackType?
     init(self, *args: object)
-    def __new__(cls, /, *args: dynamic, **kwds: dynamic) -> Self
+    def __new__(cls, /, *args: *dynamic, **kwds: **dynamic) -> Self
     def __setstate__(self, state: dict[str, dynamic]?, /)
     def with_traceback(self, tb: TracebackType?, /) -> Self:
         """Set self.__traceback__ to tb and return self."""

@@ -149,6 +149,7 @@ pub use crate::types::tuple::{
     FixedLengthTuple, Tuple, TupleSpec, VariableLengthTuple, VariableSegment,
 };
 pub use crate::types::type_alias::TypeAliasType;
+use crate::types::type_arguments::OpenTypeParameter;
 pub use crate::types::type_form::TypeFormType;
 pub(crate) use crate::types::typed_dict::TypedDictType;
 pub(crate) use crate::types::typevar::{
@@ -237,6 +238,7 @@ pub mod format;
 mod fresh_generator;
 pub(crate) mod function;
 mod generics;
+mod gradual;
 pub mod ide_support;
 pub(crate) mod immutability;
 pub(crate) mod implicit_names;
@@ -4404,7 +4406,7 @@ impl<'db> Type<'db> {
 
     /// Resolve aliases and recursive binders at the outermost level.
     #[inline]
-    pub(crate) fn resolve_type_alias(self, db: &'db dyn Db) -> Type<'db> {
+    fn resolve_type_alias(self, db: &'db dyn Db) -> Type<'db> {
         match self {
             Type::TypeAlias(_) | Type::Recursive(_) | Type::RecursiveVar(_) => {
                 self.resolve_type_alias_chain(db)
@@ -4536,7 +4538,9 @@ impl<'db> Type<'db> {
                 .non_method_members(db)
                 .into_iter()
                 .filter_map(|member| match member.reified_member_shape(db, env)? {
-                    ReifiedMember::Attribute { ty, .. } => Some((Name::new(member.name()), ty)),
+                    ReifiedMember::Attribute { read, write } => {
+                        Some((Name::new(member.name()), read.or(write)?))
+                    }
                     ReifiedMember::Method { .. } => None,
                 })
                 .collect(),
@@ -5207,6 +5211,46 @@ impl<'db> Type<'db> {
     /// so this answers for both spellings.
     pub fn is_literal_string(self) -> bool {
         self == Type::literal_string()
+    }
+
+    /// basedpython: the type parameters that a bare generic of this type leaves without an
+    /// argument, in order. the ones with a default are not among them, and come last
+    pub fn open_type_parameters(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<Vec<OpenTypeParameter>> {
+        if matches!(self, Type::Callable(_)) {
+            return Some(vec![
+                OpenTypeParameter::Parameters,
+                OpenTypeParameter::Single,
+            ]);
+        }
+        let (class, specialization) = self.class_specialization(db, env)?;
+        if class.is_tuple(db) {
+            return Some(vec![OpenTypeParameter::Run]);
+        }
+        Some(
+            specialization
+                .generic_context(db)
+                .variables(db)
+                .take_while(|typevar| typevar.default_type(db).is_none())
+                .map(|typevar| {
+                    if typevar.is_typevartuple(db) {
+                        OpenTypeParameter::Run
+                    } else if typevar.is_paramspec(db) || typevar.is_keyword_variadic(db) {
+                        OpenTypeParameter::Parameters
+                    } else {
+                        OpenTypeParameter::Single
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// basedpython: whether this is an argument that `_` leaves out and nothing has given yet
+    pub fn is_type_hole(self, db: &'db dyn Db) -> bool {
+        matches!(self, Type::TypeVar(typevar) if typevar.is_hole(db))
     }
 
     /// Returns the fallback instance type that a literal is an instance of, or `None` if the type
@@ -10339,13 +10383,15 @@ impl<'db> Type<'db> {
         let inferable_class_context = if matches!(self, Type::ClassLiteral(_)) {
             class_generic_context
         } else {
-            None
+            // basedpython: the call gives the arguments that `dict[str, _]` leaves out
+            GenericContext::of_holes(db, env, self)
         };
-        let constructor_member_policy = if inferable_class_context.is_some() {
-            MemberLookupPolicy::INHERIT_GENERIC_CONTEXT
-        } else {
-            MemberLookupPolicy::default()
-        };
+        let constructor_member_policy =
+            if matches!(self, Type::ClassLiteral(_)) && inferable_class_context.is_some() {
+                MemberLookupPolicy::INHERIT_GENERIC_CONTEXT
+            } else {
+                MemberLookupPolicy::default()
+            };
 
         // Keep bespoke constructor behavior for cases that don't map cleanly to `__new__`/`__init__`.
         let fallback_bindings = || {

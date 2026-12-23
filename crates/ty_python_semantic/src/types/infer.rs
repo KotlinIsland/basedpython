@@ -221,6 +221,12 @@ bitflags::bitflags! {
         /// spelled as a tuple type, `class Row((*: int))`. the transpiler writes it as the type
         /// it spells
         const READ_AS_TYPE_FORM = 1 << 4;
+
+        /// basedpython: a generic written without the type arguments it needs, as the `list` of
+        /// `x: list`. a module that reads types explicitly reads it as its top, and the
+        /// transpiler writes that as it writes `list[*]`. by the typing spec's reading each
+        /// argument is unknown, which python translated to basedpython says as `list[dynamic]`
+        const BARE_GENERIC = 1 << 5;
     }
 }
 

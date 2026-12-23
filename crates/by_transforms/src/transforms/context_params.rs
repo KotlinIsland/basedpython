@@ -255,7 +255,7 @@ mod tests {
     fn a_decoration_is_left_as_written() {
         check(
             indoc! {r#"
-                def deco(fn: (...) -> object, context b: str = "d") -> object:
+                def deco(fn: Callable[dynamic, object], context b: str = "d") -> object:
                     return fn
 
                 context s1 = "asdf"
@@ -282,7 +282,7 @@ mod tests {
     fn a_decoration_written_as_a_call_is_filled() {
         check(
             indoc! {r#"
-                def deco(context b: str = "d") -> (((...) -> object)) -> object:
+                def deco(context b: str = "d") -> ((Callable[dynamic, object])) -> object:
                     return lambda fn: fn
 
                 context s1 = "asdf"

@@ -136,6 +136,7 @@ pub(super) fn pattern_to_expr(pattern: Pattern) -> Expr {
         }) => {
             if let Some(name) = name {
                 Expr::Starred(ast::ExprStarred {
+                    is_annotated: false,
                     range,
                     node_index: node_index.clone(),
                     value: Box::new(Expr::Name(ast::ExprName {
@@ -148,6 +149,7 @@ pub(super) fn pattern_to_expr(pattern: Pattern) -> Expr {
                 })
             } else {
                 Expr::Starred(ast::ExprStarred {
+                    is_annotated: false,
                     range,
                     node_index: node_index.clone(),
                     value: Box::new(Expr::Name(ast::ExprName {

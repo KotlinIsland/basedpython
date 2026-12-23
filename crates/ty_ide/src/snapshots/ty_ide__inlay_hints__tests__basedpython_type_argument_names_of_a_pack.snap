@@ -1,0 +1,9 @@
+---
+source: crates/ty_ide/src/inlay_hints.rs
+expression: "test.inlay_hints_with_settings(&InlayHintSettings\n{ type_argument_names: true, ..InlayHintSettings::none() })"
+---
+
+class A[*Ts, **K]: ...
+class E[T, *Ts]: ...
+
+def f(a: A[*=int, **=str], b: E[int, *=str], c: A[int, str]) -> None: ...

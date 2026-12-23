@@ -1,0 +1,6 @@
+# a run of type arguments assigns nothing, so `*=` and `**=` take no spaces
+fine: A[*=int]
+fine: A[int, *=str, **=bool]
+
+# E225
+total*=2

@@ -37,6 +37,7 @@ Module(
                                 },
                             ),
                             ctx: Load,
+                            is_annotated: false,
                         },
                     ),
                     body: [
@@ -74,6 +75,7 @@ Module(
                                 },
                             ),
                             ctx: Store,
+                            is_annotated: false,
                         },
                     ),
                     pattern: None,

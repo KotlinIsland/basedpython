@@ -61,8 +61,8 @@ class dispatcher:
     def readable(self) -> bool
     def writable(self) -> bool
     def listen(self, num: int)
-    def bind(self, addr: (*: dynamic) | str)
-    def connect(self, address: (*: dynamic) | str)
+    def bind(self, addr: (*dynamic) | str)
+    def connect(self, address: (*dynamic) | str)
     def accept(self) -> (Socket, dynamic)?
     def send(self, data: ReadableBuffer) -> int
     def recv(self, buffer_size: int) -> bytes

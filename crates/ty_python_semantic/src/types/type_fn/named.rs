@@ -18,11 +18,13 @@ use crate::types::callable::CallableType;
 use crate::types::class::{CodeGeneratorKind, NamedTupleField, NamedTupleSpec};
 use crate::types::class_base::ClassBase;
 use crate::types::context::is_in_type_def;
+use crate::types::gradual::GradualReading;
 use crate::types::infer::InferenceFlags;
 use crate::types::literal::LiteralValueTypeKind;
 use crate::types::signatures::{CallableSignature, Parameter, Parameters, Signature};
 use crate::types::special_form::SpecialFormType;
-use crate::types::tuple::{Tuple, TupleSpec, TupleSpecBuilder, TupleType};
+use crate::types::tuple::{Tuple, TuplePart, TupleSpec, TupleSpecBuilder, TupleType};
+use crate::types::type_arguments::leaves_type_arguments_out;
 use crate::types::{
     ClassLiteral, ClassType, DynamicType, InternedType, IntersectionType, KnownClass,
     KnownInstanceType, ProgramEnvironment, Type, UnionType, UnionTypeInstance,
@@ -125,6 +127,12 @@ fn named_by_member<'db>(
         value
             .in_type_expression(db, scope, None, InferenceFlags::empty())
             .map_or(NamedType::Nothing, |ty| {
+                // `list` is `list[*]`, as it is where the body returns it
+                let ty = if leaves_type_arguments_out(db, value) {
+                    ty.top_materialization(db, env)
+                } else {
+                    ty
+                };
                 if ty.is_dynamic() {
                     NamedType::Within(ty)
                 } else {
@@ -331,20 +339,12 @@ fn map_elements<'db>(
     mut map: impl FnMut(Type<'db>) -> Type<'db>,
 ) -> TupleSpec<'db> {
     let mut mapped = TupleSpecBuilder::with_capacity(0);
-    match elements {
-        Tuple::Fixed(elements) => {
-            for element in elements.iter_all_elements() {
-                mapped.push(map(element));
-            }
-        }
-        Tuple::Variable(elements) => {
-            for element in elements.iter_prefix_elements() {
-                mapped.push(map(element));
-            }
-            let variable = map(elements.variable().element_type(db));
-            mapped = mapped.concat(db, env, &Tuple::homogeneous(variable));
-            for element in elements.iter_suffix_elements() {
-                mapped.push(map(element));
+    for part in elements.parts(db) {
+        match part {
+            TuplePart::Element(element) => mapped.push(map(element)),
+            TuplePart::Run(run) => {
+                let run = Tuple::homogeneous(map(run.element_type(db)));
+                mapped = mapped.concat(db, env, GradualReading::Explicit, &run);
             }
         }
     }

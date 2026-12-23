@@ -20,15 +20,19 @@ the return type can itself be a callable type, as in `curry`
 
 ## parameter forms
 
-### gradual `(...)`
+### any parameters `(...)`
 
-`(...)` accepts any arguments:
+`(...)` is any parameter list:
 
 ```by
 f: (...) -> int
 ```
 
-transpiles to `Callable[..., int]`
+transpiles to `Top[Callable[..., int]]`
+
+every callable that returns an `int` can be passed for it. its parameters are not known, so calling `f` is
+an error. `Callable[dynamic, int]` can be called with any arguments, and they are not checked. see
+[explicit gradual types](explicit-gradual.md)
 
 ### bare positional
 
@@ -143,7 +147,7 @@ a parameter of type [`CallSite`](call-sites.md) receives the site of the call
 ### parameters after a parameter pack
 
 ```by
-def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R: ...
+def traced[P: (...), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R: ...
 ```
 
 parameters written after a [parameter specification](generics.md#parameter-specifications)
@@ -158,7 +162,7 @@ a `def` implements such a type by writing the parameters between
 `*args: *P` and `**kwargs: **P`:
 
 ```by
-def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R:
+def traced[P: (...), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R:
     def inner(*args: *P, context trace: Trace, **kwargs: **P) -> R:
         return fn(*args, **kwargs)
     return inner

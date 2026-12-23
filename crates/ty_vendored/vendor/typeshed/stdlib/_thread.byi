@@ -259,7 +259,7 @@ def start_new_thread[*Args](function: (*Args) -> object, args: (Unpack[Args],), 
     is SystemExit.
     """
 @builtin_function
-def start_new_thread(function: (...) -> object, args: (*: dynamic), kwargs: dict[str, dynamic], /) -> int
+def start_new_thread(function: Callable[dynamic, object], args: (*dynamic), kwargs: dict[str, dynamic], /) -> int
 
 @builtin_function
 @deprecated("Obsolete synonym. Use `start_new_thread()` instead.")
@@ -267,7 +267,7 @@ def start_new[*Args](function: (*Args) -> object, args: (Unpack[Args],), /) -> i
     """An obsolete synonym of start_new_thread()."""
 @builtin_function
 @deprecated("Obsolete synonym. Use `start_new_thread()` instead.")
-def start_new(function: (...) -> object, args: (*: dynamic), kwargs: dict[str, dynamic], /) -> int  # undocumented
+def start_new(function: Callable[dynamic, object], args: (*dynamic), kwargs: dict[str, dynamic], /) -> int  # undocumented
 
 @builtin_function
 def interrupt_main(signum: signal.Signals = signal.SIGINT, /):

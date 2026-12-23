@@ -99,6 +99,9 @@ pub enum SpecialFormType {
     /// basedpython: the symbol `basedpython_extensions.LiteralRange`, which the bundled core
     /// `_basedpython_extensions` declares too
     LiteralRange,
+    /// basedpython: the symbol `basedpython_extensions.Repeating`, which the bundled core
+    /// `_basedpython_extensions` declares too
+    Repeating,
     /// basedpython: the symbol `basedpython_extensions.Overlapping`, which the bundled core
     /// `_basedpython_extensions` declares too
     Overlapping,
@@ -176,6 +179,7 @@ impl SpecialFormType {
             | Self::Intersection
             | Self::UnsafeUnion
             | Self::LiteralRange
+            | Self::Repeating
             | Self::Overlapping
             | Self::CallableTypeOf
             | Self::RegularCallableTypeOf
@@ -336,6 +340,7 @@ impl SpecialFormType {
             Intersection,
             UnsafeUnion,
             LiteralRange,
+            Repeating,
             Overlapping,
             TypeOf,
             CallableTypeOf,
@@ -387,6 +392,7 @@ impl SpecialFormType {
                     SpecialFormType::Intersection => Self::Intersection,
                     SpecialFormType::UnsafeUnion => Self::UnsafeUnion,
                     SpecialFormType::LiteralRange => Self::LiteralRange,
+                    SpecialFormType::Repeating => Self::Repeating,
                     SpecialFormType::Overlapping => Self::Overlapping,
                     SpecialFormType::Literal => Self::Literal,
                     SpecialFormType::LiteralString => Self::LiteralString,
@@ -451,6 +457,7 @@ impl SpecialFormType {
                     SpecialFormTypeBuilder::Intersection => &[Self::Intersection],
                     SpecialFormTypeBuilder::UnsafeUnion => &[Self::UnsafeUnion],
                     SpecialFormTypeBuilder::LiteralRange => &[Self::LiteralRange],
+                    SpecialFormTypeBuilder::Repeating => &[Self::Repeating],
                     SpecialFormTypeBuilder::Overlapping => &[Self::Overlapping],
                     SpecialFormTypeBuilder::Literal => &[Self::Literal],
                     SpecialFormTypeBuilder::LiteralString => &[Self::LiteralString],
@@ -571,7 +578,7 @@ impl SpecialFormType {
 
             // basedpython: the bundled core declares these for the checker's own use, and the
             // `basedpython-extensions` distribution defines them for a program to import
-            Self::UnsafeUnion | Self::LiteralRange | Self::Overlapping => {
+            Self::UnsafeUnion | Self::LiteralRange | Self::Repeating | Self::Overlapping => {
                 module.is_basedpython_extensions_core() || module.is_basedpython_extensions()
             }
 
@@ -656,6 +663,7 @@ impl SpecialFormType {
             | Self::Intersection
             | Self::UnsafeUnion
             | Self::LiteralRange
+            | Self::Repeating
             | Self::Overlapping
             | Self::TypeOf
             | Self::CallableTypeOf
@@ -698,6 +706,7 @@ impl SpecialFormType {
             | Self::Intersection
             | Self::UnsafeUnion
             | Self::LiteralRange
+            | Self::Repeating
             | Self::Literal
             | Self::LiteralString
             | Self::Never
@@ -766,6 +775,7 @@ impl SpecialFormType {
             SpecialFormType::Intersection => "Intersection",
             SpecialFormType::UnsafeUnion => "UnsafeUnion",
             SpecialFormType::LiteralRange => "LiteralRange",
+            SpecialFormType::Repeating => "Repeating",
             SpecialFormType::Overlapping => "Overlapping",
             SpecialFormType::TypeOf => "TypeOf",
             SpecialFormType::CallableTypeOf => "CallableTypeOf",
@@ -828,6 +838,7 @@ impl SpecialFormType {
             // basedpython: the definition a program imports comes first, where it is installed
             SpecialFormType::UnsafeUnion
             | SpecialFormType::LiteralRange
+            | SpecialFormType::Repeating
             | SpecialFormType::Overlapping => &[
                 KnownModule::BasedpythonExtensions,
                 KnownModule::BasedpythonExtensionsCore,
@@ -1017,6 +1028,7 @@ impl SpecialFormType {
             | Self::TypeGuard
             | Self::Unpack
             | Self::CallableTypeOf
+            | Self::Repeating
             | Self::RegularCallableTypeOf => Err(InvalidTypeExpression::RequiresOneArgument(self)),
 
             // We treat `typing.Type` exactly the same as `builtins.type`:

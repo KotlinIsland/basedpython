@@ -116,7 +116,7 @@ type M[*Ts] = match *Ts:
         str
 
 
-x: M[*tuple[int, ...]]  # `Unknown`
+x: M[*=int]  # `Unknown`
 ```
 
 ## bounds on a type variable tuple

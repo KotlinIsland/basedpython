@@ -516,7 +516,7 @@ def ixor[Input, Element](a: Input, b: SupportsRXOr[Input, Element], /) -> Elemen
 
 if sys.version_info >= (3, 11):
     @builtin_function
-    def call[Parameters: (*: *, **: *), R](obj: (**Parameters) -> R, /, *args: *Parameters, **kwargs: **Parameters) -> R:
+    def call[Parameters: (...), R](obj: (**Parameters) -> R, /, *args: *Parameters, **kwargs: **Parameters) -> R:
         """Same as obj(*args, **kwargs)."""
 
 @builtin_function

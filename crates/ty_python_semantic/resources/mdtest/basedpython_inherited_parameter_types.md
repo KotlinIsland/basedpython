@@ -113,7 +113,7 @@ class A:
 
 class B(A):
     override def f(self, *args, **kwargs):
-        reveal_type(args)  # revealed: (*: Unknown)
+        reveal_type(args)  # revealed: (*Unknown)
         reveal_type(kwargs)  # revealed: dict[str, Unknown]
         return super().f(*args, **kwargs)  # no diagnostic
 
@@ -150,14 +150,14 @@ class A[*Ts]:
 
 class B[*Us](A[*Us]):
     override def f(self, *args):
-        reveal_type(args)  # revealed: (*: Unknown)
+        reveal_type(args)  # revealed: (*Unknown)
 
 class C:
     def f(self, *args: *tuple[int, str]): ...
 
 class D(C):
     override def f(self, *args):
-        reveal_type(args)  # revealed: (*: Unknown)
+        reveal_type(args)  # revealed: (*Unknown)
 ```
 
 ```py

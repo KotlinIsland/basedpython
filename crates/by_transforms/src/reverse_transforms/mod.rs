@@ -47,3 +47,4 @@ pub(crate) mod type_mapping;
 pub(crate) mod typing_redirect;
 pub(crate) mod unique_loop_bindings;
 pub(crate) mod unpack;
+pub(crate) mod value_type;

@@ -62,6 +62,7 @@ Module(
                                     },
                                 ),
                                 ctx: Load,
+                                is_annotated: false,
                             },
                         ),
                     ),
@@ -182,6 +183,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Load,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Starred(
@@ -214,6 +216,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Load,
+                                            is_annotated: false,
                                         },
                                     ),
                                 ],

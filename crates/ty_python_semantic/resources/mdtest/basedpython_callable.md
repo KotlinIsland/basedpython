@@ -21,15 +21,15 @@ reveal_type(f)  # revealed: (a: int, b: str) -> True
 reveal_type(f(1, "x"))  # revealed: True
 ```
 
-## gradual `(...)` parameter list
+## `(...)` parameter list
 
-a single bare ellipsis parameter list is the gradual "any arguments" callable, equivalent to
-`Callable[..., R]`: it accepts any arguments
+a parameter list of `...` alone says nothing about the parameters. every callable returning an `int`
+is an `(...) -> int`, and as its parameters are unknown it cannot be called
 
 ```by
 def call_it(f: (...) -> int) -> None:
     reveal_type(f)  # revealed: (...) -> int
-    reveal_type(f(1, "x", c=3))  # revealed: int
+    f(1, "x", c=3)  # error: [call-to-function-with-unknown-signature]
 ```
 
 ## gradual `(...)` in return-type position

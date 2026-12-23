@@ -290,7 +290,7 @@ type M[*Ts] = match *Ts:
         bytes
 
 
-def f(x: M[*tuple[int, ...]]):
+def f(x: M[*=int]):
     reveal_type(x)  # revealed: Unknown
 ```
 

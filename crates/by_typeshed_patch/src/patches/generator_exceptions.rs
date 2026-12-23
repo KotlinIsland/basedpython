@@ -353,7 +353,7 @@ class _GeneratorContextManager[out Element, in Send = None, out Return = None](C
     override def __enter__(self) -> Element
     override def __exit__(self, typ: type[BaseException]?, value: BaseException?, traceback: TracebackType?) -> bool?
 
-def contextmanager[Parameters: (*: *, **: *), Element](func: (**Parameters) -> Generator[Element, None, object]) -> (**Parameters) -> _GeneratorContextManager[Element]: ...
+def contextmanager[Parameters: (...), Element](func: (**Parameters) -> Generator[Element, None, object]) -> (**Parameters) -> _GeneratorContextManager[Element]: ...
 ";
         let expected = "\
 import abc
@@ -364,7 +364,7 @@ class _GeneratorContextManager[out Element, in Send = None, out Return = None, o
     override def __enter__(self) -> Element raises Raised
     override def __exit__(self, typ: type[BaseException]?, value: BaseException?, traceback: TracebackType?) -> value is MaySuppressed else value is not Suppressed raises Raised
 
-def contextmanager[Parameters: (*: *, **: *), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> Generator[Element, None, object] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _GeneratorContextManager[Element, None, None, Raised, MaySuppressed, Suppressed]: ...
+def contextmanager[Parameters: (...), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> Generator[Element, None, object] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _GeneratorContextManager[Element, None, None, Raised, MaySuppressed, Suppressed]: ...
 ";
         assert_eq!(run(src), expected);
         assert_eq!(run(&run(src)), expected);

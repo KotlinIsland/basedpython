@@ -30,7 +30,7 @@ use std::hash::Hash;
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::{
-    ReturnGuardForm, UseSiteVariance, any_over_expr, callable_parameter_label,
+    ParameterField, ReturnGuardForm, UseSiteVariance, any_over_expr, callable_parameter_label,
     callable_raises_clause_spans, is_classvar_marker_id, is_final_marker_id, is_let_marker_id,
     is_top_parameters_form, is_top_star_marker, predicate_guard, type_modifier_marker,
     use_site_variance_marker,
@@ -43,7 +43,7 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::RuntimeSpelling;
 use ty_python_semantic::types::SpecialFormType;
 
-use super::annotation::{callable_tuple_parameters, is_tuple_type, is_unpacked_variadic};
+use super::annotation::{callable_form_arrow, callable_tuple_parameters, is_tuple_type};
 use super::ast_driver::{Lowering, PassContext, TypeAwarePass};
 use super::intersection::{collect_intersect, collect_union, is_intersection_node};
 use super::just_float::leaf_rewrites;
@@ -51,8 +51,8 @@ use super::kw_subscript;
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::{WrittenNames, lowered_callable_parameters};
 use super::type_expr_walker::{
-    ListedParameter, Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type,
-    listed_parameter, narrowing_predicate, parameter_list_in, walk_value,
+    Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, narrowing_predicate,
+    walk_value,
 };
 use super::unpack::ITERABLE_TYPE_ALIASES;
 use crate::config::{Config, FloatLiteralLowering};
@@ -649,14 +649,6 @@ impl<'src> CallableSyntax<'src> {
         }
     }
 
-    /// Whether a starred parameter-list element unpacks a variadic type (`(*Ts) -> R`)
-    /// rather than declaring an anonymous variadic (`(*: T) -> R`). The two spell
-    /// identically, so this resolves them the way ty does — on whether the operand is a
-    /// `TypeVarTuple`
-    fn is_unpacked_variadic(&self, expr: &Expr) -> bool {
-        self.types.is_some_and(|types| types.is_typevartuple(expr))
-    }
-
     /// How the operand of a bare `**X` expands, per ty's classifier.
     fn unpacked_kwargs(&self, expr: &Expr) -> Option<UnpackedKwargsLowering> {
         self.types
@@ -744,95 +736,77 @@ impl<'src> CallableSyntax<'src> {
                 parts.push("/".to_owned());
             }
             if Some(i) == star && !star_emitted {
-                let consumed = matches!(arg, Expr::Starred(_))
-                    || matches!(arg, Expr::Named(n) if matches!(n.target.as_ref(), Expr::Starred(_)));
-                if !consumed {
+                let consumes_star = !matches!(
+                    ParameterField::of(arg),
+                    ParameterField::Positional(_) | ParameterField::Named { .. }
+                );
+                if !consumes_star {
                     parts.push("*".to_owned());
                     star_emitted = true;
                 }
             }
-            match arg {
-                Expr::Named(named) => {
-                    let name = &names[i];
-                    let name = match named.target.as_ref() {
-                        Expr::Starred(s) => match s.value.as_ref() {
-                            Expr::Starred(_) => format!("**{name}"),
-                            _ => {
-                                star_emitted = true;
-                                format!("*{name}")
-                            }
-                        },
-                        _ => name.to_string(),
-                    };
-                    let ty = self.quotes.quote(&self.rewrite_or_leaf(&named.value));
+            let name = &names[i];
+            match ParameterField::of(arg) {
+                ParameterField::Named { annotation, .. } => {
+                    let ty = self.quotes.quote(&self.rewrite_or_leaf(annotation));
                     parts.push(format!("{name}: {ty}"));
                 }
-                Expr::Starred(s) => match s.value.as_ref() {
-                    Expr::Starred(inner) => {
-                        // `(**TD)` / `(**P)` unpack into keyword parameters. python spells the
-                        // `TypedDict` case `Unpack[TD]`, but has nothing for a protocol, so its
-                        // members are emitted one by one
-                        match self.unpacked_kwargs(&inner.value) {
-                            Some(UnpackedKwargsLowering::TypedDict) => {
-                                let ty = self.quotes.quote(&format!(
-                                    "{}[{}]",
-                                    self.written.imported("typing", "Unpack"),
-                                    self.rewrite_or_leaf(&inner.value)
-                                ));
-                                self.extra_imports.push(format!(
-                                    "{}\n",
-                                    self.written.import_from("typing", &["Unpack"])
-                                ));
-                                parts.push(format!("**kwargs: {ty}"));
-                            }
-                            Some(UnpackedKwargsLowering::Protocol(members)) => {
-                                if !star_emitted {
-                                    parts.push("*".to_owned());
-                                    star_emitted = true;
-                                }
-                                for (name, member_ty) in members {
-                                    parts
-                                        .push(format!("{name}: {}", self.quotes.quote(&member_ty)));
-                                }
-                            }
-                            // what follows a parameter pack is keyword-only, `(**P, k: K)`,
-                            // which python spells between the pack's two halves
-                            Some(UnpackedKwargsLowering::ParameterPack)
-                                if i + 1 < args.len() && trailing_kwargs.is_none() =>
-                            {
-                                let pack = self.rewrite_or_leaf(&inner.value);
-                                parts.push(format!(
-                                    "*args: {}",
-                                    self.quotes.quote(&format!("{pack}.args"))
-                                ));
-                                star_emitted = true;
-                                trailing_kwargs = Some(format!(
-                                    "**kwargs: {}",
-                                    self.quotes.quote(&format!("{pack}.kwargs"))
-                                ));
-                            }
-                            Some(UnpackedKwargsLowering::ParameterPack) | None => {
-                                let ty = self.quotes.quote(&self.rewrite_or_leaf(&inner.value));
-                                parts.push(format!("**kwargs: {ty}"));
-                            }
+                ParameterField::Variadic { annotation, .. } => {
+                    star_emitted = true;
+                    let ty = match annotation {
+                        Expr::Starred(unpacked) if !is_top_star_marker(annotation) => {
+                            self.unpacked_parameters(&unpacked.value)
                         }
-                    }
-                    _ => {
-                        star_emitted = true;
-                        // `(*Ts)` unpacks the variadic type — the star belongs to the
-                        // annotation, unlike the anonymous variadic `(*: T)`, whose
-                        // annotation types each individual argument
-                        let unpacks = self.is_unpacked_variadic(&s.value);
-                        let inner = self.rewrite_or_leaf(&s.value);
-                        let ty =
-                            self.quotes
-                                .quote(&if unpacks { format!("*{inner}") } else { inner });
-                        parts.push(format!("*args: {ty}"));
-                    }
-                },
-                _ => {
-                    let ty = self.quotes.quote(&self.rewrite_or_leaf(arg));
-                    parts.push(format!("{}: {ty}", names[i]));
+                        annotation => self.catch_all(annotation),
+                    };
+                    parts.push(format!("*{name}: {}", self.quotes.quote(&ty)));
+                }
+                // `(*Ts)` unpacks a variadic type — the star belongs to the annotation, unlike
+                // the anonymous variadic `(*: T)`, whose annotation types each argument
+                ParameterField::Unpack(unpacked) => {
+                    star_emitted = true;
+                    let ty = self.unpacked_parameters(unpacked);
+                    parts.push(format!("*args: {}", self.quotes.quote(&ty)));
+                }
+                ParameterField::KeywordVariadic { annotation, .. } => {
+                    let ParameterField::KeywordUnpack(unpacked) = ParameterField::of(annotation)
+                    else {
+                        let ty = self.catch_all(annotation);
+                        parts.push(format!("**{name}: {}", self.quotes.quote(&ty)));
+                        continue;
+                    };
+                    self.render_unpacked_keywords(
+                        unpacked,
+                        name,
+                        i + 1 < args.len(),
+                        &mut parts,
+                        &mut star_emitted,
+                        &mut trailing_kwargs,
+                    );
+                }
+                ParameterField::KeywordUnpack(unpacked) => self.render_unpacked_keywords(
+                    unpacked,
+                    "kwargs",
+                    i + 1 < args.len(),
+                    &mut parts,
+                    &mut star_emitted,
+                    &mut trailing_kwargs,
+                ),
+                // `[T](...) -> T`. a protocol cannot leave its parameters open, so python reads
+                // them as accepting anything
+                ParameterField::Positional(Expr::EllipsisLiteral(_)) => {
+                    let any = self.written.imported("typing", "Any");
+                    self.extra_imports.push(format!(
+                        "{}\n",
+                        self.written.import_from("typing", &["Any"])
+                    ));
+                    let any = self.quotes.quote(&any);
+                    parts.push(format!("*args: {any}"));
+                    parts.push(format!("**kwargs: {any}"));
+                }
+                ParameterField::Positional(annotation) => {
+                    let ty = self.quotes.quote(&self.rewrite_or_leaf(annotation));
+                    parts.push(format!("{name}: {ty}"));
                 }
             }
         }
@@ -846,6 +820,143 @@ impl<'src> CallableSyntax<'src> {
         }
         parts.extend(trailing_kwargs);
         parts.join(", ")
+    }
+
+    /// the type of each argument a variadic parameter annotated `annotation` takes, where `*`
+    /// is any type
+    fn catch_all(&mut self, annotation: &Expr) -> String {
+        if is_top_star_marker(annotation) {
+            self.written.builtin("object")
+        } else {
+            self.rewrite_or_leaf(annotation)
+        }
+    }
+
+    /// the annotation of an `*args` standing for the positional items `unpacked` holds.
+    /// `*dynamic` is any positional arguments, each unchecked, which python spells `*args: Any`
+    fn unpacked_parameters(&mut self, unpacked: &Expr) -> String {
+        let inner = self.rewrite_or_leaf(unpacked);
+        if self.is_dynamic(unpacked) {
+            inner
+        } else {
+            self.unpack(&inner, Some(unpacked))
+        }
+    }
+
+    /// writes the parameters `**unpacked` stands for into `parts`. python spells a `TypedDict`
+    /// `**name: Unpack[TD]`, but has nothing for a protocol, so its members are written one by one
+    fn render_unpacked_keywords(
+        &mut self,
+        unpacked: &Expr,
+        name: &str,
+        is_followed: bool,
+        parts: &mut Vec<String>,
+        star_emitted: &mut bool,
+        trailing_kwargs: &mut Option<String>,
+    ) {
+        match self.unpacked_kwargs(unpacked) {
+            Some(UnpackedKwargsLowering::TypedDict) => {
+                let ty = self.quotes.quote(&format!(
+                    "{}[{}]",
+                    self.written.imported("typing", "Unpack"),
+                    self.rewrite_or_leaf(unpacked)
+                ));
+                self.extra_imports.push(format!(
+                    "{}\n",
+                    self.written.import_from("typing", &["Unpack"])
+                ));
+                parts.push(format!("**{name}: {ty}"));
+            }
+            Some(UnpackedKwargsLowering::Protocol(members)) => {
+                if !*star_emitted {
+                    parts.push("*".to_owned());
+                    *star_emitted = true;
+                }
+                for (name, member_ty) in members {
+                    parts.push(format!("{name}: {}", self.quotes.quote(&member_ty)));
+                }
+            }
+            // what follows a parameter pack is keyword-only, `(**P, k: K)`, which python spells
+            // between the pack's two halves
+            Some(UnpackedKwargsLowering::ParameterPack)
+                if is_followed && trailing_kwargs.is_none() =>
+            {
+                let pack = self.rewrite_or_leaf(unpacked);
+                parts.push(format!(
+                    "*args: {}",
+                    self.quotes.quote(&format!("{pack}.args"))
+                ));
+                *star_emitted = true;
+                *trailing_kwargs = Some(format!(
+                    "**{name}: {}",
+                    self.quotes.quote(&format!("{pack}.kwargs"))
+                ));
+            }
+            Some(UnpackedKwargsLowering::ParameterPack) | None => {
+                let ty = self.quotes.quote(&self.rewrite_or_leaf(unpacked));
+                parts.push(format!("**{name}: {ty}"));
+            }
+        }
+    }
+
+    /// whether `expr` is the dynamic type, `dynamic` or `Any`
+    fn is_dynamic(&self, expr: &Expr) -> bool {
+        self.types.is_some_and(|types| types.is_any(expr))
+    }
+
+    /// `Callable` over a parameter list that says nothing about its parameters past the ones of
+    /// type `fixed`. `callable` is how the source names it, where it does
+    fn callable_of_whole(
+        &mut self,
+        parameters: WholeParameters,
+        fixed: &[String],
+        callable: Option<String>,
+        returns: &str,
+    ) -> String {
+        let callable = callable.unwrap_or_else(|| self.written.imported("typing", "Callable"));
+        let list = if fixed.is_empty() {
+            "...".to_owned()
+        } else {
+            self.needs_concatenate_import = true;
+            format!(
+                "{}[{}, ...]",
+                self.written.imported("typing", "Concatenate"),
+                fixed.join(", ")
+            )
+        };
+        let gradual = format!("{callable}[{list}, {returns}]");
+        match parameters {
+            WholeParameters::Gradual => gradual,
+            WholeParameters::Top => {
+                self.needs_top_import = true;
+                format!(
+                    "{}[{gradual}]",
+                    self.written.imported("ty_extensions", "Top")
+                )
+            }
+        }
+    }
+
+    /// the parameters and the return type of `Callable[dynamic, R]` or `Callable[(...), R]`
+    fn callable_form_of_whole<'a>(
+        &self,
+        subscript: &'a ExprSubscript,
+    ) -> Option<(WholeParameters, &'a Expr)> {
+        let Expr::Tuple(arguments) = subscript.slice.as_ref() else {
+            return None;
+        };
+        let [parameters, returns] = arguments.elts.as_slice() else {
+            return None;
+        };
+        let whole = match parameters {
+            Expr::EllipsisLiteral(_) => WholeParameters::Top,
+            Expr::Tuple(tuple) if tuple.parenthesized => whole_parameters(&tuple.elts, self.types)?,
+            parameters if self.is_dynamic(parameters) => WholeParameters::Gradual,
+            _ => return None,
+        };
+        self.types
+            .is_some_and(|types| types.is_callable_form(&subscript.value))
+            .then_some((whole, returns))
     }
 
     /// whether the star unpacking `operand` is written as a star, see [`Self::unpack`]
@@ -877,48 +988,50 @@ impl<'src> CallableSyntax<'src> {
     /// the type a tuple type (`(int, str)`) is: `tuple[int, str]`, and
     /// `tuple[()]`, the only python form for the empty tuple type, for `()`
     ///
-    /// an element may also be written as a parameter is. `*: T` and a bare
-    /// unpack `*A` share one AST shape, so which one a `Starred` element is
-    /// comes from the tuple: only the parameter-shape parser produces `*: T`
+    /// an element may also be written as a parameter is
     fn tuple_type(&mut self, tuple: &ExprTuple) -> String {
         let name = self.written.builtin("tuple");
-        let parameter_shape = tuple.has_parameter_shape();
         let mut elements: Vec<String> = Vec::new();
         // where each run of one type stands among them
         let mut runs: Vec<usize> = Vec::new();
         for element in &tuple.elts {
-            let any_number_of = match element {
+            let any_number_of = match ParameterField::of(element) {
                 // a `**` catch-all has no tuple equivalent, and is dropped
-                Expr::Named(named) if is_doubly_starred(&named.target) => continue,
-                Expr::Starred(starred) if starred.value.is_starred_expr() => continue,
-                // `*: *Args` and a bare `*Args` name the whole run of elements
-                Expr::Named(named)
-                    if is_unpacked_variadic(element)
-                        && let Expr::Starred(unpacked) = named.value.as_ref() =>
-                {
-                    let inner = self.rewrite_or_leaf(&unpacked.value);
-                    elements.push(self.unpack(&inner, Some(&unpacked.value)));
+                ParameterField::KeywordVariadic { .. } | ParameterField::KeywordUnpack(_) => {
                     continue;
                 }
-                Expr::Starred(starred) if !parameter_shape => {
-                    let inner = self.rewrite_or_leaf(&starred.value);
-                    elements.push(self.unpack(&inner, Some(&starred.value)));
-                    continue;
-                }
-                // `*: T` and `*name: T`
-                Expr::Named(named) if named.target.is_starred_expr() => &named.value,
-                Expr::Starred(starred) => &starred.value,
                 // the name of a `name: T` field is dropped
-                Expr::Named(named) => {
-                    elements.push(self.rewrite_or_leaf(&named.value));
+                ParameterField::Named { annotation, .. }
+                | ParameterField::Positional(annotation) => {
+                    elements.push(self.rewrite_or_leaf(annotation));
                     continue;
                 }
-                element => {
-                    elements.push(self.rewrite_or_leaf(element));
-                    continue;
+                ParameterField::Variadic { annotation, .. }
+                | ParameterField::Unpack(annotation) => {
+                    // `*: *Args` and a bare `*Args` name the whole run of elements
+                    let unpacked = match (ParameterField::of(element), annotation) {
+                        (ParameterField::Unpack(unpacked), _) => Some(unpacked),
+                        (_, Expr::Starred(starred)) if !is_top_star_marker(annotation) => {
+                            Some(&*starred.value)
+                        }
+                        _ => None,
+                    };
+                    match unpacked {
+                        Some(unpacked) if !self.is_dynamic(unpacked) => {
+                            let inner = self.rewrite_or_leaf(unpacked);
+                            elements.push(self.unpack(&inner, Some(unpacked)));
+                            continue;
+                        }
+                        // a run of unknown length, whose elements are unknown too, is the run
+                        // python reads that way: `tuple[Any, ...]`
+                        Some(unpacked) => unpacked,
+                        None => annotation,
+                    }
                 }
             };
-            let run = format!("{name}[{}, ...]", self.rewrite_or_leaf(any_number_of));
+            // `(*: *)` holds any number of anything
+            let element = self.catch_all(any_number_of);
+            let run = format!("{name}[{element}, ...]");
             runs.push(elements.len());
             elements.push(run);
         }
@@ -944,9 +1057,6 @@ impl<'src> CallableSyntax<'src> {
             // and for a parameter that takes a run of them, and anywhere else it is one
             // argument, the empty tuple
             Expr::Tuple(empty) if empty.elts.is_empty() => {
-                if !self.parameter_lists(subscript).is_empty() {
-                    return Some(self.parameter_spec_list(empty));
-                }
                 return self
                     .types
                     .is_some_and(|types| types.empty_slice_is_the_empty_tuple(&subscript.value))
@@ -954,27 +1064,15 @@ impl<'src> CallableSyntax<'src> {
             }
             argument => std::slice::from_ref(argument),
         };
-        if self
-            .types
-            .is_some_and(|types| types.unspecified_parameter_list(subscript).is_some())
-        {
-            return Some("...".to_owned());
-        }
-        let parameter_lists = self.parameter_lists(subscript);
         let lowered: Vec<Option<String>> = arguments
             .iter()
             .enumerate()
-            .map(
-                |(index, argument)| match parameter_list_in(argument, &parameter_lists) {
-                    Some(parameters) => Some(self.parameter_spec_list(parameters)),
-                    None => self.type_argument(subscript, index, argument),
-                },
-            )
+            .map(|(index, argument)| self.type_argument(subscript, index, argument))
             .collect();
         if lowered.iter().all(Option::is_none) {
             return None;
         }
-        let written: Vec<String> = lowered
+        let mut written: Vec<String> = lowered
             .into_iter()
             .zip(arguments)
             .enumerate()
@@ -984,31 +1082,30 @@ impl<'src> CallableSyntax<'src> {
                 None => self.lower_leaf(argument),
             })
             .collect();
+        // python takes one unpacking of a tuple of any length among the arguments of a class, and
+        // any number of them in a tuple, so several runs are unpacked from one tuple that holds
+        // them and what is between them
+        let runs: Vec<usize> = (0..arguments.len())
+            .filter(|index| self.is_run(&arguments[*index]))
+            .collect();
+        if let [first, .., last] = runs.as_slice() {
+            let held = written.splice(*first..=*last, []).collect::<Vec<_>>();
+            let tuple = format!("{}[{}]", self.written.builtin("tuple"), held.join(", "));
+            written.insert(*first, self.unpack(&tuple, None));
+        }
         Some(written.join(", "))
     }
 
-    /// see [`TypeInfo::parameter_list_arguments`]
-    fn parameter_lists<'a>(&self, subscript: &'a ExprSubscript) -> Vec<&'a ExprTuple> {
-        self.types
-            .map(|types| types.parameter_list_arguments(subscript))
-            .unwrap_or_default()
-    }
-
-    /// a parameter list given to a `ParamSpec`, `(int, name: str)`, as the list python gives it,
-    /// `[int, Any]`
-    fn parameter_spec_list(&mut self, parameters: &ExprTuple) -> String {
-        let mut listed = Vec::with_capacity(parameters.elts.len());
-        for parameter in parameters.elts.iter().filter_map(listed_parameter) {
-            listed.push(match parameter {
-                ListedParameter::Type(ty) => self.rewrite_or_leaf(ty),
-                ListedParameter::Any => {
-                    self.extra_imports
-                        .push(self.written.import_from("typing", &["Any"]));
-                    self.written.imported("typing", "Any")
-                }
-            });
+    /// whether `argument`, one of a subscript's, stands for any number of them of one type
+    fn is_run(&self, argument: &Expr) -> bool {
+        match ParameterField::of(argument) {
+            ParameterField::Variadic { annotation, .. } => match annotation {
+                Expr::Starred(run) => is_top_star_marker(annotation) || self.is_dynamic(&run.value),
+                _ => true,
+            },
+            ParameterField::Unpack(operand) => self.is_dynamic(operand),
+            _ => false,
         }
-        format!("[{}]", listed.join(", "))
     }
 
     /// whether the argument at `index` of `subscript` is metadata of an `Annotated`, which is a
@@ -1051,6 +1148,37 @@ impl<'src> CallableSyntax<'src> {
         if self.is_metadata(subscript, index) {
             let metadata = self.value(argument);
             return (metadata != self.renamed_source(argument.range())).then_some(metadata);
+        }
+        if self
+            .types
+            .is_some_and(|types| is_unsaid_parameter_list(subscript, argument, types))
+        {
+            return Some("...".to_owned());
+        }
+        // `A[(int, str)]`, for a `class A[P: (...)]`, is given the parameter list `[int, str]`,
+        // rather than a tuple type
+        if let Expr::Tuple(parameters) = argument
+            && let Some(types) = self.types
+            && written_parameter_lists(subscript, types)
+                .iter()
+                .any(|list| list.range() == parameters.range())
+        {
+            let elements = ParameterListElements::of(parameters, types);
+            let mut texts = Vec::new();
+            for ty in &elements.types {
+                texts.push(match ty {
+                    Some(ty) => self.rewrite_or_leaf(ty),
+                    None => {
+                        self.extra_imports.push(format!(
+                            "{}\n",
+                            self.written.import_from("typing", &["Any"])
+                        ));
+                        self.written.imported("typing", "Any")
+                    }
+                });
+            }
+            self.needs_concatenate_import |= elements.is_open;
+            return Some(elements.written(&texts, self.written));
         }
         self.rewrite(argument)
     }
@@ -1139,6 +1267,35 @@ impl<'src> CallableSyntax<'src> {
                     ))
                 }
             }
+            // `(...) -> R` is every callable returning `R`, which python writes as the top of its
+            // gradual one, `Top[Callable[..., R]]`. a receiver is one more thing nothing is
+            // known about
+            Expr::CallableType(ct)
+                if ct.type_params().is_none()
+                    && let Some(fixed) = top_arrow(ct, self.types) =>
+            {
+                self.needs_import = true;
+                // a receiver ahead of nothing known is one more thing nothing is known about
+                let fixed: Vec<String> = ct
+                    .receiver
+                    .as_deref()
+                    .filter(|_| !fixed.is_empty())
+                    .into_iter()
+                    .chain(fixed.iter().filter_map(callable_parameter_type))
+                    .map(|ty| self.rewrite_or_leaf(ty))
+                    .collect();
+                let returns = self.render_return(ct);
+                Some(self.callable_of_whole(WholeParameters::Top, &fixed, None, &returns))
+            }
+            Expr::CallableType(ct)
+                if ct.type_params().is_none()
+                    && ct.receiver.is_none()
+                    && let Some(parameters) = whole_parameters(&ct.args, self.types) =>
+            {
+                self.needs_import = true;
+                let returns = self.render_return(ct);
+                Some(self.callable_of_whole(parameters, &[], None, &returns))
+            }
             Expr::CallableType(ct) if is_hoisted(ct, self.types) => {
                 self.needs_protocol_import = true;
                 // the class lands at module scope
@@ -1163,21 +1320,6 @@ impl<'src> CallableSyntax<'src> {
                 };
                 Some(self.class_name_for(shape))
             }
-            // `(...) -> R` — a single bare ellipsis parameter list is python's
-            // "any arguments" callable: `Callable[..., R]`, not the
-            // single-`...`-argument `Callable[[...], R]`
-            // a receiver in front of a gradual parameter list is absorbed by it:
-            // `Callable[..., R]` already accepts the receiver-first call, and
-            // `Concatenate[T, ...]` is not spellable on every supported version
-            Expr::CallableType(ct) if matches!(&*ct.args, [Expr::EllipsisLiteral(_)]) => {
-                self.needs_import = true;
-                let ret_str = self.render_return(ct);
-                Some(format!(
-                    "{}[..., {ret_str}]",
-                    self.written.imported("typing", "Callable")
-                ))
-            }
-
             Expr::CallableType(ct) => {
                 self.needs_import = true;
                 let mut rendered: Vec<String> = ct
@@ -1350,25 +1492,11 @@ impl<'src> CallableSyntax<'src> {
                     .types
                     .and_then(|types| kw_subscript::lowered(s, types, self.min_version)) =>
             {
-                let parameter_lists = self.parameter_lists(s);
-                let unspecified = self
-                    .types
-                    .and_then(|types| types.unspecified_parameter_list(s))
-                    .map(Ranged::range);
                 let mut text = self.rewrite_or_leaf(&s.value);
                 for piece in pieces {
                     match piece {
                         kw_subscript::Piece::Text(written) | kw_subscript::Piece::Type(written) => {
                             text.push_str(&written);
-                        }
-                        kw_subscript::Piece::Value(value)
-                            if let Some(parameters) =
-                                parameter_list_in(value, &parameter_lists) =>
-                        {
-                            text.push_str(&self.parameter_spec_list(parameters));
-                        }
-                        kw_subscript::Piece::Value(value) if unspecified == Some(value.range()) => {
-                            text.push_str("...");
                         }
                         kw_subscript::Piece::Value(value) => {
                             text.push_str(&self.rewrite_or_leaf(value));
@@ -1380,6 +1508,22 @@ impl<'src> CallableSyntax<'src> {
                     }
                 }
                 Some(text)
+            }
+
+            // `Callable[dynamic, R]` takes any arguments, which python writes `Callable[..., R]`,
+            // and `Callable[(...), R]` is `(...) -> R`
+            Expr::Subscript(s)
+                if let Some((parameters, returns)) = self.callable_form_of_whole(s) =>
+            {
+                let returns = self.rewrite_or_leaf(returns);
+                let callable = self.sweep_substitutions(s.value.range());
+                Some(self.callable_of_whole(parameters, &[], Some(callable), &returns))
+            }
+
+            Expr::Subscript(s)
+                if let Some(arrow) = self.types.and_then(|types| callable_form_arrow(types, s)) =>
+            {
+                self.rewrite(&Expr::CallableType(arrow))
             }
 
             // `Callable[(int, name: str), R]` writes the parameter list as a tuple, which is
@@ -1466,6 +1610,18 @@ impl<'src> CallableSyntax<'src> {
 
             // an unpacked argument of a generic, `Pack[int, *(str, bool)]`. the `*` of `list[*]`
             // unpacks nothing
+            //
+            // `*=T` is a run of any number of `T`, which python spells as a tuple unpacked, and
+            // `*dynamic` a run of unknown length
+            Expr::Starred(starred)
+                if !is_top_star_marker(expr)
+                    && (starred.is_annotated || self.is_dynamic(&starred.value)) =>
+            {
+                let element = self.rewrite_or_leaf(&starred.value);
+                let run = format!("{}[{element}, ...]", self.written.builtin("tuple"));
+                Some(self.unpack(&run, None))
+            }
+
             Expr::Starred(starred) if !is_top_star_marker(expr) => {
                 let inner = self.rewrite(&starred.value);
                 if inner.is_none() && self.keeps_star(Some(&starred.value)) {
@@ -1476,6 +1632,11 @@ impl<'src> CallableSyntax<'src> {
             }
 
             Expr::Starred(_) => None,
+
+            // `*=*Ts` names a whole run of arguments, as `*Ts` does
+            Expr::Named(named) if named.target.is_starred_expr() => {
+                Some(self.rewrite_or_leaf(&named.value))
+            }
 
             // a type that holds no other: a name, a literal, or a template, a named tuple, an
             // inline protocol or a dict literal type, which a substitution stands for. what else
@@ -1534,23 +1695,16 @@ fn receiver_parameter_name(ct: &ExprCallableType) -> String {
 /// (`name: T`, `*args: T`, `**kwargs: T`)
 fn declared_parameter_names(ct: &ExprCallableType) -> impl Iterator<Item = &str> {
     ct.args.iter().filter_map(|arg| {
-        let Expr::Named(named) = arg else {
-            return None;
-        };
-        let target = match named.target.as_ref() {
-            Expr::Starred(starred) => match starred.value.as_ref() {
-                Expr::Starred(inner) => inner.value.as_ref(),
-                value => value,
-            },
-            target => target,
-        };
-        target.as_name_expr().map(|name| name.id.as_str())
+        match ParameterField::of(arg) {
+            ParameterField::Named { name, .. } => Some(name),
+            ParameterField::Variadic { name, .. }
+            | ParameterField::KeywordVariadic { name, .. } => name,
+            ParameterField::Positional(_)
+            | ParameterField::Unpack(_)
+            | ParameterField::KeywordUnpack(_) => None,
+        }
+        .map(|name| name.id.as_str())
     })
-}
-
-/// whether `target` names a `**` catch-all
-fn is_doubly_starred(target: &Expr) -> bool {
-    matches!(target, Expr::Starred(starred) if starred.value.is_starred_expr())
 }
 
 /// Fully lower a single type expression to text — the complete lowering
@@ -1611,12 +1765,180 @@ fn paramspec_tail<'ct>(
     })
 }
 
+/// a parameter list that says nothing about its parameters
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WholeParameters {
+    /// nothing is known about the parameters, so there is no call to make: `(...)`, and
+    /// `(*: *, **: *)`, which may follow parameters that are
+    Top,
+    /// any arguments are accepted: `(*: *dynamic, **: **dynamic)`, and `(*: dynamic, **: dynamic)`,
+    /// which python has no other spelling for
+    Gradual,
+}
+
+/// how much `parameters` leaves unsaid, where it ends in what `...` stands for, with the
+/// parameters ahead of that
+fn open_parameters<'a>(
+    parameters: &'a [Expr],
+    types: Option<&dyn TypeInfo>,
+) -> Option<(&'a [Expr], WholeParameters)> {
+    if matches!(parameters, [Expr::EllipsisLiteral(_)]) {
+        return Some((&[], WholeParameters::Top));
+    }
+    let [fixed @ .., variadic, keyword_variadic] = parameters else {
+        return None;
+    };
+    let variadic = match ParameterField::of(variadic) {
+        ParameterField::Variadic { annotation, .. } => match annotation {
+            Expr::Starred(unpacked) if !is_top_star_marker(annotation) => &unpacked.value,
+            annotation => annotation,
+        },
+        ParameterField::Unpack(unpacked) => unpacked,
+        _ => return None,
+    };
+    let keyword_variadic = match ParameterField::of(keyword_variadic) {
+        ParameterField::KeywordVariadic { annotation, .. } => {
+            match ParameterField::of(annotation) {
+                ParameterField::KeywordUnpack(unpacked) => unpacked,
+                _ => annotation,
+            }
+        }
+        ParameterField::KeywordUnpack(unpacked) => unpacked,
+        _ => return None,
+    };
+    let is_dynamic = |expr| types.is_some_and(|types| types.is_any(expr));
+    if is_top_star_marker(variadic) && is_top_star_marker(keyword_variadic) {
+        Some((fixed, WholeParameters::Top))
+    } else if is_dynamic(variadic) && is_dynamic(keyword_variadic) {
+        Some((fixed, WholeParameters::Gradual))
+    } else {
+        None
+    }
+}
+
+/// how much `parameters` leaves unsaid, where it says nothing about any of its parameters
+fn whole_parameters(parameters: &[Expr], types: Option<&dyn TypeInfo>) -> Option<WholeParameters> {
+    open_parameters(parameters, types).and_then(|(fixed, whole)| fixed.is_empty().then_some(whole))
+}
+
+/// the parameters of `ct`, `(...) -> R` or `(int, *: *, **: *) -> R`, ahead of the ones nothing is
+/// known about, which python writes as the top of a gradual `Callable`
+fn top_arrow<'a>(ct: &'a ExprCallableType, types: Option<&dyn TypeInfo>) -> Option<&'a [Expr]> {
+    open_parameters(&ct.args, types)
+        .and_then(|(fixed, whole)| (whole == WholeParameters::Top).then_some(fixed))
+}
+
+/// a parameter list written as a tuple, `(int, name: str)`, as the elements of the list a
+/// `ParamSpec` is specialized by at runtime
+pub(crate) struct ParameterListElements<'a> {
+    /// the type of each positional parameter, or `None` for a parameter that a list of types has
+    /// no place for
+    pub(crate) types: Vec<Option<&'a Expr>>,
+    /// whether the list goes on with parameters it says nothing about, the `...` of
+    /// `Concatenate[int, ...]`
+    pub(crate) is_open: bool,
+}
+
+impl<'a> ParameterListElements<'a> {
+    pub(crate) fn of(parameters: &'a ExprTuple, types: &dyn TypeInfo) -> Self {
+        let (parameters, is_open) = match open_parameters(&parameters.elts, Some(types)) {
+            Some((fixed, _)) => (fixed, true),
+            None => (parameters.elts.as_slice(), false),
+        };
+        Self {
+            types: parameters
+                .iter()
+                .filter_map(|parameter| match ParameterField::of(parameter) {
+                    ParameterField::Positional(ty) => Some(Some(ty)),
+                    // `Concatenate` takes types alone, each a positional parameter
+                    ParameterField::Named { annotation, .. } if is_open => Some(Some(annotation)),
+                    ParameterField::Named { .. }
+                    | ParameterField::Variadic { .. }
+                    | ParameterField::Unpack(_) => Some(None),
+                    ParameterField::KeywordVariadic { .. } | ParameterField::KeywordUnpack(_) => {
+                        None
+                    }
+                })
+                .collect(),
+            is_open,
+        }
+    }
+
+    /// the list, given how each of its elements is written
+    pub(crate) fn written(&self, elements: &[String], written: WrittenNames<'_>) -> String {
+        let (open, close) = self.enclosure(written);
+        format!("{open}{}{close}", elements.join(", "))
+    }
+
+    /// what is written before the first element of the list and after its last
+    pub(crate) fn enclosure(&self, written: WrittenNames<'_>) -> (String, &'static str) {
+        if self.is_open && !self.types.is_empty() {
+            let concatenate = written.imported("typing", "Concatenate");
+            (format!("{concatenate}["), ", ...]")
+        } else {
+            ("[".to_owned(), "]")
+        }
+    }
+}
+
+/// the arguments of `subscript` that give a `ParamSpec` a list of parameters written as a tuple,
+/// `(int, str)` in `A[(int, str), R]`, that says something about them
+pub(crate) fn written_parameter_lists<'a>(
+    subscript: &'a ExprSubscript,
+    types: &dyn TypeInfo,
+) -> Vec<&'a ExprTuple> {
+    types
+        .parameter_list_arguments(subscript)
+        .into_iter()
+        .filter_map(Expr::as_tuple_expr)
+        .filter(|parameters| {
+            parameters.parenthesized && whole_parameters(&parameters.elts, Some(types)).is_none()
+        })
+        .collect()
+}
+
+/// the arguments of `subscript` that give a `ParamSpec` a list saying nothing about its
+/// parameters, all of which python writes `...`: `A[dynamic]`, `A[*]` and
+/// `A[(*: *dynamic, **: **dynamic)]`. python has no spelling for the `(...)` of `A[(...)]` that
+/// tells it from those, and reads it as they are
+pub(crate) fn unsaid_parameter_lists<'a>(
+    subscript: &'a ExprSubscript,
+    types: &dyn TypeInfo,
+) -> Vec<&'a Expr> {
+    types
+        .parameter_list_arguments(subscript)
+        .into_iter()
+        .filter(|argument| match argument {
+            Expr::Tuple(parameters) => {
+                parameters.parenthesized
+                    && whole_parameters(&parameters.elts, Some(types)).is_some()
+            }
+            argument => is_top_star_marker(argument) || types.is_any(argument),
+        })
+        .collect()
+}
+
+/// whether `argument` is one of the [`unsaid_parameter_lists`] of `subscript`
+fn is_unsaid_parameter_list(
+    subscript: &ExprSubscript,
+    argument: &Expr,
+    types: &dyn TypeInfo,
+) -> bool {
+    unsaid_parameter_lists(subscript, types)
+        .iter()
+        .any(|unsaid| unsaid.range() == argument.range())
+}
+
 /// whether `ct` is written as a protocol class of its own, which is hoisted to module scope with
 /// its annotations written as strings
 pub(crate) fn is_hoisted(ct: &ExprCallableType, types: Option<&dyn TypeInfo>) -> bool {
     // a generic callable type is generic over its own list, which only a protocol's `__call__`
     // can be
-    ct.type_params().is_some() || ct.needs_a_protocol() && paramspec_tail(ct, types).is_none()
+    ct.type_params().is_some()
+        || ct.needs_a_protocol()
+            && paramspec_tail(ct, types).is_none()
+            && top_arrow(ct, types).is_none()
+            && !(ct.receiver.is_none() && whole_parameters(&ct.args, types).is_some())
 }
 
 /// `range`'s source with every one of `substitutions` inside it applied
@@ -1762,6 +2084,14 @@ impl TypeExprVisitor for CallableSyntax<'_> {
         {
             return Recurse::Stop;
         }
+        // `Callable[dynamic, R]` and `Callable[(...), R]` name their parameters whole, and
+        // `Callable[(*: int), R]` is written as an arrow is, which no lowering of an argument on
+        // its own writes
+        let names_whole_parameters = matches!(
+            expr,
+            Expr::Subscript(s) if self.callable_form_of_whole(s).is_some()
+                || self.types.is_some_and(|types| callable_form_arrow(types, s).is_some())
+        );
         // a generic's type arguments are lowered one by one, each where it stands, so a
         // pass that writes one of them whole, a forward reference quoted where python reads
         // it lazily, wraps that argument's lowering rather than landing inside a rewrite of
@@ -1769,6 +2099,7 @@ impl TypeExprVisitor for CallableSyntax<'_> {
         if let Expr::Subscript(s) = expr
             && !s.is_typeof
             && !s.is_type_decoration
+            && !names_whole_parameters
         {
             return Recurse::Descend;
         }
@@ -2220,15 +2551,39 @@ mod tests {
 
     #[test]
     fn ellipsis_args() {
-        // `(...) -> R` is the "any arguments" callable: `Callable[..., R]`,
-        // not the single-`...`-argument `Callable[[...], R]`
+        // `(...) -> R` says nothing about its parameters: the top of python's gradual
+        // `Callable[..., R]`
         check(
             "a: (...) -> int\n",
             indoc! {"
+                from ty_extensions import Top
                 from typing import Callable
-                a: Callable[..., int]
+                a: Top[Callable[..., int]]
             "},
         );
+    }
+
+    #[test]
+    fn top_parameters_written_out() {
+        check(
+            "a: (*: *, **: *) -> int\n",
+            indoc! {"
+                from ty_extensions import Top
+                from typing import Callable
+                a: Top[Callable[..., int]]
+            "},
+        );
+    }
+
+    #[test]
+    fn unchecked_parameters() {
+        let expected = indoc! {"
+            from typing import Callable
+            a: Callable[..., int]
+        "};
+        check("a: Callable[dynamic, int]\n", expected);
+        check("a: (*: *dynamic, **: **dynamic) -> int\n", expected);
+        check("a: (*: dynamic, **: dynamic) -> int\n", expected);
     }
 
     #[test]
@@ -2236,8 +2591,9 @@ mod tests {
         check(
             "a: (...) -> (int) -> str\n",
             indoc! {"
+                from ty_extensions import Top
                 from typing import Callable
-                a: Callable[..., Callable[[int], str]]
+                a: Top[Callable[..., Callable[[int], str]]]
             "},
         );
     }
@@ -2366,7 +2722,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.contains("def __call__(self, *args: \"*_Args\") -> \"object\": ..."),
+            out.contains("def __call__(self, *args: \"Unpack[_Args]\") -> \"object\": ..."),
             "got: {out}"
         );
     }
@@ -2379,7 +2735,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.contains("def __call__(self, _0: \"int\", *args: \"*_Args\") -> \"object\": ..."),
+            out.contains(
+                "def __call__(self, _0: \"int\", *args: \"Unpack[_Args]\") -> \"object\": ..."
+            ),
             "got: {out}"
         );
     }
@@ -2886,5 +3244,70 @@ mod tests {
 
     fn check_str(source: &str) -> String {
         transpile(source, &Config::test_default()).unwrap()
+    }
+
+    #[track_caller]
+    fn check_contains(input: &str, expected: &[&str]) {
+        let lowered = transpile(input, &Config::test_default()).unwrap();
+        for expected in expected {
+            assert!(lowered.contains(expected), "{expected}\n---\n{lowered}");
+        }
+    }
+
+    /// the `*` of a variadic parameter is the type that takes anything
+    #[test]
+    fn an_open_half_takes_any_object() {
+        check_contains(
+            "a: (*: *) -> int\nb: (*args: *, k: int, **kwargs: *) -> int\n",
+            &[
+                "def __call__(self, *args: \"object\") -> \"int\": ...",
+                "def __call__(self, *args: \"object\", k: \"int\", **kwargs: \"object\") -> \"int\": ...",
+            ],
+        );
+    }
+
+    #[test]
+    fn known_parameters_ahead_of_unknown_ones() {
+        check_contains(
+            "a: (int, *: *, **: *) -> str\n",
+            &["a: Top[Callable[Concatenate[int, ...], str]]"],
+        );
+    }
+
+    /// a parameter list written as a tuple keeps everything the arrow form says
+    #[test]
+    fn a_callable_over_a_tuple_of_parameters() {
+        check_contains(
+            "a: Callable[(int, *: str), int]\nb: Callable[(int, str), int]\n",
+            &[
+                "def __call__(self, _0: \"int\", *args: \"str\") -> \"int\": ...",
+                "b: Callable[[int, str], int]",
+            ],
+        );
+    }
+
+    /// each parameter list a class is given is lowered as one, wherever its type parameter is
+    #[test]
+    fn a_parameter_list_among_several_arguments() {
+        check_contains(
+            indoc! {"
+                class PR[P: (...), R]: ...
+                class RP[R, P: (...)]: ...
+
+                a: PR[(int, str), (int, str)]
+                b: RP[(int, str), (int, str)]
+                c: PR[(*: *, **: *), int]
+                d: PR[(int, *: *dynamic, **: **dynamic), str]
+                e: PR[dynamic, str]
+            "},
+            &[
+                "a: PR[[int, str], tuple[int, str]]",
+                "b: RP[tuple[int, str], [int, str]]",
+                "c: PR[..., int]",
+                "d: PR[Concatenate[int, ...], str]",
+                "e: PR[..., str]",
+                "Concatenate",
+            ],
+        );
     }
 }

@@ -38,7 +38,7 @@ use crate::types::ProgramEnvironment;
 use crate::types::Type;
 use crate::types::call::{Argument, CallArguments};
 use crate::types::name_fallback::claimed_by_name_resolution;
-use crate::types::signatures::{Parameters, Signature};
+use crate::types::signatures::Signature;
 use ty_python_core::ProgramFile;
 
 /// the single signature of `ty` when it is a callable that declares a receiver
@@ -81,12 +81,11 @@ fn bind_receiver<'db>(
     if !receiver_ty.is_assignable_to(db, env, receiver.annotated_type()) {
         return None;
     }
-    let rest = signature.parameters().iter().skip(1).cloned();
     Some(Type::single_callable(
         db,
         Signature::new_generic(
             signature.generic_context,
-            Parameters::from_annotation(db, env, rest),
+            signature.parameters().without_first(),
             signature.return_ty,
         ),
     ))

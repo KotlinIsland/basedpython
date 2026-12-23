@@ -26,6 +26,23 @@ c: A[R=int, T=bool]  # → A[bool, int]
 
 this works for generic classes and type aliases
 
+## runs of arguments
+
+`*=T` gives a `*Ts` any number of `T`, and `**=T` gives a
+[keyword-variadic pack](keyword-variadic.md) any field of type `T` it isn't given
+by name:
+
+```by
+class A[*Ts, **Fields]: ...
+
+a: A[int, *=str, bool, foo=int, **=str]
+```
+
+positional arguments and runs come first, in order, then the fields, and `**=`
+last. python writes the run as `A[int, *tuple[str, ...], bool]`. `*=*dynamic` and
+`**=**dynamic` leave how many there are
+[unchecked](explicit-gradual.md#one-star-or-two)
+
 ## generic functions
 
 a call of a generic function or method can give its type arguments by name too. positional type

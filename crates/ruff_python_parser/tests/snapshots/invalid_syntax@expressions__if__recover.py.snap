@@ -31,6 +31,7 @@ Module(
                                         },
                                     ),
                                     ctx: Load,
+                                    is_annotated: false,
                                 },
                             ),
                             body: Name(
@@ -250,6 +251,7 @@ Module(
                                         },
                                     ),
                                     ctx: Load,
+                                    is_annotated: false,
                                 },
                             ),
                         },

@@ -2,9 +2,10 @@ use crate::ProgramEnvironment;
 use std::cell::{Cell, RefCell};
 
 use itertools::{Either, Itertools};
+use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::{self as ast, PySourceType};
+use ruff_python_ast::{self as ast, NodeIndex, PySourceType};
 use ruff_text_size::Ranged;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -618,6 +619,11 @@ impl<'db> TypeVarInstance<'db> {
             _ => None,
         };
         upper.is_some_and(mentions) || self.lower_bound(db).is_some_and(mentions)
+    }
+
+    /// Whether this type variable is declared with a default, without inferring what it is.
+    pub(crate) fn has_default(self, db: &'db dyn Db) -> bool {
+        self._default(db).is_some()
     }
 
     pub(crate) fn upper_bound(
@@ -1853,7 +1859,7 @@ impl<'db> BoundTypeVarInstance<'db> {
         self.kind(db).is_parameter_pack()
     }
 
-    pub fn is_typevartuple(self, db: &'db dyn Db) -> bool {
+    pub(crate) fn is_typevartuple(self, db: &'db dyn Db) -> bool {
         self.kind(db).is_typevartuple()
     }
 
@@ -2025,6 +2031,65 @@ impl<'db> BoundTypeVarInstance<'db> {
             BindingContext::Synthetic(env.program(db)),
             None,
             TypeVarNonce::NONE,
+        )
+    }
+
+    /// basedpython: the argument that the `_` at `node` leaves out, for whatever completes the
+    /// type to give
+    pub(crate) fn hole(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        file: File,
+        node: NodeIndex,
+    ) -> Self {
+        let identity = TypeVarIdentity::new(
+            db,
+            Name::new_static("_"),
+            None, // definition
+            TypeVarKind::Hole { file, node },
+        );
+        let typevar = TypeVarInstance::new(
+            db,
+            identity,
+            None, // _bound_or_constraints
+            None, // _lower_bound
+            Some(TypeVarVariance::Invariant),
+            None, // _default
+        );
+        Self::new(
+            db,
+            typevar,
+            BindingContext::Synthetic(env.program(db)),
+            None,
+            TypeVarNonce::NONE,
+        )
+    }
+
+    pub(crate) fn is_hole(self, db: &'db dyn Db) -> bool {
+        matches!(self.kind(db), TypeVarKind::Hole { .. })
+    }
+
+    /// basedpython: this hole as the argument for a type parameter with the given bounds
+    pub(crate) fn with_hole_bounds(
+        self,
+        db: &'db dyn Db,
+        bound_or_constraints: Option<TypeVarBoundOrConstraints<'db>>,
+        lower_bound: Option<Type<'db>>,
+    ) -> Self {
+        let typevar = self.typevar(db);
+        Self::new(
+            db,
+            TypeVarInstance::new(
+                db,
+                typevar.identity(db),
+                bound_or_constraints.map(Into::into),
+                lower_bound.map(Into::into),
+                Some(TypeVarVariance::Invariant),
+                None, // _default
+            ),
+            self.binding_context(db),
+            None,
+            self.identity(db).freshness,
         )
     }
 
@@ -2842,6 +2907,12 @@ pub enum TypeVarKind<'db> {
     /// It is a `some` hole that nobody wrote: named after the parameter, bound by whatever the
     /// function turns out to require of it, and defaulted to the parameter's default value.
     InferredParameter,
+    /// basedpython: an argument that `_` leaves out, as in `dict[str, _]`.
+    ///
+    /// What completes the type gives the argument: the value a declaration binds, or the call the
+    /// type is used in. It is identified by where the `_` is written, so that two of them in one
+    /// type are solved apart.
+    Hole { file: File, node: NodeIndex },
 }
 
 impl TypeVarKind<'_> {
@@ -2875,7 +2946,8 @@ impl TypeVarKind<'_> {
             | Self::TypingSelf { .. }
             | Self::LegacyParamSpec
             | Self::LegacyTypeVarTuple
-            | Self::Pep613Alias => false,
+            | Self::Pep613Alias
+            | Self::Hole { .. } => false,
         }
     }
 
@@ -3879,7 +3951,8 @@ pub(crate) fn pack_bound_violation<'db>(
             })
             .map(PackBoundViolation::Member),
         // an unspecialized, gradual or unknown pack has no fields to check
-        (whole_pack, false) => provided.keyword_pack_fields(db).and_then(|fields| {
+        (whole_pack, false) => provided.keyword_pack(db).and_then(|pack| {
+            let fields = pack.fields;
             if whole_pack {
                 // a non-`TypedDict` whole-pack bound is reported where the pack is declared;
                 // there is nothing to measure a specialization against here
@@ -3894,8 +3967,10 @@ pub(crate) fn pack_bound_violation<'db>(
             } else {
                 fields
                     .iter()
-                    .find(|(_, field)| outside(*field, bound))
-                    .map(|(_, field)| PackBoundViolation::Member(*field))
+                    .map(|(_, field)| *field)
+                    .chain(pack.rest.map(Parameter::annotated_type))
+                    .find(|field| outside(*field, bound))
+                    .map(PackBoundViolation::Member)
             }
         }),
     }

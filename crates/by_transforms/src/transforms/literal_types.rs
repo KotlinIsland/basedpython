@@ -24,11 +24,12 @@ use ty_python_semantic::RuntimeSpelling;
 use crate::config::{Config, FloatLiteralLowering};
 use crate::transforms::annotation::callable_tuple_parameters;
 use crate::transforms::ast_driver::{PassContext, TypeAwarePass};
+use crate::transforms::callable::{ParameterListElements, written_parameter_lists};
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::{
     Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, keyword_field_value,
-    listed_parameter_type, narrowing_predicate, parameter_list_in, subscript_arguments,
-    walk_type_positions_skipping, walk_value,
+    narrowing_predicate, parameter_list_in, subscript_arguments, walk_type_positions_skipping,
+    walk_value,
 };
 use crate::type_info::{Reading, TypeInfo, trailing_name};
 use ty_python_semantic::types::SpecialFormType;
@@ -253,11 +254,15 @@ impl<'src> LiteralType<'src> {
             // it as a forward reference to a name `a`
             // a slice the value is not specialized by is a value, an enum member's name
             let specializes = self.types.subscript_specializes(&s.value);
-            let parameter_lists = self.types.parameter_list_arguments(s);
+            let parameter_lists = written_parameter_lists(s, self.types);
             for argument in subscript_arguments(&s.slice) {
                 let argument = keyword_field_value(argument);
                 if let Some(parameters) = parameter_list_in(argument, &parameter_lists) {
-                    for ty in parameters.elts.iter().filter_map(listed_parameter_type) {
+                    for ty in ParameterListElements::of(parameters, self.types)
+                        .types
+                        .into_iter()
+                        .flatten()
+                    {
                         self.emit_type_argument_edits(ty);
                     }
                 } else if specializes || !argument.is_string_literal_expr() {

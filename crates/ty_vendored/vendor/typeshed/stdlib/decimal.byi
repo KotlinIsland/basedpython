@@ -748,7 +748,7 @@ class Context:
         flags: dict[TrapType, bool] | Container[TrapType] | None = None,
         traps: dict[TrapType, bool] | Container[TrapType] | None = None,
     )
-    override def __reduce__(self) -> (type[Self], (*: dynamic))
+    override def __reduce__(self) -> (type[Self], (*dynamic))
     def clear_flags(self):
         """Reset all flags to False."""
 

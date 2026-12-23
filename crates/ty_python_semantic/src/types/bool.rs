@@ -198,7 +198,7 @@ impl<'db> Type<'db> {
                     if let Type::NominalInstance(instance) = self
                         && let Some(tuple_spec) = instance.tuple_spec(db, env) =>
                 {
-                    Ok(tuple_spec.truthiness())
+                    Ok(tuple_spec.truthiness(db))
                 }
 
                 // We only consider `__len__` for tuples and `@final` types,

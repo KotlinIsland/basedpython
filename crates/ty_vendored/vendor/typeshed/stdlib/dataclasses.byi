@@ -79,7 +79,7 @@ def asdict(obj: DataclassInstance) -> dict[str, dynamic]:
     """
 def asdict[Element](obj: DataclassInstance, *, dict_factory: (list[(str, dynamic)]) -> Element) -> Element
 
-def astuple(obj: DataclassInstance) -> (*: dynamic):
+def astuple(obj: DataclassInstance) -> (*dynamic):
     """Return the fields of a dataclass instance as a new tuple of field values.
 
     Example usage::

@@ -860,7 +860,7 @@ class Meters:
 
 lengths: list[Meters] = [1, 2]  # a list display for a list: fine
 fm: frozenset[Meters] = {1, 2}  # error: [invalid-assignment]
-tup: tuple[Meters, ...] = [1, 2]  # error: [invalid-assignment]
+tup: (*: Meters) = [1, 2]  # error: [invalid-assignment]
 ```
 
 ## element-wise conformance still reaches a display whose kind fits

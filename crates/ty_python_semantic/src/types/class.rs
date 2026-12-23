@@ -2403,7 +2403,9 @@ impl<'db> ClassType<'db> {
             "__new__"
                 if class_literal.is_tuple(db)
                     && let Some(tuple) = specialization.and_then(|spec| spec.tuple(db))
-                    && (tuple.len() != TupleLength::unknown() || tuple.has_bottom_segment()) =>
+                    && (tuple.len() != TupleLength::unknown()
+                        || tuple.has_bottom_segment()
+                        || tuple.holds_several_runs()) =>
             {
                 let default =
                     (tuple.len() == TupleLength::Fixed(0)).then(|| Type::empty_tuple(db, env));

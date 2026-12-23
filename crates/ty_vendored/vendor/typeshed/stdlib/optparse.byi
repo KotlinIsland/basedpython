@@ -228,8 +228,8 @@ class Option:
     choices: list[str] | (*: str) | None
     # Callback args and kwargs cannot be expressed in Python's type system.
     # Revisit if ParamSpec is ever changed to work with packed args/kwargs.
-    callback: (...) -> object?
-    callback_args: (*: dynamic)?
+    callback: Callable[dynamic, object]?
+    callback_args: (*dynamic)?
     callback_kwargs: dict[str, dynamic]?
     help: str?
     metavar: str?
@@ -245,8 +245,8 @@ class Option:
         nargs: int? = None,
         const: dynamic? = None,
         choices: list[str] | (*: str) | None = None,
-        callback: (...) -> object? = None,
-        callback_args: (*: dynamic)? = None,
+        callback: Callable[dynamic, object]? = None,
+        callback_args: (*dynamic)? = None,
         callback_kwargs: dict[str, dynamic]? = None,
         help: str? = None,
         metavar: str? = None,
@@ -331,8 +331,8 @@ class OptionContainer:
         nargs: int? = None,
         const: dynamic? = None,
         choices: list[str] | (*: str) | None = None,
-        callback: (...) -> object? = None,
-        callback_args: (*: dynamic)? = None,
+        callback: Callable[dynamic, object]? = None,
+        callback_args: (*dynamic)? = None,
         callback_kwargs: dict[str, dynamic]? = None,
         help: str? = None,
         metavar: str? = None,

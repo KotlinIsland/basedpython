@@ -125,10 +125,10 @@ class Random(_random.Random):
 
         """
 
-    override def getstate(self) -> (*: dynamic):
+    override def getstate(self) -> (*dynamic):
         """Return internal state; can be passed to setstate() later."""
 
-    override def setstate(self, state: (*: dynamic)):
+    override def setstate(self, state: (*dynamic)):
         """Restore internal state from object returned by getstate()."""
 
     def randrange(self, start: int, stop: int? = None, step: int = 1) -> int:
@@ -428,10 +428,10 @@ class SystemRandom(Random):
     override def getrandbits(self, k: int) -> int:  # k can be passed by keyword
         """getrandbits(k) -> x.  Generates an int with k random bits."""
 
-    override def getstate(self, *args: dynamic, **kwds: dynamic) -> Never:
+    override def getstate(self, *args: *dynamic, **kwds: **dynamic) -> Never:
         """Method should not be called for a system random number generator."""
 
-    override def setstate(self, *args: dynamic, **kwds: dynamic) -> Never:
+    override def setstate(self, *args: *dynamic, **kwds: **dynamic) -> Never:
         """Method should not be called for a system random number generator."""
 
 _inst: Random

@@ -24,7 +24,7 @@ final class Template:  # TODO: consider making `Template` generic on `TypeVarTup
     def __class_getitem__(cls, item: dynamic, /) -> GenericAlias:
         """Template supports [] for generic usage"""
 
-    let values: (*: dynamic)
+    let values: (*dynamic)
 
 final class Interpolation[in out Element]:
     """Interpolation object"""

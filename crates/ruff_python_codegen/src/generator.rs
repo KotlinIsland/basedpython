@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::ops::Deref;
 
-use ruff_python_ast::helpers::{type_modifier_marker, use_site_variance_marker};
+use ruff_python_ast::helpers::{ParameterField, type_modifier_marker, use_site_variance_marker};
 use ruff_python_ast::str::Quote;
 use ruff_python_ast::{
     self as ast, Alias, AnyStringFlags, ArgOrKeyword, BoolOp, BytesLiteralFlags, CmpOp,
@@ -108,13 +108,13 @@ impl Mode {
 /// back as a parameter field rather than as a parenthesized expression?
 ///
 /// The parser switches a parenthesized list to parameter-spec parsing when it sees a field
-/// label (`name:`, `*name:`, `**name:`) or a double star (`**: T`, `**P`). A field that opens
-/// with neither — a bare positional type, or the anonymous variadic that renders `*T` — is
-/// indistinguishable from an ordinary expression on its own
+/// label (`name:`, `*name:`, `*:`) or a double star (`**: T`, `**P`). A field that opens with
+/// neither — a bare positional type, or an unpacked `*Ts` — is indistinguishable from an
+/// ordinary expression on its own
 fn reparses_as_parameter_field(element: &Expr) -> bool {
     match element {
         Expr::Named(_) => true,
-        Expr::Starred(starred) => starred.value.is_starred_expr(),
+        Expr::Starred(starred) => starred.is_annotated || starred.value.is_starred_expr(),
         _ => false,
     }
 }
@@ -1270,6 +1270,10 @@ impl<'a> Generator<'a> {
                     self.p(label.id.as_str());
                     self.p("=");
                     self.unparse_expr(value, precedence::COMMA);
+                } else if target.is_starred_expr() {
+                    // a variadic one whose type is itself unpacked, `A[*=*Ts]`
+                    self.p("*=");
+                    self.unparse_expr(value, precedence::COMMA);
                 } else {
                     group_if!(precedence::NAMED_EXPR, {
                         self.unparse_expr(target, precedence::NAMED_EXPR);
@@ -1397,12 +1401,12 @@ impl<'a> Generator<'a> {
                         self.unparse_expr(key, precedence::COMMA);
                         self.p(": ");
                         self.unparse_expr(value, precedence::COMMA);
-                    } else if let Expr::Starred(outer) = value
-                        && let Expr::Starred(inner) = outer.value.as_ref()
+                    } else if let ParameterField::KeywordVariadic { annotation, .. } =
+                        ParameterField::of(value)
                     {
                         // basedpython `**: T` extra-items marker
                         self.p("**: ");
-                        self.unparse_expr(&inner.value, precedence::COMMA);
+                        self.unparse_expr(annotation, precedence::COMMA);
                     } else {
                         self.p("**");
                         self.unparse_expr(value, precedence::MAX);
@@ -1727,6 +1731,17 @@ impl<'a> Generator<'a> {
                     self.p("]");
                 }
             }
+            // basedpython: a variadic subscript argument, `A[*=int]` or `A[**=int]`
+            Expr::Starred(starred) if starred.is_annotated => match ParameterField::of(ast) {
+                ParameterField::KeywordVariadic { annotation, .. } => {
+                    self.p("**=");
+                    self.unparse_expr(annotation, precedence::COMMA);
+                }
+                _ => {
+                    self.p("*=");
+                    self.unparse_expr(&starred.value, precedence::COMMA);
+                }
+            },
             Expr::Starred(ast::ExprStarred { value, .. }) => {
                 self.p("*");
                 self.unparse_expr(value, precedence::MAX);
@@ -1946,25 +1961,23 @@ impl<'a> Generator<'a> {
     /// would give. Every other shape (a bare positional type, the anonymous `*: T` / `**: T`,
     /// an unpacked `*Ts`) is already its own expression
     fn unparse_parameter_spec_element(&mut self, element: &Expr) {
-        let Expr::Named(named) = element else {
-            self.unparse_expr(element, precedence::EXPR);
-            return;
+        let (stars, name, annotation) = match ParameterField::of(element) {
+            ParameterField::Named { name, annotation } => ("", Some(name), annotation),
+            ParameterField::Variadic { name, annotation } => ("*", name, annotation),
+            ParameterField::KeywordVariadic { name, annotation } => ("**", name, annotation),
+            ParameterField::Positional(_)
+            | ParameterField::Unpack(_)
+            | ParameterField::KeywordUnpack(_) => {
+                self.unparse_expr(element, precedence::EXPR);
+                return;
+            }
         };
-        match named.target.as_ref() {
-            Expr::Starred(starred) => match starred.value.as_ref() {
-                Expr::Starred(inner) => {
-                    self.p("**");
-                    self.unparse_expr(&inner.value, precedence::EXPR);
-                }
-                value => {
-                    self.p("*");
-                    self.unparse_expr(value, precedence::EXPR);
-                }
-            },
-            target => self.unparse_expr(target, precedence::EXPR),
+        self.p(stars);
+        if let Some(name) = name {
+            self.p(name.id.as_str());
         }
         self.p(": ");
-        self.unparse_expr(&named.value, precedence::EXPR);
+        self.unparse_expr(annotation, precedence::EXPR);
     }
 
     fn unparse_singleton(&mut self, singleton: Singleton) {
@@ -2410,15 +2423,18 @@ mod tests {
         assert_eq!(based_round_trip(contents), contents);
     }
 
-    /// The anonymous variadic (`*: T`) and the kwargs catch-all (`**: T`) share their encoding
-    /// with an unpacked pack (`*Ts`) and a `ParamSpec` (`**P`), so they render as the latter
-    /// spelling. The rendering is stable, and the trailing comma keeps `*T` — which on its own
-    /// would read as a parenthesized starred expression — parsing as a tuple
-    #[test_case::test_case("e: (*: int)", "e: (*int,)" ; "anonymous variadic")]
-    #[test_case::test_case("i: (**: str)", "i: (**str)" ; "anonymous kwargs")]
-    fn basedpython_parameter_shape_tuple_normalizes(contents: &str, expected: &str) {
-        assert_eq!(based_round_trip(contents), expected);
-        assert_eq!(based_round_trip(expected), expected);
+    /// a run of elements (`*: T`) and the keyword rest (`**: T`) keep the colon that tells them
+    /// from an unpacked pack (`*Ts`) and an unpacked `ParamSpec` (`**P`)
+    #[test_case::test_case("e: (*: int)" ; "anonymous variadic")]
+    #[test_case::test_case("i: (**: str)" ; "anonymous kwargs")]
+    #[test_case::test_case("e: (*int,)" ; "unpacked")]
+    #[test_case::test_case("i: (**str)" ; "unpacked keywords")]
+    #[test_case::test_case("i: (int, *: *dynamic, **: **dynamic)" ; "gradual tail")]
+    #[test_case::test_case("a: A[int, *=str, foo=int, **=str]" ; "runs of type arguments")]
+    #[test_case::test_case("a: A[*=*dynamic, **=**dynamic]" ; "gradual runs of type arguments")]
+    #[test_case::test_case("f: (...) -> int" ; "top parameters")]
+    fn basedpython_parameter_shape_round_trip(contents: &str) {
+        assert_eq!(based_round_trip(contents), contents);
     }
 
     /// `(name=expr)` is an anonymous named tuple *value*: it reuses the labelled-field encoding

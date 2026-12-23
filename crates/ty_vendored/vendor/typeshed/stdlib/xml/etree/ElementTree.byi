@@ -129,7 +129,7 @@ def canonicalize(
 
 # The tag for Element can be set to the Comment or ProcessingInstruction
 # functions defined in this module.
-private type ElementCallable = (...) -> Element[ElementCallable]
+private type ElementCallable = Callable[dynamic, Element[ElementCallable]]
 
 
 @disjoint_base

@@ -161,7 +161,7 @@ def mismatch(args: int) -> int: ...  # error: [inconsistent-overload-implementat
 @overload
 def mismatch(args: str) -> str: ...  # error: [inconsistent-overload-implementation]
 def mismatch(*args):
-    reveal_type(args)  # revealed: (*: Unknown)
+    reveal_type(args)  # revealed: (*Unknown)
     return 0
 ```
 

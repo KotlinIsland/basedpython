@@ -17,14 +17,14 @@ use crate::{AlwaysFixableViolation, Applicability, Edit, Fix};
 ///
 /// ## Example
 /// ```by
-/// def f(*args: Unpack[tuple[int, ...]]): ...
+/// def f(*args: Unpack[(int, str)]): ...
 ///
 /// coords: tuple[Unpack[Ts]]
 /// ```
 ///
 /// Use instead:
 /// ```by
-/// def f(*args: *tuple[int, ...]): ...
+/// def f(*args: *(int, str)): ...
 ///
 /// coords: tuple[*Ts]
 /// ```

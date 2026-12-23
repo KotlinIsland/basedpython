@@ -37,14 +37,14 @@ giving a type argument in a way that its marker does not allow is an error
 
 ## parameter specifications
 
-a type parameter with the bound `(*: *, **: *)` stands for the parameters of a function. it
+a type parameter with the bound `(...)` stands for the parameters of a function. it
 replaces python's `ParamSpec`. `**P` uses it in a callable type:
 
 ```by
-def f[P: (*: *, **: *)](fn: (**P) -> None) -> (**P) -> int: ...
+def f[P: (...)](fn: (**P) -> None) -> (**P) -> int: ...
 ```
 
-`*` as a type accepts every type, so the bound means any positional and any keyword arguments
+`(...)` is any parameter list. it is short for `(*: *, **: *)`
 
 a list of parameters can be given as a type argument:
 
@@ -60,7 +60,7 @@ the parameter list is one type argument, so it always has its own parentheses. a
 parameter needs a trailing comma. it can be written next to other type arguments:
 
 ```by
-class Task[P: (*: *, **: *), R]
+class Task[P: (...), R]
 
 a: Task[(int, name: str), bool]
 b: Task[(int,), bool]
@@ -75,13 +75,13 @@ to add parameters before or after those of `P`, write them next to `**P`. this r
 python's `Concatenate`:
 
 ```by
-def f[P: (*: *, **: *)](fn: (**P) -> None) -> (int, **P) -> None: ...
+def f[P: (...)](fn: (**P) -> None) -> (int, **P) -> None: ...
 ```
 
 parameters after `**P` are keyword-only:
 
 ```by
-def f[P: (*: *, **: *)](fn: (**P) -> None) -> (**P, context trace: Trace) -> None: ...
+def f[P: (...)](fn: (**P) -> None) -> (**P, context trace: Trace) -> None: ...
 ```
 
 ## forwarding
@@ -90,7 +90,7 @@ a wrapper takes the positional arguments as `*args: *P` and the keyword argument
 `**kwargs: **P`:
 
 ```by
-def deco[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P) -> R:
+def deco[P: (...), R](fn: (**P) -> R) -> (**P) -> R:
     def inner(*args: *P, **kwargs: **P) -> R:
         return fn(*args, **kwargs)
 

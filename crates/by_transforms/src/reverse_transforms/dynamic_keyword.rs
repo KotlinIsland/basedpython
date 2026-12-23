@@ -1,6 +1,10 @@
 //! reverse of `crate::transforms::dynamic_keyword`:
 //!   `Any`        → `dynamic`
 //!   `typing.Any` → `dynamic`
+//!   `list`       → `list[dynamic]`
+//!
+//! a generic written without the type arguments it needs has unknown ones in python, and is its
+//! top (`list[*]`) in basedpython, so the `dynamic` python leaves unsaid is written out.
 //!
 //! only fires in annotation positions when `Any` resolves to a type context
 //! (the typing special form, or an unresolved import) — a local `Any = …`
@@ -15,19 +19,22 @@ use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::visitor::Visitor;
 use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
+use ty_python_semantic::types::type_arguments::OpenTypeParameter;
 
 use crate::transforms::source_util::for_each_annotation_in_stmt;
 use crate::transforms::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_one_type_expr};
 use crate::type_info::TypeInfo;
 
 pub(crate) struct DynamicKeywordReverse<'src> {
+    source: &'src str,
     types: &'src dyn TypeInfo,
     pub(crate) edits: Vec<Fix>,
 }
 
 impl<'src> DynamicKeywordReverse<'src> {
-    pub(crate) fn new(types: &'src dyn TypeInfo) -> Self {
+    pub(crate) fn new(source: &'src str, types: &'src dyn TypeInfo) -> Self {
         Self {
+            source,
             types,
             edits: Vec::new(),
         }
@@ -52,11 +59,32 @@ impl<'src> DynamicKeywordReverse<'src> {
     }
 }
 
+/// the type arguments python leaves unsaid of `expr`, a generic written without the ones it needs
+pub(super) fn dynamic_arguments(types: &dyn TypeInfo, expr: &Expr) -> Option<String> {
+    let parameters = types.bare_generic_parameters(expr)?;
+    let arguments = parameters
+        .iter()
+        .map(|parameter| match parameter {
+            OpenTypeParameter::Single | OpenTypeParameter::Parameters => "dynamic",
+            OpenTypeParameter::Run => "*dynamic",
+        })
+        .collect::<Vec<_>>();
+    Some(arguments.join(", "))
+}
+
 impl TypeExprVisitor for DynamicKeywordReverse<'_> {
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
         if self.is_any(expr) {
             self.edits.push(Fix::safe_edit(Edit::range_replacement(
                 "dynamic".to_owned(),
+                expr.range(),
+            )));
+        }
+        if matches!(expr, Expr::Name(_) | Expr::Attribute(_))
+            && let Some(arguments) = dynamic_arguments(self.types, expr)
+        {
+            self.edits.push(Fix::safe_edit(Edit::range_replacement(
+                format!("{}[{arguments}]", &self.source[expr.range()]),
                 expr.range(),
             )));
         }
@@ -90,6 +118,19 @@ mod tests {
             "from typing import Any\nx: Any\n",
             "from typing import Any\nx: dynamic\n",
         );
+    }
+
+    /// python leaves the arguments of a bare generic unknown, where basedpython reads it as its top
+    #[test]
+    fn bare_generics() {
+        check("x: list\n", "x: list[dynamic]\n");
+        check(
+            "def f(x: dict | None): ...\n",
+            "def f(x: dict[dynamic, dynamic]?): ...\n",
+        );
+        check("x: tuple\n", "x: tuple[*dynamic]\n");
+        check("x: list[int]\n", "x: list[int]\n");
+        check("x: type[list]\n", "x: type[list]\n");
     }
 
     #[test]

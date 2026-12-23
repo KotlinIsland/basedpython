@@ -638,6 +638,7 @@ pub fn walk_expr<'a, V: Visitor<'a> + ?Sized>(visitor: &mut V, expr: &'a Expr) {
         Expr::Starred(ast::ExprStarred {
             value,
             ctx,
+            is_annotated: _,
             range: _,
             node_index: _,
         }) => {

@@ -19,9 +19,9 @@ private type CMSGArg = (int, int, ReadableBuffer)
 # See getsockaddrarg() in socketmodule.c.
 if sys.version_info >= (3, 14):
     # A bare int is accepted for Bluetooth HCI device IDs.
-    type _Address = (*: dynamic) | str | ReadableBuffer | int
+    type _Address = (*dynamic) | str | ReadableBuffer | int
 else:
-    type _Address = (*: dynamic) | str | ReadableBuffer
+    type _Address = (*dynamic) | str | ReadableBuffer
 type _RetAddress = dynamic
 
 # ===== Constants =====

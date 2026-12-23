@@ -42,7 +42,7 @@ class Counter:
     count: int
 
 static_assert(is_deeply_immutable(tuple[int, str]))
-static_assert(is_deeply_immutable(tuple[int, ...]))
+static_assert(is_deeply_immutable((*: int)))
 static_assert(not is_deeply_immutable(tuple[int, list[int]]))
 static_assert(is_deeply_immutable(frozenset[int]))
 static_assert(not is_deeply_immutable(frozenset[tuple[Counter]]))
@@ -798,7 +798,7 @@ def composable[F](fn: F) -> F: ...
 from basedpython_ui import composable, state, derived, remember, launched_effect, disposable_effect, side_effect
 
 @composable
-def Profile(show: bool, ids: tuple[int, ...]):
+def Profile(show: bool, ids: (*: int)):
     let clicks = state(0)
     if show:
         # error: [conditional-slot] "`state()` under a condition: it will be created and disposed as the condition changes"
@@ -1081,7 +1081,7 @@ def Skippable(
     count: int,
     name: str | None,
     todo: Todo,
-    ids: tuple[int, ...],
+    ids: (*: int),
     todos: StateList[Todo],
     view: list[out int],
     on_click: () -> None,
@@ -1600,7 +1600,7 @@ frozen data class Todo:
     title: str
 
 let TODOS: list[Todo] = []
-let TITLES: tuple[str, ...] = ("a", "b")
+let TITLES: (*: str) = ("a", "b")
 
 @composable
 def Names():
@@ -1647,7 +1647,7 @@ from basedpython_ui import composable, Text
 
 def make():
     let items: list[str] = []
-    let names: tuple[str, ...] = ("a",)
+    let names: (*: str) = ("a",)
 
     @composable
     def Names():
@@ -1754,7 +1754,7 @@ let density = ambient(1.0)
 @composable
 def Seen(
     todo: Theme,
-    ids: tuple[int, ...],
+    ids: (*: int),
     todos: StateList[str],
     count: State[int],
     on_click: () -> None,

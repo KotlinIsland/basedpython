@@ -33,7 +33,8 @@ pub(crate) enum ImplicitNamePosition {
     /// anywhere a name may be written, as `Mapping` is
     Anywhere,
     /// only where a type is being written, as `dynamic` is: a value-position
-    /// `dynamic` stays an ordinary identifier
+    /// `dynamic` stays an ordinary identifier, except in the body of a `type def`,
+    /// whose values name types
     TypeExpression,
     /// only where a value is being written, as the return-value markers are:
     /// they are decorators, and nothing about them is a type

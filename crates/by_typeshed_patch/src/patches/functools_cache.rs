@@ -46,34 +46,34 @@ const REPLACEMENTS: &[(&str, &str, &str)] = &[
     // `_SingleDispatchMethodCallable` declares the same `__wrapped__`
     (
         "_lru_cache_wrapper",
-        "    __wrapped__: (...) -> Element\n    def __call__(self, /, *args: CacheArgT, **kwargs: CacheArgT) -> Element:\n        \"\"\"Call self as a function.\"\"\"\n",
+        "    __wrapped__: Callable[dynamic, Element]\n    def __call__(self, /, *args: CacheArgT, **kwargs: CacheArgT) -> Element:\n        \"\"\"Call self as a function.\"\"\"\n",
         "    __wrapped__: Fn\n    __call__: Fn | ((*: CacheArg, **: CacheArg) -> Never)\n    \"\"\"Call self as a function.\"\"\"\n",
     ),
     (
         "cache",
-        "def cache[Element](user_function: (...) -> Element, /) -> _lru_cache_wrapper[Element]:",
+        "def cache[Element](user_function: Callable[dynamic, Element], /) -> _lru_cache_wrapper[Element]:",
         "def cache[Fn: (...) -> object](user_function: Fn, /) -> _lru_cache_wrapper[Fn]:",
     ),
     (
         "lru_cache",
-        "def lru_cache[Element](maxsize: 0 | False, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element, object]",
+        "def lru_cache[Element](maxsize: 0 | False, typed: bool = False) -> (Callable[dynamic, Element]) -> _lru_cache_wrapper[Element, object]",
         "def lru_cache[Fn: (...) -> object](maxsize: LiteralRange[None, 1] | False, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn, object]",
     ),
     (
         "lru_cache",
-        "def lru_cache[Element](maxsize: int? = 128, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element]",
+        "def lru_cache[Element](maxsize: int? = 128, typed: bool = False) -> (Callable[dynamic, Element]) -> _lru_cache_wrapper[Element]",
         "def lru_cache[Fn: (...) -> object](maxsize: int? = 128, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]",
     ),
     (
         "lru_cache",
-        "def lru_cache[Element](maxsize: (...) -> Element, typed: bool = False) -> _lru_cache_wrapper[Element]",
+        "def lru_cache[Element](maxsize: Callable[dynamic, Element], typed: bool = False) -> _lru_cache_wrapper[Element]",
         "def lru_cache[Fn: (...) -> object](maxsize: Fn, typed: bool = False) -> _lru_cache_wrapper[Fn]",
     ),
 ];
 
 /// our own `__get__` overload marker (distinct from functools' other `__get__`s),
 /// used to skip re-inserting on an already-converted tree
-const GET_MARKER: &str = "def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R, CacheArg]";
+const GET_MARKER: &str = "def __get__[S, Parameters: (...), R](self: _lru_cache_wrapper[(S, **Parameters) -> R, CacheArg]";
 
 /// the member the `__get__` overloads are inserted before (unique to `_lru_cache_wrapper`)
 const GET_ANCHOR: &str = "    def cache_info(self) -> _CacheInfo:";
@@ -122,7 +122,7 @@ impl Patch for FunctoolsCache {
                     start,
                     end: start,
                     replacement: "    def __get__(self, instance: None, owner: type | None = None) -> Self\n    \
-def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R, CacheArg], instance: S & CacheArg, owner: type | None = None) -> _lru_cache_wrapper[(**Parameters) -> R, CacheArg]\n\n"
+def __get__[S, Parameters: (...), R](self: _lru_cache_wrapper[(S, **Parameters) -> R, CacheArg], instance: S & CacheArg, owner: type | None = None) -> _lru_cache_wrapper[(**Parameters) -> R, CacheArg]\n\n"
                         .to_string(),
                 });
             }
@@ -167,7 +167,7 @@ from collections.abc import Hashable
 from typing_extensions import Self
 
 final class _lru_cache_wrapper[out Element, in CacheArgT = Hashable]:
-    __wrapped__: (...) -> Element
+    __wrapped__: Callable[dynamic, Element]
     def __call__(self, /, *args: CacheArgT, **kwargs: CacheArgT) -> Element:
         \"\"\"Call self as a function.\"\"\"
 
@@ -180,15 +180,15 @@ final class _lru_cache_wrapper[out Element, in CacheArgT = Hashable]:
 class cached_property[out Element]:
     def __get__(self, instance: object, owner: type | None = None) -> Element
 
-def lru_cache[Element](maxsize: 0 | False, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element, object]:
+def lru_cache[Element](maxsize: 0 | False, typed: bool = False) -> (Callable[dynamic, Element]) -> _lru_cache_wrapper[Element, object]:
     \"\"\"doc\"\"\"
-def lru_cache[Element](maxsize: int? = 128, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element]
-def lru_cache[Element](maxsize: (...) -> Element, typed: bool = False) -> _lru_cache_wrapper[Element]
-def cache[Element](user_function: (...) -> Element, /) -> _lru_cache_wrapper[Element]:
+def lru_cache[Element](maxsize: int? = 128, typed: bool = False) -> (Callable[dynamic, Element]) -> _lru_cache_wrapper[Element]
+def lru_cache[Element](maxsize: Callable[dynamic, Element], typed: bool = False) -> _lru_cache_wrapper[Element]
+def cache[Element](user_function: Callable[dynamic, Element], /) -> _lru_cache_wrapper[Element]:
     \"\"\"doc\"\"\"
 
 class _SingleDispatchMethodCallable[in out Element]:
-    __wrapped__: (...) -> Element
+    __wrapped__: Callable[dynamic, Element]
 ";
         let expected = "\
 \"\"\"doc\"\"\"
@@ -203,7 +203,7 @@ final class _lru_cache_wrapper[Fn: (...) -> object, in CacheArg = Hashable]:
     \"\"\"Call self as a function.\"\"\"
 
     def __get__(self, instance: None, owner: type | None = None) -> Self
-    def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R, CacheArg], instance: S & CacheArg, owner: type | None = None) -> _lru_cache_wrapper[(**Parameters) -> R, CacheArg]
+    def __get__[S, Parameters: (...), R](self: _lru_cache_wrapper[(S, **Parameters) -> R, CacheArg], instance: S & CacheArg, owner: type | None = None) -> _lru_cache_wrapper[(**Parameters) -> R, CacheArg]
 
     def cache_info(self) -> _CacheInfo:
         \"\"\"Report cache statistics\"\"\"
@@ -222,7 +222,7 @@ def cache[Fn: (...) -> object](user_function: Fn, /) -> _lru_cache_wrapper[Fn]:
     \"\"\"doc\"\"\"
 
 class _SingleDispatchMethodCallable[in out Element]:
-    __wrapped__: (...) -> Element
+    __wrapped__: Callable[dynamic, Element]
 ";
         assert_eq!(run(src), expected);
         // idempotent: the fragments are gone after the first pass

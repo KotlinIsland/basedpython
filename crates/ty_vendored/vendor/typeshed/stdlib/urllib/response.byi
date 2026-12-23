@@ -33,9 +33,9 @@ class addbase(tempfile._TemporaryFileWrapper[bytes]):
 class addclosehook(addbase):
     """Class to add a close hook to an open file."""
 
-    closehook: (...) -> object
-    hookargs: (*: dynamic)
-    init(self, fp: IO[bytes], closehook: (...) -> object, *hookargs: dynamic)
+    closehook: Callable[dynamic, object]
+    hookargs: (*dynamic)
+    init(self, fp: IO[bytes], closehook: Callable[dynamic, object], *hookargs: dynamic)
 
 class addinfo(addbase):
     """class to add an info() method to an open file."""

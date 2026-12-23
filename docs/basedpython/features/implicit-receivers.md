@@ -148,6 +148,6 @@ the receiver becomes the first positional parameter:
 | `int.(str) -> bytes`   | `Callable[[int, str], bytes]`                |
 | `int.(**P) -> str`     | `Callable[Concatenate[int, P], str]`         |
 | `int.(a: str) -> None` | a protocol with a matching `__call__` method |
-| `int.(...) -> str`     | `Callable[..., str]`                         |
+| `int.(...) -> str`     | `Top[Callable[..., str]]`                    |
 
 `by transpile --reverse` writes `Callable[[int], str]` as `(int) -> str`, without a receiver

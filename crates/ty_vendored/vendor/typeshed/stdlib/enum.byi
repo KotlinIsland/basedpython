@@ -447,7 +447,7 @@ class Enum(metaclass=EnumMeta):
         Returns format using actual value type unless __str__ has been overridden.
         """
 
-    override def __reduce_ex__(self, proto: Unused) -> (*: dynamic)
+    override def __reduce_ex__(self, proto: Unused) -> (*dynamic)
     if sys.version_info >= (3, 11):
         def __copy__(self) -> Self
         def __deepcopy__(self, memo: dynamic) -> Self
@@ -714,4 +714,4 @@ class auto:
 
 if sys.version_info >= (3, 11):
     def pickle_by_global_name(self: Enum, proto: int) -> str
-    def pickle_by_enum_name[EnumMemberT](self: EnumMemberT, proto: int) -> ((...) -> dynamic, (type[EnumMemberT], str))
+    def pickle_by_enum_name[EnumMemberT](self: EnumMemberT, proto: int) -> (Callable[dynamic, dynamic], (type[EnumMemberT], str))

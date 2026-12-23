@@ -304,6 +304,7 @@ fn assignment_targets_from_expr<'a>(
         Expr::Starred(ast::ExprStarred {
             ctx: ExprContext::Store,
             value,
+            is_annotated: _,
             range: _,
             node_index: _,
         }) => Box::new(iter::once(value.as_ref())),

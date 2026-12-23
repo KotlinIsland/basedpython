@@ -2282,6 +2282,21 @@ impl<'db> ProtocolInstanceType<'db> {
         })
     }
 
+    /// basedpython: the class a runtime test of a value against this protocol asks about, if it
+    /// has one. an `Iterable` on its own is every `Iterable[...]`, which is the class with nothing
+    /// known of its arguments
+    pub(super) fn runtime_test_class(self, db: &'db dyn Db) -> Option<ProtocolClass<'db>> {
+        match self.inner {
+            Protocol::FromClass(class) => Some(class),
+            Protocol::Materialized(materialized)
+                if materialized.materialization_kind(db) == MaterializationKind::Top =>
+            {
+                Some(materialized.origin(db))
+            }
+            Protocol::Materialized(_) | Protocol::Synthesized(_) => None,
+        }
+    }
+
     /// Return the class that defines this protocol, if it is class-backed.
     pub(super) fn class_origin(self, db: &'db dyn Db) -> Option<ProtocolClass<'db>> {
         match self.inner {

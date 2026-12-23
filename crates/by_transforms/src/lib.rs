@@ -2448,12 +2448,13 @@ pub fn reverse_transpile(source: &str, config: &Config) -> Result<String, String
         reverse_transforms::decorated_type::DecoratedTypeReverse::new(src, &model);
     let mut optional_rev = reverse_transforms::optional_type::OptionalTypeReverse::new(src, &model);
     let mut dynamic_keyword_rev =
-        reverse_transforms::dynamic_keyword::DynamicKeywordReverse::new(&model);
+        reverse_transforms::dynamic_keyword::DynamicKeywordReverse::new(src, &model);
     let mut literal_string_rev =
         reverse_transforms::literal_string::LiteralStringReverse::new(&model);
     let mut type_is_rev = reverse_transforms::type_is::TypeIsReverse::new(src, &model);
     let mut identity_rev = reverse_transforms::identity_swap::IdentitySwapReverse::new(src);
-    let mut tuple_type = reverse_transforms::tuple_type::TupleTypeReverse::new(src, &model);
+    let mut tuple_type =
+        reverse_transforms::tuple_type::TupleTypeReverse::new(src, &model, config.is_stub);
     let mut unpack = reverse_transforms::unpack::UnpackReverse::new(src, &model);
     let mut overload = reverse_transforms::overload::OverloadReverse::new(src);
     let mut modifiers_rev =
@@ -2519,7 +2520,7 @@ pub fn reverse_transpile(source: &str, config: &Config) -> Result<String, String
         unique_loop_bindings_rev.visit_stmt(stmt);
         // `callable` rewrites callable annotations to the arrow form. it runs
         // for stubs too, but in a restricted "stub" mode (set above) that only
-        // touches the gradual `Callable[..., R]` form — the `Callable[[A, B],
+        // rewrites the gradual `Callable[..., R]` form — the `Callable[[A, B],
         // R]` list form is left intact, since ty's native basedpython parser
         // can't carry `Unpack[Ts]`/`*Ts` through the arrow and stubs would
         // lose generic callable info
@@ -2560,11 +2561,18 @@ pub fn reverse_transpile(source: &str, config: &Config) -> Result<String, String
             .into_iter()
             .map(|(range, text)| Fix::safe_edit(Edit::range_replacement(text, range))),
     );
+    // the stars of `*args: *dynamic` go in front of the `dynamic`, and a run of `*args` takes the
+    // tuple it is written as along, so these come ahead of what rewrites either
+    fixes.extend(unpack.edits);
     fixes.extend(dynamic_keyword_rev.edits);
+    fixes.extend(reverse_transforms::value_type::value_type_edits(
+        src,
+        module.suite(),
+        &model,
+    ));
     fixes.extend(literal_string_rev.edits);
     fixes.extend(type_is_rev.edits);
     fixes.extend(identity_rev.edits);
-    fixes.extend(unpack.edits);
     fixes.extend(tuple_type.edits);
     fixes.extend(overload.edits);
     fixes.extend(modifiers_rev.edits);

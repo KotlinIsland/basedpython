@@ -1,16 +1,20 @@
 use ruff_diagnostics::{Edit, Fix};
-use ruff_python_ast::{Expr, ExprSubscript, ExprTuple, Stmt, UnaryOp};
+use ruff_python_ast::{
+    AtomicNodeIndex, Expr, ExprCallableType, ExprSubscript, ExprTuple, Stmt, UnaryOp,
+};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::Config;
 use crate::transforms::ast_driver::{Fragment, PassContext, TypeAwarePass};
-use crate::transforms::callable::CallableSyntax;
+use crate::transforms::callable::{
+    CallableSyntax, ParameterListElements, unsaid_parameter_lists, written_parameter_lists,
+};
 use crate::transforms::quotes::WrittenQuotes;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::{
-    ListedParameter, Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type,
-    listed_parameter, walk_type_positions,
+    Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, keyword_field_value,
+    subscript_arguments, walk_type_positions,
 };
 use crate::type_info::TypeInfo;
 
@@ -32,6 +36,8 @@ pub(crate) struct TupleLiteralType<'src> {
     templates: Vec<(TextRange, Vec<Fragment>)>,
     /// set when a parameter list was written with an `Any`
     needs_any_import: bool,
+    /// set when a parameter list was written with a `Concatenate`
+    needs_concatenate_import: bool,
     source: &'src str,
 }
 
@@ -55,6 +61,7 @@ impl<'src> TupleLiteralType<'src> {
             edits: Vec::new(),
             templates: Vec::new(),
             needs_any_import: false,
+            needs_concatenate_import: false,
             source,
         }
     }
@@ -63,25 +70,22 @@ impl<'src> TupleLiteralType<'src> {
     /// `[int, Any]`, each type it writes passed through where it stands
     fn parameter_spec_list(&mut self, parameters: &ExprTuple) -> Vec<Fragment> {
         if let Some(last) = parameters.elts.last()
-            && parameters.parameter_slash().is_none()
-            && parameters.parameter_star().is_none()
-            && parameters.elts.iter().all(|parameter| {
-                matches!(listed_parameter(parameter), Some(ListedParameter::Type(_)))
-            })
+            && !parameters.has_parameter_shape()
         {
             return self.bracketed_types(parameters, last);
         }
-        let mut listed = Vec::with_capacity(parameters.elts.len());
-        for parameter in parameters.elts.iter().filter_map(listed_parameter) {
-            listed.push(match parameter {
-                ListedParameter::Type(ty) => Fragment::Src(ty.range()),
-                ListedParameter::Any => {
-                    self.needs_any_import = true;
-                    Fragment::Lit(self.written.imported("typing", "Any"))
-                }
-            });
-        }
-        list_of(listed)
+        let elements = ParameterListElements::of(parameters, self.types);
+        self.needs_any_import |= elements.types.contains(&None);
+        self.needs_concatenate_import |= elements.is_open;
+        let (open, close) = elements.enclosure(self.written);
+        enclosed(
+            open,
+            elements.types.iter().map(|ty| match ty {
+                Some(ty) => Fragment::Src(ty.range()),
+                None => Fragment::Lit(self.written.imported("typing", "Any")),
+            }),
+            close,
+        )
     }
 
     /// `(int, str)` as `[int, str]`, with the comments and line breaks it is written with. the
@@ -116,12 +120,9 @@ impl<'src> TupleLiteralType<'src> {
             Expr::BinOp(binary) => {
                 self.holds_tuple_type(&binary.left) || self.holds_tuple_type(&binary.right)
             }
-            Expr::Subscript(subscript) => match subscript.slice.as_ref() {
-                Expr::Tuple(arguments) if !arguments.parenthesized => {
-                    arguments.elts.iter().any(|e| self.holds_tuple_type(e))
-                }
-                slice => self.holds_tuple_type(slice),
-            },
+            Expr::Subscript(subscript) => subscript_arguments(&subscript.slice)
+                .iter()
+                .any(|argument| self.holds_tuple_type(keyword_field_value(argument))),
             _ => false,
         }
     }
@@ -157,11 +158,18 @@ impl TypeExprVisitor for TupleLiteralType<'_> {
         if let Expr::Subscript(s) = expr {
             // a tuple given to a `ParamSpec` is a parameter list, `C[(int, str), R]`, rather than
             // a tuple type
-            let parameter_lists = self.types.parameter_list_arguments(s);
-            if !parameter_lists.is_empty() {
-                for parameters in parameter_lists {
+            let written = written_parameter_lists(s, self.types);
+            let unsaid = unsaid_parameter_lists(s, self.types);
+            if !written.is_empty() || !unsaid.is_empty() {
+                for parameters in written {
                     let list = self.parameter_spec_list(parameters);
                     self.templates.push((parameters.range(), list));
+                }
+                for parameters in unsaid.iter().filter(|unsaid| unsaid.is_tuple_expr()) {
+                    self.edits.push(Fix::safe_edit(Edit::range_replacement(
+                        "...".to_owned(),
+                        parameters.range(),
+                    )));
                 }
                 return Recurse::Descend;
             }
@@ -235,9 +243,14 @@ impl TypeAwarePass for TupleLiteralTypePass<'_> {
             &type_substitutions,
         );
         walk_type_positions(stmts, Some(types), &mut inner);
-        if inner.needs_any_import {
-            ctx.required_imports
-                .push(self.written.import_from("typing", &["Any"]));
+        for (needed, name) in [
+            (inner.needs_any_import, "Any"),
+            (inner.needs_concatenate_import, "Concatenate"),
+        ] {
+            if needed {
+                ctx.required_imports
+                    .push(self.written.import_from("typing", &[name]));
+            }
         }
         ctx.template_edits.append(&mut inner.templates);
         for fix in inner.edits {
@@ -268,45 +281,76 @@ pub(crate) fn is_tuple_type(tuple: &ExprTuple) -> bool {
     tuple.parenthesized && !tuple.is_anon_named_tuple
 }
 
-/// whether a parameter-shape tuple element is a `*: *Args` variadic — one whose annotation is
-/// itself an unpack, and so names the whole run of fields rather than typing each one
-pub(crate) fn is_unpacked_variadic(element: &Expr) -> bool {
-    let Expr::Named(named) = element else {
-        return false;
-    };
-    matches!(named.target.as_ref(), Expr::Starred(starred) if !starred.value.is_starred_expr())
-        && named.value.is_starred_expr()
-}
-
 /// `(int, name: str)`, a `Callable` parameter list written as a tuple, as python's list
 /// `[int, str]`, each parameter's type passed through where it stands
 fn callable_parameter_list(parameters: &ExprTuple) -> Vec<Fragment> {
-    list_of(
+    enclosed(
+        "[".to_owned(),
         parameters
             .elts
             .iter()
             .filter_map(callable_parameter_type)
             .map(|ty| Fragment::Src(ty.range())),
+        "]",
     )
 }
 
-/// a list display of `elements`
-fn list_of(elements: impl IntoIterator<Item = Fragment>) -> Vec<Fragment> {
-    let mut fragments = vec![Fragment::Lit("[".to_owned())];
+/// `elements` with commas between them, after `open` and before `close`
+fn enclosed(
+    open: String,
+    elements: impl IntoIterator<Item = Fragment>,
+    close: &str,
+) -> Vec<Fragment> {
+    let mut fragments = vec![Fragment::Lit(open)];
     for (index, element) in elements.into_iter().enumerate() {
         if index > 0 {
             fragments.push(Fragment::Lit(", ".to_owned()));
         }
         fragments.push(element);
     }
-    fragments.push(Fragment::Lit("]".to_owned()));
+    fragments.push(Fragment::Lit(close.to_owned()));
     fragments
 }
 
 /// the parameters and return of `Callable[(int, str), R]`, where basedpython writes the
-/// parameter list as a tuple. which value is `Callable` is the checker's answer, however it is
-/// spelled
+/// parameter list as a tuple that python's list has a place for each parameter of. one with a
+/// variadic is a [`callable_form_arrow`]
 pub(crate) fn callable_tuple_parameters<'a>(
+    types: &dyn TypeInfo,
+    subscript: &'a ExprSubscript,
+) -> Option<(&'a ExprTuple, &'a Expr)> {
+    callable_form_tuple(types, subscript).filter(|(parameters, _)| {
+        parameters
+            .elts
+            .iter()
+            .all(|parameter| callable_parameter_type(parameter).is_some())
+    })
+}
+
+/// `Callable[(int, *: str), R]` as the `(int, *: str) -> R` it is the same type as, where
+/// python's list has no place for one of its parameters
+pub(crate) fn callable_form_arrow(
+    types: &dyn TypeInfo,
+    subscript: &ExprSubscript,
+) -> Option<ExprCallableType> {
+    let (parameters, returns) = callable_form_tuple(types, subscript)?;
+    parameters
+        .elts
+        .iter()
+        .any(|parameter| callable_parameter_type(parameter).is_none())
+        .then(|| ExprCallableType {
+            receiver: None,
+            args: parameters.elts.clone(),
+            returns: Box::new(returns.clone()),
+            range: subscript.range,
+            node_index: AtomicNodeIndex::NONE,
+            callable_shape: parameters.callable_shape.clone(),
+        })
+}
+
+/// the parameters and return of a `Callable` whose parameter list is written as a tuple. which
+/// value is `Callable` is the checker's answer, however it is spelled
+fn callable_form_tuple<'a>(
     types: &dyn TypeInfo,
     subscript: &'a ExprSubscript,
 ) -> Option<(&'a ExprTuple, &'a Expr)> {
@@ -797,11 +841,12 @@ mod tests {
 
     #[test]
     fn callable_with_variadic_tuple_params() {
-        // `*: T` in callable params is dropped — Callable's list form has
-        // no variadic slot
-        check(
-            "from typing import Callable\nb: Callable[(int, *: str), int]\n",
-            "from typing import Callable\nb: Callable[[int], int]\n",
+        // a `Callable` list has no place for `*: T`, so the type is written as the arrow is
+        let callable =
+            transpile("b: Callable[(int, *: str), int]\n", &Config::test_default()).unwrap();
+        assert!(
+            callable.contains("def __call__(self, _0: \"int\", *args: \"str\") -> \"int\": ..."),
+            "{callable}"
         );
     }
 

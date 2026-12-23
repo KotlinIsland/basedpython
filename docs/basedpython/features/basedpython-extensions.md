@@ -59,6 +59,7 @@ whichever of the two made it
 | `Overlapping[T]`                                  | [a parameter that overlaps `T`](overlapping.md) | a marker that can be subscripted                         |
 | `UnsafeUnion[A, B]`                               | [a union usable as either](unsafe-union.md)     | a marker that can be subscripted                         |
 | `TypeInfo`                                        | [the argument of a type function](type-def.md)  | a class with instances only in the body of a `type def`  |
+| `Repeating[T]`                                    | [any number of `T`](explicit-gradual.md)        | a marker that can be subscripted                         |
 | `Yield`                                           | [what a generator suppresses](exceptions.md)    | a class nothing is an instance of                        |
 | `Unknown`                                         | the type of a value the checker could not infer | a marker that can be subscripted                         |
 

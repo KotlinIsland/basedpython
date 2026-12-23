@@ -117,6 +117,17 @@ impl<'db> ProtocolClass<'db> {
         ProtocolClass(ClassType::Generic(alias)).interface(db)
     }
 
+    /// basedpython: the members a runtime test against this class asks about. a specialization
+    /// that is the top of its class, `A[*]`, reads and writes a member as different types: an
+    /// `a: T` reads as `object` and takes no value at all, where `A[object]` takes any
+    pub(super) fn runtime_test_interface(self, db: &'db dyn Db) -> ProtocolInterfaceView<'db> {
+        let materialization = match *self {
+            ClassType::Generic(alias) => alias.specialization(db).materialization_kind(db),
+            ClassType::NonGeneric(_) => None,
+        };
+        ProtocolInterfaceView::new(self.unmaterialized_interface(db), materialization)
+    }
+
     /// Walk the effective non-method member types declared by this protocol.
     ///
     /// Method relations have their own declaration-based recursion guard. Keeping them out of this
@@ -1260,9 +1271,10 @@ impl<'db> ProtocolInterface<'db> {
         let mut pending = Vec::with_capacity(packs.len());
         for pack in packs {
             let pack = pack.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor);
-            match pack.keyword_pack_fields(db) {
-                Some(fields) => {
-                    for (name, field_ty) in fields {
+            match pack.keyword_pack(db) {
+                // the fields a `**=T` stands for have no names, so no member can be asked for
+                Some(pack) => {
+                    for (name, field_ty) in pack.fields {
                         members.insert(
                             name.clone(),
                             ProtocolMemberData::from_inline(
@@ -2871,12 +2883,10 @@ impl<'a, 'db> ProtocolMember<'a, 'db> {
             .write()
             .and_then(|write| write.requirement(db, env, None))
             .and_then(|requirement| requirement.accepted_type());
-        let ty = read.or(write)?;
-        Some(ReifiedMember::Attribute {
-            ty,
-            readable: read.is_some(),
-            writable: write.is_some(),
-        })
+        if read.is_none() && write.is_none() {
+            return None;
+        }
+        Some(ReifiedMember::Attribute { read, write })
     }
 }
 
@@ -2884,12 +2894,11 @@ impl<'a, 'db> ProtocolMember<'a, 'db> {
 /// runtime check against a value's annotations (see
 /// [`ProtocolMember::reified_member_shape`])
 pub(super) enum ReifiedMember<'db> {
-    /// a data member: its instance-access type, and whether that access is
-    /// readable (covariant) and writable (contravariant)
+    /// a data member: the type a read of it gives (checked covariantly), and the type a
+    /// write to it takes (checked contravariantly), of which it has at least one
     Attribute {
-        ty: Type<'db>,
-        readable: bool,
-        writable: bool,
+        read: Option<Type<'db>>,
+        write: Option<Type<'db>>,
     },
     /// a method member: the specialized positional parameter types (after
     /// `self`, each checked contravariantly) and the specialized return type

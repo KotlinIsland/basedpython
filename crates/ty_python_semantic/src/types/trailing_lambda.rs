@@ -557,7 +557,8 @@ pub(crate) fn trailing_lambda_unbindable_parameters<'db>(
 ) -> Option<UnbindableParameters> {
     let signature = callback_signature(db, callee)?;
     let parameters = signature.parameters();
-    if parameters.is_gradual() {
+    // a callback nothing is known about takes any function, and so any block
+    if parameters.is_gradual() || parameters.is_top() {
         return None;
     }
     let bound_implicitly = usize::from(declares_receiver(signature));

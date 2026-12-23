@@ -344,7 +344,7 @@ class Widget(tkinter.Widget):
         then it will be invoked with *args, **kw if the widget state
         matches statespec. statespec is expected to be a sequence.
         """
-    def instate[Parameters: (*: *, **: *), Element](
+    def instate[Parameters: (...), Element](
         self, statespec: Sequence[str], callback: (**Parameters) -> Element, *args: *Parameters, **kw: **Parameters
     ) -> False | Element
 
@@ -1647,7 +1647,7 @@ class Scrollbar(Widget, tkinter.Scrollbar):
         master: tkinter.Misc? = None,
         *,
         class_: str = "",
-        command: (...) -> (int | float, int | float)? | str = "",
+        command: Callable[dynamic, (int | float, int | float)]? | str = "",
         cursor: tkinter._Cursor = "",
         name: str = ...,
         orient: "horizontal" | "vertical" = "vertical",
@@ -1669,7 +1669,7 @@ class Scrollbar(Widget, tkinter.Scrollbar):
         self,
         cnf: dict[str, dynamic]? = None,
         *,
-        command: (...) -> (int | float, int | float)? | str = ...,
+        command: Callable[dynamic, (int | float, int | float)]? | str = ...,
         cursor: tkinter._Cursor = ...,
         orient: "horizontal" | "vertical" = ...,
         style: str = ...,
@@ -1694,7 +1694,7 @@ class Scrollbar(Widget, tkinter.Scrollbar):
         self,
         cnf: dict[str, dynamic]? = None,
         *,
-        command: (...) -> (int | float, int | float)? | str = ...,
+        command: Callable[dynamic, (int | float, int | float)]? | str = ...,
         cursor: tkinter._Cursor = ...,
         orient: "horizontal" | "vertical" = ...,
         style: str = ...,
@@ -2181,7 +2181,7 @@ class Treeview(Widget, tkinter.XView, tkinter.YView):
         id: str | int = ...,  # same as iid
         text: str = ...,
         image: tkinter._Image | str = ...,
-        values: list[dynamic] | (*: dynamic) = ...,
+        values: list[dynamic] | (*dynamic) = ...,
         open: bool = ...,
         tags: str | list[str] | (*: str) = ...,
     ) -> str:
@@ -2208,7 +2208,7 @@ class Treeview(Widget, tkinter.XView, tkinter.YView):
         values as given by kw.
         """
     def item(self, item: str | int, option: "image") -> (str,) | ""
-    def item(self, item: str | int, option: "values") -> (*: dynamic) | ""
+    def item(self, item: str | int, option: "values") -> (*dynamic) | ""
     def item(self, item: str | int, option: "open") -> bool  # actually 0 or 1
     def item(self, item: str | int, option: "tags") -> (*: str) | ""
     def item(self, item: str | int, option: str) -> dynamic
@@ -2220,7 +2220,7 @@ class Treeview(Widget, tkinter.XView, tkinter.YView):
         *,
         text: str = ...,
         image: tkinter._Image | str = ...,
-        values: list[dynamic] | (*: dynamic) | "" = ...,
+        values: list[dynamic] | (*dynamic) | "" = ...,
         open: bool = ...,
         tags: str | list[str] | (*: str) = ...,
     ) -> None

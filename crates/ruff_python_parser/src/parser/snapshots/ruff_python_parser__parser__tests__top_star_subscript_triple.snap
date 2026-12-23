@@ -49,6 +49,7 @@ ModModule {
                                                 },
                                             ),
                                             ctx: Load,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Starred(
@@ -64,6 +65,7 @@ ModModule {
                                                 },
                                             ),
                                             ctx: Load,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Starred(
@@ -79,6 +81,7 @@ ModModule {
                                                 },
                                             ),
                                             ctx: Load,
+                                            is_annotated: false,
                                         },
                                     ),
                                 ],

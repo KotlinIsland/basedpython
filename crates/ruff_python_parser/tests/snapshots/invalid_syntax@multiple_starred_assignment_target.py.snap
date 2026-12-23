@@ -34,6 +34,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Starred(
@@ -49,6 +50,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                 ],
@@ -119,6 +121,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Starred(
@@ -134,6 +137,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                 ],
@@ -199,6 +203,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Starred(
@@ -214,6 +219,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Name(
@@ -301,6 +307,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Starred(
@@ -316,6 +323,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Name(
@@ -398,6 +406,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Starred(
@@ -413,6 +422,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Store,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Tuple(
@@ -433,6 +443,7 @@ Module(
                                                             },
                                                         ),
                                                         ctx: Store,
+                                                        is_annotated: false,
                                                     },
                                                 ),
                                                 Starred(
@@ -448,6 +459,7 @@ Module(
                                                             },
                                                         ),
                                                         ctx: Store,
+                                                        is_annotated: false,
                                                     },
                                                 ),
                                             ],

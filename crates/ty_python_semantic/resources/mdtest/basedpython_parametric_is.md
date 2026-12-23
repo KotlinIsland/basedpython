@@ -235,14 +235,18 @@ assert not g(Own())
 ## variance is respected
 
 `a is C[args]` means `type(a) <: C[args]`, so it follows `C`'s declared variance. With a covariant
-`out T`, `A[int]` is an `A[object]` (because `int <: object`), so an `A[int]` passes the test.
+`out T`, `A[bool]` is an `A[int]` (because `bool <: int`), so an `A[bool]` passes the test. Every
+`A` is an `A[object]`, which is what `A` on its own means, so that test is of the class alone.
 
 ```by
 class A[out T]:
     def __init__(self): ...
 
+def e(a: A[bool]) -> bool:
+    return a is A[int]
+
 def f(a: A[int]) -> bool:
-    return a is A[object]
+    return a is A[object]  # error: [redundant-type-test]
 
 def g(a: A[object]) -> bool:
     return a is A[int]
@@ -290,6 +294,9 @@ variance wins, so these behave exactly as the unprojected forms do:
 ```by
 class C[out T]:
     def __init__(self): ...
+
+def e(c: C[bool]) -> bool:
+    return c is C[out int]
 
 def f(c: C[int]) -> bool:
     return c is C[out object]
@@ -932,6 +939,78 @@ error.
 ```by
 def f(y: object) -> bool:
     return y is int
+```
+
+## a bare target asks only about the class
+
+Whatever the class's type parameters are, a generic on its own holds every instance of the class, so
+nothing about the arguments is asked and there is nothing a value could fail to record:
+
+```by
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+
+class Bounded[out T: int]
+class Contravariant[in T]
+class Mixed[K, out V]
+class Pack[*Ts]
+class Parameters[P: (...)]
+
+type Alias = tuple
+
+def f(x: object):
+    x is tuple  # ok
+    x is Alias  # ok
+    x is frozenset  # ok
+    x is Sequence  # ok
+    x is Mapping  # ok
+    x is Iterable  # ok
+    x is Iterator  # ok
+    x is Collection  # ok
+    x is Bounded  # ok
+    x is Contravariant  # ok
+    x is Mixed  # ok
+    x is Pack  # ok
+    x is Parameters  # ok
+
+def g(x: object):
+    x is tuple | None  # ok
+    x is frozenset | None  # ok
+    x is Iterable | None  # ok
+    x is Mixed | None  # ok
+    x is Callable | None  # ok
+```
+
+A cast to one drops nothing, since no argument was written:
+
+```by
+def k(x: object):
+    x cast? tuple  # ok
+    x cast? frozenset | None  # ok
+    x cast? frozenset[int]  # error: [erased-cast-argument]
+```
+
+Python refuses an `isinstance` against a protocol that is not `@runtime_checkable`, so a bare one is
+tested by its members, and rejected where they have nothing to test:
+
+```by
+from typing import Protocol
+
+class Data[T](Protocol):
+    a: T
+
+def p(x: object):
+    x is Data  # ok
+    x is Data | None  # ok
+```
+
+So is a specialization that every instance of the class has:
+
+```by
+def h(x: object):
+    x is frozenset[*]  # ok
+    x is (*: object)  # ok
+    x is list[*]  # ok
+    x is frozenset[int]  # error: [erased-type-check]
 ```
 
 ## a test that can never hold is reported
@@ -1633,8 +1712,8 @@ def chk[T](x: object) -> bool:
     return x is T
 
 assert chk[V[()]](V[()]())
-assert chk[V[*tuple[int, ...]]](V[int, int]())
-assert not chk[V[*tuple[int, ...]]](V[int, str]())
+assert chk[V[*=int]](V[int, int]())
+assert not chk[V[*=int]](V[int, str]())
 assert chk[Out[str]](Out[LiteralString]())
 assert chk[Out[LiteralString]](Out["a"]())
 

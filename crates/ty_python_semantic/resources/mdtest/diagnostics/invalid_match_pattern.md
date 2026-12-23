@@ -344,7 +344,7 @@ the subpattern nothing to read.
 
 ```by
 class Variadic:
-    __match_args__: tuple[str, ...] = ()
+    __match_args__: (*: str) = ()
 
 def describe(variadic: Variadic) -> None:
     match variadic:
@@ -368,7 +368,7 @@ fewer positions than the class has.
 
 ```by
 class Variadic:
-    __match_args__: tuple[str, ...] = ()
+    __match_args__: (*: str) = ()
 
 def describe(variadic: Variadic) -> None:
     match variadic:

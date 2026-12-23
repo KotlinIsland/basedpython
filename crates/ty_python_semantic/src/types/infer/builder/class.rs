@@ -717,7 +717,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
     /// in value position and yields `Unknown`, which as a base makes the class assignable
     /// to every type. so resolve the base as a type expression, exactly as the transpiler
     /// lowers it, and hand back the class the resulting instance is an instance of, which
-    /// is the shape a base list needs.
+    /// is the shape a base list needs. the same goes for a tuple that unpacks a type, `(int,
+    /// *dynamic)`, whose element is no value to iterate.
     ///
     /// returns `None` for every base this does not apply to, leaving the caller's ordinary
     /// value inference to run
@@ -732,7 +733,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let ast::Expr::Tuple(tuple) = base else {
             return None;
         };
-        if !tuple.has_parameter_shape() {
+        if !tuple.has_parameter_shape() && !tuple.iter().any(ast::Expr::is_starred_expr) {
             return None;
         }
         let previous_deferred_state = if deferred {

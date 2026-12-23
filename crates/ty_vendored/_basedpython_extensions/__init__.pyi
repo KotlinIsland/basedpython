@@ -131,6 +131,24 @@ def h(a: Any):
 ```
 """
 
+Repeating: _SpecialForm
+"""
+`Repeating[T]` is any number of `T`, including none. It is an element of a `tuple`, or a type
+argument of a type parameter pack:
+
+```python
+def f(a: tuple[int, Repeating[str]]):
+    ...
+
+f((1,))            # ok
+f((1, "a", "b"))   # ok
+f((1, 2))          # error: `int` is not a `str`
+```
+
+It says what `*tuple[T, ...]` does, and stands in for it where `explicit-gradual` is on, which
+takes `...` to be nothing but an unknown parameter list.
+"""
+
 LiteralRange: _SpecialForm
 """
 `LiteralRange[start, stop]` is the set of exact `int` values `v` with `start <= v < stop`. The

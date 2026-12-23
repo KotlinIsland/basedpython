@@ -150,6 +150,7 @@ fn collect_nested_args(min_max: MinMax, args: &[Expr], semantic: &SemanticModel)
                             let new_arg = Expr::Starred(ast::ExprStarred {
                                 value: Box::new(arg.clone()),
                                 ctx: ast::ExprContext::Load,
+                                is_annotated: false,
                                 range: TextRange::default(),
                                 node_index: ruff_python_ast::AtomicNodeIndex::NONE,
                             });

@@ -45,6 +45,7 @@ Module(
                                                         },
                                                     ),
                                                     ctx: Store,
+                                                    is_annotated: false,
                                                 },
                                             ),
                                             pattern: MatchValue(
@@ -97,6 +98,7 @@ Module(
                                                         },
                                                     ),
                                                     ctx: Store,
+                                                    is_annotated: false,
                                                 },
                                             ),
                                             pattern: MatchValue(
@@ -150,6 +152,7 @@ Module(
                                                         },
                                                     ),
                                                     ctx: Store,
+                                                    is_annotated: false,
                                                 },
                                             ),
                                             pattern: MatchValue(
@@ -203,6 +206,7 @@ Module(
                                                         },
                                                     ),
                                                     ctx: Store,
+                                                    is_annotated: false,
                                                 },
                                             ),
                                             pattern: MatchValue(

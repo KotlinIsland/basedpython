@@ -10745,6 +10745,10 @@ pub struct ExprStarred {
     pub range: ruff_text_size::TextRange,
     pub value: Box<Expr>,
     pub ctx: crate::ExprContext,
+    /// basedpython: when true, the star declares any number of items of the type `value` holds rather than
+    /// unpacking `value` — an anonymous variadic `*: T` in a parameter shape, or `*=T` in a subscript. the keyword forms
+    /// `**: T` and `**=T` set it on the outer of their two nested nodes
+    pub is_annotated: bool,
 }
 
 /// See also [Name](https://docs.python.org/3/library/ast.html#ast.Name)
@@ -12024,6 +12028,7 @@ impl ExprStarred {
         let ExprStarred {
             value,
             ctx: _,
+            is_annotated: _,
             range: _,
             node_index: _,
         } = self;

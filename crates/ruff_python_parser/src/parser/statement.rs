@@ -532,6 +532,16 @@ fn property_decl_type(annotation: &Expr) -> Option<Expr> {
     declaration_annotation_type(annotation).cloned()
 }
 
+/// basedpython: whether `annotation` is `TypeAlias`, bare or qualified, which makes the value it
+/// annotates a type
+fn names_type_alias(annotation: &Expr) -> bool {
+    match annotation {
+        Expr::Name(name) => name.id == "TypeAlias",
+        Expr::Attribute(attribute) => attribute.attr.as_str() == "TypeAlias",
+        _ => false,
+    }
+}
+
 /// Calls `report` for every part of `expr` that cannot be assigned to.
 fn walk_invalid_assignment_targets<'a>(expr: &'a Expr, report: &mut dyn FnMut(&'a Expr)) {
     match expr {
@@ -2148,7 +2158,11 @@ impl<'src> Parser<'src> {
         let name = self.parse_identifier();
         self.check_visibility_placement(visibility, TextRange::new(start, name.range.start()));
         self.bump(TokenKind::Colon); // consume ":"
-        let annotation_expr = self.parse_yield_or_star_expressions().expr;
+        let annotation_expr = self
+            .parse_conditional_expression_or_higher_impl(
+                ExpressionContext::default().with_in_type_expression(),
+            )
+            .expr;
         let assigned = self
             .eat(TokenKind::Equal)
             .then(|| Box::new(self.parse_declaration_value()));
@@ -4721,11 +4735,20 @@ impl<'src> Parser<'src> {
             // basedpython: a statement expression may supply the value, as for a plain
             // assignment, and its keyword does not otherwise start an expression
             if self.at_expr() || (self.options.is_basedpython && self.at_statement_expression()) {
+                // basedpython: the value of `X: TypeAlias = …` is a type, so `(*T)` in it is a
+                // tuple type, as it is in `type X = …`
+
                 // test_err ann_assign_stmt_invalid_value
                 // x: Any = *a and b
                 // x: Any = x := 1
                 // x: list = [x, *a | b, *a or b]
-                let value = self.parse_yield_or_star_expressions();
+                let value = if self.options.is_basedpython && names_type_alias(&annotation.expr) {
+                    self.parse_expression_list(
+                        ExpressionContext::starred_bitwise_or().with_in_type_expression(),
+                    )
+                } else {
+                    self.parse_yield_or_star_expressions()
+                };
                 // basedpython: `a: T = f:` + suite, as for a plain assignment
                 Some(Box::new(
                     self.try_parse_trailing_lambda_value(value, std::slice::from_ref(&target.expr))
@@ -9349,7 +9372,7 @@ impl<'src> Parser<'src> {
     ///
     /// The caller is responsible for having reported [`Parser::error_if_not_basedpython`], since
     /// the message naming the construct differs per position.
-    fn parse_double_starred_type_expression(&mut self) -> Expr {
+    pub(super) fn parse_double_starred_type_expression(&mut self) -> Expr {
         let star_start = self.node_start();
         self.bump(TokenKind::DoubleStar);
         let inner = self.parse_conditional_expression_or_higher().expr;
@@ -9358,10 +9381,12 @@ impl<'src> Parser<'src> {
             value: Box::new(Expr::Starred(ast::ExprStarred {
                 value: Box::new(inner),
                 ctx: ExprContext::Load,
+                is_annotated: false,
                 range: inner_range,
                 node_index: AtomicNodeIndex::NONE,
             })),
             ctx: ExprContext::Load,
+            is_annotated: false,
             range: self.node_range(star_start),
             node_index: AtomicNodeIndex::NONE,
         })

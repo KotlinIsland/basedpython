@@ -49,7 +49,7 @@ class DummyProcess(threading.Thread):
         def __init__(
             self,
             group: dynamic = None,
-            target: (...) -> object? = None,
+            target: Callable[dynamic, object]? = None,
             name: str? = None,
             args: Iterable[dynamic] = (),
             kwargs: Mapping[str, dynamic]? = None,
@@ -58,7 +58,7 @@ class DummyProcess(threading.Thread):
         def __init__(
             self,
             group: dynamic = None,
-            target: (...) -> object? = None,
+            target: Callable[dynamic, object]? = None,
             name: str? = None,
             args: Iterable[dynamic] = (),
             kwargs: Mapping[str, dynamic]? = {},
@@ -79,7 +79,7 @@ class Value:
 
 def Array(typecode: dynamic, sequence: Sequence[dynamic], lock: dynamic = True) -> array.array[dynamic]
 def Manager() -> dynamic
-def Pool(processes: int? = None, initializer: (...) -> object? = None, initargs: Iterable[dynamic] = ()) -> dynamic
+def Pool(processes: int? = None, initializer: Callable[dynamic, object]? = None, initargs: Iterable[dynamic] = ()) -> dynamic
 def active_children() -> list[dynamic]
 
 current_process = threading.current_thread

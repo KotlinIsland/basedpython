@@ -26,6 +26,14 @@ use crate::{
 };
 use ty_python_core::definition::Definition;
 
+/// basedpython: what a specialized keyword-variadic pack holds, as `A[foo=int, **=str]` writes it
+pub(crate) struct KeywordPack<'db> {
+    /// the `name`/`type` fields in declaration order
+    pub(crate) fields: Vec<(&'db Name, Type<'db>)>,
+    /// the `**` parameter standing for any number of fields under other names, `**=str`
+    pub(crate) rest: Option<&'db Parameter<'db>>,
+}
+
 impl<'db> Type<'db> {
     pub(super) fn function_like_kind(self, db: &'db dyn Db) -> Option<CallableTypeKind> {
         match self {
@@ -195,11 +203,21 @@ impl<'db> Type<'db> {
     ///
     /// Returns `None` for anything that is not a fully specialized pack — a value that isn't a
     /// parameter-list callable at all, or one whose parameters aren't all keyword-only (an
-    /// unspecialized, gradual, or unknown pack).
+    /// unspecialized, gradual, or unknown pack, or one with a [rest](KeywordPack::rest)).
     pub(crate) fn keyword_pack_fields(
         self,
         db: &'db dyn Db,
     ) -> Option<Vec<(&'db Name, Type<'db>)>> {
+        self.keyword_pack(db)
+            .filter(|pack| pack.rest.is_none())
+            .map(|pack| pack.fields)
+    }
+
+    /// If this is the value bound to a basedpython keyword-variadic pack, returns what the pack
+    /// holds.
+    ///
+    /// Returns `None` for an unspecialized, gradual, or unknown pack.
+    pub(crate) fn keyword_pack(self, db: &'db dyn Db) -> Option<KeywordPack<'db>> {
         let Type::Callable(callable) = self else {
             return None;
         };
@@ -209,16 +227,25 @@ impl<'db> Type<'db> {
         let [signature] = callable.signatures(db).overloads.as_slice() else {
             return None;
         };
-        signature
-            .parameters()
-            .iter()
-            .map(|parameter| {
-                let name = parameter.name()?;
-                parameter
-                    .is_keyword_only()
-                    .then(|| (name, parameter.annotated_type()))
-            })
-            .collect()
+        let parameters = signature.parameters();
+        if !parameters.is_standard() {
+            return None;
+        }
+        let mut pack = KeywordPack {
+            fields: Vec::with_capacity(parameters.len()),
+            rest: None,
+        };
+        for parameter in parameters {
+            if parameter.is_keyword_variadic() {
+                pack.rest = Some(parameter);
+            } else if parameter.is_keyword_only() {
+                pack.fields
+                    .push((parameter.name()?, parameter.annotated_type()));
+            } else {
+                return None;
+            }
+        }
+        Some(pack)
     }
 
     pub(crate) fn try_upcast_to_callable(
@@ -966,7 +993,7 @@ impl<'db> CallableType<'db> {
         let [signature] = self.signatures(db).overloads.as_slice() else {
             return false;
         };
-        signature.parameters().is_top()
+        signature.parameters().is_fully_top()
     }
 
     /// Create a callable type which accepts any parameters and returns an `Unknown` type.

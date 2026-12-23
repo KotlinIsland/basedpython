@@ -255,14 +255,14 @@ class CFuncPtr(_PointerLike, _CData, metaclass=_PyCFuncPtrType):
 
     def __new__(cls) -> Self
     def __new__(cls, address: int, /) -> Self
-    def __new__(cls, callable: (...) -> dynamic, /) -> Self
+    def __new__(cls, callable: Callable[dynamic, dynamic], /) -> Self
     def __new__(cls, func_spec: (str | int, CDLL), paramflags: (*: PF)? = ..., /) -> Self
     if sys.platform == "win32":
         def __new__(
             cls, vtbl_index: int, name: str, paramflags: (*: PF)? = ..., iid: _CData | _CDataType | None = ..., /
         ) -> Self
 
-    def __call__(self, *args: dynamic, **kwargs: dynamic) -> dynamic:
+    def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic:
         """Call self as a function."""
 
 
@@ -346,7 +346,7 @@ class Union(_CData, metaclass=_UnionType):
     if sys.version_info >= (3, 13):
         _align_: ClassVar[int]
 
-    init(self, *args: dynamic, **kw: dynamic)
+    init(self, *args: *dynamic, **kw: **dynamic)
     def __getattr__(self, name: str, /) -> dynamic
     override def __setattr__(self, name: str, value: dynamic, /)
 
@@ -380,7 +380,7 @@ class Structure(_CData, metaclass=_PyCStructType):
         # _layout_ can be defined by the user, but is not always present.
         _layout_: ClassVar["ms" | "gcc-sysv"]
 
-    init(self, *args: dynamic, **kw: dynamic)
+    init(self, *args: *dynamic, **kw: **dynamic)
     def __getattr__(self, name: str, /) -> dynamic
     override def __setattr__(self, name: str, value: dynamic)
 
@@ -489,9 +489,9 @@ def buffer_info(o: _CData | _CDataType | type[_CData | _CDataType], /) -> (str, 
     """Return buffer interface information"""
 
 @builtin_function
-def call_cdeclfunction(address: int, arguments: (*: dynamic), /) -> dynamic
+def call_cdeclfunction(address: int, arguments: (*dynamic), /) -> dynamic
 @builtin_function
-def call_function(address: int, arguments: (*: dynamic), /) -> dynamic
+def call_function(address: int, arguments: (*dynamic), /) -> dynamic
 
 # dllist() is available on Linux and other platforms like NetBSD
 if sys.version_info >= (3, 14) and sys.platform != "win32" and sys.platform != "darwin":

@@ -40,7 +40,7 @@ if sys.platform == "win32":
     ):
         """Change the sequence number of an action in a sequence list"""
 
-    def add_data(db: _Database, table: str, values: Iterable[(*: dynamic)])
+    def add_data(db: _Database, table: str, values: Iterable[(*dynamic)])
     def add_stream(db: _Database, name: str, path: str)
     def init_database(
         name: str, schema: ModuleType, ProductName: str, ProductCode: str, ProductVersion: str, Manufacturer: str

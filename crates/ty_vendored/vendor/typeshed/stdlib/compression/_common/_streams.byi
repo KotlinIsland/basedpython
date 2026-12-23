@@ -30,7 +30,7 @@ class DecompressReader(RawIOBase):
     init(
         self,
         fp: _Reader,
-        decomp_factory: (...) -> Decompressor,  # Consider backporting changes to _compression
+        decomp_factory: Callable[dynamic, Decompressor],  # Consider backporting changes to _compression
         trailing_error: type[Exception] | (*: type[Exception]) = (),
         *,
         stream_magic: ReadableBuffer | (*: ReadableBuffer) = (),

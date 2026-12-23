@@ -314,6 +314,14 @@ pub struct AnalysisSettings {
     /// collection literal has element type `Never` rather than `Unknown`.
     pub sound_types: bool,
 
+    /// Whether only a type written as `Any` is gradual in a python file, as in a `.by` file.
+    ///
+    /// The typing spec gives several other forms a gradual reading: `Callable[..., R]`,
+    /// `*args: Any, **kwargs: Any` as a whole, the length of `tuple[Any, ...]`, and a generic
+    /// written without its arguments. With it enabled, the first is the top callable, the next two
+    /// say only what they spell, and the last is the generic's top.
+    pub explicit_gradual: bool,
+
     /// Whether a function with no annotations is given the signature its body determines.
     ///
     /// Each unannotated parameter opens an anonymous type parameter — a `some` hole — bounded by
@@ -536,6 +544,7 @@ impl AnalysisSettings {
             compatibility: false,
             disable_fluid_specializations: !basedpython,
             sound_types: basedpython,
+            explicit_gradual: false,
             infer_unannotated_signatures: basedpython,
             bivariant_private_attributes: basedpython,
             bivariant_unused_type_parameters: basedpython,

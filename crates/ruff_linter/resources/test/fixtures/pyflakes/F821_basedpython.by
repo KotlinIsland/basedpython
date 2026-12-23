@@ -256,3 +256,17 @@ Book.objects.filter(no_lookup_for_ne != 1)  # F821
 # there is a real reference and is reported
 def raises_undefined() raises UndefinedRaised:  # F821
     raise ValueError
+
+# `_` leaves a type argument out, in an annotation and in a call
+type_hole: list[_] = [1]
+called_hole = list[_]([1])
+# a subscript that is not called is given a value, so an unbound `_` is still flagged
+value_subscript = [1][_]
+
+# a value of the body of a `type def` names a type, so `dynamic` is `Any` there, in a nested
+# function too
+type def Unchecked[X]:
+    def returning(returned):
+        return Callable[dynamic, returned]
+
+    return returning(X) if X == int else dynamic

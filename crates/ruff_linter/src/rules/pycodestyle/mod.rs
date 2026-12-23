@@ -172,6 +172,7 @@ mod tests {
         Rule::UnexpectedSpacesAroundArgumentOrParameterEquals,
         Path::new("E25_basedpython.by")
     )]
+    #[test_case(Rule::MissingWhitespaceAroundOperator, Path::new("E22_basedpython.by"))]
     #[test_case(
         Rule::MissingWhitespaceAroundParameterEquals,
         Path::new("E25_basedpython.by")

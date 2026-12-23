@@ -110,8 +110,8 @@ def exec(
 @builtin_function
 def call[R](
     id: SupportsIndex,
-    callable: (...) -> R,
-    args: (*: dynamic) = (),
+    callable: Callable[dynamic, R],
+    args: (*dynamic) = (),
     kwargs: dict[str, dynamic] = {},
     *,
     preserve_exc: bool = False,

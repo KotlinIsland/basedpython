@@ -2048,6 +2048,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         let annotated_type = self.file_expression_type(annotation);
+        // basedpython: `**kwargs: **dynamic` leaves the keywords themselves unchecked
+        if annotated_type == Type::any() && self.gradual_reading().is_explicit() {
+            return;
+        }
         // basedpython: `**kwargs: **Kwargs` unpacks a keyword-variadic pack and `**kwargs: **P`
         // a `ParamSpec`'s keyword half, neither of which is a `TypedDict`
         if matches!(

@@ -13,12 +13,14 @@ use ty_python_semantic::types::NameResolution;
 
 use crate::config::Config;
 use crate::transforms::ast_driver::Fragment;
-use crate::transforms::callable::{TYPE_EXPRESSION, lower_type_expr_full, sweep_substitutions};
+use crate::transforms::callable::{
+    ParameterListElements, TYPE_EXPRESSION, lower_type_expr_full, sweep_substitutions,
+};
 use crate::transforms::modifiers::ClassPlace;
 use crate::transforms::qualified_name::{QualifiedNames, class_written_as};
 use crate::transforms::quotes::WrittenQuotes;
 use crate::transforms::repeated_underscore::WrittenNames;
-use crate::transforms::type_expr_walker::{ListedParameter, RootKind, listed_parameter};
+use crate::transforms::type_expr_walker::RootKind;
 use crate::type_info::TypeInfo;
 use ruff_python_ast::PythonVersion;
 
@@ -49,8 +51,10 @@ pub(crate) struct GenericPolyfill<'src> {
     /// how each type-parameter list in the module is lowered, and the name each polyfilled
     /// parameter is declared under
     decided: Rc<PolyfilledTypeParams>,
-    /// set when a `ParamSpec`'s default was written with an `Any`
+    /// set when a Parameters spec lowering used `Any` for a named-only field
     needed_imports_any: bool,
+    /// whether a parameter list is written as a `Concatenate`
+    needed_imports_concatenate: bool,
     /// how many classes and functions stand around the statement being visited
     depth: usize,
     /// `(range, rendered)` for every type expression already lowered to a fixed spelling: a
@@ -230,6 +234,7 @@ impl<'src> GenericPolyfill<'src> {
             emitted_typevar_defs: std::collections::HashSet::new(),
             decided,
             needed_imports_any: false,
+            needed_imports_concatenate: false,
             depth: 0,
             type_substitutions: ctx.type_substitutions.clone(),
             pending_edits: ctx.text_edits.clone(),
@@ -493,7 +498,9 @@ impl<'src> GenericPolyfill<'src> {
     /// specification
     fn param_spec_default(&mut self, default: &Expr) -> String {
         match default {
-            Expr::Tuple(tuple) if tuple.parenthesized => self.parameter_spec_list(tuple),
+            // the parameters `dynamic` leaves unchecked are python's `...`
+            default if self.types.is_any(default) => "...".to_owned(),
+            Expr::Tuple(tuple) if tuple.parenthesized => self.parameter_shape_list(tuple),
             Expr::List(list) => {
                 let elements: Vec<String> = list
                     .elts
@@ -1060,20 +1067,23 @@ fn at_statement_start(lines: &str, indent: &str) -> String {
 }
 
 impl GenericPolyfill<'_> {
-    /// a parameter list a `ParamSpec` defaults to, `(int, name: str)`, as the list python
-    /// defaults it to, `[int, Any]`
-    fn parameter_spec_list(&mut self, parameters: &ruff_python_ast::ExprTuple) -> String {
-        let mut listed = Vec::with_capacity(parameters.elts.len());
-        for parameter in parameters.elts.iter().filter_map(listed_parameter) {
-            listed.push(match parameter {
-                ListedParameter::Type(ty) => self.lowered_type(ty),
-                ListedParameter::Any => {
+    /// a parameter list written as a tuple (`(int, name: str)`) as the list a `ParamSpec` is
+    /// specialized by or defaults to at runtime
+    fn parameter_shape_list(&mut self, parameters: &ruff_python_ast::ExprTuple) -> String {
+        let elements = ParameterListElements::of(parameters, self.types);
+        let texts = elements
+            .types
+            .iter()
+            .map(|ty| match ty {
+                Some(ty) => self.lowered_type(ty),
+                None => {
                     self.needed_imports_any = true;
                     self.written.imported("typing", "Any")
                 }
-            });
-        }
-        format!("[{}]", listed.join(", "))
+            })
+            .collect::<Vec<_>>();
+        self.needed_imports_concatenate |= elements.is_open;
+        elements.written(&texts, self.written)
     }
 }
 
@@ -2019,6 +2029,7 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
         ctx.withdrawn_template_edits
             .extend(std::mem::take(&mut inner.carried_templates));
         let emits_any = inner.needed_imports_any;
+        let emits_concatenate = inner.needed_imports_concatenate;
         for line in
             std::mem::take(&mut inner.needed_imports).into_lines(&inner.constructors, self.written)
         {
@@ -2027,6 +2038,10 @@ impl super::ast_driver::TypeAwarePass for GenericPolyfillPass<'_> {
         if emits_any {
             ctx.required_imports
                 .push(self.written.import_from("typing", &["Any"]));
+        }
+        if emits_concatenate {
+            ctx.required_imports
+                .push(self.written.import_from("typing", &["Concatenate"]));
         }
         for (at, prefix) in std::mem::take(&mut inner.statement_prefixes) {
             ctx.statement_inserts
@@ -2809,6 +2824,51 @@ mod tests {
             "class A[**P = [int, str]]: ...\n",
             PythonVersion::PY313,
         );
+    }
+
+    #[test]
+    fn an_unchecked_parameters_default_is_an_ellipsis() {
+        check_at(
+            "class A[P: (...) = dynamic]: ...\n",
+            "class A[**P = ...]: ...\n",
+            PythonVersion::PY313,
+        );
+    }
+
+    /// every list that says nothing about its parameters is python's `...`, in whichever place
+    /// its `ParamSpec` stands
+    #[test]
+    fn an_unchecked_parameter_list_is_an_ellipsis() {
+        for (argument, expected) in [
+            ("A[dynamic]", "A[...]"),
+            ("A[(*: *dynamic, **: **dynamic)]", "A[...]"),
+            ("B[dynamic, int]", "B[..., int]"),
+            ("C[int, dynamic]", "C[int, ...]"),
+            ("list[B[dynamic, int]]", "list[B[..., int]]"),
+        ] {
+            check_at(
+                &format!(
+                    "class A[P: (...)]: ...\nclass B[P: (...), R]: ...\nclass C[T, P: (...)]: ...\na: {argument}\n"
+                ),
+                &format!(
+                    "class A[**P]: ...\nclass B[**P, R]: ...\nclass C[T, **P]: ...\na: {expected}\n"
+                ),
+                PythonVersion::PY313,
+            );
+        }
+    }
+
+    #[test]
+    fn any_parameter_list_is_the_top_of_an_ellipsis() {
+        for (argument, expected) in [("A[*]", "Top[A[...]]"), ("B[*, int]", "Top[B[..., int]]")] {
+            check_at(
+                &format!("class A[P: (...)]: ...\nclass B[P: (...), R]: ...\na: {argument}\n"),
+                &format!(
+                    "from ty_extensions import Top\nclass A[**P]: ...\nclass B[**P, R]: ...\na: {expected}\n"
+                ),
+                PythonVersion::PY313,
+            );
+        }
     }
 
     /// a default needs the `TypeVar` from `typing_extensions` below 3.13, and the one a module
@@ -3862,10 +3922,9 @@ mod tests {
                 def f(a: A[dynamic], b: C[dynamic, int], c: A[dynamic]?): ...
             "},
             indoc! {"
-                from typing import Any
                 class A[**P]: ...
                 class C[**P, R]: ...
-                def f(a: A[...], b: C[Any, int], c: A[...] | None): ...
+                def f(a: A[...], b: C[..., int], c: A[...] | None): ...
             "},
             PythonVersion::PY313,
         );

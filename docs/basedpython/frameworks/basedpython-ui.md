@@ -89,7 +89,7 @@ takes one always runs again:
 def TodoList(items: list[int]): ...       # warning: unstable-parameter
 
 @composable
-def Skippable(items: tuple[int, ...]): ...  # ok
+def Skippable(items: (*: int)): ...  # ok
 ```
 
 a read-only list (`list[out int]`) can be compared, so it is not reported here. reading it

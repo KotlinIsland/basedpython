@@ -68,14 +68,12 @@ def f(a: object):
     reveal_type(b)  # revealed: dict[str, int] | None
 ```
 
-A bare target claims no arguments, so there is nothing to erase — only the unrelated
-`missing-type-argument` fires.
+A bare target claims no arguments, so there is nothing to erase.
 
 ```by
 def f(a: object):
-    # error: [missing-type-argument] "Missing type argument for generic class `list` (expected 1 type argument)"
     b = a cast! list
-    reveal_type(b)  # revealed: list[Unknown]
+    reveal_type(b)  # revealed: list[*]
 ```
 
 A *user* generic's instances carry `__orig_class__`, so its arguments are checked in full.

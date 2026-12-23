@@ -93,7 +93,7 @@ final class FunctionType:
 
     let __closure__: (*: CellType)?
     __code__: CodeType
-    __defaults__: (*: dynamic)?
+    __defaults__: (*dynamic)?
     __dict__: dict[str, dynamic]
     let __globals__: dict[str, dynamic]
     __name__: str
@@ -132,7 +132,7 @@ final class FunctionType:
             closure: (*: CellType)? = None,
         ) -> Self
 
-    def __call__(self, *args: dynamic, **kwargs: dynamic) -> dynamic:
+    def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic:
         """Call self as a function."""
 
     def __get__(self, instance: None, owner: type, /) -> FunctionType:
@@ -153,7 +153,7 @@ final class CodeType:
     let co_stacksize: int
     let co_flags: int
     let co_code: bytes
-    let co_consts: (*: dynamic)
+    let co_consts: (*dynamic)
     let co_names: (*: str)
     let co_varnames: (*: str)
     let co_filename: str
@@ -548,15 +548,15 @@ final class MethodType:
 
     let __closure__: (*: CellType)?  # inherited from the added function
     let __code__: CodeType  # inherited from the added function
-    let __defaults__: (*: dynamic)?  # inherited from the added function
-    let __func__: (...) -> dynamic
+    let __defaults__: (*dynamic)?  # inherited from the added function
+    let __func__: Callable[dynamic, dynamic]
 
     let __self__: object
 
     let __name__: str  # inherited from the added function
     let __qualname__: str  # inherited from the added function
-    def __new__(cls, func: (...) -> dynamic, instance: object, /) -> Self
-    def __call__(self, *args: dynamic, **kwargs: dynamic) -> dynamic:
+    def __new__(cls, func: Callable[dynamic, dynamic], instance: object, /) -> Self
+    def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic:
         """Call self as a function."""
 
     if sys.version_info >= (3, 13):
@@ -570,7 +570,7 @@ final class BuiltinFunctionType:
     let __self__: object | ModuleType
     let __name__: str
     let __qualname__: str
-    def __call__(self, *args: dynamic, **kwargs: dynamic) -> dynamic:
+    def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic:
         """Call self as a function."""
 
     override def __eq__(self, value: object, /) -> bool
@@ -582,7 +582,7 @@ final class WrapperDescriptorType:
     let __name__: str
     let __qualname__: str
     let __objclass__: type
-    def __call__(self, *args: dynamic, **kwargs: dynamic) -> dynamic:
+    def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic:
         """Call self as a function."""
 
     def __get__(self, instance: dynamic, owner: type? = None, /) -> dynamic:
@@ -593,7 +593,7 @@ final class MethodWrapperType:
     let __name__: str
     let __qualname__: str
     let __objclass__: type
-    def __call__(self, *args: dynamic, **kwargs: dynamic) -> dynamic:
+    def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic:
         """Call self as a function."""
 
     override def __eq__(self, value: object, /) -> bool
@@ -604,7 +604,7 @@ final class MethodDescriptorType:
     let __name__: str
     let __qualname__: str
     let __objclass__: type
-    def __call__(self, *args: dynamic, **kwargs: dynamic) -> dynamic:
+    def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic:
         """Call self as a function."""
 
     def __get__(self, instance: dynamic, owner: type? = None, /) -> dynamic:
@@ -614,7 +614,7 @@ final class ClassMethodDescriptorType:
     let __name__: str
     let __qualname__: str
     let __objclass__: type
-    def __call__(self, *args: dynamic, **kwargs: dynamic) -> dynamic:
+    def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic:
         """Call self as a function."""
 
     def __get__(self, instance: dynamic, owner: type? = None, /) -> dynamic:
@@ -753,7 +753,7 @@ def new_class(
 ) -> type:
     """Create a class object dynamically using the appropriate metaclass."""
 
-def resolve_bases(bases: Iterable[object]) -> (*: dynamic):
+def resolve_bases(bases: Iterable[object]) -> (*dynamic):
     """Resolve MRO entries dynamically as specified by PEP 560."""
 
 def prepare_class(
@@ -771,7 +771,7 @@ def prepare_class(
     """
 
 if sys.version_info >= (3, 12):
-    def get_original_bases(cls: type, /) -> (*: dynamic):
+    def get_original_bases(cls: type, /) -> (*dynamic):
         """Return the class's "original" bases prior to modification by `__mro_entries__`.
 
         Examples::
@@ -834,9 +834,9 @@ class DynamicClassAttribute(property):
 
 
 # it's not really an Awaitable, but can be used in an await expression. Real type: Generator & Awaitable
-def coroutine[Parameters: (*: *, **: *), R](func: (**Parameters) -> Generator[dynamic, dynamic, R]) -> (**Parameters) -> Awaitable[R]:
+def coroutine[Parameters: (...), R](func: (**Parameters) -> Generator[dynamic, dynamic, R]) -> (**Parameters) -> Awaitable[R]:
     """Convert regular generator function to a coroutine."""
-def coroutine[Fn: (...) -> object](func: Fn) -> Fn
+def coroutine[Fn: Callable[dynamic, object]](func: Fn) -> Fn
 
 @disjoint_base
 class GenericAlias:
@@ -847,8 +847,8 @@ class GenericAlias:
     """
 
     let __origin__: type | TypeAliasType
-    let __args__: (*: dynamic)
-    let __parameters__: (*: dynamic)
+    let __args__: (*dynamic)
+    let __parameters__: (*dynamic)
 
     def __new__(cls, origin: type, args: dynamic, /) -> Self
     def __getitem__(self, typeargs: dynamic, /) -> GenericAlias:
@@ -861,7 +861,7 @@ class GenericAlias:
         @property
         def __unpacked__(self) -> bool
         @property
-        def __typing_unpacked_tuple_args__(self) -> (*: dynamic)?
+        def __typing_unpacked_tuple_args__(self) -> (*dynamic)?
 
     # `other` can be any legal form for unions.
     # `list[int] | list[int]` creates a `GenericAlias` instance, not a `UnionType` instance
@@ -892,8 +892,8 @@ final class UnionType:
     E.g. for int | str
     """
 
-    let __args__: (*: dynamic)
-    let __parameters__: (*: dynamic)
+    let __args__: (*dynamic)
+    let __parameters__: (*dynamic)
 
     # `(int | str) | Literal["foo"]` returns a generic alias to an instance of `_SpecialForm` (`Union`).
     # Normally we'd express this using the return type of `_SpecialForm.__ror__`,

@@ -289,7 +289,7 @@ final class TypeVar:
 
     let __name__: str
     let __bound__: dynamic?  # AnnotationForm
-    let __constraints__: (*: dynamic)  # AnnotationForm
+    let __constraints__: (*dynamic)  # AnnotationForm
     let __covariant__: bool
     let __contravariant__: bool
     if sys.version_info >= (3, 12):
@@ -347,7 +347,7 @@ final class TypeVar:
     if sys.version_info >= (3, 11):
         def __typing_subst__(self, arg: dynamic, /) -> dynamic
     if sys.version_info >= (3, 13):
-        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic, /) -> (*: dynamic)
+        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic, /) -> (*dynamic)
         def has_default(self) -> bool
     if sys.version_info >= (3, 14):
         @property
@@ -791,7 +791,7 @@ if sys.version_info >= (3, 11):
             """Implement iter(self)."""
 
         def __typing_subst__(self, arg: Never, /) -> Never
-        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic, /) -> (*: dynamic)
+        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic, /) -> (*dynamic)
         if sys.version_info >= (3, 14):
             @property
             def evaluate_default(self) -> EvaluateFunc?
@@ -951,7 +951,7 @@ final class ParamSpec:
 
     if sys.version_info >= (3, 11):
         def __typing_subst__(self, arg: dynamic, /) -> dynamic
-        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic, /) -> (*: dynamic)
+        def __typing_prepare_subst__(self, alias: dynamic, args: dynamic, /) -> (*dynamic)
 
     def __or__(self, right: dynamic, /) -> _SpecialForm:
         """Return self|value."""
@@ -1082,7 +1082,7 @@ class NewType:
 
 # These type variables are used by the container types.
 
-def overload[F: (...) -> dynamic](func: F) -> F:
+def overload[F: Callable[dynamic, dynamic]](func: F) -> F:
     """Decorator for overloaded functions/methods.
 
     In a non-stub file, place two or more stub definitions for the same
@@ -1113,7 +1113,7 @@ def overload[F: (...) -> dynamic](func: F) -> F:
     get_overloads() function.
     """
 
-def no_type_check[F: (...) -> dynamic](arg: F) -> F:
+def no_type_check[F: Callable[dynamic, dynamic]](arg: F) -> F:
     """Decorator to indicate that annotations are not type hints.
 
     The argument must be a class or function; if it is a class, it
@@ -1125,7 +1125,7 @@ def no_type_check[F: (...) -> dynamic](arg: F) -> F:
 
 if sys.version_info < (3, 15):
     @deprecated("Deprecated; removed in Python 3.15.")
-    def no_type_check_decorator[Parameters: (*: *, **: *), Element](decorator: (**Parameters) -> Element) -> (**Parameters) -> Element:
+    def no_type_check_decorator[Parameters: (...), Element](decorator: (**Parameters) -> Element) -> (**Parameters) -> Element:
         """Decorator to give another decorator the @no_type_check effect.
 
         This wraps the decorator with something that wraps the decorated
@@ -1154,7 +1154,7 @@ if sys.version_info >= (3, 15):
         """
 
 # This itself is only available during type checking
-def type_check_only[FT: ((...) -> dynamic) | type](func_or_cls: FT) -> FT
+def type_check_only[FT: (Callable[dynamic, dynamic]) | type](func_or_cls: FT) -> FT
 
 # Type aliases and type constructors
 
@@ -1337,7 +1337,7 @@ Protocol classes can be generic, they are defined as::
 
 class _ProtocolMeta(ABCMeta):
     if sys.version_info >= (3, 12):
-        def __init__(cls, *args: dynamic, **kwargs: dynamic) -> None
+        def __init__(cls, *args: *dynamic, **kwargs: **dynamic) -> None
 
 # Abstract base classes.
 
@@ -1514,7 +1514,7 @@ type ByteString = bytes | bytearray | memoryview
 
 private type get_type_hints_obj_allowed_types = (  # noqa: Y042
     object
-    | (...) -> dynamic
+    | Callable[dynamic, dynamic]
     | FunctionType
     | BuiltinFunctionType
     | MethodType
@@ -1602,7 +1602,7 @@ else:
           locals, respectively.
         """
 
-def get_args(tp: dynamic) -> (*: dynamic):  # AnnotationForm
+def get_args(tp: dynamic) -> (*dynamic):  # AnnotationForm
     """Get type arguments with all substitutions performed.
 
     For unions, basic simplifications used by Union constructor are performed.
@@ -1706,7 +1706,7 @@ if sys.version_info >= (3, 11):
     def clear_overloads():
         """Clear all overloads in the registry."""
 
-    def get_overloads(func: (...) -> object) -> Sequence[(...) -> object]:
+    def get_overloads(func: Callable[dynamic, object]) -> Sequence[Callable[dynamic, object]]:
         """Return all defined overloads for *func* as a sequence."""
 
     def dataclass_transform(
@@ -1716,7 +1716,7 @@ if sys.version_info >= (3, 11):
         kw_only_default: bool = False,
         frozen_default: bool = False,  # on 3.11, runtime accepts it as part of kwargs
         slots_default: bool = False,
-        field_specifiers: (*: type[dynamic] | (...) -> dynamic) = (),
+        field_specifiers: (*: type[dynamic] | Callable[dynamic, dynamic]) = (),
     ) -> IdentityFunction:
         """Decorator to mark an object as providing dataclass-like behavior.
 
@@ -1784,7 +1784,7 @@ if sys.version_info >= (3, 11):
 # Type constructors
 
 # Obsolete, will be changed to a function. Use _typeshed._type_checker_internals.NamedTupleFallback instead.
-class NamedTuple((*: dynamic)):
+class NamedTuple((*dynamic)):
     """Typed version of collections.namedtuple.
 
     Usage::
@@ -1811,7 +1811,7 @@ class NamedTuple((*: dynamic)):
     # __orig_bases__ sometimes exists on <3.12, but not consistently
     # So we only add it to the stub on 3.12+.
     if sys.version_info >= (3, 12):
-        __orig_bases__: ClassVar[(*: dynamic)]
+        __orig_bases__: ClassVar[(*dynamic)]
 
     if sys.version_info >= (3, 15):
         def __init__(self, typename: str, fields: Iterable[tuple[str, dynamic]], /) -> None
@@ -1837,7 +1837,7 @@ class _TypedDict(Mapping[str, object], metaclass=ABCMeta):
     # __orig_bases__ sometimes exists on <3.12, but not consistently,
     # so we only add it to the stub on 3.12+
     if sys.version_info >= (3, 12):
-        __orig_bases__: ClassVar[(*: dynamic)]
+        __orig_bases__: ClassVar[(*dynamic)]
     if sys.version_info >= (3, 13):
         __readonly_keys__: ClassVar[frozenset[str]]
         __mutable_keys__: ClassVar[frozenset[str]]
@@ -1996,7 +1996,7 @@ if sys.version_info >= (3, 12):
         | typing_extensions.TypeVarTuple
     )
 
-    def override[F: (...) -> dynamic](method: F, /) -> F:
+    def override[F: Callable[dynamic, dynamic]](method: F, /) -> F:
         """Indicate that a method is intended to override a method in a base class.
 
         Usage::
@@ -2060,7 +2060,7 @@ if sys.version_info >= (3, 12):
 
         let __value__: dynamic  # AnnotationForm
         let __type_params__: (*: _TypeParameter)
-        let __parameters__: (*: dynamic)  # AnnotationForm
+        let __parameters__: (*dynamic)  # AnnotationForm
         let __name__: str
         # It's writable on types, but not on instances of TypeAliasType.
         let __module__: str?

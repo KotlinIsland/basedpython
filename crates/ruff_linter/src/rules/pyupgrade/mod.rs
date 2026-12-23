@@ -22,6 +22,7 @@ mod tests {
     use crate::{assert_diagnostics, assert_diagnostics_diff, settings};
 
     #[test_case(Rule::DeprecatedImport, Path::new("UP035_basedpython.by"))]
+    #[test_case(Rule::ExtraneousParentheses, Path::new("UP034_basedpython.by"))]
     #[test_case(Rule::UnnecessaryLiteralConstructor, Path::new("UP018_CR.py"))]
     #[test_case(Rule::NonPEP604AnnotationUnion, Path::new("UP007_basedpython.by"))]
     #[test_case(Rule::NonPEP604Isinstance, Path::new("UP038.py"))]

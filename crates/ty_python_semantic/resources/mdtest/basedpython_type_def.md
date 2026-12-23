@@ -214,6 +214,19 @@ def unreduced[T](x: G[T], y: Several[T], z: Computed[T]):
     reveal_type(z)  # revealed: Unknown
 ```
 
+## an unreduced application of a body that names a generic without its arguments
+
+`list` is `list[*]` in the type the body names, as it is in the type the body returns.
+
+```by
+type def Listed[X]:
+    return list
+
+def f[T](x: T, unreduced: Listed[T], reduced: Listed[int]):
+    reveal_type(unreduced)  # revealed: list[*]
+    reveal_type(reduced)  # revealed: list[*]
+```
+
 ## a bound is a precondition, checked before the body runs
 
 ```by
@@ -405,7 +418,7 @@ type def Pair[X]:
     return (X, str)
 
 type def Run[X]:
-    return tuple[X, ...]
+    return (*: X)
 
 type def Empty[X]:
     return tuple[()]
@@ -414,7 +427,7 @@ type def Takes[X]:
     return Callable[[X], str]
 
 type def TakesAny[X]:
-    return Callable[..., X]
+    return Callable[dynamic, X]
 
 type def Dynamic[X]:
     return Any
@@ -430,7 +443,7 @@ def f(a: Pair[int], b: Run[int], c: Empty[int], d: Takes[int], e: TakesAny[int])
     reveal_type(b)  # revealed: (*: int)
     reveal_type(c)  # revealed: ()
     reveal_type(d)  # revealed: (int) -> str
-    reveal_type(e)  # revealed: (...) -> int
+    reveal_type(e)  # revealed: Callable[Any, int]
 
 def g(a: Dynamic[int], c: Class[int]):
     reveal_type(a)  # revealed: Any
@@ -643,6 +656,33 @@ def f(a: Row[str], b: Handler[int, str], c: Visitor[int], d: Anything[int]):
     reveal_type(d)  # revealed: (...) -> int
 ```
 
+`*dynamic` leaves the number of elements or arguments unchecked, and `*: dynamic` is any number of
+unchecked ones.
+
+```by
+type def Rest[X]:
+    return (X, *dynamic)
+
+type def RestOfTuple[X]:
+    return tuple[X, *dynamic]
+
+type def Many[X]:
+    return (X, *: dynamic)
+
+type def Unchecked[X]:
+    return (int, *: *dynamic, **: **dynamic) -> X
+
+type def AnyNumber[X]:
+    return (int, *: dynamic, **: dynamic) -> X
+
+def h(a: Rest[int], b: RestOfTuple[int], c: Many[int], d: Unchecked[str], e: AnyNumber[str]):
+    reveal_type(a)  # revealed: (int, *Any)
+    reveal_type(b)  # revealed: (int, *Any)
+    reveal_type(c)  # revealed: (int, *: Any)
+    reveal_type(d)  # revealed: (int, *args: *Any, **kwargs: **Any) -> str
+    reveal_type(e)  # revealed: (int, *args: Any, **kwargs: Any) -> str
+```
+
 a class made in the body is not one the program has.
 
 ```by
@@ -721,9 +761,9 @@ type def Same[X]:
     return tuple[X.args]
 
 type def IsText[X]:
-    return X in {tuple[str, ...], tuple[()]}
+    return X in {(*: str), tuple[()]}
 
-def f(a: Element[tuple[int, ...]], b: Same[tuple[int, ...]], c: IsText[tuple[str, ...]], d: IsText[tuple[()]]):
+def f(a: Element[(*: int)], b: Same[(*: int)], c: IsText[(*: str)], d: IsText[tuple[()]]):
     reveal_type(a)  # revealed: int
     reveal_type(b)  # revealed: (*: int)
     reveal_type(c)  # revealed: True
@@ -751,17 +791,59 @@ type def Named[X]:
 
 def f(
     a: Args[Pack[int, str]],
-    b: Repacked[tuple[int, *tuple[str, ...]]],
+    b: Repacked[(int, *: str)],
     c: Args[type[int]],
     d: Returned[(int, str) -> bool],
 ):
     reveal_type(a)  # revealed: (int, str)
-    reveal_type(b)  # revealed: Pack[*(int, *: str)]
+    reveal_type(b)  # revealed: Pack[int, *=str]
     reveal_type(c)  # revealed: (int,)
     reveal_type(d)  # revealed: (int, str, bool)
 
 # error: [invalid-type-form] "has a parameter that is passed by name, which `args` cannot give"
 def g(a: Named[(*, x: int) -> bool]): ...
+```
+
+the parameters of `(...) -> X` are `...`, and the unchecked ones of `Callable[dynamic, X]` are
+`dynamic`. each makes the same callable again.
+
+```by
+from typing import Callable
+
+type def Parameters[X]:
+    parameters, returned = X.args
+    return "any" if parameters == ... else "unchecked" if parameters == dynamic else "listed"
+
+type def Returning[X, R]:
+    parameters, returned = X.args
+    return Callable[parameters, R]
+
+def f(
+    a: Parameters[(...) -> int],
+    b: Parameters[Callable[dynamic, int]],
+    c: Parameters[(dynamic) -> int],
+    d: Returning[(...) -> int, str],
+    e: Returning[Callable[dynamic, int], str],
+    g: Returning[(int) -> int, str],
+):
+    reveal_type(a)  # revealed: "any"
+    reveal_type(b)  # revealed: "unchecked"
+    reveal_type(c)  # revealed: "listed"
+    reveal_type(d)  # revealed: (...) -> str
+    reveal_type(e)  # revealed: Callable[Any, str]
+    reveal_type(g)  # revealed: (int) -> str
+```
+
+the parameters need no name of their own.
+
+```by
+type def Again[X]:
+    return Callable[X.args[0], X.args[1]]
+
+def g(a: Again[Callable[dynamic, int]], b: Again[(int, str) -> int], c: Again[(int, *: str) -> int]):
+    reveal_type(a)  # revealed: Callable[Any, int]
+    reveal_type(b)  # revealed: (int, str) -> int
+    reveal_type(c)  # revealed: (int, *args: str) -> int
 ```
 
 ## a relation is the checker's own
@@ -1316,6 +1398,43 @@ def g(a: IsBoxOrNone[Box[int]], b: IsBoxOrNone[None], c: IsBoxOrNone[int], d: Is
     reveal_type(b)  # revealed: True
     reveal_type(c)  # revealed: False
     reveal_type(d)  # revealed: False
+```
+
+a class without arguments is also what a set or a dict holds it as, whatever its type parameters
+are, and it can be given them.
+
+```by
+from collections.abc import Sequence
+
+class Reader[in T]:
+    def read(self, value: T): ...
+
+type def Name[X]:
+    return {Sequence: "sequence", frozenset: "frozenset", Reader: "reader", tuple: "tuple"}[X]
+
+type def IsSequence[X]:
+    return X in {Sequence, str}
+
+type def OfInt[X]:
+    return X[int]
+
+def h(a: Name[Sequence], b: Name[frozenset], c: Name[Reader], d: Name[tuple]):
+    reveal_type(a)  # revealed: "sequence"
+    reveal_type(b)  # revealed: "frozenset"
+    reveal_type(c)  # revealed: "reader"
+    reveal_type(d)  # revealed: "tuple"
+
+def i(a: IsSequence[Sequence], b: IsSequence[Sequence[int]]):
+    reveal_type(a)  # revealed: True
+    reveal_type(b)  # revealed: False
+
+def j(a: OfInt[Sequence], b: OfInt[frozenset], c: OfInt[Reader]):
+    reveal_type(a)  # revealed: Sequence[int]
+    reveal_type(b)  # revealed: frozenset[int]
+    reveal_type(c)  # revealed: Reader[int]
+
+# error: [invalid-type-form] "`Sequence[str]` takes no type arguments"
+def k(a: OfInt[Sequence[str]]): ...
 ```
 
 ## an argument equals the type it is
@@ -2526,7 +2645,7 @@ type def Right[X: literal int]:
     return double(X.literal)  # ok
 
 type def Local[X]:
-    def first(types: tuple[object, ...]) -> object:
+    def first(types: (*: object)) -> object:
         return types[0]
 
     # error: [invalid-argument-type]

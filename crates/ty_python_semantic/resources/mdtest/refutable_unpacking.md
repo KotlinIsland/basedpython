@@ -22,7 +22,7 @@ a, b = f()
 The check is not tied to a source language — a `.by` file reports the same unpacking:
 
 ```by
-def f() -> tuple[int, ...]:
+def f() -> (*: int):
     return ()
 
 a, b = f()  # error: [refutable-unpacking] "`(*: int)` may not have exactly 2 elements, which would raise `ValueError` when unpacked"

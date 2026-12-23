@@ -246,6 +246,7 @@ Settings: Settings {
         compatibility: false,
         disable_fluid_specializations: false,
         sound_types: true,
+        explicit_gradual: false,
         infer_unannotated_signatures: true,
         bivariant_private_attributes: true,
         bivariant_unused_type_parameters: true,

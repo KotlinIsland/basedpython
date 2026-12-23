@@ -5677,3 +5677,39 @@ fn init_parameter_modifiers_that_mean_something_are_accepted() {
         parse_basedpython_module(&format!("class A:\n    init({parameter})\n"));
     }
 }
+
+#[test]
+fn parameter_lists_take_every_parameter_a_def_does() {
+    for source in [
+        "x: (a: int, **P) -> int\n",
+        "x: (a: int, **P[int])\n",
+        "x: (*args: *)\n",
+        "x: (*args: (*Ts))\n",
+        "x: (*: *dynamic, **: **dynamic) -> int\n",
+        "x: {\"a\": int, **: **dynamic}\n",
+        "var t: (*dynamic) = (1, 2)\n",
+        "x: A[*=int, foo=str, **=bool]\n",
+        "x: A[*=*Ts, **=**P]\n",
+    ] {
+        assert_eq!(basedpython_errors(source), Vec::<String>::new(), "{source}");
+    }
+}
+
+#[test]
+fn a_keyword_unpack_names_what_it_unpacks() {
+    assert!(!basedpython_errors("x: (a: int, **)\n").is_empty());
+}
+
+#[test]
+fn a_run_comes_before_the_named_arguments() {
+    let errors = basedpython_errors("x: A[foo=int, *=str]\n");
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [error] if error.starts_with(
+                "`*=` stands for positional arguments, so it must come before every named argument"
+            )
+        ),
+        "{errors:?}"
+    );
+}

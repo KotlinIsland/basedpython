@@ -842,6 +842,9 @@ impl<'db> SemanticTokenVisitor<'db> {
             // only the unshadowed keyword denotes the dynamic type, and only in
             // a type expression; elsewhere `dynamic` is an ordinary identifier
             "dynamic" => self.in_type_form && self.is_unbound(name),
+            // a type argument left out, which no binding of the name takes over in a type. a call
+            // may leave one out as well, `pair[_, str](1, "a")`
+            "_" => self.in_type_form || (name.ctx.is_load() && self.is_unbound(name)),
             _ => false,
         }
     }
@@ -7871,6 +7874,58 @@ b: list[dynamic]
         "b" @ 12..13: Variable [definition]
         "list" @ 15..19: Class
         "dynamic" @ 20..27: Keyword
+        "#);
+    }
+
+    #[test]
+    fn semantic_tokens_type_hole_of_a_call() {
+        let test = SemanticTokenTest::new_by(
+            "
+dict[str, _]({\"a\": 1})
+",
+        );
+
+        let tokens = test.highlight_file();
+
+        assert_snapshot!(test.to_snapshot(&tokens), @r#"
+        "dict" @ 1..5: Class
+        "str" @ 6..9: Class
+        "_" @ 11..12: Keyword
+        "\"a\"" @ 15..18: String
+        "1" @ 20..21: Number
+        "#);
+    }
+
+    #[test]
+    fn semantic_tokens_type_holes_and_runs() {
+        let test = SemanticTokenTest::new_by(
+            "
+a: dict[str, _] = {}
+b: tuple[int, *=str]
+c: (*: *dynamic) -> int
+_ = 1
+print(_)
+",
+        );
+
+        let tokens = test.highlight_file();
+
+        assert_snapshot!(test.to_snapshot(&tokens), @r#"
+        "a" @ 1..2: Variable [definition]
+        "dict" @ 4..8: Class
+        "str" @ 9..12: Class
+        "_" @ 14..15: Keyword
+        "b" @ 22..23: Variable [definition]
+        "tuple" @ 25..30: Class
+        "int" @ 31..34: Class
+        "str" @ 38..41: Class
+        "c" @ 43..44: Variable [definition]
+        "dynamic" @ 51..58: Keyword
+        "int" @ 63..66: Class
+        "_" @ 67..68: Variable [definition]
+        "1" @ 71..72: Number
+        "print" @ 73..78: Function
+        "_" @ 79..80: Variable
         "#);
     }
 

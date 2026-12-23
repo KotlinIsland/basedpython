@@ -12,9 +12,7 @@ python-version = "3.12"
 ## body type-checks against declared parameters
 
 ```by
-from typing import Callable
-
-decorator def d(fn: Callable[..., object], option: bool = False) -> int:
+decorator def d(fn: (...) -> object, option: bool = False) -> int:
     reveal_type(fn)  # revealed: (...) -> object
     reveal_type(option)  # revealed: bool
     return 1 if option else len(str(fn))
@@ -27,9 +25,7 @@ type. the synthetic decorator that drives the transpile is invisible to ty — f
 with its original signature
 
 ```by
-from typing import Callable
-
-decorator def d(fn: Callable[..., object], option: bool = False) -> int:
+decorator def d(fn: (...) -> object, option: bool = False) -> int:
     return 1 if option else len(str(fn))
 
 def g() -> str:
@@ -42,9 +38,7 @@ reveal_type(d(g, option=True))  # revealed: int
 ## no options — single positional parameter
 
 ```by
-from typing import Callable
-
-decorator def trace(fn: Callable[..., object]) -> int:
+decorator def trace(fn: (...) -> object) -> int:
     return len(str(fn))
 
 def h() -> None: ...
@@ -129,10 +123,8 @@ def g(s):
 ## multiple options
 
 ```by
-from typing import Callable
-
 decorator def configure(
-    fn: Callable[..., object],
+    fn: (...) -> object,
     name: str = "default",
     count: int = 0,
 ) -> str:

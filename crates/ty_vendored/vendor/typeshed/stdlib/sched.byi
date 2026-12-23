@@ -30,7 +30,7 @@ from typing import NamedTuple, TypeAlias
 
 __all__ = ["scheduler"]
 
-private type ActionCallback = (...) -> dynamic
+private type ActionCallback = Callable[dynamic, dynamic]
 
 class Event(NamedTuple):
     """Event(time, priority, sequence, action, argument, kwargs)"""
@@ -39,7 +39,7 @@ class Event(NamedTuple):
     priority: dynamic
     sequence: int
     action: ActionCallback
-    argument: (*: dynamic)
+    argument: (*dynamic)
     kwargs: dict[str, dynamic]
 
 class scheduler:
@@ -54,7 +54,7 @@ class scheduler:
         """
 
     def enterabs(
-        self, time: FloatInt, priority: dynamic, action: ActionCallback, argument: (*: dynamic) = (), kwargs: dict[str, dynamic] = ...
+        self, time: FloatInt, priority: dynamic, action: ActionCallback, argument: (*dynamic) = (), kwargs: dict[str, dynamic] = ...
     ) -> Event:
         """Enter a new event in the queue at an absolute time.
 
@@ -68,7 +68,7 @@ class scheduler:
         delay: FloatInt,
         priority: dynamic,
         action: ActionCallback,
-        argument: (*: dynamic) = (),
+        argument: (*dynamic) = (),
         kwargs: dict[str, dynamic] = ...,
     ) -> Event:
         """A variant that specifies the time as a relative time.

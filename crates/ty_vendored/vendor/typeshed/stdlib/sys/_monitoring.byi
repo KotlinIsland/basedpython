@@ -76,4 +76,4 @@ final DISABLE: object
 final MISSING: object
 
 @builtin_function
-def register_callback(tool_id: int, event: int, func: (...) -> object?, /) -> (...) -> dynamic?
+def register_callback(tool_id: int, event: int, func: Callable[dynamic, object]?, /) -> Callable[dynamic, dynamic]?

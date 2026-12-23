@@ -78,7 +78,7 @@ class Handle:
     _cancelled: bool
     _args: Sequence[dynamic]
     init(
-        self, callback: (...) -> object, args: Sequence[dynamic], loop: AbstractEventLoop, context: Context? = None
+        self, callback: Callable[dynamic, object], args: Sequence[dynamic], loop: AbstractEventLoop, context: Context? = None
     )
     def cancel(self)
     def _run(self)
@@ -93,7 +93,7 @@ class TimerHandle(Handle):
     init(
         self,
         when: FloatInt,
-        callback: (...) -> object,
+        callback: Callable[dynamic, object],
         args: Sequence[dynamic],
         loop: AbstractEventLoop,
         context: Context? = None,
@@ -983,7 +983,7 @@ class AbstractEventLoop:
         self,
         protocol_factory: () -> ProtocolT,
         program: dynamic,
-        *args: dynamic,
+        *args: *dynamic,
         stdin: int | IO[dynamic] | None = -1,
         stdout: int | IO[dynamic] | None = -1,
         stderr: int | IO[dynamic] | None = -1,
@@ -992,7 +992,7 @@ class AbstractEventLoop:
         bufsize: 0 = 0,
         encoding: None = None,
         errors: None = None,
-        **kwargs: dynamic,
+        **kwargs: **dynamic,
     ) -> (SubprocessTransport, ProtocolT)
     abstract def add_reader[*Args](self, fd: FileDescriptorLike, callback: (*Args) -> dynamic, *args: *Args)
     abstract def remove_reader(self, fd: FileDescriptorLike) -> bool

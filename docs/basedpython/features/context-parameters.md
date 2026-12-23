@@ -130,7 +130,7 @@ parameters in the pack:
 ```by
 class Trace: ...
 
-def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R:
+def traced[P: (...), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R:
     def inner(*args: *P, context trace: Trace, **kwargs: **P) -> R:
         return fn(*args, **kwargs)
     return inner

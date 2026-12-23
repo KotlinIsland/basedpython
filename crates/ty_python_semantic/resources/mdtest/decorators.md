@@ -404,7 +404,7 @@ total([1, 2])
 def two(x: int, y: int) -> int:
     return x
 
-def f(vals: tuple[int, ...]):
+def f(vals: (*: int)):
     two(*vals)  # error: [refutable-unpacking]
 
 two(True, 1)  # error: [bool-as-int]

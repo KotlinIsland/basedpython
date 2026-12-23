@@ -14,19 +14,26 @@
 //!
 //! `tuple[int, *Pair]`              → `tuple[int, Unpack[Pair]]`
 //!
-//! Also lowers basedpython's pack forwarding, which no python version accepts:
+//! Also lowers basedpython's runs of arguments, which python spells as a tuple unpacked:
+//!
+//! `A[int, *=str]`                  → `A[int, *tuple[str, ...]]`
+//! `A[*dynamic]`                    → `A[*tuple[Any, ...]]`
+//!
+//! and its pack forwarding, which no python version accepts:
 //!
 //! `def f(**kwargs: **Kwargs)`      → `def f(**kwargs: Kwargs.kwargs)`
 //! `def f(*args: *P, **kwargs: **P)` → `def f(*args: P.args, **kwargs: P.kwargs)`
+//! `def f(*args: *dynamic, **kwargs: **dynamic)` → `def f(*args: Any, **kwargs: Any)`
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
 use ruff_python_ast::PythonVersion;
-use ruff_python_ast::helpers::{is_top_star_marker, top_star_slice_elements};
+use ruff_python_ast::helpers::{ParameterField, is_top_star_marker, top_star_slice_elements};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ModModule, Stmt};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{AstPass, PassContext};
@@ -39,6 +46,7 @@ use crate::type_info::TypeInfo;
 pub(super) const ITERABLE_TYPE_ALIASES: PythonVersion = PythonVersion::PY314;
 
 pub(crate) struct UnpackSyntax<'src> {
+    source: &'src str,
     written: WrittenNames<'src>,
     config: Config,
     type_subscripts: Rc<TypeSubscripts>,
@@ -46,11 +54,13 @@ pub(crate) struct UnpackSyntax<'src> {
 
 impl<'src> UnpackSyntax<'src> {
     pub(crate) fn new(
+        source: &'src str,
         written: WrittenNames<'src>,
         config: Config,
         type_subscripts: Rc<TypeSubscripts>,
     ) -> Self {
         Self {
+            source,
             written,
             config,
             type_subscripts,
@@ -66,6 +76,9 @@ pub(crate) struct TypeSubscripts {
     types: HashSet<TextRange>,
     /// the ranges of the stars whose operand is a type alias
     unpacked_aliases: HashSet<TextRange>,
+    /// the ranges of the names standing for the dynamic type, which `*args: *dynamic` and
+    /// `**kwargs: **dynamic` take as any arguments at all
+    dynamic: HashSet<TextRange>,
 }
 
 /// which subscripts in `stmts` are type expressions, and which stars unpack a type alias, as the
@@ -74,6 +87,7 @@ pub(crate) fn collect_type_subscripts(stmts: &[Stmt], types: &dyn TypeInfo) -> T
     struct Aliases<'a> {
         types: &'a dyn TypeInfo,
         found: HashSet<TextRange>,
+        dynamic: HashSet<TextRange>,
     }
     impl Visitor<'_> for Aliases<'_> {
         fn visit_expr(&mut self, expr: &Expr) {
@@ -81,6 +95,11 @@ pub(crate) fn collect_type_subscripts(stmts: &[Stmt], types: &dyn TypeInfo) -> T
                 && self.types.is_type_alias(&starred.value)
             {
                 self.found.insert(starred.range());
+            }
+            if let Expr::Starred(starred) = expr
+                && self.types.is_any(&starred.value)
+            {
+                self.dynamic.insert(starred.value.range());
             }
             walk_expr(self, expr);
         }
@@ -90,9 +109,11 @@ pub(crate) fn collect_type_subscripts(stmts: &[Stmt], types: &dyn TypeInfo) -> T
     let mut aliases = Aliases {
         types,
         found: HashSet::new(),
+        dynamic: HashSet::new(),
     };
     aliases.visit_body(stmts);
     subscripts.unpacked_aliases = aliases.found;
+    subscripts.dynamic = aliases.dynamic;
     subscripts
 }
 
@@ -183,11 +204,24 @@ impl AstPass for UnpackSyntax<'_> {
         let mut pack = PackForwarding {
             edits: RefCell::new(Vec::new()),
             lowered_varargs: Vec::new(),
+            dynamic: &self.type_subscripts.dynamic,
         };
         for stmt in &module.body {
             pack.visit_stmt(stmt);
         }
         ctx.text_edits.extend(pack.edits.into_inner());
+
+        let mut runs = WrittenRuns {
+            pass: self,
+            edits: Vec::new(),
+            needs_unpack: false,
+        };
+        runs.visit_body(&module.body);
+        if runs.needs_unpack {
+            ctx.required_imports
+                .push(self.written.import_from("typing", &["Unpack"]));
+        }
+        ctx.text_edits.extend(runs.edits);
 
         if self.config.min_version >= ITERABLE_TYPE_ALIASES {
             return;
@@ -211,6 +245,111 @@ impl AstPass for UnpackSyntax<'_> {
     }
 }
 
+/// lowers the arguments of a subscript that stand for any number of them, which python has no
+/// spelling of its own for: `A[*=int]` → `A[*tuple[int, ...]]`, and `A[*dynamic]` →
+/// `A[*tuple[Any, ...]]`
+struct WrittenRuns<'a, 'src> {
+    pass: &'a UnpackSyntax<'src>,
+    edits: Vec<(TextRange, String)>,
+    needs_unpack: bool,
+}
+
+impl WrittenRuns<'_, '_> {
+    /// the range of the operators `argument` opens with: its stars, and the `=` after them.
+    ///
+    /// what they apply to can be parenthesized, `*=(int | str)`, so a range reaching to its start
+    /// would take the opening parenthesis with it
+    fn operators(&self, argument: &Expr) -> TextRange {
+        let end = SimpleTokenizer::starts_at(argument.start(), self.pass.source)
+            .skip_trivia()
+            .take_while(|token| {
+                matches!(
+                    token.kind(),
+                    SimpleTokenKind::Star | SimpleTokenKind::StarEqual | SimpleTokenKind::Equals
+                )
+            })
+            .last()
+            .map_or(argument.start(), |token| token.end());
+        TextRange::new(argument.start(), end)
+    }
+
+    /// how the unpacking of a tuple opens and closes
+    fn unpacked_tuple(&mut self) -> (String, &'static str) {
+        let tuple = self.pass.written.builtin("tuple");
+        if self.pass.config.min_version >= PythonVersion::PY311 {
+            (format!("*{tuple}["), "]")
+        } else {
+            self.needs_unpack = true;
+            let unpack = self.pass.written.imported("typing", "Unpack");
+            (format!("{unpack}[{tuple}["), "]]")
+        }
+    }
+
+    /// whether `argument` stands for any number of arguments of one type
+    fn is_run(&self, argument: &Expr) -> bool {
+        let is_dynamic =
+            |operand: &Expr| self.pass.type_subscripts.dynamic.contains(&operand.range());
+        match ParameterField::of(argument) {
+            ParameterField::Variadic { annotation, .. } => match annotation {
+                Expr::Starred(run) => is_top_star_marker(annotation) || is_dynamic(&run.value),
+                _ => true,
+            },
+            ParameterField::Unpack(operand) => is_dynamic(operand),
+            _ => false,
+        }
+    }
+
+    fn lower(&mut self, arguments: &[Expr]) {
+        let runs: Vec<usize> = (0..arguments.len())
+            .filter(|index| self.is_run(&arguments[*index]))
+            .collect();
+        // python takes one unpacking of a tuple of any length among the arguments of a class, and
+        // any number of them in a tuple, so several runs are unpacked from one tuple that holds
+        // them and what is between them
+        let grouped = match runs.as_slice() {
+            [first, .., last] => Some((*first, *last)),
+            _ => None,
+        };
+        for (index, argument) in arguments.iter().enumerate() {
+            if runs.contains(&index) {
+                let (unpacked, close) = self.unpacked_tuple();
+                let mut opening = unpacked.clone();
+                let mut closing = format!(", ...{close}");
+                if grouped.is_some_and(|(first, _)| index == first) {
+                    opening.push_str(&unpacked);
+                }
+                if grouped.is_some_and(|(_, last)| index == last) {
+                    closing.push_str(close);
+                }
+                self.edits.push((self.operators(argument), opening));
+                self.edits.push((TextRange::empty(argument.end()), closing));
+            } else if let ParameterField::Variadic {
+                annotation: Expr::Starred(run),
+                ..
+            } = ParameterField::of(argument)
+            {
+                // `*=*Ts` is `*Ts`, which is lowered as any other star is
+                let opening = TextRange::new(argument.start(), run.start());
+                self.edits.push((opening, String::new()));
+            }
+        }
+    }
+}
+
+impl Visitor<'_> for WrittenRuns<'_, '_> {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Subscript(subscript) = expr
+            && self.pass.type_subscripts.types.contains(&subscript.range())
+        {
+            self.lower(match subscript.slice.as_ref() {
+                Expr::Tuple(arguments) if !arguments.parenthesized => &arguments.elts,
+                argument => std::slice::from_ref(argument),
+            });
+        }
+        walk_expr(self, expr);
+    }
+}
+
 /// Lowers a forwarded parameter pack to the `ParamSpec` spelling: `**kwargs: **Pack` to
 /// `**kwargs: Pack.kwargs`, and the `*args: *P` that pairs with it to `*args: P.args`.
 ///
@@ -221,14 +360,22 @@ impl AstPass for UnpackSyntax<'_> {
 /// A single-starred `*args` annotation is a `TypeVarTuple` unpack unless the same name is
 /// double-starred by the `**kwargs` of the same signature: a `ParamSpec` may only be forwarded as
 /// the pair, which is what makes the two spellings tell apart without asking for a type.
-struct PackForwarding {
+struct PackForwarding<'a> {
     edits: RefCell<Vec<(TextRange, String)>>,
     /// ranges of the `*args` annotations lowered here, which the `Unpack` polyfill must leave
     /// alone
     lowered_varargs: Vec<TextRange>,
+    /// see [`TypeSubscripts::dynamic`]
+    dynamic: &'a HashSet<TextRange>,
 }
 
-impl PackForwarding {
+impl PackForwarding<'_> {
+    /// drop the stars off `starred`, leaving `operand`
+    fn drop_stars(&self, starred: &ruff_python_ast::ExprStarred, operand: &Expr) {
+        let stars = TextRange::new(starred.range().start(), operand.range().start());
+        self.edits.borrow_mut().push((stars, String::new()));
+    }
+
     /// drop the stars off `starred` and append `suffix` to the name they applied to
     fn rewrite(&self, starred: &ruff_python_ast::ExprStarred, suffix: &str) {
         let stars = TextRange::new(starred.range().start(), starred.value.range().start());
@@ -251,7 +398,7 @@ fn double_starred_pack_name(annotation: Option<&Expr>) -> Option<&str> {
     Some(&inner.value.as_name_expr()?.id)
 }
 
-impl<'ast> Visitor<'ast> for PackForwarding {
+impl<'ast> Visitor<'ast> for PackForwarding<'_> {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         if let Stmt::FunctionDef(f) = stmt {
             let pack = double_starred_pack_name(
@@ -263,12 +410,27 @@ impl<'ast> Visitor<'ast> for PackForwarding {
             if let Some(kwarg) = &f.parameters.kwarg
                 && let Some(Expr::Starred(starred)) = kwarg.annotation.as_deref()
             {
-                self.rewrite(starred, ".kwargs");
+                match starred.value.as_ref() {
+                    // python has no spelling of its own for keyword arguments nothing is known
+                    // about, `**kwargs: **dynamic`, and reads `**kwargs: Any` so
+                    Expr::Starred(inner) if self.dynamic.contains(&inner.value.range()) => {
+                        self.drop_stars(starred, &inner.value);
+                    }
+                    _ => self.rewrite(starred, ".kwargs"),
+                }
+            }
+            if let Some(vararg) = &f.parameters.vararg
+                && let Some(Expr::Starred(starred)) = vararg.annotation.as_deref()
+                && self.dynamic.contains(&starred.value.range())
+            {
+                self.drop_stars(starred, &starred.value);
+                self.lowered_varargs.push(starred.range());
             }
             if let Some(pack) = pack
                 && let Some(vararg) = &f.parameters.vararg
                 && let Some(Expr::Starred(starred)) = vararg.annotation.as_deref()
                 && starred.value.as_name_expr().is_some_and(|n| n.id == pack)
+                && !self.dynamic.contains(&starred.value.range())
             {
                 self.rewrite(starred, ".args");
                 self.lowered_varargs.push(starred.range());
@@ -324,6 +486,28 @@ impl State<'_> {
             .push((TextRange::new(end, end), "]".to_owned()));
     }
 
+    /// lowers `argument`, an element of a subscript, where it stands for a run of them
+    fn rewrite_subscript_argument(&mut self, argument: &Expr) {
+        // the `*Ts` of `*=*Ts`
+        let argument = match ParameterField::of(argument) {
+            ParameterField::Variadic { annotation, .. } if annotation.is_starred_expr() => {
+                annotation
+            }
+            _ => argument,
+        };
+        // the `*` of `X[*]` unpacks nothing
+        if let Expr::Starred(starred) = argument
+            && !starred.is_annotated
+            && !is_top_star_marker(argument)
+            && !self
+                .type_subscripts
+                .dynamic
+                .contains(&starred.value.range())
+        {
+            self.rewrite_subscript_starred(starred);
+        }
+    }
+
     fn process_vararg_annotation(&mut self, ann: &Expr) {
         let Expr::Starred(starred) = ann else {
             return;
@@ -362,20 +546,12 @@ impl<'ast> Visitor<'ast> for State<'_> {
                 Expr::Tuple(t)
                     if !self.type_subscripts.types.contains(&s.range())
                         && !t.has_parameter_shape() => {}
-                // the `*` of `X[*]` unpacks nothing
-                slice @ Expr::Starred(st) if !is_top_star_marker(slice) => {
-                    self.rewrite_subscript_starred(st);
-                }
                 Expr::Tuple(t) if !t.has_parameter_shape() => {
                     for elt in &t.elts {
-                        if let Expr::Starred(st) = elt
-                            && !is_top_star_marker(elt)
-                        {
-                            self.rewrite_subscript_starred(st);
-                        }
+                        self.rewrite_subscript_argument(elt);
                     }
                 }
-                _ => {}
+                slice => self.rewrite_subscript_argument(slice),
             }
         }
         walk_expr(self, expr);
@@ -683,5 +859,121 @@ mod tests {
         ] {
             assert!(out.contains(written), "`{written}` is missing from:\n{out}");
         }
+    }
+
+    /// python spells a run of arguments as a tuple unpacked, and a gradual run as one of `Any`
+    #[test]
+    fn a_run_of_arguments() {
+        let declaration = "class A[*Ts]: ...\n";
+        for (argument, expected) in [
+            ("*=str", "*tuple[str, ...]"),
+            ("int, *=str, bool", "int, *tuple[str, ...], bool"),
+            ("*=(int | str)", "*tuple[(int | str), ...]"),
+            ("*=*(int, str)", "*tuple[int, str]"),
+        ] {
+            check_py312(
+                &format!("{declaration}a: A[{argument}]\n"),
+                &format!("{declaration}a: A[{expected}]\n"),
+            );
+        }
+        for argument in ["*dynamic", "*=*dynamic", "*=dynamic"] {
+            check_py312(
+                &format!("{declaration}a: A[{argument}]\n"),
+                &format!("from typing import Any\n{declaration}a: A[*tuple[Any, ...]]\n"),
+            );
+        }
+    }
+
+    /// a class with a keyword pack too is given its fields as a list, and a rest of them as `...`
+    #[test]
+    fn a_run_beside_a_keyword_pack() {
+        let source =
+            |argument: &str| format!("class A[*Ts, **K]: ...\ndef f[*Ts](a: A[{argument}]): ...\n");
+        let config = Config {
+            min_version: PythonVersion::PY312,
+            ..Config::test_default()
+        };
+        for (argument, expected) in [
+            ("*=str, **=int", "A[*tuple[str, ...], ...]"),
+            ("*=*Ts, foo=int", "A[*Ts, [int]]"),
+            (
+                "int, *=str, bool, foo=int",
+                "A[int, *tuple[str, ...], bool, [int]]",
+            ),
+            ("*=*dynamic, **=**dynamic", "A[*tuple[Any, ...], ...]"),
+        ] {
+            let written = transpile(&source(argument), &config).unwrap();
+            assert!(written.contains(expected), "{argument}: {written}");
+        }
+    }
+
+    /// `*=*Ts` is `*Ts`, in a signature that declares `Ts` too
+    #[test]
+    fn a_run_naming_a_pack() {
+        check_py312(
+            indoc! {"
+                class A[*Ts]: ...
+                def f[*Ts](a: A[*=*Ts]): ...
+            "},
+            indoc! {"
+                class A[*Ts]: ...
+                def f[*Ts](a: A[*Ts]): ...
+            "},
+        );
+    }
+
+    /// python below 3.11 has no star in a subscript
+    #[test]
+    fn a_run_of_arguments_below_311() {
+        check(
+            indoc! {"
+                a: tuple[int, *=str]
+            "},
+            indoc! {"
+                from typing_extensions import Unpack
+                a: tuple[int, Unpack[tuple[str, ...]]]
+            "},
+        );
+    }
+
+    fn check_py312(input: &str, expected: &str) {
+        let config = Config {
+            min_version: PythonVersion::PY312,
+            ..Config::test_default()
+        };
+        assert_eq!(
+            transpile(input, &config).unwrap(),
+            crate::python_passthrough::lazify_expected(expected)
+        );
+    }
+
+    /// `typing` takes no two unbounded unpacks as type arguments of a class, and python accepts
+    /// them within one unpacked tuple
+    #[track_caller]
+    fn check_contains(input: &str, expected: &[&str]) {
+        let lowered = transpile(input, &Config::test_default()).unwrap();
+        for expected in expected {
+            assert!(lowered.contains(expected), "{expected}\n---\n{lowered}");
+        }
+    }
+
+    #[test]
+    fn several_runs_are_one_unpacked_tuple() {
+        check_contains(
+            indoc! {"
+                class V[*Ts]: ...
+
+                a: V[*=int, *=str]
+                b: V[int, *dynamic, *=str]
+                c: tuple[*=int, *=str]
+                d: V[int, *=str]
+            "},
+            &[
+                "a: V[Unpack[tuple[Unpack[tuple[int, ...]], Unpack[tuple[str, ...]]]]]",
+                "b: V[int, Unpack[tuple[Unpack[tuple[Any, ...]], Unpack[tuple[str, ...]]]]]",
+                "c: tuple[Unpack[tuple[Unpack[tuple[int, ...]], Unpack[tuple[str, ...]]]]]",
+                "d: V[int, Unpack[tuple[str, ...]]]",
+            ],
+        );
     }
 }

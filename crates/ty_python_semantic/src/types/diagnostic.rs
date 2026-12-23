@@ -11164,7 +11164,8 @@ pub(crate) fn report_shadowed_type_variable<'db>(
         | TypeVarKind::Pep695TypeVar
         | TypeVarKind::TypingSelf { .. }
         | TypeVarKind::Pep613Alias
-        | TypeVarKind::InferredParameter => "type variable",
+        | TypeVarKind::InferredParameter
+        | TypeVarKind::Hole { .. } => "type variable",
         TypeVarKind::LegacyParamSpec | TypeVarKind::Pep695ParamSpec => "ParamSpec",
         TypeVarKind::Pep695KeywordVariadic => "keyword-variadic pack",
         TypeVarKind::LegacyTypeVarTuple | TypeVarKind::Pep695TypeVarTuple => "TypeVarTuple",

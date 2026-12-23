@@ -429,11 +429,11 @@ impl<'db, 'ast> Unpacker<'db, 'ast> {
 
         // a starred target absorbs whatever is left over, so the targets accept every
         // length at or above their minimum, and the value always yields at least its own
-        if target_len.is_variable() && value_len.minimum() >= target_len.minimum() {
+        let db = self.db();
+        if target_len.is_variable() && value_tuple.minimum_len(db) >= target_len.minimum() {
             return;
         }
 
-        let db = self.db();
         let env = self.context.program_environment();
 
         if !refutable_unpacking_applies(db, value_ty, value_tuple) {

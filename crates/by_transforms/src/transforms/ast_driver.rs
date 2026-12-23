@@ -2202,7 +2202,8 @@ pub(crate) fn run_against_source<'a>(
         min_version: config.min_version,
         type_subscripts: std::rc::Rc::clone(&type_subscripts),
     };
-    let unpack_pass = unpack::UnpackSyntax::new(written, config.clone(), type_subscripts);
+    let unpack_pass =
+        unpack::UnpackSyntax::new(source_ref, written, config.clone(), type_subscripts);
     let typed_dict_literal_pass = typed_dict_literal::TypedDictLiteralPass;
     let just_float_pass = just_float::JustFloatPass::new(written);
     let float_const_pass = float_const::FloatConstPass::new();
@@ -2405,6 +2406,9 @@ pub(crate) fn run_against_source<'a>(
     // type-aware passes: operate on the salsa-owned parsed module (so
     // semantic queries hit the right AST nodes), emit text_edits / imports
     let type_aware: &[&dyn TypeAwarePass] = &[
+        // each marker of `X[*]` is an edit of its own inside the subscript it wraps, so what
+        // lowers around or inside it composes
+        &top_star_pass,
         // framework gates only push errors (no edits), so their position is
         // order-independent; first, so a hard incompatibility surfaces
         // before any edit-conflict noise
@@ -2509,7 +2513,6 @@ pub(crate) fn run_against_source<'a>(
         // disjoint from the call rewrites above, which target the callee
         &django_lookup_pass,
         &dynamic_keyword_pass,
-        &top_star_pass,
         // import-only companion to the ty-side implicit `Character` resolution;
         // emits no text edits, so ordering among the type passes is free
         &character_type_pass,
@@ -4543,6 +4546,21 @@ mod subsumed_lowerings {
                 "private class Kept:\n    pass\n\ndef f(x: object) -> bool:\n    return x is Kept\n",
                 &["isinstance(x, _Kept)"],
                 &["isinstance(x, Kept)"],
+            ),
+            // the top of a covariant generic is its specialization by `object`
+            case(
+                "ParametricIsPass",
+                &[Lowering::TopStar],
+                "from collections.abc import Sequence\nclass A[T]:\n    t: T\ndef f(x: object):\n    return x is A[Sequence[*]]\n",
+                &["_parametric_is(x, A[Sequence[object]], (0,))"],
+                &["A[Sequence[*"],
+            ),
+            case(
+                "CheckedCastPass",
+                &[Lowering::TopStar],
+                "def f(x: object):\n    return x cast! list[*]\n",
+                &["_checked_cast(x, list)"],
+                &["list[*"],
             ),
             case(
                 "CheckedCastPass",

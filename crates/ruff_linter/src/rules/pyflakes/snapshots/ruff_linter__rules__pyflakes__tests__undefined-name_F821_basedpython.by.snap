@@ -251,3 +251,14 @@ F821 Undefined name `UndefinedRaised`
     |                               ^^^^^^^^^^^^^^^
 258 |     raise ValueError
     |
+
+F821 Undefined name `_`
+   --> F821_basedpython.by:264:23
+    |
+262 | called_hole = list[_]([1])
+263 | # a subscript that is not called is given a value, so an unbound `_` is still flagged
+264 | value_subscript = [1][_]
+    |                       ^
+265 |
+266 | # a value of the body of a `type def` names a type, so `dynamic` is `Any` there, in a nested
+    |

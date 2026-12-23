@@ -13,11 +13,13 @@ use ruff_db::parsed::ParsedModuleRef;
 use ruff_db::source::source_text;
 use ruff_diagnostics::{Applicability, Edit, Fix};
 use ruff_python_ast::helpers::{
-    BindingKeyword, MemberVisibility, TypeModifier, is_declaration_marker, is_dotted_name,
-    is_let_marker_id, is_optional_chain_link, is_untyped_declaration_marker,
-    statement_expression_values, untyped_declaration_context, word_token_ranges,
+    BindingKeyword, MemberVisibility, ParameterField, TypeModifier, is_declaration_marker,
+    is_dotted_name, is_let_marker_id, is_optional_chain_link, is_top_star_marker,
+    is_untyped_declaration_marker, statement_expression_values, untyped_declaration_context,
+    word_token_ranges,
 };
 use ruff_python_ast::name::Name;
+use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{
     self as ast, AnyNodeRef, ArgOrKeyword, ArgumentsSourceOrder, ExprContext, HasNodeIndex,
     PySourceType, PythonVersion,
@@ -142,6 +144,7 @@ use crate::types::function::{
     is_overload_or_abstractmethod, report_revealed_type, same_module_uncached_raw_signature,
 };
 use crate::types::generics::{GenericContext, Specialization, bind_typevar, typing_self};
+use crate::types::gradual::GradualReading;
 use crate::types::implicit_names::implicit_name;
 use crate::types::infer::builder::binary_expressions::{
     BinaryInferenceState, LiteralResultBound, has_in_place_operator,
@@ -656,6 +659,14 @@ pub(super) struct TypeInferenceBuilder<'db, 'ast> {
     /// subscript slice. the enclosing subscript reads and clears this on exit
     /// to apply the corresponding materialization to the result
     slice_materialization: Option<crate::types::MaterializationKind>,
+
+    /// basedpython: whether the type expression being inferred names a class object, as `list` in
+    /// `type[list]` does. a generic that is given no arguments there is left without any, where one
+    /// that is annotated on its own is its top
+    in_class_object_type: bool,
+
+    /// basedpython: what `_` means in the type expression being inferred
+    type_holes: TypeHoles,
 }
 
 fn transparent_callable_decorator_result<'db>(
@@ -957,6 +968,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             discards_dict_key_assignments: false,
             dataclass_field_specifiers: SmallVec::new(),
             slice_materialization: None,
+            in_class_object_type: false,
+            type_holes: TypeHoles::Rejected,
         }
     }
 
@@ -2302,7 +2315,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         match expression.kind(self.db()) {
             ExpressionKind::Callee => {
                 self.context.inference_flags |= InferenceFlags::CHECK_UNBOUND_TYPEVARS;
-                self.infer_expression_impl(expression.node_ref(self.db()).node(self.module()), tcx);
+                let callee = expression.node_ref(self.db()).node(self.module());
+                self.type_holes = TypeHoles::of_callee(callee);
+                self.infer_expression_impl(callee, tcx);
             }
             ExpressionKind::Normal | ExpressionKind::Predicate { .. } => {
                 self.infer_expression_impl(expression.node_ref(self.db()).node(self.module()), tcx);
@@ -5652,7 +5667,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             && let ast::Expr::Call(call) = value
             && let callee = self
                 .try_expression_type(&call.func)
-                .unwrap_or_else(|| self.infer_expression(&call.func, TypeContext::default()))
+                .unwrap_or_else(|| self.infer_callee(&call.func, TypeContext::default()))
             && let Some(form) = CallTypeForm::of(self.db(), callee)
         {
             Some((form, call))
@@ -5684,7 +5699,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         };
         let func_ty = self
             .try_expression_type(func)
-            .unwrap_or_else(|| self.infer_expression(func, TypeContext::default()));
+            .unwrap_or_else(|| self.infer_callee(func, TypeContext::default()));
         let known_class = func_ty
             .as_class_literal()
             .and_then(|cls| cls.known(self.db()));
@@ -6131,10 +6146,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 decorator_list: _,
                 is_context: _,
             } = assignment;
+            let holes = self.type_holes_of_declaration(value.as_deref());
+            let outer_holes = std::mem::replace(&mut self.type_holes, holes);
             let annotated = self.infer_annotation_expression(
                 annotation,
                 DeferredExpressionState::from(self.defer_annotations()),
             );
+            self.type_holes = outer_holes;
 
             if !annotated.qualifiers.is_empty() {
                 for qualifier in TypeQualifier::iter() {
@@ -6243,12 +6261,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
 
             let declared_ty = annotated.inner_type();
+            let expected_ty = self.expected_type_of_declaration(declared_ty);
             let value_ty = value.as_ref().map(|value| {
                 self.infer_maybe_standalone_expression(
                     value,
-                    TypeContext::annotated_assignment(declared_ty),
+                    TypeContext::annotated_assignment(expected_ty),
                 )
             });
+            let declared_ty = match (declared_ty, value, value_ty) {
+                (Some(declared_ty), Some(value), Some(value_ty)) => Some(self.fill_type_holes(
+                    annotation,
+                    declared_ty,
+                    value,
+                    value_ty,
+                    annotated.qualifiers.contains(TypeQualifiers::FINAL),
+                )),
+                _ => declared_ty,
+            };
 
             // If we have an annotated assignment like `self.attr: int = 1`, we still need to
             // do type inference on the `self.attr` target to get types for all sub-expressions.
@@ -6341,13 +6370,161 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // r.h.s. value does. Only populated inside a dataclass-like class body;
         // cleared immediately after so it does not leak into the value.
         self.setup_dataclass_field_specifiers();
+        let holes = self.type_holes_of_declaration(assignment.value(self.module()));
+        let outer_holes = std::mem::replace(&mut self.type_holes, holes);
         let declared = self.infer_annotation_expression_allow_pep_613(
             annotation,
             DeferredExpressionState::from(self.defer_annotations()),
         );
+        self.type_holes = outer_holes;
         self.dataclass_field_specifiers.clear();
 
         declared
+    }
+
+    /// basedpython: what completes the annotation of a declaration that binds `value`
+    fn type_holes_of_declaration(&self, value: Option<&ast::Expr>) -> TypeHoles {
+        match value {
+            // a stub's `...` stands for a value nothing is known of
+            Some(value) if !(self.in_stub() && value.is_ellipsis_literal_expr()) => {
+                TypeHoles::Binding
+            }
+            _ => TypeHoles::Rejected,
+        }
+    }
+
+    /// basedpython: the type that a value bound to a `declared` is expected to have. what gives a
+    /// `_` is the value, so nothing is expected of that part of it
+    fn expected_type_of_declaration(&self, declared: Option<Type<'db>>) -> Option<Type<'db>> {
+        let db = self.db();
+        let declared = declared?;
+        let Some(holes) = GenericContext::of_holes(db, self.program_environment(), declared) else {
+            return Some(declared);
+        };
+        Some(declared.apply_specialization(
+            db,
+            holes.repeat_specialization(db, Type::Dynamic(DynamicType::UnspecializedTypeVar)),
+        ))
+    }
+
+    /// basedpython: `declared` with each `_` in it given by `value`, the type of what it binds.
+    ///
+    /// `x: dict[str, _] = {"a": 1}` declares a `dict[str, int]`. A variable that can be bound
+    /// again is not held to the literal it starts with, as one with no annotation is not.
+    fn fill_type_holes(
+        &mut self,
+        annotation: &ast::Expr,
+        declared: Type<'db>,
+        value_node: &ast::Expr,
+        value: Type<'db>,
+        is_final: bool,
+    ) -> Type<'db> {
+        let db = self.db();
+        let env = self.program_environment();
+        let Some(holes) = GenericContext::of_holes(db, env, declared) else {
+            return declared;
+        };
+        let specialization = holes
+            .fill_holes(db, env, declared, value)
+            // an unsolved type argument is `Never`, as that of `[]` is, which gives `_` nothing
+            .filter(|filled| !filled.types(db).iter().any(Type::is_never))
+            .unwrap_or_else(|| {
+                let unknown = holes.unknown_specialization(db, None);
+                // a value that no type argument at all makes this type accept is reported where
+                // the two are compared
+                if value.is_assignable_to(db, env, declared.apply_specialization(db, unknown))
+                    && let Some(builder) = self.context.report_lint(&INVALID_ASSIGNMENT, value_node)
+                {
+                    let mut diagnostic = builder.into_diagnostic(format_args!(
+                        "No one type argument for `_` makes `{}` accept `{}`",
+                        declared.display(db, env),
+                        value.display(db, env),
+                    ));
+                    diagnostic.help("write the type argument");
+                }
+                unknown
+            });
+        let types: Vec<_> = specialization
+            .types(db)
+            .iter()
+            .map(|ty| {
+                Some(if is_final {
+                    ty.promote_keeping_literals_in(db, env, self.file())
+                } else {
+                    ty.promote_in(db, env, self.file())
+                })
+            })
+            .collect();
+        let promoted = holes.specialize_partial(db, types);
+        // a literal inside an invariant argument is part of what the value is, as the `1` of a
+        // `list[Box[1]]` is
+        let filled = if value.is_assignable_to(db, env, declared.apply_specialization(db, promoted))
+        {
+            promoted
+        } else {
+            specialization
+        };
+        self.record_type_holes(annotation, |hole| filled.get(db, hole));
+        declared.apply_specialization(db, filled)
+    }
+
+    /// basedpython: record each `_` in `expression` as the argument `given` says it was given,
+    /// for hover and for the lowering
+    fn record_type_holes(
+        &mut self,
+        expression: &ast::Expr,
+        given: impl Fn(BoundTypeVarInstance<'db>) -> Option<Type<'db>>,
+    ) {
+        let env = self.program_environment();
+        for name in names_in(expression) {
+            if self.is_type_hole(name)
+                && let Some(ty) = given(BoundTypeVarInstance::hole(
+                    self.db(),
+                    env,
+                    self.file(),
+                    name.node_index.load(),
+                ))
+            {
+                self.expressions
+                    .insert(ExpressionNodeKey::from(ast::ExprRef::from(name)), ty);
+            }
+        }
+    }
+
+    /// basedpython: record what a call gave each `_` of its callee, `pair[_, str](1, "a")` or
+    /// `dict[str, _]({"a": 1})`
+    fn record_called_type_holes(
+        &mut self,
+        callee: &ast::Expr,
+        callable_type: Type<'db>,
+        bindings: &Bindings<'db>,
+        return_type: Type<'db>,
+    ) {
+        let db = self.db();
+        let env = self.program_environment();
+        if !callee.is_subscript_expr()
+            || !names_in(callee).iter().any(|name| self.is_type_hole(name))
+        {
+            return;
+        }
+        // a constructor may be several signatures, `__new__` and `__init__`, and what they make of
+        // the arguments between them is the instance
+        if let Type::GenericAlias(_) = callable_type
+            && let Some(holes) = GenericContext::of_holes(db, env, callable_type)
+            && let Some(instance) = callable_type.to_instance_approximation(db, env)
+        {
+            if let Some(given) = holes.fill_holes(db, env, instance, return_type) {
+                self.record_type_holes(callee, |hole| given.get(db, hole));
+            }
+            return;
+        }
+        let given = bindings
+            .single_element()
+            .and_then(|callable| callable.matching_overloads().next())
+            .and_then(|(_, binding)| binding.merged_specialization(db, env));
+        if let Some(given) = given {
+            self.record_type_holes(callee, |hole| given.get(db, hole));
+        }
     }
 
     /// Resolve the value type for a bare `ClassVar` that repeats an inherited qualifier.
@@ -6382,7 +6559,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         assignment: &AnnotatedAssignmentDefinitionKind,
         cycle_recovery: Type<'db>,
     ) -> DefinitionInference<'db> {
-        let declared = self.infer_annotated_assignment_annotation(assignment);
+        let mut declared = self.infer_annotated_assignment_annotation(assignment);
+        // basedpython: the value is what fills a `_`, and it is not inferred yet
+        if let Some(ty) = declared.inner_type() {
+            let db = self.db();
+            let env = self.program_environment();
+            if let Some(holes) = GenericContext::of_holes(db, env, ty) {
+                let unfilled = vec![Some(cycle_recovery); holes.len(db)];
+                declared.inner =
+                    Some(ty.apply_specialization(db, holes.specialize_partial(db, unfilled)));
+            }
+        }
         self.declarations.insert(definition, declared);
         self.cycle_recovery = Some(cycle_recovery);
         self.finish_inferred_definition(definition)
@@ -6587,6 +6774,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         let mut declared = self.infer_annotated_assignment_annotation(assignment);
+        let has_holes = declared
+            .inner_type()
+            .is_some_and(|ty| GenericContext::of_holes(db, env, ty).is_some());
 
         // basedpython: `let x: T` declares read-only state in every scope, with or
         // without an initializer. the `__let__` marker only marks `FINAL` outside
@@ -6843,8 +7033,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             let inferred_ty = self.infer_maybe_standalone_expression(
                 value,
-                TypeContext::annotated_assignment(declared.inner_type()),
+                TypeContext::annotated_assignment(
+                    self.expected_type_of_declaration(declared.inner_type()),
+                ),
             );
+            if has_holes && let Some(declared_ty) = declared.inner_type() {
+                declared.inner = Some(self.fill_type_holes(
+                    annotation,
+                    declared_ty,
+                    value,
+                    inferred_ty,
+                    declared.qualifiers.contains(TypeQualifiers::FINAL),
+                ));
+            }
             let inferred_ty = if is_pep_613_type_alias && target.is_name_expr() {
                 // Alias type inference emits the diagnostic, but this runtime value is
                 // retained as the alias binding.
@@ -10302,94 +10503,52 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// `None` if the tuple has no variadic — caller falls back to the
     /// named-tuple synthesis path so the surface syntax round-trips
     fn lower_parameter_shape_to_tuple_type(&mut self, tuple: &ast::ExprTuple) -> Option<Type<'db>> {
-        use crate::types::tuple::{Tuple, TupleType};
-
-        // detect variadic up-front without inferring — type inference must
-        // be performed exactly once per expression, so we only enter the
-        // inference loop after committing to the tuple-type path
-        enum Kind {
-            Fixed,
-            Variadic,
-            /// `(*: *Args)` — the star's annotation is itself an unpack, which names the whole
-            /// run of fields rather than typing each one, exactly as it does for the callable
-            /// form `(*: *Args) -> None`
-            UnpackedVariadic,
-            KwVariadic,
-        }
-        fn classify(elt: &ast::Expr) -> Kind {
-            let variadic = |annotation: &ast::Expr| {
-                if annotation.is_starred_expr() {
-                    Kind::UnpackedVariadic
-                } else {
-                    Kind::Variadic
-                }
-            };
-            match elt {
-                ast::Expr::Named(named) => match named.target.as_ref() {
-                    ast::Expr::Starred(starred) => match starred.value.as_ref() {
-                        ast::Expr::Starred(_) => Kind::KwVariadic,
-                        _ => variadic(named.value.as_ref()),
-                    },
-                    _ => Kind::Fixed,
-                },
-                ast::Expr::Starred(s) => match s.value.as_ref() {
-                    ast::Expr::Starred(_) => Kind::KwVariadic,
-                    _ => Kind::Variadic,
-                },
-                _ => Kind::Fixed,
-            }
-        }
-        let env = self.program_environment();
-        let kinds: Vec<Kind> = tuple.elts.iter().map(classify).collect();
-        let has_variadic = kinds
-            .iter()
-            .any(|k| matches!(k, Kind::Variadic | Kind::UnpackedVariadic));
-        if !has_variadic {
+        if !tuple.elts.iter().any(|elt| {
+            matches!(
+                ParameterField::of(elt),
+                ParameterField::Variadic { .. } | ParameterField::Unpack(_)
+            )
+        }) {
             return None;
         }
 
         let db = self.db();
-        let mut entries: Vec<(Kind, Type<'db>)> = Vec::with_capacity(tuple.elts.len());
-        for (elt, kind) in tuple.elts.iter().zip(kinds) {
-            let ty = match elt {
-                ast::Expr::Named(named) => self.infer_type_expression(&named.value),
-                ast::Expr::Starred(s) => match s.value.as_ref() {
-                    ast::Expr::Starred(inner) => self.infer_type_expression(&inner.value),
-                    _ => self.infer_type_expression(&s.value),
-                },
-                _ => self.infer_type_expression(elt),
+        let env = self.program_environment();
+        let mut builder = TupleSpecBuilder::with_capacity(tuple.elts.len());
+        for elt in &tuple.elts {
+            let (annotation, is_run) = match ParameterField::of(elt) {
+                // `(*: *Args)` names the whole run of fields rather than typing each one, exactly
+                // as it does for the callable form `(*: *Args) -> None`
+                ParameterField::Variadic { annotation, .. } => {
+                    let is_run = !annotation.is_starred_expr() || is_top_star_marker(annotation);
+                    (annotation, is_run)
+                }
+                ParameterField::Unpack(_) => (elt, false),
+                // a keyword variadic has no place in a tuple, which the caller reports
+                ParameterField::Named { annotation, .. }
+                | ParameterField::Positional(annotation)
+                | ParameterField::KeywordVariadic { annotation, .. }
+                | ParameterField::KeywordUnpack(annotation) => {
+                    builder.push(self.infer_type_expression(annotation));
+                    continue;
+                }
             };
-            entries.push((kind, ty));
-        }
-
-        // a tuple type has one variable-length segment at most, so a second variadic merges
-        // into the first — `concat` unions the two rather than reporting, matching python's
-        // `tuple[*Ts]` constraint without failing the annotation outright
-        let mut builder = TupleSpecBuilder::with_capacity(entries.len());
-        for (kind, ty) in entries {
-            builder = match kind {
-                Kind::Fixed => {
-                    builder.push(ty);
-                    builder
-                }
-                Kind::Variadic => builder.concat(db, env, &Tuple::homogeneous(ty)),
-                Kind::UnpackedVariadic => {
-                    if let Some(unpacked) = ty.exact_tuple_instance_spec(db) {
-                        builder.concat(db, env, &unpacked)
-                    } else if let Type::TypeVar(typevar) = ty
-                        && typevar.is_typevartuple(db)
-                    {
-                        builder.concat_variadic_typevar(db, env, typevar)
-                    } else {
-                        // not something that can be spliced; the unpack itself has already
-                        // reported, so fall back to typing every field with it
-                        builder.concat(db, env, &Tuple::homogeneous(ty))
-                    }
-                }
-                Kind::KwVariadic => {
-                    // kwargs has no positional tuple equivalent — drop
-                    builder
-                }
+            let ty = self.infer_type_expression(annotation);
+            builder = if is_run && is_top_star_marker(annotation) {
+                // `(*: *)` holds any number of anything
+                builder.concat_in_order(db, env, &self.written_run(Type::object()))
+            } else if is_run {
+                builder.concat_in_order(db, env, &self.written_run(ty))
+            } else if let Some(unpacked) = ty.exact_tuple_instance_spec(db) {
+                builder.concat_in_order(db, env, &unpacked)
+            } else if let Type::TypeVar(typevar) = ty
+                && typevar.is_typevartuple(db)
+            {
+                builder.concat_variadic_typevar(db, env, GradualReading::Explicit, typevar)
+            } else {
+                // not something that can be spliced; the unpack itself has already reported, so
+                // fall back to typing every field with it
+                builder.concat_in_order(db, env, &Tuple::homogeneous(ty))
             };
         }
 
@@ -10398,6 +10557,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             env.program(db),
             builder.build(),
         )))
+    }
+
+    /// basedpython: any number of `element`, as this module writes it with `*: element`. its
+    /// length is gradual where the element is only under the typing spec's reading
+    fn written_run(&self, element: Type<'db>) -> TupleSpec<'db> {
+        if self.gradual_reading().is_explicit() {
+            TupleSpec::run(self.db(), self.program_environment(), element)
+        } else {
+            TupleSpec::homogeneous(element)
+        }
     }
 
     /// basedpython: the keyword-variadic pack `expr` names, as `{**Kwargs}` does.
@@ -10597,6 +10766,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let db = self.db();
         let mut fields: Vec<NamedTupleField<'db>> = Vec::with_capacity(tuple.elts.len());
+        // the fields say which class this is, so there is no class to fill a `_` in
+        let outer_holes = std::mem::replace(&mut self.type_holes, TypeHoles::Rejected);
         for (i, elt) in tuple.elts.iter().enumerate() {
             let tcx = TypeContext::preference(
                 expected
@@ -10636,6 +10807,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 definition: None,
             });
         }
+        self.type_holes = outer_holes;
 
         Type::ClassLiteral(ClassLiteral::DynamicNamedTuple(
             anon_named_tuple::anon_named_tuple_of_fields(
@@ -11197,6 +11369,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             ty.promote_numbers_in(db, env, file)
         };
+        let reading = self.gradual_reading();
         let spec = sequence_from_literal_elements(
             elts,
             promote,
@@ -11210,7 +11383,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     .and_then(|length| spec.resize(db, env, TupleLength::Fixed(length)).ok())
                     .unwrap_or(spec)
             },
-            &|builder, unpacked| builder.concat(db, env, unpacked),
+            &|builder, unpacked| builder.concat(db, env, reading, unpacked),
         );
         Type::tuple(TupleType::new(db, env.program(db), spec))
     }
@@ -12091,6 +12264,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // Only the fixed prefix gives types for individual positional lambda parameters.
         let mut parameter_types = match callable_tcx.map(Signature::parameters) {
             Some(params) if let Some((prefix, _)) = params.as_paramspec_with_prefix() => prefix,
+            // `(...)` accepts any parameter list, so it says nothing of the types in this one
+            Some(params) if let Some(fixed) = params.fixed_before_top() => fixed,
             Some(params) => params.as_slice(),
             None => &[],
         }
@@ -13066,9 +13241,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .context
             .inference_flags
             .replace(InferenceFlags::CHECK_UNBOUND_TYPEVARS, true);
+        let outer_holes = std::mem::replace(&mut self.type_holes, TypeHoles::of_callee(expression));
         let callable_type = self
             .infer_specialization_intersection(expression)
             .unwrap_or_else(|| self.infer_maybe_standalone_expression(expression, tcx));
+        self.type_holes = outer_holes;
         self.context.inference_flags.set(
             InferenceFlags::CHECK_UNBOUND_TYPEVARS,
             previous_check_unbound,
@@ -14773,6 +14950,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let db = self.db();
         let return_ty = bindings.return_type(db, env);
+        self.record_called_type_holes(&call_expression.func, callable_type, &bindings, return_ty);
         // a django relation field naming its model by name, which the app registry resolves
         let return_ty = django::lazy_relation_instance_type(
             db,
@@ -15480,6 +15658,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             node_index: _,
             value,
             ctx: _,
+            is_annotated: _,
         } = starred;
 
         let db = self.db();
@@ -15501,6 +15680,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         };
         if let Some(typevartuple) = typevartuple {
             return Type::tuple(TupleType::unpacked_typevartuple(db, env, typevartuple));
+        }
+
+        // `(X, *dynamic)` in the body of a `type def` is a tuple type with an unchecked rest
+        if iterable_type == Type::SpecialForm(SpecialFormType::Any) && self.context.is_in_type_def()
+        {
+            return Type::homogeneous_tuple(db, env, iterable_type);
         }
 
         report_iteration_over_character(&self.context, iterable_type, value.as_ref().into());
@@ -16233,10 +16418,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .or_fall_back_to(db, env, || {
                 if self.is_basedpython_file()
                     && let Some(implicit) = implicit_name(symbol_name)
-                    && implicit.position.admits(
+                    && (implicit.position.admits(
                         self.inference_flags()
                             .contains(InferenceFlags::IN_TYPE_EXPRESSION),
                     )
+                        // a value of the body of a `type def` names a type too, as in
+                        // `return Callable[dynamic, X]`
+                        || (implicit.is_keyword && self.context.is_in_type_def()))
                 {
                     implicit.resolve(db, env)
                 } else {
@@ -19371,6 +19559,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             cycle_recovery,
             dataclass_field_specifiers: _,
             slice_materialization: _,
+            in_class_object_type: _,
+            type_holes: _,
 
             // Ignored; only relevant to definition regions
             undecorated_type: _,
@@ -19466,6 +19656,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             reachability_cache: _,
             dataclass_field_specifiers: _,
             slice_materialization: _,
+            in_class_object_type: _,
+            type_holes: _,
             typevar_binding_context: _,
             deferred_state: _,
             specialization_evaluation_state: _,
@@ -19620,6 +19812,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             collection_use_constraints: _,
             dataclass_field_specifiers: _,
             slice_materialization: _,
+            in_class_object_type: _,
+            type_holes: _,
             undecorated_type: _,
             deferred_decorator_calls: _,
             discards_dict_key_assignments: _,
@@ -19702,6 +19896,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             reachability_cache: _,
             dataclass_field_specifiers: _,
             slice_materialization: _,
+            in_class_object_type: _,
+            type_holes: _,
             typevar_binding_context: _,
             deferred_state: _,
             specialization_evaluation_state: _,
@@ -19887,6 +20083,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             reachability_cache: _,
             dataclass_field_specifiers: _,
             slice_materialization: _,
+            in_class_object_type: _,
+            type_holes: _,
             typevar_binding_context: _,
             deferred_state: _,
             specialization_evaluation_state: _,
@@ -19967,6 +20165,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             ref fluid_adoptions,
             ref fluid_locks,
             slice_materialization: _,
+            in_class_object_type: _,
+            type_holes: _,
 
             // These fields are type inference results, but do not affect the inference of a given
             // expression.
@@ -20069,6 +20269,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             cycle_recovery,
             dataclass_field_specifiers: _,
             slice_materialization: _,
+            in_class_object_type: _,
+            type_holes: _,
 
             // Ignored; only relevant to definition regions
             undecorated_type: _,
@@ -20715,6 +20917,49 @@ impl<'a> Iterator for ArgumentsIter<'a> {
         match self {
             ArgumentsIter::FromAst(args) => args.next(),
             ArgumentsIter::Synthesized(args) => args.next().copied(),
+        }
+    }
+}
+
+/// every name `expression` reads
+fn names_in(expression: &ast::Expr) -> Vec<&ast::ExprName> {
+    struct Names<'ast>(Vec<&'ast ast::ExprName>);
+
+    impl<'ast> Visitor<'ast> for Names<'ast> {
+        fn visit_expr(&mut self, expr: &'ast ast::Expr) {
+            if let ast::Expr::Name(name) = expr {
+                self.0.push(name);
+            }
+            walk_expr(self, expr);
+        }
+    }
+
+    let mut names = Names(Vec::new());
+    names.visit_expr(expression);
+    names.0
+}
+
+/// basedpython: what completes a type expression, and so gives the arguments that `_` leaves out
+/// of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeHoles {
+    /// nothing does, so a `_` is an error
+    Rejected,
+    /// the value of the declaration that the expression annotates. it completes the annotation,
+    /// and says all there is to say where the annotation is nothing but `_`
+    Binding,
+    /// the call of this subscript, whose type arguments are the only ones it gives
+    Called(ExpressionNodeKey),
+    /// whatever the type argument that is being read belongs to
+    Given,
+}
+
+impl TypeHoles {
+    /// what completes the type arguments written in `callee`, the callable part of a call
+    fn of_callee(callee: &ast::Expr) -> Self {
+        match callee {
+            ast::Expr::Subscript(subscript) => Self::Called(subscript.into()),
+            _ => Self::Rejected,
         }
     }
 }

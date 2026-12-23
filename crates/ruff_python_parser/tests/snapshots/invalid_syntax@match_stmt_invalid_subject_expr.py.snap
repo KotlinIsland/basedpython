@@ -27,6 +27,7 @@ Module(
                                 },
                             ),
                             ctx: Load,
+                            is_annotated: false,
                         },
                     ),
                     cases: [
@@ -99,6 +100,7 @@ Module(
                                             },
                                         ),
                                         ctx: Load,
+                                        is_annotated: false,
                                     },
                                 ),
                                 Name(

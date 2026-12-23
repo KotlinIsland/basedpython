@@ -6,7 +6,7 @@ use ruff_python_ast::helpers::{
 use ty_python_core::definition::Definition;
 use ty_python_core::scope::ScopeKind;
 
-use super::{DeferredExpressionState, TypeInferenceBuilder};
+use super::{DeferredExpressionState, TypeHoles, TypeInferenceBuilder};
 use crate::place::TypeOrigin;
 use crate::types::diagnostic::{INVALID_TYPE_FORM, REDUNDANT_FINAL_CLASSVAR};
 use crate::types::infer::builder::InferenceFlags;
@@ -265,6 +265,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             }
 
             ast::Expr::Name(name) => match name.ctx {
+                // a `_` that is the whole annotation leaves out no type argument
+                ast::ExprContext::Load if self.is_type_hole(name) => {
+                    return DeclaredType::from_type(self.infer_type_expression(annotation));
+                }
                 ast::ExprContext::Load => {
                     // resolve the bare name with `IN_TYPE_EXPRESSION` set so the
                     // basedpython `dynamic` keyword resolves to `Any` here, just
@@ -379,9 +383,14 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                                 }
 
                                 if qualifier == TypeQualifier::ClassVar
-                                    && type_and_qualifiers
-                                        .inner_type()
-                                        .is_some_and(|ty| ty.has_non_self_typevar(db, env))
+                                    && type_and_qualifiers.inner_type().is_some_and(|ty| {
+                                        // basedpython: the value gives a `_`, which leaves no
+                                        // type variable in the type
+                                        let ty = self
+                                            .expected_type_of_declaration(Some(ty))
+                                            .unwrap_or(ty);
+                                        ty.has_non_self_typevar(db, env)
+                                    })
                                     && let Some(builder) =
                                         self.context.report_lint(&INVALID_TYPE_FORM, subscript)
                                 {
@@ -453,9 +462,17 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             }
 
             // Fallback to `infer_type_expression_no_store` for everything else
-            type_expr => AnnotationExpressionInference::new(DeclaredType::from_type(
-                self.infer_type_expression_no_store(type_expr),
-            )),
+            type_expr => {
+                // basedpython: a `_` anywhere in here is a part of the annotation, as in
+                // `x: (_, str) = (1, "a")`, rather than all of it
+                let outer_holes = self.type_holes;
+                if outer_holes == TypeHoles::Binding {
+                    self.type_holes = TypeHoles::Given;
+                }
+                let ty = self.infer_type_expression_no_store(type_expr);
+                self.type_holes = outer_holes;
+                AnnotationExpressionInference::new(DeclaredType::from_type(ty))
+            }
         };
 
         let AnnotationExpressionInference {

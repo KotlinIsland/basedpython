@@ -4,14 +4,14 @@ use itertools::{Either, EitherOrBoth, Itertools};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span};
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
-use ruff_python_ast::helpers::{is_dotted_name, is_top_star_marker};
+use ruff_python_ast::helpers::{ParameterField, is_dotted_name, is_top_star_marker};
 use ruff_python_ast::{self as ast, ArgOrKeyword, CallableParameterModifiers, ExprContext};
 use ruff_text_size::Ranged;
 use ty_module_resolver::file_to_module;
 
 use super::fluid::FluidWidening;
 use super::post_inference::type_param_validation::check_no_default_after_typevar_tuple;
-use super::{DeferredExpressionState, TypeInferenceBuilder};
+use super::{DeferredExpressionState, TypeHoles, TypeInferenceBuilder};
 use crate::place::{DefinedPlace, Definedness, Place};
 use crate::place_load::ConstraintKeys;
 use crate::types::call::Argument;
@@ -228,21 +228,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // against bounds/constraints, but recording the expression for deferred
         // checking at end of scope. This would avoid a lot of cycles caused by eagerly
         // doing assignment checks here.
-        // a bound may name a type parameter that precedes this one, and what it means here is
-        // the argument that filled that parameter — not the parameter itself
-        let lower_bound = prefix.substitute(db, env, typevar.typevar(db).lower_bound(db));
-        let bound_or_constraints =
-            typevar
-                .typevar(db)
-                .bound_or_constraints(db, env)
-                .map(|bound_or_constraints| match bound_or_constraints {
-                    TypeVarBoundOrConstraints::UpperBound(bound) => {
-                        TypeVarBoundOrConstraints::UpperBound(
-                            prefix.substitute(db, env, Some(bound)).unwrap_or(bound),
-                        )
-                    }
-                    constraints @ TypeVarBoundOrConstraints::Constraints(_) => constraints,
-                });
+        let (bound_or_constraints, lower_bound) = self.type_argument_bounds(typevar, prefix);
         let provided_type = if lower_bound.is_some() || bound_or_constraints.is_some() {
             // Defaults such as `Box[T]` may be inferred before `T` has a binding context.
             // Bind only the copy used for validation, so the original default can later
@@ -287,9 +273,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         match bound_or_constraints {
             Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
+                // basedpython: a `_` before this argument, in the bound, may still be given one that
+                // satisfies it
+                let open = GenericContext::of_holes(db, env, bound)
+                    .map_or(TypeVarSet::None, |holes| holes.inferable_typevars(db));
                 if provided_type
-                    .when_assignable_to(db, env, bound, constraints.unlimited(), TypeVarSet::None)
-                    .is_never_satisfied(db, env, TypeVarSet::None)
+                    .when_assignable_to(db, env, bound, constraints.unlimited(), open)
+                    .is_never_satisfied(db, env, open)
                 {
                     if let Some(builder) = self.context.report_lint(&INVALID_TYPE_ARGUMENTS, node) {
                         let mut diagnostic = builder.into_diagnostic(format_args!(
@@ -754,23 +744,27 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 if let Some(generic_context) = class.generic_context(db)
                     && let Some(class) = class.as_static()
                 {
-                    return Ok(self.infer_explicit_class_specialization(
-                        subscript,
-                        value_ty,
-                        class,
-                        generic_context,
-                        Type::from,
-                    ));
+                    return Ok(self.infer_open_specialization(subscript, |builder| {
+                        builder.infer_explicit_class_specialization(
+                            subscript,
+                            value_ty,
+                            class,
+                            generic_context,
+                            Type::from,
+                        )
+                    }));
                 }
             }
             Type::FunctionLiteral(function)
                 if let Some(generic_context) = function.explicit_specialization_context(db) =>
             {
-                return Ok(self.infer_explicit_function_specialization(
-                    subscript,
-                    value_ty,
-                    generic_context,
-                ));
+                return Ok(self.infer_open_specialization(subscript, |builder| {
+                    builder.infer_explicit_function_specialization(
+                        subscript,
+                        value_ty,
+                        generic_context,
+                    )
+                }));
             }
             // basedpython: a generic *method* is specialized through `obj.m[int]` just like a
             // free function. the explicit specialization applies to the underlying function and
@@ -779,11 +773,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             Type::BoundMethod(bound_method)
                 if let Some(generic_context) = bound_method.explicit_specialization_context(db) =>
             {
-                return Ok(self.infer_explicit_function_specialization(
-                    subscript,
-                    value_ty,
-                    generic_context,
-                ));
+                return Ok(self.infer_open_specialization(subscript, |builder| {
+                    builder.infer_explicit_function_specialization(
+                        subscript,
+                        value_ty,
+                        generic_context,
+                    )
+                }));
             }
             Type::KnownInstance(KnownInstanceType::TypeAliasType(type_alias)) => {
                 if let Some(generic_context) = type_alias.generic_context(db) {
@@ -1160,9 +1156,29 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         generic_context: GenericContext<'db>,
     ) -> Type<'db> {
         let db = self.db();
+        let env = self.program_environment();
         let specialize = &|types: &[Option<Type<'db>>]| {
             let specialization = generic_context.specialize_partial(db, types.iter().copied());
-            value_ty.apply_specialization(db, specialization)
+            let specialized = value_ty.apply_specialization(db, specialization);
+            // the call gives what a `_` leaves out, so the signature is generic in it
+            let holes = types
+                .iter()
+                .flatten()
+                .filter_map(|ty| GenericContext::of_holes(db, env, *ty))
+                .reduce(|holes, more| holes.merge(db, more));
+            match (holes, specialized) {
+                (Some(holes), Type::FunctionLiteral(function)) => {
+                    Type::FunctionLiteral(function.with_inherited_generic_context(db, holes))
+                }
+                (Some(holes), Type::BoundMethod(method)) => match method.function(db) {
+                    Some(function) => Type::BoundMethod(method.with_func(
+                        db,
+                        Type::FunctionLiteral(function.with_inherited_generic_context(db, holes)),
+                    )),
+                    None => specialized,
+                },
+                _ => specialized,
+            }
         };
 
         self.infer_explicit_callable_specialization(
@@ -1195,6 +1211,125 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             previously_allowed_paramspec,
         );
         result
+    }
+
+    /// basedpython: a subscript of a value, whose `_` arguments are left for a call of it to give
+    fn infer_open_specialization(
+        &mut self,
+        subscript: &ast::ExprSubscript,
+        infer: impl FnOnce(&mut Self) -> Type<'db>,
+    ) -> Type<'db> {
+        // a subscript that is itself inside a type expression leaves its `_` to what completes
+        // that type
+        if self
+            .inference_flags()
+            .contains(InferenceFlags::IN_TYPE_EXPRESSION)
+        {
+            return infer(self);
+        }
+        let holes = if self.type_holes == TypeHoles::Called(subscript.into()) {
+            TypeHoles::Given
+        } else {
+            TypeHoles::Rejected
+        };
+        let outer_holes = std::mem::replace(&mut self.type_holes, holes);
+        let result = infer(self);
+        self.type_holes = outer_holes;
+        result
+    }
+
+    /// basedpython: the argument given for `typevar`, where a `_` takes on the bounds of the type
+    /// parameter it is left out of
+    fn bounded_type_argument(
+        &self,
+        typevar: BoundTypeVarInstance<'db>,
+        provided_type: Type<'db>,
+        prefix: TypeArgumentPrefix<'_, 'db>,
+    ) -> Type<'db> {
+        let db = self.db();
+        let Type::TypeVar(hole) = provided_type else {
+            return provided_type;
+        };
+        if !hole.is_hole(db) {
+            return provided_type;
+        }
+        let (bound_or_constraints, lower_bound) = self.type_argument_bounds(typevar, prefix);
+        if bound_or_constraints.is_none() && lower_bound.is_none() {
+            return provided_type;
+        }
+        Type::TypeVar(hole.with_hole_bounds(db, bound_or_constraints, lower_bound))
+    }
+
+    /// basedpython: puts `provided`, the argument for `typevar`, under every `_` among `given` that
+    /// the bound of `typevar` names, as what the call gives one has to leave the bound met.
+    ///
+    /// `f[_, str]` of a `def f[A, B: A]` leaves an `A` out that takes a `str`
+    fn hold_open_bound(
+        &self,
+        typevar: BoundTypeVarInstance<'db>,
+        provided: Type<'db>,
+        generic_context: Option<GenericContext<'db>>,
+        given: &mut [Option<Type<'db>>],
+    ) {
+        let db = self.db();
+        let env = self.program_environment();
+        let prefix = TypeArgumentPrefix {
+            generic_context,
+            provided: given,
+        };
+        let (Some(TypeVarBoundOrConstraints::UpperBound(bound)), _) =
+            self.type_argument_bounds(typevar, prefix)
+        else {
+            return;
+        };
+        let Some(floors) = GenericContext::of_holes(db, env, bound)
+            .and_then(|holes| holes.fill_holes(db, env, bound, provided))
+        else {
+            return;
+        };
+        for argument in given {
+            let Some(Type::TypeVar(hole)) = *argument else {
+                continue;
+            };
+            if let Some(floor) = floors.get(db, hole) {
+                let typevar = hole.typevar(db);
+                let floor = typevar.lower_bound(db).map_or(floor, |lower_bound| {
+                    UnionType::from_two_elements(db, env, lower_bound, floor)
+                });
+                *argument = Some(Type::TypeVar(hole.with_hole_bounds(
+                    db,
+                    typevar.bound_or_constraints(db, env),
+                    Some(floor),
+                )));
+            }
+        }
+    }
+
+    /// The bounds an argument for `typevar` has to meet, given the arguments before it.
+    ///
+    /// a bound may name a type parameter that precedes this one, and what it means here is the
+    /// argument that filled that parameter, not the parameter itself
+    fn type_argument_bounds(
+        &self,
+        typevar: BoundTypeVarInstance<'db>,
+        prefix: TypeArgumentPrefix<'_, 'db>,
+    ) -> (Option<TypeVarBoundOrConstraints<'db>>, Option<Type<'db>>) {
+        let db = self.db();
+        let env = self.program_environment();
+        let lower_bound = prefix.substitute(db, env, typevar.typevar(db).lower_bound(db));
+        let bound_or_constraints =
+            typevar
+                .typevar(db)
+                .bound_or_constraints(db, env)
+                .map(|bound_or_constraints| match bound_or_constraints {
+                    TypeVarBoundOrConstraints::UpperBound(bound) => {
+                        TypeVarBoundOrConstraints::UpperBound(
+                            prefix.substitute(db, env, Some(bound)).unwrap_or(bound),
+                        )
+                    }
+                    constraints @ TypeVarBoundOrConstraints::Constraints(_) => constraints,
+                });
+        (bound_or_constraints, lower_bound)
     }
 
     fn infer_explicit_callable_specialization_impl(
@@ -1294,6 +1429,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let has_keyword_argument = type_arguments
             .iter()
             .any(|e| matches!(e, ast::Expr::Named(n) if n.label().is_some()));
+        let has_keyword_rest = type_arguments.iter().any(|argument| {
+            matches!(
+                ParameterField::of(argument),
+                ParameterField::KeywordVariadic { .. }
+            )
+        });
         // a separated list also takes this path when every argument is positional, so that a
         // keyword-only type variable filled by position is still caught
         // a context to bind names against is what this path needs: without one there is no
@@ -1301,6 +1442,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let bp_kw_slots: Option<Vec<TypeArgumentSlot<'_>>> = if self.is_basedpython_file()
             && let Some(generic_context) = generic_context
             && (has_keyword_argument
+                || has_keyword_rest
                 || has_keyword_pack
                 || generic_context.has_type_param_separators(db))
         {
@@ -1358,6 +1500,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                 parameters[parameter].name,
                             ));
                         }
+                    }
+                    TypeArgumentError::RestWithoutPack(argument) => {
+                        if let Some(builder) =
+                            self.context.report_lint(&INVALID_TYPE_ARGUMENTS, argument)
+                        {
+                            builder.into_diagnostic(format_args!(
+                                "`**=` gives fields to a keyword-variadic pack{}, which has none",
+                                described(),
+                            ));
+                        }
+                        self.infer_keyword_rest(argument);
                     }
                     TypeArgumentError::Unmatched(argument) => {
                         if let Some(builder) =
@@ -1430,6 +1583,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }
                     TypeArgumentSlot::Given(expr) => {
                         let provided_type = self.infer_type_expression(expr);
+                        let provided_type = self.bounded_type_argument(
+                            *typevar,
+                            provided_type,
+                            TypeArgumentPrefix {
+                                generic_context,
+                                provided: &specialization_types,
+                            },
+                        );
                         if self
                             .check_type_argument_bounds(
                                 *typevar,
@@ -1444,14 +1605,26 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         {
                             specialization_types.push(Some(Type::unknown()));
                         } else {
+                            self.hold_open_bound(
+                                *typevar,
+                                provided_type,
+                                generic_context,
+                                &mut specialization_types,
+                            );
                             specialization_types.push(Some(provided_type));
                         }
                     }
-                    TypeArgumentSlot::Pack(fields) => {
-                        let parameters = Parameters::standard(fields.iter().map(|(name, expr)| {
-                            let field_type = self.infer_type_expression(expr);
-                            Parameter::keyword_only((*name).clone()).with_annotated_type(field_type)
-                        }));
+                    TypeArgumentSlot::Pack { fields, rest } => {
+                        let mut parameters: Vec<_> = fields
+                            .iter()
+                            .map(|(name, expr)| {
+                                let field_type = self.infer_type_expression(expr);
+                                Parameter::keyword_only((*name).clone())
+                                    .with_annotated_type(field_type)
+                            })
+                            .collect();
+                        parameters.extend(rest.and_then(|rest| self.infer_keyword_rest(rest)));
+                        let parameters = Parameters::standard(parameters);
                         let provided_type = Type::paramspec_value_callable(db, parameters);
                         self.check_pack_bound(*typevar, provided_type, subscript);
                         specialization_types.push(Some(provided_type));
@@ -1474,7 +1647,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                 .contains(TypeExpressionFlags::UNPACK)
                                 && let Some(tuple) = provided_type.exact_tuple_instance_spec(db)
                             {
-                                tuple_builder = tuple_builder.concat(db, env, &tuple);
+                                tuple_builder =
+                                    tuple_builder.concat(db, env, self.gradual_reading(), &tuple);
                             } else {
                                 tuple_builder.push(provided_type);
                             }
@@ -1649,9 +1823,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     && !type_expression_flags.contains(TypeExpressionFlags::INVALID_UNPACK)
                     && let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, expr)
                 {
-                    builder.into_diagnostic(
-                        "`Unpack` can only be used with a fixed tuple type in this context",
-                    );
+                    if matches!(ParameterField::of(expr), ParameterField::Variadic { .. }) {
+                        builder.into_diagnostic(
+                            "`*=` gives any number of type arguments, which only a type parameter \
+                             like `*Ts` takes",
+                        );
+                    } else {
+                        builder.into_diagnostic(
+                            "`Unpack` can only be used with a fixed tuple type in this context",
+                        );
+                    }
                 }
 
                 expanded_type_arguments.push(TypeArgument {
@@ -1685,7 +1866,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     && variable.suffix_elements().is_empty()
                     && let Some(variable_type) = variable.variable().homogeneous_type()
                 {
-                    tuple_builder = tuple_builder.concat(db, env, &tuple);
+                    tuple_builder = tuple_builder.concat(db, env, self.gradual_reading(), &tuple);
                     packed.push(TypeArgument {
                         ty: Some(variable_type),
                         ..*type_argument
@@ -1697,7 +1878,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     ) || matches!(
                         provided_type.exact_tuple_instance_spec(db).as_deref(),
                         Some(Tuple::Variable(variable))
-                            if variable.variable().typevartuple().is_some()
+                            if variable.variable().typevartuples(db).next().is_some()
                     ))
                 {
                     if let Some(builder) = self
@@ -1737,12 +1918,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 if type_argument.is_unpack
                     && let Some(tuple) = provided_type.exact_tuple_instance_spec(db)
                 {
-                    tuple_builder = tuple_builder.concat(db, env, &tuple);
+                    tuple_builder = tuple_builder.concat(db, env, self.gradual_reading(), &tuple);
                 } else if type_argument.is_unpack
                     && let Type::TypeVar(typevar) = provided_type
                     && typevar.is_typevartuple(db)
                 {
-                    tuple_builder = tuple_builder.concat_variadic_typevar(db, env, typevar);
+                    tuple_builder = tuple_builder.concat_variadic_typevar(
+                        db,
+                        env,
+                        self.gradual_reading(),
+                        typevar,
+                    );
                 } else if let Type::TypeVar(typevar) = provided_type
                     && typevar.is_paramspec(db)
                 {
@@ -1773,7 +1959,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     && variable.suffix_elements().is_empty()
                     && let Some(variable_type) = variable.variable().homogeneous_type()
                 {
-                    tuple_builder = tuple_builder.concat(db, env, &tuple);
+                    tuple_builder = tuple_builder.concat(db, env, self.gradual_reading(), &tuple);
                     packed_suffix.push(TypeArgument {
                         ty: Some(variable_type),
                         ..*type_argument
@@ -1785,7 +1971,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     ) || matches!(
                         provided_type.exact_tuple_instance_spec(db).as_deref(),
                         Some(Tuple::Variable(variable))
-                            if variable.variable().typevartuple().is_some()
+                            if variable.variable().typevartuples(db).next().is_some()
                     ))
                 {
                     if let Some(builder) = self
@@ -1930,6 +2116,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         continue;
                     }
 
+                    let provided_type = self.bounded_type_argument(
+                        typevar,
+                        provided_type,
+                        TypeArgumentPrefix {
+                            generic_context,
+                            provided: &specialization_types,
+                        },
+                    );
                     if let Some(failure) = self.check_type_argument_bounds(
                         typevar,
                         provided_type,
@@ -1942,6 +2136,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         error = Some(failure);
                         specialization_types.push(Some(Type::unknown()));
                     } else {
+                        self.hold_open_bound(
+                            typevar,
+                            provided_type,
+                            generic_context,
+                            &mut specialization_types,
+                        );
                         specialization_types.push(Some(provided_type));
                     }
                 }
@@ -2108,10 +2308,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
 
         match expr {
-            ast::Expr::EllipsisLiteral(_) => {
+            ast::Expr::EllipsisLiteral(ellipsis) => {
+                self.check_whole_parameter_list(ellipsis);
                 return Ok(Type::paramspec_value_callable(
                     db,
-                    Parameters::gradual_form(),
+                    self.ellipsis_parameters(),
                 ));
             }
 
@@ -2121,7 +2322,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     || self.is_basedpython_file() && tuple.parenthesized) =>
             {
                 // Tuple expression is only allowed when the generic context contains only one
-                // `ParamSpec` type variable and no other type variables.
+                // `ParamSpec` type variable and no other type variables. basedpython writes a
+                // parameter list as a parenthesized tuple wherever one goes
             }
 
             ast::Expr::Tuple(ast::ExprTuple { elts, .. })
@@ -2163,7 +2365,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     // TODO: `Unpack`
                     Parameters::todo()
                 } else {
-                    Parameters::from_annotation(db, env, params)
+                    self.written_parameters(elts, params)
                 };
 
                 return Ok(Type::paramspec_value_callable(db, parameters));
@@ -2214,11 +2416,25 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     previous_concatenate_context,
                 );
 
+                // `type D = dynamic` leaves the parameters unchecked as `dynamic` does
+                let param_type = match param_type.resolve_type_alias(db) {
+                    any @ Type::Dynamic(DynamicType::Any) => any,
+                    _ => param_type,
+                };
                 match param_type {
                     Type::TypeVar(typevar) if typevar.is_paramspec(db) => {
                         if typevar.paramspec_attr(db).is_none() {
                             return Ok(param_type);
                         }
+                    }
+
+                    Type::TypeVar(typevar) if typevar.is_hole(db) => {
+                        if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, expr) {
+                            builder.into_diagnostic(
+                                "`_` leaves out one type argument, not a parameter list",
+                            );
+                        }
+                        return Ok(Type::paramspec_value_callable(db, Parameters::unknown()));
                     }
 
                     Type::KnownInstance(KnownInstanceType::TypeVar(typevar))
@@ -2257,6 +2473,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                                         .with_annotated_type(param_type),
                                 ],
                             ),
+                        ));
+                    }
+
+                    // `A[dynamic]` leaves the parameters unchecked, however many type parameters
+                    // `A` has
+                    Type::Dynamic(DynamicType::Any) if self.gradual_reading().is_explicit() => {
+                        return Ok(Type::paramspec_value_callable(
+                            db,
+                            Parameters::gradual_form(),
                         ));
                     }
 
@@ -2328,7 +2553,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             if self.is_basedpython_file() {
                 let mut diagnostic = builder.into_diagnostic(
                     "Type argument for `ParamSpec` must be a parameter list, \
-                        such as `(int, str)`, another `ParamSpec`, or `...`",
+                        such as `(int, str)`, another `ParamSpec`, or `dynamic`",
                 );
                 let source = source_text(db, self.file());
                 diagnostic.help(format_args!(

@@ -184,7 +184,7 @@ if sys.version_info >= (3, 15):
             Raises AttributeError if not a generator.
             """
 
-    def synchronized_iterator[Element](func: (...) -> Iterable[Element]) -> (...) -> Iterator[Element]:
+    def synchronized_iterator[Element](func: Callable[dynamic, Iterable[Element]]) -> Callable[dynamic, Iterator[Element]]:
         """Wrap an iterator-returning callable to make its iterators thread-safe.
 
         Existing itertools and more-itertools can be wrapped so that their
@@ -279,7 +279,7 @@ class Thread:
         def __init__(
             self,
             group: None = None,
-            target: (...) -> object? = None,
+            target: Callable[dynamic, object]? = None,
             name: str? = None,
             args: Iterable[dynamic] = (),
             kwargs: Mapping[str, dynamic]? = None,
@@ -321,7 +321,7 @@ class Thread:
         def __init__(
             self,
             group: None = None,
-            target: (...) -> object? = None,
+            target: Callable[dynamic, object]? = None,
             name: str? = None,
             args: Iterable[dynamic] = (),
             kwargs: Mapping[str, dynamic]? = None,
@@ -752,14 +752,14 @@ class Timer(Thread):
 
     args: Iterable[dynamic]  # undocumented
     finished: Event  # undocumented
-    function: (...) -> dynamic  # undocumented
+    function: Callable[dynamic, dynamic]  # undocumented
     interval: FloatInt  # undocumented
     kwargs: Mapping[str, dynamic]  # undocumented
 
     init(
         self,
         interval: FloatInt,
-        function: (...) -> object,
+        function: Callable[dynamic, object],
         args: Iterable[dynamic]? = None,
         kwargs: Mapping[str, dynamic]? = None,
     )

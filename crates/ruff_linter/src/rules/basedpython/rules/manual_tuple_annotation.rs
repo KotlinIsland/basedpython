@@ -1,4 +1,5 @@
 use ruff_macros::{ViolationMetadata, derive_message_formats};
+use ruff_python_ast::helpers::ParameterField;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{self as ast, Expr};
 use ruff_python_semantic::SemanticModel;
@@ -31,9 +32,9 @@ use crate::{AlwaysFixableViolation, Applicability, Edit, Fix};
 /// def head(xs: list[(str, int)]) -> (str,): ...
 /// ```
 ///
-/// A homogeneous `tuple[T, ...]` has no parenthesized form — basedpython
-/// spells it with the [variadic](https://docs.basedpython.org/features/tuple-types)
-/// `(*: T)` — so this rule leaves it alone.
+/// python's `tuple[T, ...]`, which a `.by` file writes `(*: T)`
+/// ([tuple types](https://docs.basedpython.org/features/tuple-types)), is an
+/// error of the type checker's own, so this rule leaves it alone.
 ///
 /// ## Fix safety
 /// Only the `tuple[` and the closing `]` are rewritten, so the elements keep
@@ -81,6 +82,9 @@ pub(crate) fn manual_tuple_annotation(checker: &Checker, subscript: &ast::ExprSu
     let Some(last) = elements.last() else {
         return;
     };
+    let Some(runs) = run_separators(checker, &elements) else {
+        return;
+    };
 
     let Some(open_end) = open_bracket_end(checker, subscript) else {
         return;
@@ -93,7 +97,9 @@ pub(crate) fn manual_tuple_annotation(checker: &Checker, subscript: &ast::ExprSu
     // the tuple type apart from a parenthesized expression. an unpacked element
     // (`tuple[*A]`) is unambiguous without one, but the formatter writes the
     // comma there too, so the rewrite matches what a formatted file looks like
+    // a lone run (`tuple[*=int]`) is unambiguous too, and is formatted without the comma
     let closing = if elements.len() == 1
+        && runs.is_empty()
         && !has_trailing_comma(checker, TextRange::new(last.end(), close_start))
     {
         ",)"
@@ -109,11 +115,15 @@ pub(crate) fn manual_tuple_annotation(checker: &Checker, subscript: &ast::ExprSu
         Applicability::Safe
     };
 
+    let runs = runs
+        .into_iter()
+        .map(|separator| Edit::range_replacement("*: ".to_string(), separator));
+
     checker
         .report_diagnostic(ManualTupleAnnotation, subscript.range())
         .set_fix(Fix::applicable_edits(
             Edit::range_replacement("(".to_string(), head),
-            [Edit::range_replacement(closing.to_string(), tail)],
+            runs.chain([Edit::range_replacement(closing.to_string(), tail)]),
             applicability,
         ));
 }
@@ -162,6 +172,34 @@ fn tuple_elements(slice: &Expr) -> Option<Vec<&Expr>> {
         return None;
     }
     Some(elements)
+}
+
+/// The `*=` of each run in `elements`, along with the whitespace after it, which a tuple type
+/// spells `*: `. `None` when an element has no place in a tuple type, as `name=int` has none: a
+/// parenthesized `name=int` is a value.
+fn run_separators(checker: &Checker, elements: &[&Expr]) -> Option<Vec<TextRange>> {
+    let mut separators = Vec::new();
+    for element in elements {
+        match ParameterField::of(element) {
+            ParameterField::Positional(_) | ParameterField::Unpack(_) => {}
+            ParameterField::Variadic { name: None, .. } => {
+                let mut tokens = checker
+                    .tokens()
+                    .in_range(element.range())
+                    .iter()
+                    .skip_while(|token| {
+                        !matches!(token.kind(), TokenKind::StarEqual | TokenKind::Equal)
+                    })
+                    .skip(1);
+                separators.push(TextRange::new(element.start(), tokens.next()?.start()));
+            }
+            ParameterField::Variadic { name: Some(_), .. }
+            | ParameterField::Named { .. }
+            | ParameterField::KeywordVariadic { .. }
+            | ParameterField::KeywordUnpack(_) => return None,
+        }
+    }
+    Some(separators)
 }
 
 /// The offset just past the `[` opening a subscript's slice.

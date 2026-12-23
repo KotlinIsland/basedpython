@@ -29,12 +29,12 @@ impl<'src> GenericsReverse<'src> {
         &self.source[usize::from(range.start())..usize::from(range.end())]
     }
 
-    /// `[**P]` → `[P: (*: *, **: *)]`.
+    /// `[**P]` → `[P: (...)]`.
     ///
     /// In a `.by` file `[**P]` declares a keyword-variadic pack, so a python `ParamSpec` reverses
-    /// to a type variable bound by the *top parameters* form — an anonymous variadic and an
-    /// anonymous keyword-variadic, both admitting anything. Every parameter list is a subtype of
-    /// it, so the bound ranges over all parameter lists, which is exactly a `ParamSpec`
+    /// to a type variable bound by `(...)`, the parameter list nothing is known about. Every
+    /// parameter list is a subtype of it, so the bound ranges over all parameter lists, which is
+    /// exactly a `ParamSpec`
     fn rewrite_paramspec(&mut self, params: &[TypeParam]) {
         for param in params {
             if let TypeParam::ParamSpec(ps) = param {
@@ -42,7 +42,11 @@ impl<'src> GenericsReverse<'src> {
                 let default = ps
                     .default
                     .as_deref()
-                    .map(|default| format!(" = {}", self.src(default.range())))
+                    .map(|default| match default {
+                        // the parameters `...` leaves unchecked are `dynamic`
+                        Expr::EllipsisLiteral(_) => " = dynamic".to_owned(),
+                        default => format!(" = {}", self.src(default.range())),
+                    })
                     .unwrap_or_default();
                 self.edits.push(Fix::safe_edit(Edit::range_replacement(
                     format!("{name}: {TOP_PARAMETERS_FORM}{default}"),
@@ -136,17 +140,14 @@ mod tests {
         check(
             "class A[**P]: ...\n",
             // empty_class also strips `: ...`
-            "class A[P: (*: *, **: *)]\n",
+            "class A[P: (...)]\n",
         );
     }
 
     /// a `ParamSpec` default rides along on the reversed bound
     #[test]
     fn paramspec_default_reversed() {
-        check(
-            "class A[**P = ...]: ...\n",
-            "class A[P: (*: *, **: *) = ...]\n",
-        );
+        check("class A[**P = ...]: ...\n", "class A[P: (...) = dynamic]\n");
     }
 
     /// the reversed form is what the forward transform reads back as a `ParamSpec`, so the pair
@@ -156,7 +157,7 @@ mod tests {
         use crate::transpile;
         let reversed = reverse_transpile("class A[**P]: ...\n", &Config::test_default())
             .expect("reverse failed");
-        assert_eq!(reversed, "class A[P: (*: *, **: *)]\n");
+        assert_eq!(reversed, "class A[P: (...)]\n");
         let forward = transpile(&reversed, &Config::test_default()).expect("forward failed");
         assert!(
             forward.contains("_P = ParamSpec(\"_P\")") && forward.contains("Generic[_P]"),
@@ -172,7 +173,7 @@ mod tests {
                     return x
             "},
             indoc! {"
-                def f[P: (*: *, **: *)](x: int) -> int:
+                def f[P: (...)](x: int) -> int:
                     return x
             "},
         );
@@ -180,6 +181,6 @@ mod tests {
 
     #[test]
     fn mixed_typevar_and_paramspec_reversed() {
-        check("class A[T, **P]: ...\n", "class A[T, P: (*: *, **: *)]\n");
+        check("class A[T, **P]: ...\n", "class A[T, P: (...)]\n");
     }
 }

@@ -16,10 +16,10 @@ type _BufferCallback = ((PickleBuffer) -> dynamic)?
 
 type _ReducedType = (
     str
-    | ((...) -> dynamic, (*: dynamic))
-    | ((...) -> dynamic, (*: dynamic), dynamic)
-    | ((...) -> dynamic, (*: dynamic), dynamic, Iterator[dynamic]?)
-    | ((...) -> dynamic, (*: dynamic), dynamic, Iterator[dynamic]?, Iterator[dynamic]?)
+    | (Callable[dynamic, dynamic], (*dynamic))
+    | (Callable[dynamic, dynamic], (*dynamic), dynamic)
+    | (Callable[dynamic, dynamic], (*dynamic), dynamic, Iterator[dynamic]?)
+    | (Callable[dynamic, dynamic], (*dynamic), dynamic, Iterator[dynamic]?, Iterator[dynamic]?)
 )
 
 @builtin_function

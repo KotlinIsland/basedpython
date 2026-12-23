@@ -573,7 +573,19 @@ impl<'db> ConstructorBinding<'db> {
         if !self.solves_class_parameters {
             return instance_type;
         }
+        let holes = GenericContext::of_holes(db, env, instance_type);
         if let Some(specialization) = self.instance_return_specialization(db, env, None) {
+            // basedpython: `Box[_](1)` constructs the `Box` that its constructor gives the `_` of
+            if let Some(holes) = holes
+                && let Some((class, _)) = instance_type.class_specialization(db, env)
+            {
+                let constructed =
+                    Type::instance(db, env, class.apply_specialization(db, |_| specialization));
+                let given = holes
+                    .fill_holes(db, env, instance_type, constructed)
+                    .unwrap_or_else(|| holes.unknown_specialization(db, None));
+                return instance_type.apply_specialization(db, given);
+            }
             return instance_type.apply_optional_specialization(db, Some(specialization));
         }
         // No overload accepted the arguments and nothing was inferred, so the instance is still

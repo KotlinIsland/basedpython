@@ -47,7 +47,6 @@ use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::exceptions::CallSolution;
 use crate::types::function::FunctionType;
 use crate::types::generics::{AliasPolicy, Specialization, combine_use_site_projections};
-use crate::types::instance::Protocol;
 use crate::types::known_instance::{KnownInstanceType, SentinelInstance};
 use crate::types::literal::{LiteralValueType, LiteralValueTypeKind};
 use crate::types::newtype::NewType;
@@ -3216,13 +3215,9 @@ pub(crate) fn parametric_cast_target<'db>(
             ClassType::Generic(alias) => Some(alias),
             ClassType::NonGeneric(_) => None,
         },
-        Type::ProtocolInstance(instance) => match instance.inner {
-            Protocol::Materialized(_) => None,
-            crate::types::instance::Protocol::FromClass(protocol_class) => match *protocol_class {
-                ClassType::Generic(alias) => Some(alias),
-                ClassType::NonGeneric(_) => None,
-            },
-            crate::types::instance::Protocol::Synthesized(_) => None,
+        Type::ProtocolInstance(instance) => match *instance.runtime_test_class(db)? {
+            ClassType::Generic(alias) => Some(alias),
+            ClassType::NonGeneric(_) => None,
         },
         // an alias name still resolves through the value-position rules
         _ => parametric_is_target(db, env, target_ty),
@@ -3263,23 +3258,29 @@ pub(crate) fn classify_parametric_is<'db>(
         &target_args_ast,
         written,
     );
+    // a protocol's instances never record the protocol, so `__orig_class__` can't answer it, but
+    // basedpython reifies class attribute annotations, so a protocol whose members can all be
+    // spelled is checked structurally against those. the protocol itself is not written in that
+    // check, so one with no spelling, as `Data` in `Data | None` has none, is checked too
+    if matches!(
+        plan,
+        ParametricIsPlan::Probe { .. } | ParametricIsPlan::ErasedTarget(_)
+    ) && matches!(
+        erased_target_reason(db, target_origin),
+        Some(ErasedTargetReason::Protocol)
+    ) {
+        return protocol_structural_members(db, env, file, ClassType::Generic(rhs_alias))
+            .map(|checks| ParametricIsPlan::ProtocolStructural(checks.into_boxed_slice()))
+            .unwrap_or(ParametricIsPlan::ErasedTarget(ErasedTargetReason::Protocol));
+    }
     // a builtin collection's instances can't hold the record the probe reads, so a plain list
     // answers `False` to `list[int]`, and an `is` test could only be right where it was never
-    // needed. a protocol's instances never record the protocol, so `__orig_class__` can't
-    // answer it either — but basedpython reifies class attribute annotations, so a protocol
-    // whose members are all spellable data members can still be checked structurally against
-    // those annotations. only a protocol that also has a method member (unrecoverable from an
-    // annotation) stays an error
+    // needed
     if let ParametricIsPlan::Probe {
         holds_no_record, ..
     } = &mut plan
     {
         match erased_target_reason(db, target_origin) {
-            Some(ErasedTargetReason::Protocol) => {
-                return protocol_structural_members(db, env, file, ClassType::Generic(rhs_alias))
-                    .map(|checks| ParametricIsPlan::ProtocolStructural(checks.into_boxed_slice()))
-                    .unwrap_or(ParametricIsPlan::ErasedTarget(ErasedTargetReason::Protocol));
-            }
             // a tuple records nothing either, but it can't change, so the probe asks its
             // elements, each against its own target. an element target only a record answers is
             // the same dead end one level down
@@ -4080,28 +4081,33 @@ pub fn python_bytes_literal(value: &[u8]) -> String {
 /// whether `alias` is tested at runtime by its class alone, as a bare generic class is
 ///
 /// a specialization with only dynamic arguments means every specialization, which is the class.
-/// so does one every instance of the class holds, such as `range[int]`: `range`'s one parameter
-/// is covariant and bounded by `int`, so every range is a `range[int]`. that one is taken as its
-/// class only where the runtime cannot subscript the class, and so the specialization has no
-/// spelling a probe or a record could carry: a class the runtime can subscript keeps the
-/// parametric engine every other specialization of it has, which answers alike whatever form
-/// the test is written in
+/// so does the one the class on its own means in a type expression: `tuple` is `(*: object)`,
+/// which every tuple is, and `frozenset` is `frozenset[Hashable]`. so does one every instance of
+/// the class holds, such as `range[int]`: `range`'s one parameter is covariant and bounded by
+/// `int`, so every range is a `range[int]`. that one is taken as its class only where the runtime
+/// cannot subscript the class, and so the specialization has no spelling a probe or a record could
+/// carry: a class the runtime can subscript keeps the parametric engine every other specialization
+/// of it has, which answers alike whatever form the test is written in
 pub(crate) fn asks_only_about_class<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     alias: GenericAlias<'db>,
 ) -> bool {
     let is_protocol = alias.origin(db).is_protocol(db);
-    alias
-        .specialization(db)
-        .types(db)
+    let arguments = alias.specialization(db).types(db);
+    // an open parameter list says nothing of a protocol's other members, which are checked one
+    // by one
+    if is_protocol
+        && arguments
+            .iter()
+            .any(|argument| matches!(argument, Type::Callable(_)))
+    {
+        return false;
+    }
+    arguments
         .iter()
-        .all(|argument| match argument {
-            // an open parameter list says nothing of a protocol's other members, which are
-            // checked one by one
-            Type::Callable(_) if is_protocol => false,
-            _ => is_open_argument(db, *argument),
-        })
+        .all(|argument| is_open_argument(db, *argument))
+        || is_its_bare_class(db, env, alias)
         || is_its_unsubscriptable_class(db, env, alias)
 }
 
@@ -4113,6 +4119,16 @@ fn is_open_argument<'db>(db: &'db dyn Db, argument: Type<'db>) -> bool {
         Type::Callable(callable) => callable.is_gradual_paramspec_value(db),
         _ => argument.is_dynamic(),
     }
+}
+
+/// whether `alias` is what its class means written on its own in a type expression
+fn is_its_bare_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    alias: GenericAlias<'db>,
+) -> bool {
+    Type::instance(db, env, alias.origin(db).top_materialization(db))
+        == Type::instance(db, env, ClassType::Generic(alias))
 }
 
 /// whether `alias` is a specialization every instance holds of a class the runtime cannot
@@ -4182,7 +4198,15 @@ fn class_target_plan<'db>(
         // that. only *written* arguments give the parametric engine something
         // to check, except to a class the runtime cannot subscript, where a
         // specialization every instance holds (`range[int]`) is the class too
-        ClassType::Generic(alias) if asks_only_about_class(db, env, alias) => {
+        //
+        // python refuses an `isinstance` against a protocol that is not `@runtime_checkable`, so
+        // that one is left to be tested by its members
+        ClassType::Generic(alias)
+            if asks_only_about_class(db, env, alias)
+                && class
+                    .into_protocol_class(db)
+                    .is_none_or(|protocol| protocol.is_runtime_checkable(db)) =>
+        {
             match written_or_spelled(db, env, written, false, || {
                 spell_class_literal(db, env, file, alias.origin(db)).or_else(|| {
                     let (written_in, scope) = written?.scope(db, env, file)?;
@@ -4281,7 +4305,9 @@ fn conformance_members<'db>(
 /// whether a callable signature says nothing beyond "this is callable" — the
 /// gradual form `Callable[..., Any]` the bare `Callable` denotes
 fn is_unannotated_signature(signature: &crate::types::signatures::Signature<'_>) -> bool {
-    signature.parameters().is_gradual() && signature.return_ty.is_dynamic()
+    let parameters = signature.parameters();
+    (parameters.is_gradual() && signature.return_ty.is_dynamic())
+        || (parameters.is_fully_top() && signature.return_ty.is_object())
 }
 
 /// The class an instance target names, for both the nominal and the protocol
@@ -4293,11 +4319,7 @@ fn target_class<'db>(
 ) -> Option<ClassType<'db>> {
     match target {
         Type::NominalInstance(instance) => Some(instance.class(db, env)),
-        Type::ProtocolInstance(instance) => match instance.inner {
-            crate::types::instance::Protocol::FromClass(class) => Some(*class),
-            crate::types::instance::Protocol::Materialized(_)
-            | crate::types::instance::Protocol::Synthesized(_) => None,
-        },
+        Type::ProtocolInstance(instance) => instance.runtime_test_class(db).map(|class| *class),
         _ => None,
     }
 }
@@ -4409,26 +4431,42 @@ pub(crate) fn protocol_structural_members<'db>(
 ) -> Option<Vec<ProtocolMemberCheck>> {
     let protocol_class = class.into_protocol_class(db)?;
     let mut checks = Vec::new();
-    for member in protocol_class.interface(db).members(db) {
+    let checked = |ty, variance| Some((protocol_member_spelling(db, env, file, ty)?, variance));
+    // what a member takes: everything takes a value of `Never`, as there is none
+    let taken = |ty: Type<'db>| {
+        if ty.is_never() {
+            checked(Type::object(), ArgVariance::Bivariant)
+        } else {
+            checked(ty, ArgVariance::Contravariant)
+        }
+    };
+    for member in protocol_class.runtime_test_interface(db).members(db) {
         let name = member.name().to_owned();
         let check = match member.reified_member_shape(db, env)? {
-            ReifiedMember::Attribute {
-                ty,
-                readable,
-                writable,
-            } => {
-                let expected = protocol_member_spelling(db, env, file, ty)?;
-                let variance = match (readable, writable) {
-                    (true, true) => ArgVariance::Invariant,
-                    (true, false) => ArgVariance::Covariant,
-                    (false, true) => ArgVariance::Contravariant,
-                    (false, false) => return None,
+            ReifiedMember::Attribute { read, write } => {
+                let mut push = |(expected, variance)| {
+                    checks.push(ProtocolMemberCheck::Attribute {
+                        name: name.clone(),
+                        expected,
+                        variance,
+                    });
                 };
-                ProtocolMemberCheck::Attribute {
-                    name,
-                    expected,
-                    variance,
+                if let Some(read) = read
+                    && Some(read) == write
+                {
+                    push(checked(read, ArgVariance::Invariant)?);
+                    continue;
                 }
+                if let Some(read) = read {
+                    push(checked(read, ArgVariance::Covariant)?);
+                }
+                // a write that takes nothing asks nothing more of a member that is read
+                if let Some(write) = write
+                    && !(read.is_some() && write.is_never())
+                {
+                    push(taken(write)?);
+                }
+                continue;
             }
             ReifiedMember::Method { params, ret } => {
                 // each parameter is contravariant; an unspellable parameter type
@@ -4436,8 +4474,7 @@ pub(crate) fn protocol_structural_members<'db>(
                 // back to the erased-target error
                 let mut param_checks = Vec::with_capacity(params.len());
                 for param_ty in params {
-                    let expected = protocol_member_spelling(db, env, file, param_ty)?;
-                    param_checks.push((expected, ArgVariance::Contravariant));
+                    param_checks.push(taken(param_ty)?);
                 }
                 let ret = match reified_return_check(db, env, file, ret) {
                     ReturnCheck::Skip => None,
@@ -4717,7 +4754,11 @@ pub(crate) fn parametric_soundness_spelling<'db>(
     // a target whose instances don't carry a usable `__orig_class__` — a
     // builtin collection (erased arguments) or a protocol — has nothing to
     // probe, so the base `isinstance` check is all that's sound
-    if erased_target_reason(db, origin).is_some() || is_its_unsubscriptable_class(db, env, alias) {
+    // a bare class says nothing of its arguments
+    if erased_target_reason(db, origin).is_some()
+        || is_its_bare_class(db, env, alias)
+        || is_its_unsubscriptable_class(db, env, alias)
+    {
         return None;
     }
     let spelling = spell_class(db, env, file, ClassType::Generic(alias))?;

@@ -166,6 +166,7 @@ Module(
                                                         },
                                                     ),
                                                     ctx: Load,
+                                                    is_annotated: false,
                                                 },
                                             ),
                                         ),

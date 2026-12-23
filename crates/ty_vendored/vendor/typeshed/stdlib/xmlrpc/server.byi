@@ -204,7 +204,7 @@ class SimpleXMLRPCDispatcher:  # undocumented
 
         """
 
-    def register_function(self, function: DispatchProtocol? = None, name: str? = None) -> (...) -> dynamic:
+    def register_function(self, function: DispatchProtocol? = None, name: str? = None) -> Callable[dynamic, dynamic]:
         """Registers a function to respond to XML-RPC requests.
 
         The optional name argument can be used to set a Unicode name

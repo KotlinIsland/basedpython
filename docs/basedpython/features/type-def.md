@@ -77,6 +77,10 @@ and a type parameter has these attributes:
 | `X.is_assignable_to(Y)` | whether an `X` is accepted where a `Y` is expected    |
 | `X.is_disjoint_from(Y)` | whether no value is both                              |
 
+`(X) -> None` has the `args` `([X], None)`. the parameters of `(...) -> None` are `...`, and the
+unchecked ones of `Callable[dynamic, None]` are `dynamic`, so `Callable[parameters, returned]` makes each
+of them again
+
 `<=` works as in the type checker: `bool <= int` is true, `float <= int` is false, and a class is a subtype
 of a protocol that it matches:
 

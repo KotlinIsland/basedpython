@@ -1684,9 +1684,17 @@ impl RecoveryContextKind {
             // basedpython: `in` is a hard keyword, so a use-site variance prefix
             // (`in X`, `in out X`) never looks like an expression start and has
             // to be admitted here — the `out X` form leads with a name and is
-            // already covered by `at_expr`
+            // already covered by `at_expr`. a variadic, `*=T` or `**=T`, leads with the token of
+            // an augmented assignment, or with `**` where a space follows the stars
             RecoveryContextKind::Slices => {
-                p.at(TokenKind::Colon) || p.at(TokenKind::In) || p.at_value()
+                matches!(
+                    p.current_token_kind(),
+                    TokenKind::Colon
+                        | TokenKind::In
+                        | TokenKind::StarEqual
+                        | TokenKind::DoubleStarEqual
+                        | TokenKind::DoubleStar
+                ) || p.at_value()
             }
             RecoveryContextKind::ListElements
             | RecoveryContextKind::SetElements

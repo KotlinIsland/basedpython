@@ -44,13 +44,16 @@
 //! 15. a value the checker reads as a type expression because a `TypeForm` is expected
 //!     of it — the argument of `g(1 or A)` where `g` takes a `TypeForm[T]`
 
-use ruff_python_ast::helpers::{declaration_annotation_type, is_top_star_marker};
+use ruff_python_ast::helpers::{
+    ParameterField, declaration_annotation_type, is_top_parameters_form,
+};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{
     CastKind, CmpOp, Expr, ExprCompare, ExprTuple, Operator, Parameters, Stmt, TypeParam, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange};
 
+use super::callable::{ParameterListElements, unsaid_parameter_lists, written_parameter_lists};
 use super::type_is::replaced_guard;
 use crate::type_info::{Reading, TypeInfo, trailing_name};
 use ty_python_semantic::types::SpecialFormType;
@@ -277,20 +280,23 @@ impl TypeExprVisitor for PredicateTypes<'_> {
 fn wholly_lowered_interior(expr: &Expr) -> Option<Vec<&Expr>> {
     // a field, member or parameter label is a name, not a type
     fn labelled(expr: &Expr) -> &Expr {
-        match expr {
-            Expr::Named(named) => named.value.as_ref(),
-            expr => expr,
+        match ParameterField::of(expr) {
+            ParameterField::Positional(ty)
+            | ParameterField::Named { annotation: ty, .. }
+            | ParameterField::Unpack(ty)
+            | ParameterField::KeywordUnpack(ty) => ty,
+            // `*: *Ts` and `**: **P` unpack the type they annotate
+            ParameterField::Variadic { annotation, .. }
+            | ParameterField::KeywordVariadic { annotation, .. } => {
+                match ParameterField::of(annotation) {
+                    ParameterField::Unpack(ty) | ParameterField::KeywordUnpack(ty) => ty,
+                    _ => annotation,
+                }
+            }
         }
     }
     Some(match expr {
-        Expr::Tuple(tuple) => tuple
-            .elts
-            .iter()
-            .map(|element| match element {
-                Expr::Starred(starred) => starred.value.as_ref(),
-                element => labelled(element),
-            })
-            .collect(),
+        Expr::Tuple(tuple) => tuple.elts.iter().map(labelled).collect(),
         Expr::CallableType(callable) => callable
             .receiver
             .as_deref()
@@ -427,11 +433,7 @@ impl TypePosWalker<'_> {
                     self.descend_callable(&s.slice);
                     return;
                 }
-                let parameter_lists = self
-                    .types
-                    .map(|types| types.parameter_list_arguments(s))
-                    .unwrap_or_default();
-                self.descend_generic_subscript_slice(&s.slice, &parameter_lists);
+                self.descend_type_arguments(s);
             }
             // parenthesized tuple in a type position (`a: (int, str)`) — owned
             // by `annotation` (tuple-literal lowering) and `anon_named_tuple`.
@@ -458,20 +460,53 @@ impl TypePosWalker<'_> {
         }
     }
 
-    /// `parameter_lists` are the arguments that each write a parameter list
-    /// ([`TypeInfo::parameter_list_arguments`]), which lowers to python's list. the type of each
-    /// parameter the list writes is a type position of its own
-    fn descend_generic_subscript_slice(&mut self, slice: &Expr, parameter_lists: &[&ExprTuple]) {
-        for argument in subscript_arguments(slice) {
+    /// visits the type arguments of a generic. one giving a `ParamSpec` a list of parameters is no
+    /// type: a list that says nothing about them is written `...`, and `(int, str)` as `[int, str]`,
+    /// each type in it passed through where it stands unless the list has a shape python's hasn't
+    fn descend_type_arguments(&mut self, subscript: &ruff_python_ast::ExprSubscript) {
+        let unsaid = self
+            .types
+            .map(|types| unsaid_parameter_lists(subscript, types))
+            .unwrap_or_default();
+        let lists = self
+            .types
+            .map(|types| written_parameter_lists(subscript, types))
+            .unwrap_or_default();
+        if unsaid.is_empty() && lists.is_empty() {
+            self.descend_generic_subscript_slice(&subscript.slice);
+            return;
+        }
+        for argument in subscript_arguments(&subscript.slice) {
             let argument = keyword_field_value(argument);
-            if let Some(list) = parameter_list_in(argument, parameter_lists) {
-                for ty in list.elts.iter().filter_map(listed_parameter_type) {
-                    self.visit_type_expr(ty, TypePos::Nested);
+            if let Some(list) = parameter_list_in(argument, &lists) {
+                if let Some(types) = self.types {
+                    for ty in ParameterListElements::of(list, types)
+                        .types
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.visit_type_expr(ty, TypePos::Nested);
+                    }
                 }
-            } else {
+            } else if !unsaid
+                .iter()
+                .any(|unsaid| unsaid.range() == argument.range())
+            {
                 self.visit_type_expr(argument, TypePos::Nested);
             }
         }
+    }
+
+    fn descend_generic_subscript_slice(&mut self, slice: &Expr) {
+        if let Expr::Tuple(t) = slice {
+            if !t.parenthesized {
+                for e in &t.elts {
+                    self.visit_type_expr(keyword_field_value(e), TypePos::Nested);
+                }
+                return;
+            }
+        }
+        self.visit_type_expr(keyword_field_value(slice), TypePos::Nested);
     }
 
     /// whether `value` is `Callable`: the checker's answer where the walk has one, and the
@@ -481,6 +516,12 @@ impl TypePosWalker<'_> {
             Some(types) => types.is_callable_form(value),
             None => name_matches(value, "Callable"),
         }
+    }
+
+    /// whether `expr` is `dynamic`, which given in place of a parameter list is python's `...`
+    /// rather than a type
+    fn is_dynamic(&self, expr: &Expr) -> bool {
+        self.types.is_some_and(|types| types.is_any(expr))
     }
 
     /// whether a subscript of `value` is `Annotated`, `Literal` or neither, as
@@ -520,13 +561,15 @@ impl TypePosWalker<'_> {
                             }
                         }
                     }
+                    // `Callable[dynamic, R]` leaves its parameters unchecked, which is no type
+                    params if self.is_dynamic(params) => {}
                     params => self.visit_type_expr(params, TypePos::Nested),
                 }
                 self.visit_type_expr(&t.elts[1], TypePos::Nested);
                 return;
             }
         }
-        self.descend_generic_subscript_slice(slice, &[]);
+        self.descend_generic_subscript_slice(slice);
     }
 
     fn visit_parameters(&mut self, params: &Parameters) {
@@ -565,7 +608,10 @@ impl TypePosWalker<'_> {
                         _ => self.visit_root(b, RootKind::Evaluated),
                     }
                 }
-                if let Some(d) = &tv.default {
+                let is_parameter_list = tv.bound.as_deref().is_some_and(is_top_parameters_form);
+                if let Some(d) = &tv.default
+                    && !(is_parameter_list && self.is_dynamic(d))
+                {
                     self.visit_root(d, RootKind::Evaluated);
                 }
             }
@@ -575,7 +621,9 @@ impl TypePosWalker<'_> {
                 }
             }
             TypeParam::ParamSpec(ps) => {
-                if let Some(d) = &ps.default {
+                if let Some(d) = &ps.default
+                    && !self.is_dynamic(d)
+                {
                     self.visit_root(d, RootKind::Evaluated);
                 }
             }
@@ -785,10 +833,13 @@ impl<'ast> Visitor<'ast> for TypePosWalker<'_> {
     }
 }
 
-/// the type written in an argument of a subscript: `int` for `T=int` as for `int`
+/// the type written in an argument of a subscript: `int` for `T=int` as for `int`, and the
+/// unpacking `*Ts` for `*=*Ts`
 pub(crate) fn keyword_field_value(argument: &Expr) -> &Expr {
     match argument {
-        Expr::Named(named) if named.label().is_some() => &named.value,
+        Expr::Named(named) if named.label().is_some() || named.target.is_starred_expr() => {
+            &named.value
+        }
         argument => argument,
     }
 }
@@ -803,7 +854,7 @@ pub(crate) fn subscript_arguments(slice: &Expr) -> &[Expr] {
 }
 
 /// `argument`, where it is one of the `parameter_lists` of its subscript
-/// ([`TypeInfo::parameter_list_arguments`])
+/// ([`written_parameter_lists`])
 pub(crate) fn parameter_list_in<'a>(
     argument: &Expr,
     parameter_lists: &[&'a ExprTuple],
@@ -814,48 +865,15 @@ pub(crate) fn parameter_list_in<'a>(
         .find(|list| list.range() == argument.range())
 }
 
-/// how the list python gives a `ParamSpec` writes one parameter of a parameter list
-#[derive(Clone, Copy)]
-pub(crate) enum ListedParameter<'a> {
-    /// a parameter without a name is its type
-    Type(&'a Expr),
-    /// a list has no place for the name of `name: T` or for the run of `*: T`
-    Any,
-}
-
-/// see [`ListedParameter`]. `None` for `**: T`, which takes no position in the list
-pub(crate) fn listed_parameter(parameter: &Expr) -> Option<ListedParameter<'_>> {
-    let starred = match parameter {
-        Expr::Named(named) => match named.target.as_ref() {
-            Expr::Starred(starred) => starred,
-            _ if named.label().is_some() => return Some(ListedParameter::Any),
-            // `(x := int)` binds a name of the program rather than naming the parameter
-            _ => return Some(ListedParameter::Type(parameter)),
-        },
-        Expr::Starred(starred) => starred,
-        ty => return Some(ListedParameter::Type(ty)),
-    };
-    // the type of `*: *` is a star of its own, which `**: T` is not
-    let is_keyword_run = starred.value.is_starred_expr() && !is_top_star_marker(&starred.value);
-    (!is_keyword_run).then_some(ListedParameter::Any)
-}
-
-/// the type of `parameter` where the list writes it ([`listed_parameter`])
-pub(crate) fn listed_parameter_type(parameter: &Expr) -> Option<&Expr> {
-    match listed_parameter(parameter)? {
-        ListedParameter::Type(ty) => Some(ty),
-        ListedParameter::Any => None,
-    }
-}
-
 /// the type of one parameter of a `Callable` parameter list written as a tuple, or `None` for
 /// a variadic one, which python's list form has no place for: `int` for `int` and `name: int`
 pub(crate) fn callable_parameter_type(parameter: &Expr) -> Option<&Expr> {
-    match parameter {
-        Expr::Named(named) if matches!(named.target.as_ref(), Expr::Starred(_)) => None,
-        Expr::Named(named) => Some(&named.value),
-        Expr::Starred(_) => None,
-        parameter => Some(parameter),
+    match ParameterField::of(parameter) {
+        ParameterField::Positional(ty) | ParameterField::Named { annotation: ty, .. } => Some(ty),
+        ParameterField::Variadic { .. }
+        | ParameterField::KeywordVariadic { .. }
+        | ParameterField::Unpack(_)
+        | ParameterField::KeywordUnpack(_) => None,
     }
 }
 

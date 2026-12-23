@@ -160,7 +160,7 @@ class Future[in out Element]:
 class Executor:
     """This is an abstract base class for concrete asynchronous executors."""
 
-    def submit[Parameters: (*: *, **: *), Element](self, fn: (**Parameters) -> Element, /, *args: *Parameters, **kwargs: **Parameters) -> Future[Element]:
+    def submit[Parameters: (...), Element](self, fn: (**Parameters) -> Element, /, *args: *Parameters, **kwargs: **Parameters) -> Future[Element]:
         """Submits a callable to be executed with the given arguments.
 
         Schedules the callable to be executed as fn(*args, **kwargs) and
@@ -174,7 +174,7 @@ class Executor:
     if sys.version_info >= (3, 14):
         def map[Element](
             self,
-            fn: (...) -> Element,
+            fn: Callable[dynamic, Element],
             *iterables: Iterable[dynamic],
             timeout: FloatInt? = None,
             chunksize: int = 1,
@@ -209,7 +209,7 @@ class Executor:
 
     else:
         def map[Element](
-            self, fn: (...) -> Element, *iterables: Iterable[dynamic], timeout: FloatInt? = None, chunksize: int = 1
+            self, fn: Callable[dynamic, Element], *iterables: Iterable[dynamic], timeout: FloatInt? = None, chunksize: int = 1
         ) -> Iterator[Element]:
             """Returns an iterator equivalent to map(fn, iter).
 

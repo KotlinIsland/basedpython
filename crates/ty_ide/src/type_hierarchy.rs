@@ -407,8 +407,8 @@ mod tests {
         let subtypes = test.subtypes();
         insta::assert_snapshot!(snapshot(&test.db, &subtypes), @"
         vendored://stdlib/email/headerregistry.byi:747:757 BaseHeader :: email.headerregistry
-        vendored://stdlib/enum.byi:17919:17926 StrEnum :: enum
-        vendored://stdlib/pdb.byi:37900:37905 _rstr :: pdb
+        vendored://stdlib/enum.byi:17917:17924 StrEnum :: enum
+        vendored://stdlib/pdb.byi:37892:37897 _rstr :: pdb
         vendored://stdlib/xxlimited.byi:151:154 Str :: xxlimited
         ");
     }
@@ -439,9 +439,9 @@ mod tests {
         let subtypes = test.subtypes();
         insta::assert_snapshot!(snapshot(&test.db, &subtypes), @"
         vendored://stdlib/email/headerregistry.byi:747:757 BaseHeader :: email.headerregistry
-        vendored://stdlib/enum.byi:17919:17926 StrEnum :: enum
+        vendored://stdlib/enum.byi:17917:17924 StrEnum :: enum
         /main.py:77:89 MyEventTypeA :: main
-        vendored://stdlib/pdb.byi:37900:37905 _rstr :: pdb
+        vendored://stdlib/pdb.byi:37892:37897 _rstr :: pdb
         vendored://stdlib/xxlimited.byi:151:154 Str :: xxlimited
         ");
     }
@@ -507,7 +507,7 @@ mod tests {
         let item = test.prepare().unwrap();
         insta::assert_snapshot!(
             snapshot(&test.db, &[item]),
-            @"vendored://stdlib/builtins.byi:7379:7383 type :: builtins",
+            @"vendored://stdlib/builtins.byi:7359:7363 type :: builtins",
         );
         let supertypes = test.supertypes();
         insta::assert_snapshot!(
@@ -564,7 +564,7 @@ mod tests {
         let supertypes = test.supertypes();
         insta::assert_snapshot!(
             snapshot(&test.db, &supertypes),
-            @"vendored://stdlib/builtins.byi:98985:98990 tuple :: builtins",
+            @"vendored://stdlib/builtins.byi:98968:98973 tuple :: builtins",
         );
     }
 

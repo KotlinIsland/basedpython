@@ -80,16 +80,16 @@ class _ExceptionWithTraceback:
     exc: BaseException
     tb: TracebackType
     init(self, exc: BaseException, tb: TracebackType)
-    override def __reduce__(self) -> str | (*: dynamic)
+    override def __reduce__(self) -> str | (*dynamic)
 
 def _rebuild_exc(exc: Exception, tb: str) -> Exception
 
 class _WorkItem[in out Element]:
     future: Future[Element]
-    fn: (...) -> Element
+    fn: Callable[dynamic, Element]
     args: Iterable[dynamic]
     kwargs: Mapping[str, dynamic]
-    init(self, future: Future[Element], fn: (...) -> Element, args: Iterable[dynamic], kwargs: Mapping[str, dynamic])
+    init(self, future: Future[Element], fn: Callable[dynamic, Element], args: Iterable[dynamic], kwargs: Mapping[str, dynamic])
 
 class _ResultItem:
     work_id: int
@@ -105,10 +105,10 @@ class _ResultItem:
 
 class _CallItem:
     work_id: int
-    fn: (...) -> dynamic
+    fn: Callable[dynamic, dynamic]
     args: Iterable[dynamic]
     kwargs: Mapping[str, dynamic]
-    init(self, work_id: int, fn: (...) -> dynamic, args: Iterable[dynamic], kwargs: Mapping[str, dynamic])
+    init(self, work_id: int, fn: Callable[dynamic, dynamic], args: Iterable[dynamic], kwargs: Mapping[str, dynamic])
 
 class _SafeQueue(Queue[Future[dynamic]]):
     """Safe Queue set exception to the future object linked to a job"""
@@ -139,10 +139,10 @@ class _SafeQueue(Queue[Future[dynamic]]):
 
     def _on_queue_feeder_error(self, e: Exception, obj: _CallItem)
 
-def _get_chunks(*iterables: dynamic, chunksize: int) -> Generator[(*: dynamic)]:
+def _get_chunks(*iterables: dynamic, chunksize: int) -> Generator[(*dynamic)]:
     """Iterates over zip()ed iterables in chunks."""
 
-def _process_chunk[Element](fn: (...) -> Element, chunk: Iterable[(*: dynamic)]) -> list[Element]:
+def _process_chunk[Element](fn: Callable[dynamic, Element], chunk: Iterable[(*dynamic)]) -> list[Element]:
     """Processes a chunk of an iterable passed to map.
 
     Runs the function passed to map() on a chunk of the
@@ -266,8 +266,8 @@ class BrokenProcessPool(BrokenExecutor):
 
 class ProcessPoolExecutor(Executor):
     _mp_context: BaseContext?
-    _initializer: (...) -> object?
-    _initargs: (*: dynamic)
+    _initializer: Callable[dynamic, object]?
+    _initargs: (*dynamic)
     _executor_manager_thread: _ThreadWakeup
     _processes: MutableMapping[int, Process]
     _shutdown_thread: bool

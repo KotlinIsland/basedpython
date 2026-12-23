@@ -312,3 +312,73 @@ help: Replace with `(…)`
 37 + unpacked_homogeneous: (int, *tuple[str, ...])
 38 |
    |
+
+BY023 [*] `tuple[…]` can be written as `(…)`
+  --> BY023.by:68:6
+   |
+67 | # a run is spelled `*: str` in a tuple type
+68 | run: tuple[int, *=str]
+   |      ^^^^^^^^^^^^^^^^^
+69 | only_run: tuple[*=str]
+70 | spaced_run: tuple[*  =  str, bool]
+   |
+help: Replace with `(…)`
+   |
+67 | # a run is spelled `*: str` in a tuple type
+   - run: tuple[int, *=str]
+68 + run: (int, *: str)
+69 | only_run: tuple[*=str]
+   |
+
+BY023 [*] `tuple[…]` can be written as `(…)`
+  --> BY023.by:69:11
+   |
+67 | # a run is spelled `*: str` in a tuple type
+68 | run: tuple[int, *=str]
+69 | only_run: tuple[*=str]
+   |           ^^^^^^^^^^^^
+70 | spaced_run: tuple[*  =  str, bool]
+71 | unpacked_run: tuple[int, *=*Ts]
+   |
+help: Replace with `(…)`
+   |
+68 | run: tuple[int, *=str]
+   - only_run: tuple[*=str]
+69 + only_run: (*: str)
+70 | spaced_run: tuple[*  =  str, bool]
+   |
+
+BY023 [*] `tuple[…]` can be written as `(…)`
+  --> BY023.by:70:13
+   |
+68 | run: tuple[int, *=str]
+69 | only_run: tuple[*=str]
+70 | spaced_run: tuple[*  =  str, bool]
+   |             ^^^^^^^^^^^^^^^^^^^^^^
+71 | unpacked_run: tuple[int, *=*Ts]
+   |
+help: Replace with `(…)`
+   |
+69 | only_run: tuple[*=str]
+   - spaced_run: tuple[*  =  str, bool]
+70 + spaced_run: (*: str, bool)
+71 | unpacked_run: tuple[int, *=*Ts]
+   |
+
+BY023 [*] `tuple[…]` can be written as `(…)`
+  --> BY023.by:71:15
+   |
+69 | only_run: tuple[*=str]
+70 | spaced_run: tuple[*  =  str, bool]
+71 | unpacked_run: tuple[int, *=*Ts]
+   |               ^^^^^^^^^^^^^^^^^
+72 |
+73 | # a named argument has no place in a tuple type
+   |
+help: Replace with `(…)`
+   |
+70 | spaced_run: tuple[*  =  str, bool]
+   - unpacked_run: tuple[int, *=*Ts]
+71 + unpacked_run: (int, *: *Ts)
+72 |
+   |

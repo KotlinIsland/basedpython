@@ -77,6 +77,7 @@ use crate::types::generics::{
     ApplySpecialization, GenericContext, Specialization, SpecializationBuilder,
     SpecializationError, TypeVarInference, TypeVarInferenceSolutions, walk_specialization_types,
 };
+use crate::types::gradual::GradualReading;
 use crate::types::infer::{ExpectedTypeUse, TypeContextKind, original_class_type};
 use crate::types::known_instance::{
     FieldInstance, InternedConstraintSetSolution, MethodWrapper, MethodWrapperKind,
@@ -116,11 +117,12 @@ use crate::types::{
     ArgumentContextOrigin, BoundTypeVarInstance, CallableType, CallableTypes, ClassLiteral,
     CycleDetector, DATACLASS_FLAGS, DataclassFlags, DataclassParams, DynamicType, GenericAlias,
     InternedConstraintSet, IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType,
-    LiteralValueTypeKind, NominalInstanceType, NumericPromotion, ParamSpecValue,
-    PropertyInstanceType, RecursiveType, SelfBinding, StringLiteralType, TypeAliasType,
-    TypeContext, TypeIdentity, TypeMapping, TypePair, TypeVarBoundOrConstraints, TypeVarVariance,
-    UnionAccumulator, UnionBuilder, UnionType, UnsafeUnionType, WrapperDescriptorKind, enums,
-    is_property_method, list_members, type_alias_dunder_name, typevar_dunder_name,
+    LiteralValueTypeKind, MaterializationKind, NominalInstanceType, NumericPromotion,
+    ParamSpecValue, PropertyInstanceType, RecursiveType, SelfBinding, StringLiteralType,
+    TypeAliasType, TypeContext, TypeIdentity, TypeMapping, TypePair, TypeVarBoundOrConstraints,
+    TypeVarVariance, UnionAccumulator, UnionBuilder, UnionType, UnsafeUnionType,
+    WrapperDescriptorKind, enums, is_property_method, list_members, type_alias_dunder_name,
+    typevar_dunder_name,
 };
 use crate::{DisplaySettings, FxIndexSet, FxOrderSet};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span, SubDiagnostic, SubDiagnosticSeverity};
@@ -7128,7 +7130,7 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
                 CallArgument::Synthetic(_) | CallArgument::Positional(_) => 1,
                 CallArgument::Variadic(variadic) => variadic
                     .sequence(db, env)
-                    .map_or(0, |sequence| sequence.len().minimum()),
+                    .map_or(0, |sequence| sequence.minimum_len(db)),
                 CallArgument::Keyword { .. } | CallArgument::Keywords(_) => 0,
             })
             .sum()
@@ -7712,7 +7714,7 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
                 TupleLength::Variable(first, argument_count.saturating_sub(last + 1))
             });
 
-        if !argument_length.is_variable() && argument_count < tuple.len().minimum() {
+        if !argument_length.is_variable() && argument_count < tuple.minimum_len(db) {
             missing.push(ParameterContext::new(parameter, parameter_index, false));
             // TODO: Check matched tuple elements even when required elements are missing.
             return;
@@ -8148,6 +8150,24 @@ fn collect_variadic_argument_tuple<'db>(
     parameter: &Parameter<'db>,
     formal: Type<'db>,
 ) -> Option<(Type<'db>, Option<(usize, usize)>)> {
+    // the module that declares the pack says what a tuple given to it can hold. with no pack to
+    // solve for, the arguments are only checked, and are kept as they were given
+    let pack = match formal {
+        Type::TypeVar(pack) => Some(pack),
+        _ => formal
+            .exact_tuple_instance_spec(db)
+            .and_then(|tuple| match tuple.as_ref() {
+                TupleSpec::Variable(tuple) => tuple.variable().typevartuples(db).next(),
+                TupleSpec::Fixed(_) => None,
+            }),
+    };
+    let reading = pack.map_or(GradualReading::Explicit, |pack| {
+        pack.typevar(db)
+            .definition(db)
+            .map_or(GradualReading::Spec, |definition| {
+                GradualReading::of(db, definition.file(db))
+            })
+    });
     let mut actual = TupleSpecBuilder::with_capacity(arguments.len());
     // Source indices of the first and last arguments matched to the variadic parameter.
     let mut argument_indices: Option<(usize, usize)> = None;
@@ -8180,7 +8200,7 @@ fn collect_variadic_argument_tuple<'db>(
                     .ok()?;
                 argument_tuple = sliced.exact_tuple_instance_spec(db)?;
             }
-            actual = actual.concat(db, env, &argument_tuple);
+            actual = actual.concat(db, env, reading, &argument_tuple);
             continue;
         }
 
@@ -9614,6 +9634,7 @@ impl<'db> CallInference<'_, 'db> {
             self.call_specialization(inference),
             &mut specialization_errors,
         );
+        self.check_shared_packs(generic_context, inference, &mut specialization_errors);
 
         InferredCall {
             inferable_typevars: self.inferable_typevars,
@@ -9825,6 +9846,7 @@ impl<'db> CallInference<'_, 'db> {
             self.call_specialization(inference),
             &mut specialization_errors,
         );
+        self.check_shared_packs(generic_context, inference, &mut specialization_errors);
 
         let (return_ty, arguments_validated) = self.select_return_type(inference);
         InferredCall {
@@ -10188,6 +10210,61 @@ impl<'db> CallInference<'_, 'db> {
                         is_lower,
                     },
                     argument_index,
+                    argument: None,
+                });
+            }
+        }
+    }
+
+    /// basedpython: reports a pack that shares a tuple with another run and that no other argument
+    /// gives, as neither pack of `def split[*A, *B](xs: (*A, *B))` is known from a tuple of both
+    fn check_shared_packs(
+        &self,
+        generic_context: GenericContext<'db>,
+        inference: TypeVarInference<'db>,
+        specialization_errors: &mut Vec<BindingError<'db>>,
+    ) {
+        let db = self.db;
+        // each argument given to `*args: *(*A, *B)` is related to an element of the tuple, so the
+        // tuple itself is looked at once
+        let variadic =
+            self.signature
+                .parameters()
+                .variadic()
+                .filter(|(_, parameter)| parameter.has_starred_annotation())
+                .and_then(|(index, parameter)| {
+                    let argument_index = self.argument_matches.iter().position(|argument| {
+                        argument.iter().any(|matched| matched.index == index)
+                    })?;
+                    let adjusted_argument_index = enumerate_argument_types(self.arguments)
+                        .nth(argument_index)
+                        .and_then(|(_, adjusted, _, _)| adjusted);
+                    Some((parameter.annotated_type(), adjusted_argument_index))
+                });
+        for (declared_type, adjusted_argument_index) in self
+            .argument_relations()
+            .map(|relation| (relation.declared_type, relation.adjusted_argument_index))
+            .chain(variadic)
+        {
+            let unsolved = Cell::new(None);
+            any_over_type(db, self.env, declared_type, false, |ty| {
+                let Some(tuple) = ty.exact_tuple_instance_spec(db) else {
+                    return false;
+                };
+                let pack = tuple.several_run_packs(db).into_iter().find(|pack| {
+                    generic_context.contains(db, pack.identity(db))
+                        && !inference.has_inferred_type(db, pack.identity(db))
+                });
+                unsolved.set(pack);
+                pack.is_some()
+            });
+            if let Some(bound_typevar) = unsolved.get() {
+                specialization_errors.push(BindingError::SpecializationError {
+                    error: SpecializationError::SharedPack {
+                        bound_typevar,
+                        declared: declared_type,
+                    },
+                    argument_index: adjusted_argument_index,
                     argument: None,
                 });
             }
@@ -10888,7 +10965,10 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
         let TupleSpec::Variable(variable) = formal_tuple.as_ref() else {
             return;
         };
-        if !matches!(variable.variable(), VariableSegment::Repeated(_)) {
+        if !matches!(
+            variable.variable(),
+            VariableSegment::Repeated(_) | VariableSegment::Several(_)
+        ) {
             return;
         }
         let parameter_context = ParameterContext::new(parameter, parameter_index, false);
@@ -10915,8 +10995,36 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
             env,
             as_type(formal_tuple.shape(db, env)),
         );
-        if shape_fits && (!actual_tuple.is_variadic() || actual.is_assignable_to(db, env, formal)) {
+        let several_runs = formal_tuple.holds_several_runs();
+        // each argument is checked against the element of a repetition it lines up with. which run
+        // of several an argument falls to is only known from all of them
+        if shape_fits && !several_runs && !actual_tuple.is_variadic() {
             return;
+        }
+        let fits = |specialization: Option<Specialization<'db>>| {
+            actual.is_assignable_to(
+                db,
+                env,
+                formal.apply_optional_specialization(db, specialization),
+            )
+        };
+        let specialization = self.argument_specialization();
+        if (shape_fits || several_runs) && fits(specialization) {
+            return;
+        }
+        // an argument that is an element of no run is reported by itself
+        if several_runs {
+            let element = formal
+                .apply_optional_specialization(db, specialization)
+                .exact_tuple_instance_spec(db)
+                .map(|tuple| tuple.homogeneous_element_type(db, env));
+            if let Some(element) = element
+                && !actual_tuple
+                    .iter_element_types(db)
+                    .all(|actual| actual.is_assignable_to(db, env, element))
+            {
+                return;
+            }
         }
         self.errors.push(BindingError::NotWholeRepetitions {
             argument_index: argument_indices.map(|(first, _)| first),
@@ -12118,7 +12226,7 @@ impl<'db> Binding<'db> {
             return matches!(
                 call_argument,
                 CallArgument::Variadic(variadic)
-                    if variadic.sequence(db, env).is_some_and(|sequence| sequence.len().minimum() == 0)
+                    if variadic.sequence(db, env).is_some_and(|sequence| sequence.minimum_len(db) == 0)
             );
         }
 
@@ -14675,6 +14783,20 @@ impl<'db> BindingError<'db> {
                 let error_context = provided_ty.assignability_error_context(db, env, *expected_ty);
                 error_context.attach_to(db, env, &mut diag);
 
+                // basedpython: `xs.append(1)` where `xs` is a `list`, which is `list[*]`
+                if expected_ty.is_never()
+                    && let Type::BoundMethod(method) = callable_ty
+                    && let receiver = method.self_instance(db)
+                    && let Some((_, specialization)) = receiver.class_specialization(db, env)
+                    && specialization.materialization_kind(db) == Some(MaterializationKind::Top)
+                {
+                    diag.help(format_args!(
+                        "The type arguments of `{}` are not known here. Write them, or write \
+                         `dynamic` for one to leave it unchecked",
+                        receiver.display(db, env),
+                    ));
+                }
+
                 for default in defaults_in_solve {
                     let mut sub = SubDiagnostic::new(
                         SubDiagnosticSeverity::Info,
@@ -14861,8 +14983,16 @@ impl<'db> BindingError<'db> {
             } => {
                 let range = context.get_range(node, *argument_index);
                 if let Some(builder) = context.report_lint(&INVALID_ARGUMENT_TYPE, range) {
+                    let problem = if expected_ty
+                        .exact_tuple_instance_spec(db)
+                        .is_some_and(|tuple| tuple.holds_several_runs())
+                    {
+                        "are not in the order of its runs"
+                    } else {
+                        "do not fill whole repetitions"
+                    };
                     let mut diag = builder.into_diagnostic(format_args!(
-                        "Arguments to {parameter}{} do not fill whole repetitions",
+                        "Arguments to {parameter}{} {problem}",
                         describe_callable()
                             .map(|description| format!(" of {description}"))
                             .unwrap_or_default()
@@ -15186,7 +15316,8 @@ impl<'db> BindingError<'db> {
                     SpecializationError::MismatchedBound { .. }
                     | SpecializationError::UnsatisfiedPackBound { .. }
                     | SpecializationError::MismatchedRelation { .. }
-                    | SpecializationError::RepeatedSuffixKeyword { .. } => (None, None),
+                    | SpecializationError::RepeatedSuffixKeyword { .. }
+                    | SpecializationError::SharedPack { .. } => (None, None),
                 };
                 let defining_class =
                     CallableDescription::defining_class(db, callable_ty).map(Type::ClassLiteral);
@@ -15253,6 +15384,19 @@ impl<'db> BindingError<'db> {
                         diag.set_primary_annotation_message(format_args!(
                             "Argument type `{argument_ty_display}` does not satisfy \
                                 {end} bound `{bound}` of type variable `{typevar_name}`"
+                        ));
+                    }
+                    SpecializationError::SharedPack {
+                        bound_typevar,
+                        declared,
+                    } => {
+                        let declared = declared.display(db, env);
+                        let typevar_name = bound_typevar.typevar(db).name(db);
+                        diag.set_primary_annotation_message(format_args!(
+                            "Nothing says which elements of `{declared}` are `{typevar_name}`"
+                        ));
+                        diag.help(format_args!(
+                            "take `{typevar_name}` in a parameter of its own as well"
                         ));
                     }
                     SpecializationError::RepeatedSuffixKeyword {

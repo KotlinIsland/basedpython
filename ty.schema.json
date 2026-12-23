@@ -225,6 +225,13 @@
             "null"
           ]
         },
+        "explicit-gradual": {
+          "description": "Whether only a type written as `Any` is gradual in a python file. This is a basedpython\nfeature, and always on in a `.by` file.\n\nThe typing spec reads several other forms as gradual, so a checker accepts anything for\nthem. With this on, each says what it spells:\n\n- **`Callable[..., R]`** is the type of every callable returning `R`. Nothing is known about\n  its parameters, so it can't be called. `Callable[Any, R]` is the gradual form.\n- **`*args: Any, **kwargs: Any`** takes any arguments, each unchecked, so a function that\n  takes fewer can't stand in for it. `*args: *Any, **kwargs: Unpack[Any]` is the gradual\n  form.\n- **`basedpython_extensions.Repeating[T]`** is any number of `T`, as an element of a tuple type or\n  a type argument. `*Any` is a run of unknown length, and `tuple[int, ...]` is an error.\n- **A generic without its arguments**, as in `x: list`, is the type of every\n  specialization of it. `list[Any]` is the gradual form.\n\nThe setting of the module that declares a type decides how the type is read, wherever it\nis used.\n\nDefaults to `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "exported-dependencies": {
           "description": "The dependencies this project hands to its own users.\n\nA library whose interface is partly made of another distribution's types — one that\nreturns numpy arrays, or takes a pydantic model — can say so, and then a project\nthat depends on this one may import those distributions without declaring them\nitself.\n\nOnly what the project already depends on can be exported, and the claim only\ntravels one link: exporting a distribution does not export whatever *it* depends\non, unless that distribution exports it in turn.\n\nThis is written into the `by.typed` marker when the project is built, because that\nis what its users have — a `pyproject.toml` is not installed with the package.",
           "type": [

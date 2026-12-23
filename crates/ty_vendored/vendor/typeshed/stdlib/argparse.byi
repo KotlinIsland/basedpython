@@ -195,7 +195,7 @@ class _ActionsContainer:
     def _remove_action(self, action: Action)
     def _add_container_actions(self, container: _ActionsContainer)
     def _get_positional_kwargs(self, dest: str, **kwargs: dynamic) -> dict[str, dynamic]
-    def _get_optional_kwargs(self, *args: dynamic, **kwargs: dynamic) -> dict[str, dynamic]
+    def _get_optional_kwargs(self, *args: *dynamic, **kwargs: **dynamic) -> dict[str, dynamic]
     def _pop_action_class(self, kwargs: dynamic, default: type[Action]? = None) -> type[Action]
     def _get_handler(self) -> (Action, Iterable[(str, Action)]) -> dynamic
     def _check_conflict(self, action: Action)
@@ -431,7 +431,7 @@ class HelpFormatter:
         formatter: HelpFormatter
         heading: str?
         parent: Self?
-        items: list[((...) -> str, Iterable[dynamic])]
+        items: list[(Callable[dynamic, str], Iterable[dynamic])]
         init(self, formatter: HelpFormatter, parent: Self?, heading: str? = None)
         def format_help(self) -> str
 
@@ -451,7 +451,7 @@ class HelpFormatter:
 
     def _indent(self)
     def _dedent(self)
-    def _add_item(self, func: (...) -> str, args: Iterable[dynamic])
+    def _add_item(self, func: Callable[dynamic, str], args: Iterable[dynamic])
     def start_section(self, heading: str?)
     def end_section(self)
     def add_text(self, text: str?)

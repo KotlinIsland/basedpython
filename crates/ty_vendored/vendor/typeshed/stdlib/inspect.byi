@@ -272,29 +272,29 @@ def isfunction(object: object) -> object is FunctionType:
     """
 
 if sys.version_info >= (3, 12):
-    def markcoroutinefunction[F: (...) -> dynamic](func: F) -> F:
+    def markcoroutinefunction[F: Callable[dynamic, dynamic]](func: F) -> F:
         """
         Decorator to ensure callable is recognised as a coroutine function.
         """
 
-def isgeneratorfunction(obj: (...) -> Generator[dynamic, dynamic, dynamic]) -> bool:
+def isgeneratorfunction(obj: Callable[dynamic, Generator[dynamic, dynamic, dynamic]]) -> bool:
     """Return true if the object is a user-defined generator function.
 
     Generator function objects provide the same attributes as functions.
     See help(isfunction) for a list of attributes.
     """
-def isgeneratorfunction[Parameters: (*: *, **: *)](obj: (**Parameters) -> dynamic) -> TypeGuard[(**Parameters) -> Generator[dynamic, dynamic, dynamic]]
-def isgeneratorfunction(obj: object) -> TypeGuard[(...) -> Generator[dynamic, dynamic, dynamic]]
+def isgeneratorfunction[Parameters: (...)](obj: (**Parameters) -> dynamic) -> TypeGuard[(**Parameters) -> Generator[dynamic, dynamic, dynamic]]
+def isgeneratorfunction(obj: object) -> TypeGuard[Callable[dynamic, Generator[dynamic, dynamic, dynamic]]]
 
-def iscoroutinefunction(obj: (...) -> Coroutine[dynamic, dynamic, dynamic]) -> bool:
+def iscoroutinefunction(obj: Callable[dynamic, Coroutine[dynamic, dynamic, dynamic]]) -> bool:
     """Return true if the object is a coroutine function.
 
     Coroutine functions are normally defined with "async def" syntax, but may
     be marked via markcoroutinefunction.
     """
-def iscoroutinefunction[Parameters: (*: *, **: *), Element](obj: (**Parameters) -> Awaitable[Element]) -> TypeGuard[(**Parameters) -> Coroutine[dynamic, dynamic, Element]]
-def iscoroutinefunction[Parameters: (*: *, **: *)](obj: (**Parameters) -> object) -> TypeGuard[(**Parameters) -> Coroutine[dynamic, dynamic, dynamic]]
-def iscoroutinefunction(obj: object) -> TypeGuard[(...) -> Coroutine[dynamic, dynamic, dynamic]]
+def iscoroutinefunction[Parameters: (...), Element](obj: (**Parameters) -> Awaitable[Element]) -> TypeGuard[(**Parameters) -> Coroutine[dynamic, dynamic, Element]]
+def iscoroutinefunction[Parameters: (...)](obj: (**Parameters) -> object) -> TypeGuard[(**Parameters) -> Coroutine[dynamic, dynamic, dynamic]]
+def iscoroutinefunction(obj: object) -> TypeGuard[Callable[dynamic, Coroutine[dynamic, dynamic, dynamic]]]
 
 def isgenerator(object: object) -> object is GeneratorType[object, Never, object]:
     """Return true if the object is a generator.
@@ -321,14 +321,14 @@ def iscoroutine(object: object) -> object is CoroutineType[dynamic, dynamic, dyn
 def isawaitable(object: object) -> object is Awaitable[dynamic]:
     """Return true if object can be passed to an ``await`` expression."""
 
-def isasyncgenfunction(obj: (...) -> AsyncGenerator[dynamic, dynamic]) -> bool:
+def isasyncgenfunction(obj: Callable[dynamic, AsyncGenerator[dynamic, dynamic]]) -> bool:
     """Return true if the object is an asynchronous generator function.
 
     Asynchronous generator functions are defined with "async def"
     syntax and have "yield" expressions in their body.
     """
-def isasyncgenfunction[Parameters: (*: *, **: *)](obj: (**Parameters) -> dynamic) -> TypeGuard[(**Parameters) -> AsyncGenerator[dynamic, dynamic]]
-def isasyncgenfunction(obj: object) -> TypeGuard[(...) -> AsyncGenerator[dynamic, dynamic]]
+def isasyncgenfunction[Parameters: (...)](obj: (**Parameters) -> dynamic) -> TypeGuard[(**Parameters) -> AsyncGenerator[dynamic, dynamic]]
+def isasyncgenfunction(obj: object) -> TypeGuard[Callable[dynamic, AsyncGenerator[dynamic, dynamic]]]
 
 @type_check_only
 private protocol SupportsSet[in Input, in V]:
@@ -480,7 +480,7 @@ def isdatadescriptor(object: object) -> object is SupportsSet[Never, Never] | Su
 # Retrieving source code
 #
 private type SourceObjectType = (
-    ModuleType | type[dynamic] | MethodType | FunctionType | TracebackType | FrameType | CodeType | (...) -> dynamic
+    ModuleType | type[dynamic] | MethodType | FunctionType | TracebackType | FrameType | CodeType | Callable[dynamic, dynamic]
 )
 
 def findsource(object: SourceObjectType) -> (list[str], int):
@@ -569,7 +569,7 @@ def cleandoc(doc: str) -> str:
 def indentsize(line: str) -> int:
     """Return the indent size, in spaces, at the start of a line of text."""
 
-private type IntrospectableCallable = (...) -> dynamic
+private type IntrospectableCallable = Callable[dynamic, dynamic]
 
 #
 # Introspecting callables with the Signature object
@@ -637,13 +637,13 @@ class Signature:
     empty = _empty
     let parameters: types.MappingProxyType[str, Parameter]
     let return_annotation: dynamic
-    def bind(self, *args: dynamic, **kwargs: dynamic) -> BoundArguments:
+    def bind(self, *args: *dynamic, **kwargs: **dynamic) -> BoundArguments:
         """Get a BoundArguments object, that maps the passed `args`
         and `kwargs` to the function's signature.  Raises `TypeError`
         if the passed arguments can not be bound.
         """
 
-    def bind_partial(self, *args: dynamic, **kwargs: dynamic) -> BoundArguments:
+    def bind_partial(self, *args: *dynamic, **kwargs: **dynamic) -> BoundArguments:
         """Get a BoundArguments object, that partially maps the
         passed `args` and `kwargs` to the function's signature.
         Raises `TypeError` if the passed arguments can not be bound.
@@ -713,7 +713,7 @@ if sys.version_info >= (3, 14):
     from annotationlib export get_annotations
 else:
     def get_annotations(
-        obj: (...) -> object | type[object] | ModuleType,  # any callable, class, or module
+        obj: Callable[dynamic, object] | type[object] | ModuleType,  # any callable, class, or module
         *,
         globals: Mapping[str, dynamic]? = None,  # value types depend on the key
         locals: Mapping[str, dynamic]? = None,  # value types depend on the key
@@ -875,7 +875,7 @@ class BoundArguments:
 
     __slots__ = ("arguments", "_signature", "__weakref__")
     arguments: dict[str, dynamic]
-    let args: (*: dynamic)
+    let args: (*dynamic)
     let kwargs: dict[str, dynamic]
     let signature: Signature
     init(self, signature: Signature, arguments: dict[str, dynamic])
@@ -936,7 +936,7 @@ if sys.version_info < (3, 11):
         args: list[str]
         varargs: str?
         keywords: str?
-        defaults: (*: dynamic)
+        defaults: (*dynamic)
 
     @deprecated("Deprecated since Python 3.0; removed in Python 3.11. Use `inspect.signature()` instead.")
     def getargspec(func: object) -> ArgSpec:
@@ -966,7 +966,7 @@ class FullArgSpec(NamedTuple):
     args: list[str]
     varargs: str?
     varkw: str?
-    defaults: (*: dynamic)?
+    defaults: (*dynamic)?
     kwonlyargs: list[str]
     kwonlydefaults: dict[str, dynamic]?
     annotations: dict[str, dynamic]
@@ -1042,7 +1042,7 @@ if sys.version_info < (3, 11):
         args: list[str],
         varargs: str? = None,
         varkw: str? = None,
-        defaults: (*: dynamic)? = None,
+        defaults: (*dynamic)? = None,
         kwonlyargs: Sequence[str]? = (),
         kwonlydefaults: Mapping[str, dynamic]? = {},
         annotations: Mapping[str, dynamic] = {},
@@ -1087,7 +1087,7 @@ def getmro(cls: type) -> (*: type):
     """Return tuple of base classes (including cls) in method resolution order."""
 
 @deprecated("Deprecated since Python 3.5. Use `Signature.bind` and `Signature.bind_partial` instead.")
-def getcallargs[Parameters: (*: *, **: *)](func: (**Parameters) -> dynamic, /, *args: *Parameters, **kwds: **Parameters) -> dict[str, dynamic]:
+def getcallargs[Parameters: (...)](func: (**Parameters) -> dynamic, /, *args: *Parameters, **kwds: **Parameters) -> dict[str, dynamic]:
     """Get the mapping of arguments to values.
 
     A dict is returned, with keys the function argument names (including the
@@ -1112,7 +1112,7 @@ def getclosurevars(func: IntrospectableCallable) -> ClosureVars:
     set of unbound names that could not be resolved is also provided.
     """
 
-def unwrap(func: (...) -> dynamic, *, stop: (((...) -> dynamic) -> dynamic)? = None) -> dynamic:
+def unwrap(func: Callable[dynamic, dynamic], *, stop: ((Callable[dynamic, dynamic]) -> dynamic)? = None) -> dynamic:
     """Get the object wrapped by *func*.
 
     Follows the chain of :attr:`__wrapped__` attributes returning the last

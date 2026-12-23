@@ -140,7 +140,7 @@ class ConvertingList(list[dynamic], ConvertingMixin):  # undocumented
     override def pop(self, idx: SupportsIndex = -1) -> dynamic
 
 if sys.version_info >= (3, 12):
-    class ConvertingTuple((*: dynamic), ConvertingMixin):  # undocumented
+    class ConvertingTuple((*dynamic), ConvertingMixin):  # undocumented
         """A converting tuple wrapper."""
 
         override def __getitem__(self, key: SupportsIndex) -> dynamic
@@ -148,7 +148,7 @@ if sys.version_info >= (3, 12):
 
 else:
     @disjoint_base
-    class ConvertingTuple((*: dynamic), ConvertingMixin):  # undocumented
+    class ConvertingTuple((*dynamic), ConvertingMixin):  # undocumented
         """A converting tuple wrapper."""
 
         def __getitem__(self, key: SupportsIndex) -> dynamic
@@ -165,7 +165,7 @@ class BaseConfigurator:
     INDEX_PATTERN: Pattern[str]
     DIGIT_PATTERN: Pattern[str]
     value_converters: dict[str, str]
-    importer: (...) -> dynamic
+    importer: Callable[dynamic, dynamic]
 
     config: dict[str, dynamic]  # undocumented
 
@@ -192,7 +192,7 @@ class BaseConfigurator:
     def configure_custom(self, config: dict[str, dynamic]) -> dynamic:
         """Configure an object with a user-supplied factory."""
 
-    def as_tuple(self, value: list[dynamic] | (*: dynamic)) -> (*: dynamic):
+    def as_tuple(self, value: list[dynamic] | (*dynamic)) -> (*dynamic):
         """Utility function which converts lists to tuples."""
 
 class DictConfigurator(BaseConfigurator):

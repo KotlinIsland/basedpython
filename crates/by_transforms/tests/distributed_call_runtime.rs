@@ -169,6 +169,14 @@ else:
 def erased[T](t: T) -> T:
     return t
 
+# `_` is one type argument, so the call is given one that covers every alternative
+def left_out(x: int | str):
+    kind[_](x)
+    pair[_, bytes](x, b"")
+
+left_out(int("1"))
+assert took() == [int | str, (int | str, bytes)], "a type argument left out is one type"
+
 def plain(x: int | str):
     return (erased[int] & erased[str])(x)
 

@@ -833,7 +833,8 @@ impl<'a> SemanticModel<'a> {
     /// undefined at runtime:
     /// - `dynamic`, the surface spelling of `typing.Any`, in any type position.
     ///   in value position `dynamic` is an ordinary identifier, so it stays
-    ///   subject to the usual undefined-name check
+    ///   subject to the usual undefined-name check, except in the body of a
+    ///   `type def`, whose values name types
     /// - `Some`, the present-case optional constructor, lowered to the injected
     ///   `Optional(...)` wrapper
     /// - `Character` and `Overlapping`, `ty_extensions` special forms implicitly
@@ -842,6 +843,8 @@ impl<'a> SemanticModel<'a> {
     ///   the checker markers, which are decorators: they are the ones that mean
     ///   their member only *outside* a type position
     /// - the `typing` members basedpython auto-imports (`Optional`, `Sequence`, …)
+    /// - `_`, a type argument left out: `list[_]` in a type position and
+    ///   `list[_](xs)` in a call
     ///
     /// the names and their position gates mirror ty's `types::implicit_names`,
     /// which is where the type checker answers the same question — the two are
@@ -860,12 +863,35 @@ impl<'a> SemanticModel<'a> {
             "ignorable_return_value" | "must_use_return_value" | "required_init" => {
                 !self.in_type_definition()
             }
-            "dynamic" | "Character" | "Overlapping" => self.in_type_definition(),
+            "dynamic" => self.in_type_definition() || self.in_type_def(),
+            "Character" | "Overlapping" => self.in_type_definition(),
+            "_" => self.in_type_definition() || self.in_called_subscript(name.range()),
             other => {
                 ruff_python_stdlib::basedpython::is_implicit_typing_name(other)
                     || self.is_based_enum_variant(other)
             }
         }
+    }
+
+    /// True if the current scope is the body of a `type def`, or is in one
+    fn in_type_def(&self) -> bool {
+        self.current_scopes().any(|scope| {
+            matches!(scope.kind, ScopeKind::Function(function) if ast::helpers::is_type_def(function))
+        })
+    }
+
+    /// True if `range` lies within the brackets of a subscript that is called, as the `_` of
+    /// `pair[_, str](1, "a")` does. those brackets are where a generic is given type arguments
+    fn in_called_subscript(&self, range: TextRange) -> bool {
+        self.current_expressions()
+            .zip(self.current_expressions().skip(1))
+            .any(|(inner, outer)| {
+                let (Expr::Subscript(subscript), Expr::Call(call)) = (inner, outer) else {
+                    return false;
+                };
+                subscript.slice.range().contains_range(range)
+                    && call.func.range() == subscript.range()
+            })
     }
 
     /// True if `name` is a `case` of an `enum class` declared at module scope.

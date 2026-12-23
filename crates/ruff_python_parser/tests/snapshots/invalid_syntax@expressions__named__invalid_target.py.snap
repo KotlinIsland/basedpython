@@ -121,6 +121,7 @@ Module(
                                         },
                                     ),
                                     ctx: Store,
+                                    is_annotated: false,
                                 },
                             ),
                             value: NumberLiteral(

@@ -70,7 +70,7 @@ features/callable-attributes.md example 2
     not in the output: _by_nobind_class(Button).on_click = greet
 
 features/callable.md example 13
-  1 error[invalid-implicit-return-in-function-with-stub-body]: def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R: ...
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def traced[P: (...), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R: ...
 
 features/callable.md example 15
   5 Revealed type: `1`: reveal_type(f(1))       # 1
@@ -265,6 +265,10 @@ features/differences-from-python.md example 8
 features/differences-from-python.md example 9
   1 error[invalid-implicit-return-in-function-with-stub-body]: def constrained[T in (int, str)](x: T) -> T: ...
 
+features/differences-from-python.md example 13
+  2 error[call-to-function-with-unknown-signature]: callback()  # error
+  2 warning[unused-return-value]: callback()  # error
+
 features/editor.md example 1
   2 error[missing-attribute]: xs.print        # becomes `print(xs)`
 
@@ -332,6 +336,17 @@ features/exceptions.md example 20
 
 features/exceptions.md example 21
     not in the output: @_by_raises(OSError, "rethrow")
+
+features/explicit-gradual.md example 1
+  2 error[call-to-function-with-unknown-signature]: callback()  # error: its parameters are not known
+  2 warning[unused-return-value]: callback()  # error: its parameters are not known
+  5 warning[unused-return-value]: callback(1, 2, 3)  # ok
+
+features/explicit-gradual.md example 2
+  2 error[invalid-assignment]: a: (int, str) = elements  # error: there may not be two of them
+
+features/explicit-gradual.md example 4
+  2 error[invalid-argument-type]: xs.append(1)  # error: what the list holds is not known
 
 features/export-imports.md example 1
   1 warning[unused-import]: import json
@@ -455,13 +470,13 @@ features/generic-calls.md example 8
   5 error[unsupported-operator]: ⟨(⟩Pair⟨[A=int, B=int] & Pair[A=str, B=str])⟩(x)
 
 features/generics.md example 3
-  1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (*: *, **: *)](fn: (**P) -> None) -> (**P) -> int: ...
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (...)](fn: (**P) -> None) -> (**P) -> int: ...
 
 features/generics.md example 6
-  1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (*: *, **: *)](fn: (**P) -> None) -> (int, **P) -> None: ...
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (...)](fn: (**P) -> None) -> (int, **P) -> None: ...
 
 features/generics.md example 7
-  1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (*: *, **: *)](fn: (**P) -> None) -> (**P, context trace: Trace) -> None: ...
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (...)](fn: (**P) -> None) -> (**P, context trace: Trace) -> None: ...
 
 features/generics.md example 11
   4 warning[unused-return-value]: only_bound(1)  # T is `1`
@@ -565,11 +580,11 @@ features/keyword-variadic.md example 6
   2 error[invalid-implicit-return-in-function-with-stub-body]: def second(self) -> (**Q) -> None: ...
   5 Revealed type: `(*, foo: int) -> None`: reveal_type(a.second())  # (*, foo: int) -> None
 
-features/kw-subscript.md example 3
+features/kw-subscript.md example 4
   4 warning[unused-return-value]: pair[U=int, T=bytes]()  # T is bytes, U is int
   5 warning[unused-return-value]: pair[T=bytes]()         # T is bytes, U is str
 
-features/kw-subscript.md example 4
+features/kw-subscript.md example 5
   3 error[invalid-syntax]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
   3 error[invalid-syntax]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
   3 error[invalid-syntax]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
@@ -578,7 +593,7 @@ features/kw-subscript.md example 4
   3 error[invalid-type-arguments]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
   3 error[invalid-type-form]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
 
-features/kw-subscript.md example 5
+features/kw-subscript.md example 6
   4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
   4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
   4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
@@ -1064,7 +1079,7 @@ features/trailing-lambdas.md example 12
   4 error[invalid-syntax]: against:⟨self: str, it: int⟩
   5 error[invalid-syntax]: print(upper(), it)
 
-features/tuple-types.md example 4
+features/tuple-types.md example 6
     not in the output: def pairs(n: int) -> tuple[int | str, ...]:
     not in the output: return (1, "a") * n
 
@@ -1136,6 +1151,15 @@ features/type-def.md example 16
 
 features/type-def.md example 17
   4 warning[unused-return-value]: dedupe([[1], [1]])  # error: a list is not hashable
+
+features/type-holes.md example 2
+  4 warning[unused-return-value]: pair[_, str](1, "a")  # (1, str)
+  5 warning[unused-return-value]: dict[str, _]({"a": 1})  # dict[str, int]
+
+features/type-holes.md example 3
+  1 error[invalid-type-form]: var a: list[_]  # error: there is no value
+  2 error[invalid-type-form]: def f(xs: list[_]): ...  # error: every call passes another
+  3 error[invalid-type-form]: IntoStr = dict[str, _]  # error: nothing is constructed here
 
 features/type-is.md example 1
   6 Revealed type: `str`: reveal_type(a)  # str
@@ -1360,7 +1384,7 @@ features/typeshed.md example 7
 
 features/unpack-syntax.md example 1
     not in the output: from typing_extensions import Unpack
-    not in the output: def f(*args: Unpack[tuple[int, ...]]):
+    not in the output: def f(*args: Unpack[tuple[int, Unpack[tuple[str, ...]]]]):
 
 features/unsafe-union.md example 1
   5 warning[unused-return-value]: a.upper()  # ok, `str` has it

@@ -74,7 +74,7 @@ class JSONEncoder:
         sort_keys: bool = False,
         indent: int | str | None = None,
         separators: (str, str)? = None,
-        default: (...) -> dynamic? = None,
+        default: Callable[dynamic, dynamic]? = None,
     ):
         """Constructor for JSONEncoder, with sensible defaults.
 

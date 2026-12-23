@@ -1066,6 +1066,7 @@ Module(
                                                         },
                                                     ),
                                                     ctx: Load,
+                                                    is_annotated: false,
                                                 },
                                             ),
                                         ),
@@ -1119,6 +1120,7 @@ Module(
                                                     },
                                                 ),
                                                 ctx: Load,
+                                                is_annotated: false,
                                             },
                                         ),
                                         Name(
@@ -2148,6 +2150,7 @@ Module(
                                                     },
                                                 ),
                                                 ctx: Load,
+                                                is_annotated: false,
                                             },
                                         ),
                                     ],
@@ -2537,6 +2540,7 @@ Module(
                                                 },
                                             ),
                                             ctx: Load,
+                                            is_annotated: false,
                                         },
                                     ),
                                     Name(

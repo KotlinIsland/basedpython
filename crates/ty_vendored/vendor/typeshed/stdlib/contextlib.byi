@@ -79,16 +79,16 @@ class ContextDecorator:
         See issue #11647 for details.
         """
 
-    def __call__[F: (...) -> dynamic](self, func: F) -> F
+    def __call__[F: Callable[dynamic, dynamic]](self, func: F) -> F
 
 class _GeneratorContextManagerBase[out G: Generator[dynamic, dynamic, dynamic] | AsyncGenerator[dynamic, dynamic]]:
     """Shared functionality for @contextmanager and @asynccontextmanager."""
 
     # Ideally this would use ParamSpec, but that requires (*args, **kwargs), which this isn't. see #6676
-    init(self, func: (...) -> G, args: (*: dynamic), kwds: dict[str, dynamic])
+    init(self, func: Callable[dynamic, G], args: (*dynamic), kwds: dict[str, dynamic])
     gen: G
-    func: (...) -> G
-    args: (*: dynamic)
+    func: Callable[dynamic, G]
+    args: (*dynamic)
     kwds: dict[str, dynamic]
 
 class _GeneratorContextManager[out Element, in Send = None, out Return = None, out Raised: BaseException = dynamic, out MaySuppressed: BaseException = dynamic, in Suppressed: MaySuppressed = dynamic](_GeneratorContextManagerBase[Generator[Element, Send, Return]], AbstractContextManager[Element, bool | None], ContextDecorator):
@@ -99,7 +99,7 @@ class _GeneratorContextManager[out Element, in Send = None, out Return = None, o
         self, typ: type[BaseException]?, value: BaseException?, traceback: TracebackType?
     ) -> value is MaySuppressed else value is not Suppressed raises Raised
 
-def contextmanager[Parameters: (*: *, **: *), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> Generator[Element, None, object] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _GeneratorContextManager[Element, None, None, Raised, MaySuppressed, Suppressed]:
+def contextmanager[Parameters: (...), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> Generator[Element, None, object] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _GeneratorContextManager[Element, None, None, Raised, MaySuppressed, Suppressed]:
     """@contextmanager decorator.
 
     Typical usage:
@@ -129,7 +129,7 @@ def contextmanager[Parameters: (*: *, **: *), Element, Raised: BaseException = N
 @deprecated(
     "Annotating the return type as `-> Iterator[Foo]` with `@contextmanager` is deprecated. Use `-> Generator[Foo]` instead."
 )
-def contextmanager[Parameters: (*: *, **: *), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> Iterator[Element] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _GeneratorContextManager[Element, None, None, Raised, MaySuppressed, Suppressed]
+def contextmanager[Parameters: (...), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> Iterator[Element] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _GeneratorContextManager[Element, None, None, Raised, MaySuppressed, Suppressed]
 
 
 class AsyncContextDecorator:
@@ -138,7 +138,7 @@ class AsyncContextDecorator:
     def _recreate_cm(self) -> Self:
         """Return a recreated instance of self."""
 
-    def __call__[AF: (...) -> Awaitable[dynamic]](self, func: AF) -> AF
+    def __call__[AF: Callable[dynamic, Awaitable[dynamic]]](self, func: AF) -> AF
 
 class _AsyncGeneratorContextManager[out Element, in Send = None, out Raised: BaseException = dynamic, out MaySuppressed: BaseException = dynamic, in Suppressed: MaySuppressed = dynamic](_GeneratorContextManagerBase[AsyncGenerator[Element, Send]], AbstractAsyncContextManager[Element, bool | None], AsyncContextDecorator):
     """Helper for @asynccontextmanager decorator."""
@@ -148,7 +148,7 @@ class _AsyncGeneratorContextManager[out Element, in Send = None, out Raised: Bas
         self, typ: type[BaseException]?, value: BaseException?, traceback: TracebackType?
     ) -> value is MaySuppressed else value is not Suppressed raises Raised
 
-def asynccontextmanager[Parameters: (*: *, **: *), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> AsyncGenerator[Element] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _AsyncGeneratorContextManager[Element, None, Raised, MaySuppressed, Suppressed]:
+def asynccontextmanager[Parameters: (...), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> AsyncGenerator[Element] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _AsyncGeneratorContextManager[Element, None, Raised, MaySuppressed, Suppressed]:
     """@asynccontextmanager decorator.
 
     Typical usage:
@@ -179,7 +179,7 @@ def asynccontextmanager[Parameters: (*: *, **: *), Element, Raised: BaseExceptio
     "Annotating the return type as `-> AsyncIterator[Foo]` with `@asynccontextmanager` is deprecated. "
     "Use `-> AsyncGenerator[Foo]` instead."
 )
-def asynccontextmanager[Parameters: (*: *, **: *), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> AsyncIterator[Element] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _AsyncGeneratorContextManager[Element, None, Raised, MaySuppressed, Suppressed]
+def asynccontextmanager[Parameters: (...), Element, Raised: BaseException = Never, MaySuppressed: BaseException = Never, Suppressed: MaySuppressed = Never](func: (**Parameters) -> AsyncIterator[Element] raises (Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed])) -> (**Parameters) -> _AsyncGeneratorContextManager[Element, None, Raised, MaySuppressed, Suppressed]
 
 @type_check_only
 private protocol SupportsClose:
@@ -305,7 +305,7 @@ class _BaseExitStack[out ExitT: bool? = bool?]:
         to the method instead of the object itself).
         """
 
-    def callback[Parameters: (*: *, **: *), Element](self, callback: (**Parameters) -> Element, /, *args: *Parameters, **kwds: **Parameters) -> (**Parameters) -> Element:
+    def callback[Parameters: (...), Element](self, callback: (**Parameters) -> Element, /, *args: *Parameters, **kwds: **Parameters) -> (**Parameters) -> Element:
         """Registers an arbitrary callback and arguments.
 
         Cannot suppress exceptions.
@@ -374,7 +374,7 @@ class AsyncExitStack[out ExitT: bool? = bool?](_BaseExitStackAbstract[ExitT]):
         to the method instead of the object itself).
         """
 
-    def push_async_callback[Parameters: (*: *, **: *), Element](
+    def push_async_callback[Parameters: (...), Element](
         self, callback: (**Parameters) -> Awaitable[Element], /, *args: *Parameters, **kwds: **Parameters
     ) -> (**Parameters) -> Awaitable[Element]:
         """Registers an arbitrary coroutine function and arguments.

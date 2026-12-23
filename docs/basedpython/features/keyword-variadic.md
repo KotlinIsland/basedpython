@@ -110,7 +110,7 @@ class A[**Kwargs]:
 def f(a: A[[int, str]]): ...
 ```
 
-`by transpile --reverse` turns a python `[**P]` into `[P: (*: *, **: *)]`
+`by transpile --reverse` turns a python `[**P]` into `[P: (...)]`
 
 ## limitations
 

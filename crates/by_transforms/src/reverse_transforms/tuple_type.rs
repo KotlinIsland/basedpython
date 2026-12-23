@@ -1,6 +1,9 @@
 //! reverse of `crate::transforms::annotation`:
-//!   `tuple[int, str]` → `(int, str)` in annotation positions
-//!   `tuple[int]`      → `(int,)`
+//!   `tuple[int, str]`           → `(int, str)` in annotation positions
+//!   `tuple[int]`                → `(int,)`
+//!   `tuple[int, ...]`           → `(*: int)`
+//!   `tuple[Any, ...]`           → `(*dynamic)`, whose length is gradual to the typing spec
+//!   `A[*tuple[int, ...]]`       → `A[*=int]`
 //!
 //! only fires on the builtin `tuple` subscript in annotation positions.
 //!
@@ -16,19 +19,24 @@ use ruff_python_ast::visitor::Visitor;
 use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
+use super::callable::callable_parts;
 use crate::type_info::{TypeInfo, trailing_name};
 
 pub(crate) struct TupleTypeReverse<'src> {
     source: &'src str,
     types: &'src dyn TypeInfo,
+    /// in a stub the list of a `Callable[[A, B], R]` is left as it is, see
+    /// [`CallableReverse::stub`](super::callable::CallableReverse::stub)
+    is_stub: bool,
     pub(crate) edits: Vec<Fix>,
 }
 
 impl<'src> TupleTypeReverse<'src> {
-    pub(crate) fn new(source: &'src str, types: &'src dyn TypeInfo) -> Self {
+    pub(crate) fn new(source: &'src str, types: &'src dyn TypeInfo, is_stub: bool) -> Self {
         Self {
             source,
             types,
+            is_stub,
             edits: Vec::new(),
         }
     }
@@ -57,47 +65,35 @@ impl<'src> TupleTypeReverse<'src> {
     }
 
     fn is_tuple_name(&self, expr: &Expr) -> bool {
-        match expr {
-            Expr::Name(_) => {
-                trailing_name(expr) == Some("tuple") && self.types.subscript_is_type_context(expr)
-            }
-            _ => false,
-        }
+        is_tuple_name(self.types, expr)
     }
 
     fn is_type_context_subscript(&self, value: &Expr) -> bool {
         trailing_name(value).is_some() && self.types.subscript_is_type_context(value)
     }
 
-    /// `*tuple[T, ...]` as a tuple element round-trips to the basedpython
-    /// variadic spelling `*: T`. returns the inner element type when `elt` has
-    /// that shape
-    fn variadic_element<'a>(&self, elt: &'a Expr) -> Option<&'a Expr> {
-        let Expr::Starred(starred) = elt else {
-            return None;
+    /// rewrites `run`, any number of `element` as python writes it, to open with
+    /// `any_number_of` instead, or with the `*` of `*dynamic` where the element is `Any`
+    fn rewrite_run(&mut self, run: TextRange, element: &Expr, any_number_of: &str, close: &str) {
+        let any_number_of = if self.types.is_any(element) {
+            any_number_of
+                .trim_end_matches([' ', ':', '=', '*'])
+                .to_owned()
+                + "*"
+        } else {
+            any_number_of.to_owned()
         };
-        let Expr::Subscript(sub) = starred.value.as_ref() else {
-            return None;
-        };
-        if !self.is_tuple_name(&sub.value) {
-            return None;
-        }
-        homogeneous_element(&sub.slice)
+        self.replace(TextRange::new(run.start(), element.start()), &any_number_of);
+        self.replace(TextRange::new(element.end(), run.end()), close);
+        self.visit_type_expr(element);
     }
 
-    /// the operand of an unpack (`*T` or `Unpack[T]`).
-    ///
-    /// a homogeneous `tuple[T, ...]` is left subscripted here: `*tuple[T, ...]`
-    /// already spells exactly that type, and `*(*: T)` only says it twice
-    fn visit_unpack_operand(&mut self, operand: &Expr) {
-        if let Expr::Subscript(s) = operand
-            && self.is_tuple_name(&s.value)
-            && let Some(element) = homogeneous_element(&s.slice)
-        {
-            self.visit_type_expr(element);
-            return;
+    /// walk an element of a list of types: `any_number_of` is how a run of one type opens there
+    fn visit_element(&mut self, element: &Expr, any_number_of: &str) {
+        match unpacked_run(self.types, element) {
+            Some(run) => self.rewrite_run(element.range(), run, any_number_of, ""),
+            None => self.visit_type_expr(element),
         }
-        self.visit_type_expr(operand);
     }
 
     /// walk a type expression, emitting bracket edits for every `tuple[...]`
@@ -107,9 +103,7 @@ impl<'src> TupleTypeReverse<'src> {
             Expr::Subscript(s) if self.is_tuple_name(&s.value) => {
                 // homogeneous variadic `tuple[T, ...]` → `(*: T)`
                 if let Some(element) = homogeneous_element(&s.slice) {
-                    self.replace(TextRange::new(s.start(), element.start()), "(*: ");
-                    self.replace(TextRange::new(element.end(), s.end()), ")");
-                    self.visit_type_expr(element);
+                    self.rewrite_run(s.range(), element, "(*: ", ")");
                     return;
                 }
                 let Some(elements) = tuple_elements(&s.slice) else {
@@ -130,28 +124,38 @@ impl<'src> TupleTypeReverse<'src> {
                 // already unambiguous, so it needs none
                 let needs_comma = elements.len() == 1
                     && !first.is_starred_expr()
+                    && unpacked_run(self.types, first).is_none()
                     && !self.has_trailing_comma(last.end(), close_start);
                 self.replace(
                     TextRange::new(close_start, s.end()),
                     if needs_comma { ",)" } else { ")" },
                 );
                 for element in elements {
-                    if let Some(inner) = self.variadic_element(element) {
-                        self.replace(TextRange::new(element.start(), inner.start()), "*: ");
-                        self.replace(TextRange::new(inner.end(), element.end()), "");
-                        self.visit_type_expr(inner);
-                    } else {
-                        self.visit_type_expr(element);
-                    }
+                    self.visit_element(element, "*: ");
                 }
+            }
+
+            // the list of a `Callable[[A, B], R]` becomes the parameter list of an arrow
+            Expr::Subscript(s)
+                if !self.is_stub
+                    && let Some((Expr::List(parameters), returns)) =
+                        callable_parts(self.types, s) =>
+            {
+                for parameter in &parameters.elts {
+                    self.visit_element(parameter, "*: ");
+                }
+                self.visit_type_expr(returns);
             }
 
             // propagate into the slice of any other type-context subscript
             Expr::Subscript(s) if self.is_type_context_subscript(&s.value) => {
-                if subscript_head(&s.value) == Some("Unpack") {
-                    self.visit_unpack_operand(&s.slice);
-                } else {
-                    self.visit_type_expr(&s.slice);
+                match s.slice.as_ref() {
+                    Expr::Tuple(arguments) if !arguments.parenthesized => {
+                        for argument in &arguments.elts {
+                            self.visit_element(argument, "*=");
+                        }
+                    }
+                    argument => self.visit_element(argument, "*="),
                 }
             }
 
@@ -168,27 +172,47 @@ impl<'src> TupleTypeReverse<'src> {
                 }
             }
 
-            // a `Callable[[A, B], R]` parameter list
             Expr::List(l) => {
                 for element in &l.elts {
                     self.visit_type_expr(element);
                 }
             }
 
-            Expr::Starred(s) => self.visit_unpack_operand(&s.value),
+            Expr::Starred(s) => self.visit_type_expr(&s.value),
 
             _ => {}
         }
     }
 }
 
-/// the name a subscript is applied to, for the heads that matter here
-fn subscript_head(value: &Expr) -> Option<&str> {
-    match value {
-        Expr::Name(name) => Some(name.id.as_str()),
-        Expr::Attribute(attr) => Some(attr.attr.as_str()),
+/// whether `expr` names python's tuple type, `tuple` or `typing.Tuple`, where it is subscripted
+pub(super) fn is_tuple_name(types: &dyn TypeInfo, expr: &Expr) -> bool {
+    matches!(trailing_name(expr), Some("tuple" | "Tuple")) && types.subscript_is_type_context(expr)
+}
+
+/// what an unpack unpacks, `T` in `*T` and in `Unpack[T]`
+fn unpack_operand<'a>(types: &dyn TypeInfo, expr: &'a Expr) -> Option<&'a Expr> {
+    match expr {
+        Expr::Starred(starred) => Some(&starred.value),
+        Expr::Subscript(subscript)
+            if trailing_name(&subscript.value) == Some("Unpack")
+                && types.subscript_is_type_context(&subscript.value) =>
+        {
+            Some(&subscript.slice)
+        }
         _ => None,
     }
+}
+
+/// the element type of a run of any number of it, `T` in `*tuple[T, ...]` and in
+/// `Unpack[tuple[T, ...]]`
+pub(super) fn unpacked_run<'a>(types: &dyn TypeInfo, expr: &'a Expr) -> Option<&'a Expr> {
+    let Expr::Subscript(subscript) = unpack_operand(types, expr)? else {
+        return None;
+    };
+    is_tuple_name(types, &subscript.value)
+        .then(|| homogeneous_element(&subscript.slice))
+        .flatten()
 }
 
 /// the elements of a `tuple[...]` slice, or `None` when the slice has no
@@ -203,7 +227,7 @@ fn tuple_elements(slice: &Expr) -> Option<Vec<&Expr>> {
 }
 
 /// the element type of a homogeneous `tuple[T, ...]` slice
-fn homogeneous_element(slice: &Expr) -> Option<&Expr> {
+pub(super) fn homogeneous_element(slice: &Expr) -> Option<&Expr> {
     let Expr::Tuple(t) = slice else {
         return None;
     };

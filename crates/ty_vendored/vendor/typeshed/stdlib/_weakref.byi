@@ -16,7 +16,7 @@ def getweakrefs(object: dynamic, /) -> list[dynamic]:
 
 # Return CallableProxyType if object is callable, ProxyType otherwise
 @builtin_function
-def proxy[C: (...) -> dynamic](object: C, callback: ((C) -> dynamic)? = None, /) -> CallableProxyType[C]:
+def proxy[C: Callable[dynamic, dynamic]](object: C, callback: ((C) -> dynamic)? = None, /) -> CallableProxyType[C]:
     """Create a proxy object that weakly references 'object'.
 
     'callback', if given, is called with a reference to the

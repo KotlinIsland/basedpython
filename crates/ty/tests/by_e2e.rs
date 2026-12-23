@@ -2173,7 +2173,7 @@ fn a_module_runs_against_the_basedpython_extensions_distribution() {
             "from typing import get_type_hints\n\
              \n\
              from basedpython_extensions import (\n\
-             \x20   Character, LiteralRange, ignorable_return_value, must_use_return_value\n\
+             \x20   Character, LiteralRange, Repeating, ignorable_return_value, must_use_return_value\n\
              )\n\
              \n\
              @ignorable_return_value\n\
@@ -2185,6 +2185,9 @@ fn a_module_runs_against_the_basedpython_extensions_distribution() {
              prime(\"k\")\n\
              def digit(c: Character) -> LiteralRange[0, 10]:\n    return 7\n\
              \n\
+             def longest(names: tuple[int, Repeating[str]]) -> int:\n    return names[0]\n\
+             \n\
+             assert longest((3, \"a\", \"b\")) == 3\n\
              print(prime.__name__, prime(\"a\"), build(\"b\"), digit(Character(\"7\")))\n\
              print(get_type_hints(digit))\n",
         ),
@@ -6519,7 +6522,7 @@ fn run_in_place_takes_the_lock_back_from_an_exec_that_fails() {
          import os\n\
          import sys\n\
          \n\
-         def sandbox(event: str, args: tuple[object, ...]) -> None:\n    \
+         def sandbox(event: str, args: (*: object)) -> None:\n    \
              if event == 'os.exec':\n        \
                  raise PermissionError('exec refused')\n\
          sys.addaudithook(sandbox)\n\
@@ -6658,7 +6661,7 @@ fn run_in_place_starts_by_when_a_descriptor_closes_as_it_starts() {
          \n\
          read, write = os.pipe()\n\
          os.set_inheritable(write, True)\n\
-         def close_once(event: str, args: tuple[object, ...]) -> None:\n    \
+         def close_once(event: str, args: (*: object)) -> None:\n    \
              global write\n    \
              if event == 'os.posix_spawn' and write is not None:\n        \
                  os.close(write)\n        \
@@ -17086,7 +17089,7 @@ fn run_in_place_asks_nothing_of_a_directory_holding_no_basedpython_module() {
          spawned: list[object] = []\n\
          \n\
          \n\
-         def watch(event: str, arguments: tuple[object, ...]) -> None:\n    \
+         def watch(event: str, arguments: (*: object)) -> None:\n    \
              if event == \"subprocess.Popen\":\n        \
                  spawned.append(arguments[1])\n\
          \n\

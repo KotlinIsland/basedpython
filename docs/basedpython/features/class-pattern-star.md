@@ -62,12 +62,12 @@ case Line(a)
 ## when the number of positions is unknown
 
 a subpattern after the star needs the length of `__match_args__` to be known. it is an error
-(`invalid-match-pattern`) when `__match_args__` is typed `tuple[str, ...]` or is defined
+(`invalid-match-pattern`) when `__match_args__` is typed `(*: str)` or is defined
 conditionally:
 
 ```by
 class Variadic:
-    __match_args__: tuple[str, ...] = ()
+    __match_args__: (*: str) = ()
 
 case Variadic(a, *_, b)  # error: cannot place `*_`
 ```

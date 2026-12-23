@@ -3693,13 +3693,11 @@ impl crate::ExprCallableType {
             return None;
         }
         let (last, prefix) = self.args.split_last()?;
-        let crate::Expr::Starred(outer) = last else {
+        let crate::helpers::ParameterField::KeywordUnpack(pack) =
+            crate::helpers::ParameterField::of(last)
+        else {
             return None;
         };
-        let crate::Expr::Starred(inner) = outer.value.as_ref() else {
-            return None;
-        };
-        let pack = inner.value.as_ref();
         let plain = !prefix
             .iter()
             .any(|arg| matches!(arg, crate::Expr::Named(_) | crate::Expr::Starred(_)));

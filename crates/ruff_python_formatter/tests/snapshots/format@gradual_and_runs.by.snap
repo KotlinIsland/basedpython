@@ -1,0 +1,92 @@
+---
+source: crates/ruff_python_formatter/tests/fixtures.rs
+input_file: crates/ruff_python_formatter/resources/test/fixtures/ruff/gradual_and_runs.by
+---
+## Input
+```bython
+# the unchecked half of a parameter list, and runs that stay where they are written
+a: Callable[dynamic,   int]
+b: (*dynamic)
+c: (int,*dynamic)
+d: (int , *:   *dynamic , **:**dynamic) -> None
+e: (*:int , bool,*:str)
+def f(*args:*dynamic, **kwargs:**dynamic): ...
+# runs in a subscript
+g: A[ * = int ]
+h: A[int, *=str,bool , foo = int, **   =  str]
+i: A[*=*dynamic , **=**dynamic]
+j: A[*=int,*=str]
+# arguments left out
+k: dict[str,_] = {}
+l = pair[ _ ,str](1, "a")
+# comments between the stars of an unpacked run
+r: A[*= # six
+  * # seven
+    Ts # eight
+]
+# comments after the operator of a run
+m: A[*=  # one
+    int]
+n: A[*=  # two
+    *Ts]
+o: A[
+    *=
+    # three
+    *Ts]
+p: A[int, **=  # four
+    str]
+q: A[int, **=  # five
+    **P]
+```
+
+## Output
+```bython
+# the unchecked half of a parameter list, and runs that stay where they are written
+a: Callable[dynamic, int]
+b: (*dynamic,)
+c: (int, *dynamic)
+d: (int , *:   *dynamic , **:**dynamic) -> None
+e: (*: int, bool, *: str)
+
+
+def f(*args: *dynamic, **kwargs: **dynamic): ...
+
+
+# runs in a subscript
+g: A[*=int]
+h: A[int, *=str, bool, foo=int, **=str]
+i: A[*=*dynamic, **=**dynamic]
+j: A[*=int, *=str]
+# arguments left out
+k: dict[str, _] = {}
+l               = pair[_, str](1, "a")
+# comments between the stars of an unpacked run
+r: A[
+    # six
+    # seven
+    *=*Ts  # eight
+]
+# comments after the operator of a run
+m: A[
+    # one
+    *=int
+]
+n: A[
+    # two
+    *=*Ts
+]
+o: A[
+    # three
+    *=*Ts
+]
+p: A[
+    int,
+    # four
+    **=str,
+]
+q: A[
+    int,
+    # five
+    **=**P,
+]
+```

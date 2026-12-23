@@ -501,7 +501,7 @@ class FrameSummary:
     def __getitem__(self, pos: 2) -> str
     def __getitem__(self, pos: 3) -> str?
     def __getitem__(self, pos: SupportsIndex) -> dynamic
-    def __getitem__(self, pos: slice[SupportsIndex?]) -> (*: dynamic)
+    def __getitem__(self, pos: slice[SupportsIndex?]) -> (*dynamic)
 
     def __iter__(self) -> Iterator[dynamic]
     override def __eq__(self, other: object) -> bool

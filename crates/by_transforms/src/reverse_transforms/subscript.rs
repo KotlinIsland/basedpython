@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn bare_parameter_list_is_parenthesized() {
         let declaration = "class A[**P]: ...\n";
-        let reversed = "class A[P: (*: *, **: *)]\n";
+        let reversed = "class A[P: (...)]\n";
         for (python, basedpython) in [
             ("A[int, str]", "A[(int, str)]"),
             ("A[int]", "A[(int,)]"),
@@ -261,7 +261,7 @@ mod tests {
             // each of these is a parameter list as it stands
             ("A[(int, str)]", "A[(int, str)]"),
             ("A[[int, str]]", "A[[int, str]]"),
-            ("A[...]", "A[...]"),
+            ("A[...]", "A[dynamic]"),
             // `*T` in basedpython's list is any number of `T`
             ("A[*tuple[int, str]]", "A[*(int, str)]"),
         ] {
@@ -276,11 +276,11 @@ mod tests {
     fn a_param_spec_given_whole_is_not_parenthesized() {
         check(
             "class A[**P]: ...\ndef f[**Q](a: A[Q]): ...\n",
-            "class A[P: (*: *, **: *)]\ndef f[Q: (*: *, **: *)](a: A[Q]): ...\n",
+            "class A[P: (...)]\ndef f[Q: (...)](a: A[Q]): ...\n",
         );
         check(
             "from typing import Concatenate\nclass A[**P]: ...\ndef f[**Q](a: A[Concatenate[int, Q]]): ...\n",
-            "from typing import Concatenate\nclass A[P: (*: *, **: *)]\ndef f[Q: (*: *, **: *)](a: A[Concatenate[int, Q]]): ...\n",
+            "from typing import Concatenate\nclass A[P: (...)]\ndef f[Q: (...)](a: A[Concatenate[int, Q]]): ...\n",
         );
     }
 
@@ -288,16 +288,20 @@ mod tests {
     #[test]
     fn a_parameter_list_with_a_comma_after_it_is_not_parenthesized() {
         let declaration = "class A[**P]: ...\n";
-        let reversed = "class A[P: (*: *, **: *)]\n";
-        for written in ["A[[int],]", "A[...,]", "A[\n    [int, str],\n]"] {
+        let reversed = "class A[P: (...)]\n";
+        for written in ["A[[int],]", "A[\n    [int, str],\n]"] {
             check(
                 &format!("{declaration}x: {written}\n"),
                 &format!("{reversed}x: {written}\n"),
             );
         }
         check(
+            &format!("{declaration}x: A[...,]\n"),
+            &format!("{reversed}x: A[dynamic,]\n"),
+        );
+        check(
             &format!("{declaration}def f[**Q](a: A[Q,]): ...\n"),
-            &format!("{reversed}def f[Q: (*: *, **: *)](a: A[Q,]): ...\n"),
+            &format!("{reversed}def f[Q: (...)](a: A[Q,]): ...\n"),
         );
         check(
             &format!("{declaration}x: A[int,]\n"),
@@ -308,7 +312,7 @@ mod tests {
     #[test]
     fn a_bare_parameter_list_inside_another_is_parenthesized() {
         let declaration = "class A[**P]: ...\nclass M[T]: ...\nclass C[**P, R]: ...\n";
-        let reversed = "class A[P: (*: *, **: *)]\nclass M[T]\nclass C[P: (*: *, **: *), R]\n";
+        let reversed = "class A[P: (...)]\nclass M[T]\nclass C[P: (...), R]\n";
         for (written, expected) in [
             ("A[A[int]]", "A[(A[(int,)],)]"),
             ("A[A[A[int]]]", "A[(A[(A[(int,)],)],)]"),
@@ -328,7 +332,7 @@ mod tests {
     fn a_param_spec_beside_another_type_parameter_is_given_a_list() {
         check(
             "class C[**P, R]: ...\nx: C[[int, str], str]\n",
-            "class C[P: (*: *, **: *), R]\nx: C[[int, str], str]\n",
+            "class C[P: (...), R]\nx: C[[int, str], str]\n",
         );
     }
 

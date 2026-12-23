@@ -11,6 +11,7 @@
 //! around it: [`KwSubscriptPass`] passes it through, and a lowerer writing a whole type
 //! expression renders it.
 
+use ruff_python_ast::helpers::ParameterField;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ExprSubscript, PythonVersion, Stmt, TypeParamKind};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
@@ -85,6 +86,14 @@ fn is_keyword_field(element: &Expr) -> bool {
     matches!(element, Expr::Named(n) if n.label().is_some())
 }
 
+/// whether `element` is `**=T`, any number of keyword fields
+fn is_keyword_rest(element: &Expr) -> bool {
+    matches!(
+        ParameterField::of(element),
+        ParameterField::KeywordVariadic { .. }
+    )
+}
+
 fn subscript_elements(sub: &ExprSubscript) -> Vec<&Expr> {
     match sub.slice.as_ref() {
         Expr::Tuple(t) if !t.parenthesized => t.elts.iter().collect(),
@@ -96,41 +105,63 @@ fn subscript_elements(sub: &ExprSubscript) -> Vec<&Expr> {
 ///
 /// `class A[**Kwargs]` is a `ParamSpec` at runtime, and python has no keyword subscript, so
 /// the pack's fields lower to the `ParamSpec` list form — `A[foo=int, bar=str]` → `A[[int,
-/// str]]`, `A[()]` → `A[[]]`. field names are erased, which matches python's own erasure of
+/// str]]`, `A[()]` → `A[[]]`. a pack with a rest holds any number of fields, `A[foo=int,
+/// **=str]` → `A[...]`. field names are erased, which matches python's own erasure of
 /// type arguments; the names are checked against the `.by` source, not this output.
 ///
 /// `None` for an all-positional subscript with no pack slot to fill, which is already valid
 /// python
-fn keyword_pack_subscript(sub: &ExprSubscript, pack_index: usize) -> Option<Vec<Piece<'_>>> {
+fn keyword_pack_subscript<'a>(
+    sub: &'a ExprSubscript,
+    params: &[SubscriptTypeParam],
+) -> Option<Vec<Piece<'a>>> {
+    let pack_index = params
+        .iter()
+        .position(|param| param.kind == TypeParameterShape::KeywordVariadic)?;
     let elements: Vec<&Expr> = match sub.slice.as_ref() {
         Expr::Tuple(t) => t.elts.iter().collect(),
         single => vec![single],
     };
 
     let mut fields = Vec::new();
+    let mut has_rest = false;
     let mut parts = Vec::new();
     for element in elements {
         if let Expr::Named(n) = element
             && n.label().is_some()
         {
             fields.push(vec![Piece::Value(&n.value)]);
+        } else if is_keyword_rest(element) {
+            has_rest = true;
         } else {
             parts.push(vec![Piece::Value(element)]);
         }
     }
 
-    if fields.is_empty() && parts.len() > pack_index {
+    if fields.is_empty() && !has_rest && parts.len() > pack_index {
         return None;
     }
 
-    let mut pack = vec![Piece::Text("[".to_owned())];
-    pack.extend(joined(fields, ", "));
-    pack.push(Piece::Text("]".to_owned()));
-    if pack_index <= parts.len() {
-        parts.insert(pack_index, pack);
+    // a list says how many fields there are, which a `**=T` leaves open
+    let pack = if has_rest {
+        vec![Piece::Text("...".to_owned())]
     } else {
-        parts.push(pack);
-    }
+        let mut pack = vec![Piece::Text("[".to_owned())];
+        pack.extend(joined(fields, ", "));
+        pack.push(Piece::Text("]".to_owned()));
+        pack
+    };
+    // a `*Ts` ahead of the pack takes any number of arguments, so the pack's place is told by the
+    // parameters after it
+    let index = if params[..pack_index]
+        .iter()
+        .any(|param| param.kind == TypeParameterShape::Variadic)
+    {
+        parts.len().saturating_sub(params.len() - pack_index - 1)
+    } else {
+        pack_index.min(parts.len())
+    };
+    parts.insert(index, pack);
     Some(subscript_of(parts))
 }
 
@@ -177,7 +208,7 @@ fn by_position<'a, 'p>(
                 TypeArgumentSlot::Run(run) => Slot::Run(run),
                 TypeArgumentSlot::Default if param.has_default => Slot::Default,
                 TypeArgumentSlot::Default
-                | TypeArgumentSlot::Pack(_)
+                | TypeArgumentSlot::Pack { .. }
                 | TypeArgumentSlot::NamedVariadic(_) => return None,
             };
             Some((param, slot))
@@ -273,11 +304,8 @@ pub(crate) fn lowered<'a>(
         );
     }
     let params = types.subscript_type_params(sub);
-    if let Some(pack_index) = params.as_deref().and_then(|params| {
-        params
-            .iter()
-            .position(|param| param.kind == TypeParameterShape::KeywordVariadic)
-    }) && let Some(pieces) = keyword_pack_subscript(sub, pack_index)
+    if let Some(params) = &params
+        && let Some(pieces) = keyword_pack_subscript(sub, params)
     {
         return Some(pieces);
     }
@@ -363,7 +391,15 @@ impl<'ast> Visitor<'ast> for KwSubscript<'_> {
                 .into_iter()
                 .map(|piece| match piece {
                     Piece::Text(text) => Ok(Fragment::Lit(text)),
-                    Piece::Value(Expr::Starred(starred)) => Ok(Fragment::Src(starred.range())),
+                    // an unpacking, or a run, `*=T`, which is written as one
+                    Piece::Value(value)
+                        if matches!(
+                            ParameterField::of(value),
+                            ParameterField::Unpack(_) | ParameterField::Variadic { .. }
+                        ) =>
+                    {
+                        Ok(Fragment::Src(value.range()))
+                    }
                     // a keyword of a call, where a `:=` needs its parentheses
                     Piece::Value(value) => Ok(Fragment::Operand(Operand::value(value))),
                     Piece::Helper(helper) => {

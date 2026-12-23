@@ -59,7 +59,7 @@ class DOMException(Exception):
     """
 
     code: int
-    init(self, *args: dynamic, **kw: dynamic)
+    init(self, *args: *dynamic, **kw: **dynamic)
     def _get_code(self) -> int
 
 class IndexSizeErr(DOMException):

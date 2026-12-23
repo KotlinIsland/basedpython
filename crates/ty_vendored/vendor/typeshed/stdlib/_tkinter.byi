@@ -57,12 +57,12 @@ final class TkappType:
     def adderrorinfo(self, msg: str, /)
     def call(self, command: dynamic, /, *args: dynamic) -> dynamic
     # TODO: Figure out what arguments the following `func` callbacks should accept
-    def createcommand(self, name: str, func: (...) -> object, /)
+    def createcommand(self, name: str, func: Callable[dynamic, object], /)
     if sys.platform != "win32":
-        def createfilehandler(self, file: FileDescriptorLike, mask: int, func: (...) -> object, /)
+        def createfilehandler(self, file: FileDescriptorLike, mask: int, func: Callable[dynamic, object], /)
         def deletefilehandler(self, file: FileDescriptorLike, /)
 
-    def createtimerhandler(self, milliseconds: int, func: (...) -> object, /)
+    def createtimerhandler(self, milliseconds: int, func: Callable[dynamic, object], /)
     def deletecommand(self, name: str, /)
     def dooneevent(self, flags: int = 0, /) -> int
     def eval(self, script: str, /) -> str

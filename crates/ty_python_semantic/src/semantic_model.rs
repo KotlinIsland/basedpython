@@ -6,7 +6,7 @@ use ruff_db::files::{File, FilePath};
 use ruff_db::parsed::{parsed_module, parsed_string_annotation};
 use ruff_db::source::{line_index, source_text};
 use ruff_python_ast::find_node::CoveringNode;
-use ruff_python_ast::helpers::{is_optional_chain_link, is_top_star_marker};
+use ruff_python_ast::helpers::is_optional_chain_link;
 use ruff_python_ast::{self as ast, ExprStringLiteral, ModExpression, PythonVersion};
 use ruff_python_ast::{Expr, ExprRef, name::Name};
 use ruff_python_parser::Parsed;
@@ -464,30 +464,6 @@ impl<'db> SemanticModel<'db> {
         } else {
             PythonParameterList::Whole
         })
-    }
-
-    /// basedpython: the `dynamic` or `*` a `.by` file gives a generic whose only type parameter is
-    /// a `ParamSpec`, where it stands for the whole parameter list. python reads `A[Any]` there as
-    /// the list `[Any]`, and writes any parameter list as `A[...]`
-    pub fn unspecified_parameter_list<'a>(
-        &self,
-        subscript: &'a ast::ExprSubscript,
-    ) -> Option<&'a ast::Expr> {
-        if !self.file().source_type(self.db).is_basedpython() {
-            return None;
-        }
-        let arguments = self.subscript_type_arguments(subscript)?;
-        if !arguments.context.exactly_one_paramspec(self.db) {
-            return None;
-        }
-        let [TypeArgumentSlot::Given(argument)] = arguments.binding.slots.as_slice() else {
-            return None;
-        };
-        (is_top_star_marker(argument)
-            || argument
-                .inferred_type(self)
-                .is_some_and(|ty| ty.resolve_type_alias(self.db) == Type::any()))
-        .then_some(*argument)
     }
 
     /// basedpython: the type arguments of `subscript`, bound to the type parameters it
@@ -1599,6 +1575,19 @@ impl<'db> SemanticModel<'db> {
         infer_complete_scope_types(self.db, file_scope.to_scope_id(self.db, file))
             .type_expression_flags(expr)
             .contains(TypeExpressionFlags::READ_AS_TYPE_FORM)
+    }
+
+    /// basedpython: whether the name `expr` is a generic written without the type arguments it
+    /// needs, as the `list` of `x: list`, which is read as its top
+    pub fn is_bare_generic(&self, expr: &Expr) -> bool {
+        let file = self.program_file();
+        let index = semantic_index(self.db, file);
+        let Some(file_scope) = index.try_expression_scope_id(&ast::ExprRef::from(expr)) else {
+            return false;
+        };
+        infer_complete_scope_types(self.db, file_scope.to_scope_id(self.db, file))
+            .type_expression_flags(expr)
+            .contains(TypeExpressionFlags::BARE_GENERIC)
     }
 
     /// basedpython: whether an attribute access resolves through an *implicit
@@ -3009,23 +2998,29 @@ pub struct SubscriptTypeArguments<'a, 'db> {
     pub(crate) binding: TypeArgumentBinding<'a>,
 }
 
-impl<'a> SubscriptTypeArguments<'a, '_> {
-    /// the parenthesized tuples given to a `ParamSpec`, each of which writes a parameter list
-    pub fn parameter_lists(&self, db: &dyn Db) -> Vec<&'a ast::ExprTuple> {
+impl<'a, 'db> SubscriptTypeArguments<'a, 'db> {
+    /// the type arguments given to a `ParamSpec`, each a parameter list, or none where the type
+    /// arguments do not bind
+    pub fn parameter_lists(&self, db: &'db dyn Db) -> Vec<&'a ast::Expr> {
+        if !self.binding.errors.is_empty() {
+            return Vec::new();
+        }
         self.context
             .variables(db)
             .zip(&self.binding.slots)
             .filter_map(|(typevar, slot)| match slot {
-                TypeArgumentSlot::Given(ast::Expr::Tuple(tuple))
-                    if tuple.parenthesized && typevar.is_paramspec(db) =>
+                TypeArgumentSlot::Given(given)
+                    if typevar.is_paramspec(db) && !typevar.is_keyword_variadic(db) =>
                 {
-                    Some(tuple)
+                    Some(*given)
                 }
                 _ => None,
             })
             .collect()
     }
+}
 
+impl SubscriptTypeArguments<'_, '_> {
     /// the index of the type argument `offset` is in, or of the one written there next: the
     /// first that doesn't end before it. a slice read as one type argument is that argument
     /// wherever `offset` is in it, a trailing comma's place included

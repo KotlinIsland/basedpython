@@ -24,7 +24,7 @@ class TypedDictFallback(Mapping[str, object], metaclass=ABCMeta):
     # __orig_bases__ sometimes exists on <3.12, but not consistently,
     # so we only add it to the stub on 3.12+
     if sys.version_info >= (3, 12):
-        __orig_bases__: ClassVar[(*: dynamic)]
+        __orig_bases__: ClassVar[(*dynamic)]
     if sys.version_info >= (3, 13):
         __readonly_keys__: ClassVar[frozenset[str]]
         __mutable_keys__: ClassVar[frozenset[str]]
@@ -55,14 +55,14 @@ class TypedDictFallback(Mapping[str, object], metaclass=ABCMeta):
     def __ior__(self, value: typing_extensions.Self, /) -> typing_extensions.Self
 
 # Fallback type providing methods and attributes that appear on all `NamedTuple` types.
-class NamedTupleFallback((*: dynamic)):
+class NamedTupleFallback((*dynamic)):
     _field_defaults: ClassVar[dict[str, dynamic]]
     _fields: ClassVar[(*: str)]
     __match_args__: ClassVar[(*: str)] = ...
     # __orig_bases__ sometimes exists on <3.12, but not consistently
     # So we only add it to the stub on 3.12+.
     if sys.version_info >= (3, 12):
-        __orig_bases__: ClassVar[(*: dynamic)]
+        __orig_bases__: ClassVar[(*dynamic)]
 
     if sys.version_info >= (3, 15):
         def __init__(self, typename: str, fields: Iterable[(str, dynamic)], /) -> None

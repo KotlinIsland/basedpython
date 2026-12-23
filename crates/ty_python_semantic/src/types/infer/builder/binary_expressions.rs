@@ -13,6 +13,7 @@ use crate::types::diagnostic::{
     DIVISION_BY_ZERO, report_unsupported_augmented_assignment, report_unsupported_binary_operation,
 };
 use crate::types::function::OverloadLiteral;
+use crate::types::gradual::GradualReading;
 use crate::types::inferred_signature::gradual_hole;
 use crate::types::int_range::{IntInterval, IntervalArithmetic};
 use crate::types::optional_chain::coalesced;
@@ -1251,7 +1252,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     return Some(Type::homogeneous_tuple(db, env, elements));
                 }
                 let tuple = TupleSpecBuilder::from(left_tuple.as_ref())
-                    .concat(db, env, right_tuple.as_ref())
+                    .concat(db, env, self.gradual_reading(), right_tuple.as_ref())
                     .build();
                 Some(Type::tuple(TupleType::new(db, env.program(db), tuple)))
             }
@@ -1381,7 +1382,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             // fold `(a, b) + (c,)` into `(a, b, c)`. as with `*`, typeshed's `tuple.__add__`
             // otherwise widens the concatenation to `tuple[T, ...]`
             (Type::NominalInstance(_), Type::NominalInstance(_), ast::Operator::Add) => {
-                fold_tuple_concat(db, env, left_ty, right_ty)
+                fold_tuple_concat(db, env, self.gradual_reading(), left_ty, right_ty)
                     .or_else(|| self.infer_binary_dunder(state, left_ty, op, right_ty, tcx))
             }
 
@@ -1675,7 +1676,9 @@ fn fold_tuple_repeat<'db>(
         Tuple::Variable(variable)
             if variable.prefix_elements().is_empty()
                 && variable.suffix_elements().is_empty()
-                && variable.variable().typevartuple().is_none() =>
+                && variable.variable().typevartuple().is_none()
+                // `(*: int, *: str)` twice is not one run of each again
+                && !spec.holds_several_runs() =>
         {
             Some(tuple_ty)
         }
@@ -1690,6 +1693,7 @@ fn fold_tuple_repeat<'db>(
 pub(crate) fn fold_tuple_concat<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
+    reading: GradualReading,
     left_ty: Type<'db>,
     right_ty: Type<'db>,
 ) -> Option<Type<'db>> {
@@ -1699,7 +1703,7 @@ pub(crate) fn fold_tuple_concat<'db>(
         db,
         env.program(db),
         TupleSpecBuilder::from(left.as_ref())
-            .concat(db, env, &right)
+            .concat(db, env, reading, &right)
             .build(),
     )))
 }

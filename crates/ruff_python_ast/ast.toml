@@ -643,6 +643,9 @@ doc = "See also [Starred](https://docs.python.org/3/library/ast.html#ast.Starred
 fields = [
   { name = "value", type = "Expr" },
   { name = "ctx", type = "ExprContext" },
+  { name = "is_annotated", type = "bool", doc = """basedpython: when true, the star declares any number of items of the type `value` holds rather than
+unpacking `value` — an anonymous variadic `*: T` in a parameter shape, or `*=T` in a subscript. the keyword forms
+`**: T` and `**=T` set it on the outer of their two nested nodes""" },
 ]
 
 [Expr.nodes.ExprName]

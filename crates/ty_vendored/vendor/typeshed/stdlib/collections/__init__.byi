@@ -47,7 +47,7 @@ def namedtuple(
     rename: bool = False,
     module: str? = None,
     defaults: Iterable[dynamic]? = None,
-) -> type[(*: dynamic)]:
+) -> type[(*dynamic)]:
     """Returns a new subclass of tuple with named fields.
 
     >>> Point = namedtuple('Point', ['x', 'y'])
@@ -216,7 +216,7 @@ class UserString(Sequence[UserString]):
     @must_use_return_value
     def expandtabs(self, tabsize: SupportsIndex = 8) -> Self
     def find(self, sub: str | UserString, start: SupportsIndex? = 0, end: SupportsIndex? = sys.maxsize) -> int
-    def format(self, *args: dynamic, **kwds: dynamic) -> str
+    def format(self, *args: *dynamic, **kwds: **dynamic) -> str
     def format_map(self, mapping: Mapping[str, dynamic]) -> str
     override def index(self, sub: str, start: SupportsIndex? = 0, end: SupportsIndex? = sys.maxsize) -> int
     def isalpha(self) -> bool

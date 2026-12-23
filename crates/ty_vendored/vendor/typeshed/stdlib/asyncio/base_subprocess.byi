@@ -15,7 +15,7 @@ class BaseSubprocessTransport(transports.SubprocessTransport):
     _pid: int?  # undocumented
     _returncode: int?  # undocumented
     _exit_waiters: list[futures.Future[dynamic]]  # undocumented
-    _pending_calls: deque[((...) -> dynamic, (*: dynamic))]  # undocumented
+    _pending_calls: deque[(Callable[dynamic, dynamic], (*dynamic))]  # undocumented
     _pipes: dict[int, _File]  # undocumented
     _finished: bool  # undocumented
     init(
@@ -47,7 +47,7 @@ class BaseSubprocessTransport(transports.SubprocessTransport):
     def _check_proc(self)  # undocumented
     override def send_signal(self, signal: int)
     async def _connect_pipes(self, waiter: futures.Future[dynamic]?) -> None  # undocumented
-    def _call(self, cb: (...) -> object, *data: dynamic)  # undocumented
+    def _call(self, cb: Callable[dynamic, object], *data: dynamic)  # undocumented
     def _pipe_connection_lost(self, fd: int, exc: BaseException?)  # undocumented
     def _pipe_data_received(self, fd: int, data: bytes)  # undocumented
     def _process_exited(self, returncode: int)  # undocumented

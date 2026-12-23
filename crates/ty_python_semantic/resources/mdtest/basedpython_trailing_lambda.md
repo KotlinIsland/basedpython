@@ -78,11 +78,20 @@ h:  # error: [trailing-lambda-parameters] "a trailing-lambda block binds one arg
 The gradual form is the deliberately unchecked one, and is left alone.
 
 ```by
-def gradual(a: (...) -> None):
+def gradual(a: Callable[dynamic, None]):
     a(1)
 
 gradual:
     print(it)
+```
+
+A callback nothing is known about takes any block:
+
+```by
+def unknown(a: (...) -> None): ...
+
+unknown:
+    print("a block")
 ```
 
 The receiver of an [implicit receiver](basedpython_implicit_receiver.md) callback is bound by the
@@ -196,11 +205,11 @@ against:
 
 ## a callback whose shape cannot be read still declares `it`
 
-The block is filled by whatever the callee passes, so a callback this cannot see through — a gradual
-`(...)`, an imported callee, a `Callable[...]` spelling — keeps `it`, untyped.
+The block is filled by whatever the callee passes, so a callback this cannot see through — one whose
+parameters are unchecked, an imported callee, a `Callable[...]` spelling — keeps `it`, untyped.
 
 ```by
-def f(a: (...) -> None):
+def f(a: Callable[dynamic, None]):
     a(1)
 
 f:
@@ -1006,7 +1015,7 @@ def mixed(x: int = 0, context body: () -> None):
     body()
 
 def run():
-    # error: [invalid-argument-type] "Argument to function `mixed` is incorrect: Expected `int`, found `(...) -> Unknown`"
+    # error: [invalid-argument-type] "Argument to function `mixed` is incorrect: Expected `int`, found `Callable[Any, Unknown]`"
     # error: [missing-context-argument] "no context value found for parameter `body` of function `mixed`"
     mixed:
         pass
@@ -1054,7 +1063,7 @@ author wrote in the block ever runs.
 ```by
 def br(src: str? = None, extra: dict[str, str]? = None) -> None: ...
 
-# error: [invalid-argument-type] "Expected `dict[str, str] | None`, found `(...) -> Unknown`"
+# error: [invalid-argument-type] "Expected `dict[str, str] | None`, found `Callable[Any, Unknown]`"
 br:
     print("this block has nowhere to go")
 ```

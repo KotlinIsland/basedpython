@@ -400,7 +400,7 @@ impl<'db> VariadicArgument<'db> {
             }
             let minimum = sequences
                 .iter()
-                .map(|spec| spec.len().minimum())
+                .map(|spec| spec.minimum_len(db))
                 .min()
                 .unwrap_or(0);
             let any_variable = sequences.iter().any(|spec| spec.len().is_variable());

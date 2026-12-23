@@ -3,6 +3,7 @@ use std::ops::Deref;
 use bitflags::bitflags;
 use thin_vec::ThinVec;
 
+use ruff_python_ast::helpers::ParameterField;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{
@@ -1053,6 +1054,7 @@ impl<'src> Parser<'src> {
                         return Expr::Starred(ast::ExprStarred {
                             value: Box::new(marker_name),
                             ctx: ExprContext::Load,
+                            is_annotated: false,
                             range: star_range,
                             node_index: AtomicNodeIndex::NONE,
                         })
@@ -1160,6 +1162,95 @@ impl<'src> Parser<'src> {
         );
     }
 
+    /// basedpython: parses an anonymous variadic, `*: T` or `**: T` in a parameter shape and
+    /// `*=T` or `**=T` in a subscript. it declares any number of positional or keyword items of
+    /// type `T`, where a bare `*T` / `**T` unpacks `T` itself, so the node records that the star
+    /// was [annotated](ast::ExprStarred::is_annotated)
+    ///
+    /// `*=` and `**=` are single tokens, those of an augmented assignment, which an expression
+    /// never contains; `* =` spells the same thing
+    fn parse_anonymous_variadic(&mut self) -> Expr {
+        let start = self.node_start();
+        let is_keyword = matches!(
+            self.current_token_kind(),
+            TokenKind::DoubleStar | TokenKind::DoubleStarEqual
+        );
+        let has_separator = matches!(
+            self.current_token_kind(),
+            TokenKind::Star | TokenKind::DoubleStar
+        );
+        self.bump_any();
+        let star_range = self.node_range(start);
+        if has_separator {
+            // the caller has seen the `:` or `=`
+            self.bump_any();
+        }
+
+        if is_keyword {
+            let value = self.parse_keyword_variadic_annotation();
+            let inner_range = value.range();
+            return Expr::Starred(ast::ExprStarred {
+                value: Box::new(Expr::Starred(ast::ExprStarred {
+                    value: Box::new(value),
+                    ctx: ExprContext::Load,
+                    is_annotated: false,
+                    range: inner_range,
+                    node_index: AtomicNodeIndex::NONE,
+                })),
+                ctx: ExprContext::Load,
+                is_annotated: true,
+                range: self.node_range(start),
+                node_index: AtomicNodeIndex::NONE,
+            });
+        }
+
+        let annotation = self.parse_parameter_field_annotation().expr;
+        let range = self.node_range(start);
+        // `*: *Ts` — the annotation is itself an unpack, exactly as `*args: *Ts` is in a `def`.
+        // one more `Starred` around it would spell the shape `**: T` has, so this takes the
+        // `*name: T` shape instead, with the empty name that marks an anonymous field. the bare
+        // `*` type is a marker rather than an unpack, so `*: *` keeps the shape `*: T` has
+        if annotation.is_starred_expr()
+            && !ruff_python_ast::helpers::is_top_star_marker(&annotation)
+        {
+            let anonymous = Expr::Name(ast::ExprName {
+                range: TextRange::empty(star_range.end()),
+                id: Name::empty(),
+                ctx: ExprContext::Invalid,
+                node_index: AtomicNodeIndex::NONE,
+            });
+            return Expr::Named(ast::ExprNamed {
+                is_let: false,
+                target: Box::new(Expr::Starred(ast::ExprStarred {
+                    value: Box::new(anonymous),
+                    ctx: ExprContext::Load,
+                    is_annotated: false,
+                    range: star_range,
+                    node_index: AtomicNodeIndex::NONE,
+                })),
+                value: Box::new(annotation),
+                range,
+                node_index: AtomicNodeIndex::NONE,
+            });
+        }
+        Expr::Starred(ast::ExprStarred {
+            value: Box::new(annotation),
+            ctx: ExprContext::Load,
+            is_annotated: true,
+            range,
+            node_index: AtomicNodeIndex::NONE,
+        })
+    }
+
+    /// basedpython: parses the type of a keyword variadic, `**kwargs: T` or `**: T`, which may
+    /// unpack a keyword pack, `**kwargs: **P`, as it does in a `def`
+    fn parse_keyword_variadic_annotation(&mut self) -> Expr {
+        if !self.at(TokenKind::DoubleStar) {
+            return self.parse_parameter_field_annotation().expr;
+        }
+        self.parse_double_starred_type_expression()
+    }
+
     /// Parses a name.
     ///
     /// For an invalid name, the `id` field will be an empty string and the `ctx`
@@ -1173,7 +1264,12 @@ impl<'src> Parser<'src> {
     /// every parameter list is a subtype of. It is encoded as the same
     /// [top-star marker](ruff_python_ast::helpers::is_top_star_marker) a subscript `[*]` produces.
     fn parse_parameter_field_annotation(&mut self) -> ParsedExpr {
-        if self.at(TokenKind::Star) && matches!(self.peek(), TokenKind::Comma | TokenKind::Rpar) {
+        if self.at(TokenKind::Star)
+            && matches!(
+                self.peek(),
+                TokenKind::Comma | TokenKind::Rpar | TokenKind::Rsqb
+            )
+        {
             let star_start = self.node_start();
             self.bump(TokenKind::Star);
             let star_range = self.node_range(star_start);
@@ -1187,6 +1283,7 @@ impl<'src> Parser<'src> {
                 expr: Expr::Starred(ast::ExprStarred {
                     value: Box::new(marker_name),
                     ctx: ExprContext::Load,
+                    is_annotated: false,
                     range: star_range,
                     node_index: AtomicNodeIndex::NONE,
                 }),
@@ -1873,8 +1970,18 @@ impl<'src> Parser<'src> {
                     seen_keyword_unpacking = true;
                 } else {
                     let start = parser.node_start();
-                    let mut parsed_expr = parser
-                        .parse_named_expression_or_higher(ExpressionContext::starred_conditional());
+                    let mut expression_context = ExpressionContext::starred_conditional();
+                    // basedpython: a class base that opens with a star in parentheses is a tuple
+                    // type, `class Row((*Cells))`, which takes no trailing comma
+                    if parser.options.is_basedpython
+                        && matches!(context, ArgumentsContext::ClassDefinition)
+                        && parser.at(TokenKind::Lpar)
+                        && parser.peek() == TokenKind::Star
+                    {
+                        expression_context = expression_context.with_in_type_expression();
+                    }
+                    let mut parsed_expr =
+                        parser.parse_named_expression_or_higher(expression_context);
 
                     match parser.current_token_kind() {
                         TokenKind::Async | TokenKind::For => {
@@ -2071,84 +2178,7 @@ impl<'src> Parser<'src> {
             };
         }
 
-        // basedpython: a bare `*` terminated by `]` or `,` is the `[*]` /
-        // `[..., *, ...]` shorthand for `Top[X[Any, ...]]`. The marker is a
-        // `Starred(Name(id="", ctx=Invalid))` — an empty-id Name with invalid
-        // context is uniquely synthesized and cannot appear from any normal
-        // parse, so downstream consumers detect this shape unambiguously.
-        let bare_star_marker = if self.at(TokenKind::Star)
-            && matches!(self.peek(), TokenKind::Rsqb | TokenKind::Comma)
-        {
-            self.error_if_not_basedpython(
-                "bare `*` in subscription is not valid in .py files".to_string(),
-            );
-            let star_start = self.node_start();
-            self.bump(TokenKind::Star);
-            let star_range = self.node_range(star_start);
-            let marker_name = Expr::Name(ast::ExprName {
-                range: TextRange::empty(star_range.end()),
-                id: Name::empty(),
-                ctx: ExprContext::Invalid,
-                node_index: AtomicNodeIndex::NONE,
-            });
-            Some(Expr::Starred(ast::ExprStarred {
-                value: Box::new(marker_name),
-                ctx: ExprContext::Load,
-                range: star_range,
-                node_index: AtomicNodeIndex::NONE,
-            }))
-        } else {
-            None
-        };
-
-        // basedpython: use-site variance keywords (`out X`, `in X`, `in out X`)
-        // in subscript element position. After parsing the inner element the
-        // variance is encoded as `Subscript(Name(marker, Invalid), inner)`.
-        // The keyword tokens' combined range (no trailing whitespace) becomes
-        // the marker Name's range so the formatter round-trips correctly.
-        let variance_prefix_start = self.node_start();
-        let (variance_marker, variance_marker_range) = if bare_star_marker.is_none() {
-            let v = self.eat_basedpython_variance_prefix();
-            let range = if v.is_some() {
-                self.node_range(variance_prefix_start)
-            } else {
-                TextRange::empty(variance_prefix_start)
-            };
-            (v, range)
-        } else {
-            (None, TextRange::empty(variance_prefix_start))
-        };
-
-        // basedpython: a single keyword arg in subscription `x[k=v]` —
-        // detect before parse_slice (which would error on the `=`)
-        let mut slice = if let Some(marker) = bare_star_marker {
-            marker
-        } else if self.at(TokenKind::Identifier) && self.peek() == TokenKind::Equal {
-            self.error_if_not_basedpython(
-                "keyword arguments in subscription are not valid in .py files".to_string(),
-            );
-            let field_start = self.node_start();
-            let mut target_name = self.parse_name(ExpressionContext::default());
-            target_name.ctx = ExprContext::Invalid;
-            self.expect(TokenKind::Equal);
-            let inner = self.parse_conditional_expression_or_higher_impl(
-                ExpressionContext::default().with_in_type_expression(),
-            );
-            let field_range = self.node_range(field_start);
-            Expr::Named(ast::ExprNamed {
-                is_let: false,
-                target: Box::new(Expr::Name(target_name)),
-                value: Box::new(inner.expr),
-                range: field_range,
-                node_index: AtomicNodeIndex::NONE,
-            })
-        } else {
-            self.parse_slice()
-        };
-
-        if let Some(variance) = variance_marker {
-            slice = Self::wrap_variance_marker(slice, variance, variance_marker_range);
-        }
+        let mut slice = self.parse_subscript_element();
 
         // If there are more than one element in the slice, we need to create a tuple
         // expression to represent it.
@@ -2157,74 +2187,15 @@ impl<'src> Parser<'src> {
             self.expr_scratch.push(slice);
 
             self.parse_comma_separated_list(RecoveryContextKind::Slices, |parser| {
-                // basedpython: bare `*` element (top-star marker) terminated
-                // by `,` or `]`
-                if parser.at(TokenKind::Star)
-                    && matches!(parser.peek(), TokenKind::Rsqb | TokenKind::Comma)
-                {
-                    parser.error_if_not_basedpython(
-                        "bare `*` in subscription is not valid in .py files".to_string(),
-                    );
-                    let star_start = parser.node_start();
-                    parser.bump(TokenKind::Star);
-                    let star_range = parser.node_range(star_start);
-                    let marker_name = Expr::Name(ast::ExprName {
-                        range: TextRange::empty(star_range.end()),
-                        id: Name::empty(),
-                        ctx: ExprContext::Invalid,
-                        node_index: AtomicNodeIndex::NONE,
-                    });
-                    parser.expr_scratch.push(Expr::Starred(ast::ExprStarred {
-                        value: Box::new(marker_name),
-                        ctx: ExprContext::Load,
-                        range: star_range,
-                        node_index: AtomicNodeIndex::NONE,
-                    }));
-                    return;
-                }
-                // basedpython: use-site variance keywords (`out X`, `in X`,
-                // `in out X`) in subsequent slice elements
-                let variance_prefix_start = parser.node_start();
-                let variance_marker = parser.eat_basedpython_variance_prefix();
-                let variance_marker_range = if variance_marker.is_some() {
-                    parser.node_range(variance_prefix_start)
-                } else {
-                    TextRange::empty(variance_prefix_start)
-                };
-
-                // basedpython: keyword arg in subscription `x[a, k=v]` —
-                // store as `Expr::Named(target=Name(k), value=v)` like
-                // anonymous-named-tuple value form
-                if parser.at(TokenKind::Identifier) && parser.peek() == TokenKind::Equal {
-                    parser.error_if_not_basedpython(
-                        "keyword arguments in subscription are not valid in .py files".to_string(),
-                    );
-                    let field_start = parser.node_start();
-                    let mut target_name = parser.parse_name(ExpressionContext::default());
-                    target_name.ctx = ExprContext::Invalid;
-                    parser.expect(TokenKind::Equal);
-                    let inner = parser.parse_conditional_expression_or_higher_impl(
-                        ExpressionContext::default().with_in_type_expression(),
-                    );
-                    let field_range = parser.node_range(field_start);
-                    parser.expr_scratch.push(Expr::Named(ast::ExprNamed {
-                        is_let: false,
-                        target: Box::new(Expr::Name(target_name)),
-                        value: Box::new(inner.expr),
-                        range: field_range,
-                        node_index: AtomicNodeIndex::NONE,
-                    }));
-                    return;
-                }
-                let mut element = parser.parse_slice();
-                if let Some(variance) = variance_marker {
-                    element = Self::wrap_variance_marker(element, variance, variance_marker_range);
-                }
+                let element = parser.parse_subscript_element();
                 parser.expr_scratch.push(element);
             });
 
+            let elts: Vec<Expr> = self.expr_scratch.take(slices_snapshot);
+            self.validate_argument_order(&elts);
+
             slice = Expr::Tuple(ast::ExprTuple {
-                elts: self.expr_scratch.take(slices_snapshot),
+                elts,
                 ctx: ExprContext::Load,
                 range: self.node_range(slice_start),
                 parenthesized: false,
@@ -2287,8 +2258,10 @@ impl<'src> Parser<'src> {
             ..
         }) = &slice
         {
+            // basedpython's own starred elements are lowered to a subscript the target supports
             for elt in elts.iter().filter(|elt| {
-                elt.is_starred_expr() && !ruff_python_ast::helpers::is_top_star_marker(elt)
+                matches!(elt, Expr::Starred(starred) if !starred.is_annotated)
+                    && !ruff_python_ast::helpers::is_top_star_marker(elt)
             }) {
                 self.add_unsupported_syntax_error(
                     UnsupportedSyntaxErrorKind::StarExpressionInIndex,
@@ -2322,6 +2295,134 @@ impl<'src> Parser<'src> {
             node_index: AtomicNodeIndex::NONE,
             is_typeof: false,
             is_type_decoration: false,
+        }
+    }
+
+    /// basedpython: reports what is out of order among the `arguments` of a subscript. a `**=T`
+    /// stands for the keyword arguments the others leave, as the `**kwargs` of a parameter list
+    /// does, so it is the last of them, and a `*=T` stands among the positional ones, which come
+    /// before any that is named
+    fn validate_argument_order(&mut self, arguments: &[Expr]) {
+        let Some((_, leading)) = arguments.split_last() else {
+            return;
+        };
+        for argument in leading {
+            if matches!(
+                ParameterField::of(argument),
+                ParameterField::KeywordVariadic { .. }
+            ) {
+                self.add_error(
+                    ParseErrorType::BasedPythonOnly(
+                        "`**=` stands for the rest of the keyword arguments, so it must be the \
+                         last argument"
+                            .to_string(),
+                    ),
+                    argument.range(),
+                );
+            }
+        }
+        let first_named = arguments.iter().position(|argument| {
+            matches!(ParameterField::of(argument), ParameterField::Named { .. })
+        });
+        for argument in first_named.map_or(&[][..], |first| &arguments[first..]) {
+            if matches!(
+                ParameterField::of(argument),
+                ParameterField::Variadic { .. }
+            ) {
+                self.add_error(
+                    ParseErrorType::BasedPythonOnly(
+                        "`*=` stands for positional arguments, so it must come before every named \
+                         argument"
+                            .to_string(),
+                    ),
+                    argument.range(),
+                );
+            }
+        }
+    }
+
+    /// Parses one element of a subscript: a slice, or one of the forms basedpython adds, the
+    /// bare `*`, the variadics `*=T` and `**=T`, a keyword argument `name=T`, and an element with
+    /// a use-site variance, `out T`
+    fn parse_subscript_element(&mut self) -> Expr {
+        match self.current_token_kind() {
+            // a bare `*` terminated by `]` or `,` is the `[*]` / `[..., *, ...]` shorthand for
+            // `Top[X[Any, ...]]`. the marker is a `Starred(Name(id="", ctx=Invalid))` — an
+            // empty-id name with invalid context cannot appear from any normal parse, so
+            // consumers detect this shape unambiguously
+            TokenKind::Star if matches!(self.peek(), TokenKind::Rsqb | TokenKind::Comma) => {
+                self.error_if_not_basedpython(
+                    "bare `*` in subscription is not valid in .py files".to_string(),
+                );
+                let star_start = self.node_start();
+                self.bump(TokenKind::Star);
+                let star_range = self.node_range(star_start);
+                return Expr::Starred(ast::ExprStarred {
+                    value: Box::new(Expr::Name(ast::ExprName {
+                        range: TextRange::empty(star_range.end()),
+                        id: Name::empty(),
+                        ctx: ExprContext::Invalid,
+                        node_index: AtomicNodeIndex::NONE,
+                    })),
+                    ctx: ExprContext::Load,
+                    is_annotated: false,
+                    range: star_range,
+                    node_index: AtomicNodeIndex::NONE,
+                });
+            }
+            TokenKind::StarEqual | TokenKind::DoubleStarEqual => {
+                self.error_if_not_basedpython(
+                    "variadic arguments in subscription are not valid in .py files".to_string(),
+                );
+                return self.parse_anonymous_variadic();
+            }
+            TokenKind::Star | TokenKind::DoubleStar if self.peek() == TokenKind::Equal => {
+                self.error_if_not_basedpython(
+                    "variadic arguments in subscription are not valid in .py files".to_string(),
+                );
+                return self.parse_anonymous_variadic();
+            }
+            _ => {}
+        }
+
+        // use-site variance keywords (`out X`, `in X`, `in out X`). the variance is encoded as
+        // `Subscript(Name(marker, Invalid), inner)`, and the marker takes the range of the
+        // keywords alone, so the formatter round-trips them
+        let variance_prefix_start = self.node_start();
+        let variance_marker = self.eat_basedpython_variance_prefix();
+        let variance_marker_range = if variance_marker.is_some() {
+            self.node_range(variance_prefix_start)
+        } else {
+            TextRange::empty(variance_prefix_start)
+        };
+
+        // a keyword argument, `x[a, k=v]`, is stored as `Named(target=Name(k), value=v)`, like a
+        // field of an anonymous named tuple value. `parse_slice` would report the `=`
+        let element = if self.at(TokenKind::Identifier) && self.peek() == TokenKind::Equal {
+            self.error_if_not_basedpython(
+                "keyword arguments in subscription are not valid in .py files".to_string(),
+            );
+            let field_start = self.node_start();
+            let mut target_name = self.parse_name(ExpressionContext::default());
+            target_name.ctx = ExprContext::Invalid;
+            self.expect(TokenKind::Equal);
+            let inner = self.parse_conditional_expression_or_higher_impl(
+                ExpressionContext::default().with_in_type_expression(),
+            );
+            Expr::Named(ast::ExprNamed {
+                is_let: false,
+                target: Box::new(Expr::Name(target_name)),
+                value: Box::new(inner.expr),
+                range: self.node_range(field_start),
+                node_index: AtomicNodeIndex::NONE,
+            })
+        } else {
+            self.parse_slice()
+        };
+
+        match variance_marker {
+            Some(variance) => Self::wrap_variance_marker(element, variance, variance_marker_range),
+            None => element,
         }
     }
 
@@ -3759,12 +3860,14 @@ impl<'src> Parser<'src> {
                 let inner_starred = Expr::Starred(ast::ExprStarred {
                     value: Box::new(inner),
                     ctx: ExprContext::Load,
+                    is_annotated: false,
                     range: inner_range,
                     node_index: AtomicNodeIndex::NONE,
                 });
                 let outer_starred = Expr::Starred(ast::ExprStarred {
                     value: Box::new(inner_starred),
                     ctx: ExprContext::Load,
+                    is_annotated: true,
                     range: outer_range,
                     node_index: AtomicNodeIndex::NONE,
                 });
@@ -4146,10 +4249,12 @@ impl<'src> Parser<'src> {
                     value: Box::new(Expr::Starred(ast::ExprStarred {
                         value: Box::new(value),
                         ctx: ExprContext::Load,
+                        is_annotated: false,
                         range: self.node_range(inner_start),
                         node_index: AtomicNodeIndex::NONE,
                     })),
                     ctx: ExprContext::Load,
+                    is_annotated: false,
                     range: self.node_range(member_start),
                     node_index: AtomicNodeIndex::NONE,
                 })
@@ -4979,12 +5084,10 @@ impl<'src> Parser<'src> {
     /// `*` marker or one of its variadics, `*args: T` / `*: T` / `**kwargs: T` /
     /// `**: T`, rather than an element of a tuple
     fn at_parameter_spec_marker(&mut self) -> bool {
-        match (self.current_token_kind(), self.peek()) {
-            (TokenKind::Slash | TokenKind::Star, TokenKind::Comma | TokenKind::Rpar)
-            | (TokenKind::Star | TokenKind::DoubleStar, TokenKind::Colon) => true,
-            (TokenKind::Star | TokenKind::DoubleStar, TokenKind::Identifier) => {
-                self.peek2().1 == TokenKind::Colon
-            }
+        match self.current_token_kind() {
+            TokenKind::Slash => matches!(self.peek(), TokenKind::Comma | TokenKind::Rpar),
+            // `*Ts` and `**P` unpack a pack, which only a parameter list takes after a named field
+            TokenKind::Star | TokenKind::DoubleStar => true,
             _ => false,
         }
     }
@@ -5250,50 +5353,13 @@ impl<'src> Parser<'src> {
                     star = Some(u32::try_from(elts.len()).unwrap_or(u32::MAX));
                 }
             }
-            // `*: T` — anonymous variadic with explicit type
-            else if self.at(TokenKind::Star) && self.peek() == TokenKind::Colon {
-                let starred_start = self.node_start();
-                self.bump(TokenKind::Star);
-                let star_range = self.node_range(starred_start);
-                self.expect(TokenKind::Colon);
-                let inner = self.parse_parameter_field_annotation();
-                let range = self.node_range(starred_start);
-                // `*: *Ts` — an anonymous variadic whose annotation is itself an
-                // unpack, exactly as `*args: *Ts` is in a `def`. wrapping the
-                // annotation in one more `Starred` would spell the same shape the
-                // kwargs catch-all `**: T` uses, so this takes the `*name: T`
-                // shape instead, with the empty name that marks an anonymous
-                // field everywhere else in a parameter shape. the bare `*` type is
-                // a marker rather than an unpack, so `*: *` keeps its own encoding
-                if matches!(&inner.expr, Expr::Starred(_))
-                    && !ruff_python_ast::helpers::is_top_star_marker(&inner.expr)
-                {
-                    let anonymous = Expr::Name(ast::ExprName {
-                        range: TextRange::empty(star_range.end()),
-                        id: Name::empty(),
-                        ctx: ExprContext::Invalid,
-                        node_index: AtomicNodeIndex::NONE,
-                    });
-                    elts.push(Expr::Named(ast::ExprNamed {
-                        is_let: false,
-                        target: Box::new(Expr::Starred(ast::ExprStarred {
-                            value: Box::new(anonymous),
-                            ctx: ExprContext::Load,
-                            range: star_range,
-                            node_index: AtomicNodeIndex::NONE,
-                        })),
-                        value: Box::new(inner.expr),
-                        range,
-                        node_index: AtomicNodeIndex::NONE,
-                    }));
-                } else {
-                    elts.push(Expr::Starred(ast::ExprStarred {
-                        value: Box::new(inner.expr),
-                        ctx: ExprContext::Load,
-                        range,
-                        node_index: AtomicNodeIndex::NONE,
-                    }));
-                }
+            // `*: T` / `**: T` — an anonymous variadic with an explicit type
+            else if matches!(
+                self.current_token_kind(),
+                TokenKind::Star | TokenKind::DoubleStar
+            ) && self.peek() == TokenKind::Colon
+            {
+                elts.push(self.parse_anonymous_variadic());
             }
             // `*name: T` — named variadic
             else if self.at(TokenKind::Star)
@@ -5305,17 +5371,14 @@ impl<'src> Parser<'src> {
                 let mut target_name = self.parse_name(ExpressionContext::default());
                 target_name.ctx = ExprContext::Invalid;
                 self.expect(TokenKind::Colon);
-                // a variadic's annotation may itself be starred (`*args: *Ts`), just as in
-                // a `def`
-                let inner = self.parse_conditional_expression_or_higher_impl(
-                    ExpressionContext::starred_bitwise_or(),
-                );
+                let inner = self.parse_parameter_field_annotation();
                 let starred_range = TextRange::new(field_start, target_name.range.end());
                 elts.push(Expr::Named(ast::ExprNamed {
                     is_let: false,
                     target: Box::new(Expr::Starred(ast::ExprStarred {
                         value: Box::new(Expr::Name(target_name)),
                         ctx: ExprContext::Load,
+                        is_annotated: false,
                         range: starred_range,
                         node_index: AtomicNodeIndex::NONE,
                     })),
@@ -5324,80 +5387,63 @@ impl<'src> Parser<'src> {
                     node_index: AtomicNodeIndex::NONE,
                 }));
             }
-            // `**: T` — anonymous kwargs catch-all with explicit type
-            else if self.at(TokenKind::DoubleStar) && self.peek() == TokenKind::Colon {
-                let doublestar_start = self.node_start();
-                self.bump(TokenKind::DoubleStar);
-                self.expect(TokenKind::Colon);
-                let inner = self.parse_parameter_field_annotation();
-                let range = self.node_range(doublestar_start);
-                let inner_range = inner.expr.range();
-                // encode `**: T` as Starred(Starred(T)) — the double-starred
-                // marker. lowering / formatting check both layers
-                let inner_starred = Expr::Starred(ast::ExprStarred {
-                    value: Box::new(inner.expr),
-                    ctx: ExprContext::Load,
-                    range: inner_range,
-                    node_index: AtomicNodeIndex::NONE,
-                });
-                elts.push(Expr::Starred(ast::ExprStarred {
-                    value: Box::new(inner_starred),
-                    ctx: ExprContext::Load,
-                    range,
-                    node_index: AtomicNodeIndex::NONE,
-                }));
-            }
             // `**name`: a bare `**P` is a `ParamSpec`; `**name: T` is a kwargs
             // catch-all. both encode the double star as `Starred(Starred(...))`
             else if self.at(TokenKind::DoubleStar) {
                 let doublestar_start = self.node_start();
                 self.bump(TokenKind::DoubleStar);
-                if self.at(TokenKind::Identifier) {
-                    let target_name = self.parse_name(ExpressionContext::default());
-                    let target_range = target_name.range;
-                    // `**name: T` — kwargs catch-all: `Named(Starred(Starred(name)), T)`.
-                    // the name is a bare label, so mark it `Invalid` (not a reference)
-                    if self.eat(TokenKind::Colon) {
-                        let mut name = target_name;
-                        name.ctx = ExprContext::Invalid;
-                        let inner = self.parse_conditional_expression_or_higher_impl(
-                            ExpressionContext::default(),
-                        );
-                        let inner_starred = Expr::Starred(ast::ExprStarred {
-                            value: Box::new(Expr::Name(name)),
-                            ctx: ExprContext::Load,
-                            range: target_range,
-                            node_index: AtomicNodeIndex::NONE,
-                        });
-                        let outer_starred = Expr::Starred(ast::ExprStarred {
-                            value: Box::new(inner_starred),
-                            ctx: ExprContext::Load,
-                            range: target_range,
-                            node_index: AtomicNodeIndex::NONE,
-                        });
-                        elts.push(Expr::Named(ast::ExprNamed {
-                            is_let: false,
-                            target: Box::new(outer_starred),
-                            value: Box::new(inner.expr),
-                            range: target_range,
-                            node_index: AtomicNodeIndex::NONE,
-                        }));
-                    } else {
-                        // bare `**P` — a `ParamSpec`: `Starred(Starred(name))`. the
-                        // name keeps `Load` ctx so ty resolves it as a reference
-                        let inner_starred = Expr::Starred(ast::ExprStarred {
-                            value: Box::new(Expr::Name(target_name)),
-                            ctx: ExprContext::Load,
-                            range: target_range,
-                            node_index: AtomicNodeIndex::NONE,
-                        });
-                        elts.push(Expr::Starred(ast::ExprStarred {
-                            value: Box::new(inner_starred),
-                            ctx: ExprContext::Load,
-                            range: self.node_range(doublestar_start),
-                            node_index: AtomicNodeIndex::NONE,
-                        }));
-                    }
+                // `**name: T` — kwargs catch-all: `Named(Starred(Starred(name)), T)`.
+                // the name is a bare label, so mark it `Invalid` (not a reference)
+                if self.at(TokenKind::Identifier) && self.peek() == TokenKind::Colon {
+                    let mut name = self.parse_name(ExpressionContext::default());
+                    name.ctx = ExprContext::Invalid;
+                    let target_range = name.range;
+                    self.bump(TokenKind::Colon);
+                    let annotation = self.parse_keyword_variadic_annotation();
+                    let inner_starred = Expr::Starred(ast::ExprStarred {
+                        value: Box::new(Expr::Name(name)),
+                        ctx: ExprContext::Load,
+                        is_annotated: false,
+                        range: target_range,
+                        node_index: AtomicNodeIndex::NONE,
+                    });
+                    let outer_starred = Expr::Starred(ast::ExprStarred {
+                        value: Box::new(inner_starred),
+                        ctx: ExprContext::Load,
+                        is_annotated: false,
+                        range: target_range,
+                        node_index: AtomicNodeIndex::NONE,
+                    });
+                    elts.push(Expr::Named(ast::ExprNamed {
+                        is_let: false,
+                        target: Box::new(outer_starred),
+                        value: Box::new(annotation),
+                        range: target_range,
+                        node_index: AtomicNodeIndex::NONE,
+                    }));
+                } else {
+                    // `**P` unpacks the keyword parameters `P` holds: `Starred(Starred(P))`.
+                    // a name keeps `Load` ctx so ty resolves it as a reference
+                    let unpacked = self
+                        .parse_conditional_expression_or_higher_impl(
+                            ExpressionContext::default().with_in_type_expression(),
+                        )
+                        .expr;
+                    let inner_range = unpacked.range();
+                    let inner_starred = Expr::Starred(ast::ExprStarred {
+                        value: Box::new(unpacked),
+                        ctx: ExprContext::Load,
+                        is_annotated: false,
+                        range: inner_range,
+                        node_index: AtomicNodeIndex::NONE,
+                    });
+                    elts.push(Expr::Starred(ast::ExprStarred {
+                        value: Box::new(inner_starred),
+                        ctx: ExprContext::Load,
+                        is_annotated: false,
+                        range: self.node_range(doublestar_start),
+                        node_index: AtomicNodeIndex::NONE,
+                    }));
                 }
             } else {
                 let field_start = self.node_start();
@@ -5407,8 +5453,9 @@ impl<'src> Parser<'src> {
                     let mut target_name = self.parse_name(ExpressionContext::default());
                     target_name.ctx = ExprContext::Invalid;
                     self.expect(TokenKind::Colon);
-                    let inner = self
-                        .parse_conditional_expression_or_higher_impl(ExpressionContext::default());
+                    let inner = self.parse_conditional_expression_or_higher_impl(
+                        ExpressionContext::default().with_in_type_expression(),
+                    );
                     let field_range = self.node_range(field_start);
                     elts.push(Expr::Named(ast::ExprNamed {
                         is_let: false,
@@ -5418,8 +5465,10 @@ impl<'src> Parser<'src> {
                         node_index: AtomicNodeIndex::NONE,
                     }));
                 } else {
-                    let inner = self
-                        .parse_conditional_expression_or_higher_impl(ExpressionContext::default());
+                    // a bare `*Ts` unpacks a pack here, as it does in a list of types
+                    let inner = self.parse_conditional_expression_or_higher_impl(
+                        ExpressionContext::starred_bitwise_or(),
+                    );
                     elts.push(inner.expr);
                 }
             }
@@ -5588,20 +5637,26 @@ impl<'src> Parser<'src> {
                 // dictionary unpacking
                 if parser.at(TokenKind::Colon) {
                     parser.bump(TokenKind::Colon);
-                    let inner = parser
-                        .parse_conditional_expression_or_higher_impl(value_context)
-                        .expr;
+                    let inner = if parser.at(TokenKind::DoubleStar) {
+                        parser.parse_double_starred_type_expression()
+                    } else {
+                        parser
+                            .parse_conditional_expression_or_higher_impl(value_context)
+                            .expr
+                    };
                     let inner_range = inner.range();
                     let outer_range = parser.node_range(doublestar_start);
                     let inner_starred = Expr::Starred(ast::ExprStarred {
                         value: Box::new(inner),
                         ctx: ExprContext::Load,
+                        is_annotated: false,
                         range: inner_range,
                         node_index: AtomicNodeIndex::NONE,
                     });
                     let outer_starred = Expr::Starred(ast::ExprStarred {
                         value: Box::new(inner_starred),
                         ctx: ExprContext::Load,
+                        is_annotated: true,
                         range: outer_range,
                         node_index: AtomicNodeIndex::NONE,
                     });
@@ -5841,6 +5896,7 @@ impl<'src> Parser<'src> {
         ast::ExprStarred {
             value: Box::new(parsed_expr.expr),
             ctx: ExprContext::Load,
+            is_annotated: false,
             range: self.node_range(start),
             node_index: AtomicNodeIndex::NONE,
         }

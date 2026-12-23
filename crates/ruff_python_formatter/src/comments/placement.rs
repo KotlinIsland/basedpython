@@ -1445,6 +1445,13 @@ fn handle_trailing_expression_starred_star_end_of_line_comment<'a>(
     context: &CommentPlacementContext,
 ) -> CommentPlacement<'a> {
     if comment.following_node().is_some() && !context.has_open_paren_before(&comment) {
+        // basedpython: nothing can come between the stars of `A[*=*Ts]`, so a comment there goes
+        // ahead of the whole argument
+        if let Some(AnyNodeRef::ExprNamed(named)) = comment.enclosing_parent()
+            && named.target.is_starred_expr()
+        {
+            return CommentPlacement::leading(named, comment);
+        }
         CommentPlacement::leading(starred, comment)
     } else {
         CommentPlacement::Default(comment)
@@ -1638,6 +1645,15 @@ fn handle_named_expr_comment<'a>(
     let (Some(target), Some(_)) = (comment.preceding_node(), comment.following_node()) else {
         return CommentPlacement::Default(comment);
     };
+
+    // basedpython: the `*=` of a run of type arguments, `A[*=*Ts]`, is one operator, so a comment
+    // after it goes ahead of the whole argument, as one after the `*=` of `A[*=int]` does
+    if let AnyNodeRef::ExprNamed(named) = comment.enclosing_node()
+        && named.target.is_starred_expr()
+        && !context.has_open_paren_before(&comment)
+    {
+        return CommentPlacement::leading(named, comment);
+    }
 
     // basedpython: a keyword subscript field (`A[foo=int]`) shares the `Named`
     // encoding with the walrus but spells its separator `=`

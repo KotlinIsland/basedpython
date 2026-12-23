@@ -53,6 +53,7 @@ use crate::types::callable::{CallableType, CallableTypeKind};
 use crate::types::constraints::max_constructor_and_typevar_depth;
 use crate::types::function::FunctionType;
 use crate::types::generics::AliasPolicy;
+use crate::types::gradual::GradualReading;
 use crate::types::inferred_signature::RETURN_TYPE_NESTING_LIMIT;
 use crate::types::match_type::{MatchTypeOutcome, evaluate_match_type};
 use crate::types::signatures::CallableSignature;
@@ -1125,7 +1126,9 @@ fn evaluate<'db>(
             // widen to `tuple[X, ...]`, throwing away the length the fold just learned
             .or_else(|| match op {
                 ast::Operator::Mult => fold_tuple_multiplication(db, env, *left, *right),
-                ast::Operator::Add => fold_tuple_concat(db, env, *left, *right),
+                ast::Operator::Add => {
+                    fold_tuple_concat(db, env, GradualReading::Explicit, *left, *right)
+                }
                 _ => None,
             })
             .or_else(|| {

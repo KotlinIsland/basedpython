@@ -39,7 +39,7 @@ ProxyTypes: (*: type[dynamic])
 # came from the builtin module at runtime, which was just wrong, and we won't attempt to
 # duplicate that.
 
-final class CallableProxyType[in out CallableT: (...) -> dynamic]:  # "weakcallableproxy"
+final class CallableProxyType[in out CallableT: Callable[dynamic, dynamic]]:  # "weakcallableproxy"
     override def __eq__(self, value: object, /) -> bool
     def __getattr__(self, attr: str) -> dynamic
     __call__: CallableT
@@ -68,7 +68,7 @@ ref = ReferenceType
 
 # everything below here is implemented in weakref.py
 
-class WeakMethod[in out CallableT: (...) -> dynamic](ref[CallableT]):
+class WeakMethod[in out CallableT: Callable[dynamic, dynamic]](ref[CallableT]):
     """
     A custom `weakref.ref` subclass which simulates a weak reference to
     a bound method, working around the lifetime problem of bound methods.
@@ -235,7 +235,7 @@ class WeakKeyDictionary[in out Key, in out Value](MutableMapping[Key, Value]):
     def __ior__(self, other: SupportsKeysAndGetItem[Key, Value]) -> Self
     def __ior__(self, other: Iterable[(Key, Value)]) -> Self
 
-class finalize[Parameters: (*: *, **: *), in out Element]:
+class finalize[Parameters: (...), in out Element]:
     """Class for finalization of weakrefable objects
 
     finalize(obj, func, *args, **kwargs) returns a callable finalizer
@@ -256,12 +256,12 @@ class finalize[Parameters: (*: *, **: *), in out Element]:
         otherwise return None
         """
 
-    def detach(self) -> (Element, (**Parameters) -> dynamic, (*: dynamic), dict[str, dynamic])?:
+    def detach(self) -> (Element, (**Parameters) -> dynamic, (*dynamic), dict[str, dynamic])?:
         """If alive then mark as dead and return (obj, func, args, kwargs);
         otherwise return None
         """
 
-    def peek(self) -> (Element, (**Parameters) -> dynamic, (*: dynamic), dict[str, dynamic])?:
+    def peek(self) -> (Element, (**Parameters) -> dynamic, (*dynamic), dict[str, dynamic])?:
         """If alive then return (obj, func, args, kwargs);
         otherwise return None
         """

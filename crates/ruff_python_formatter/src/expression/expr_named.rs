@@ -40,6 +40,17 @@ impl FormatNodeRule<ExprNamed> for FormatExprNamed {
             return write!(f, [value.format()]);
         }
 
+        // basedpython: a variadic subscript argument whose type is itself unpacked, `A[*=*Ts]`
+        if target.is_starred_expr() {
+            write!(f, [token("*=")])?;
+
+            if !dangling.is_empty() {
+                write!(f, [dangling_comments(dangling), hard_line_break()])?;
+            }
+
+            return write!(f, [value.format()]);
+        }
+
         write!(
             f,
             [
@@ -70,7 +81,7 @@ impl NeedsParentheses for ExprNamed {
         // basedpython: a keyword subscript argument can never be parenthesized —
         // `A[(foo=int)]` parses as an anonymous named tuple value, not a field
         // of the subscript
-        if self.label().is_some() {
+        if self.label().is_some() || self.target.is_starred_expr() {
             return OptionalParentheses::Never;
         }
 

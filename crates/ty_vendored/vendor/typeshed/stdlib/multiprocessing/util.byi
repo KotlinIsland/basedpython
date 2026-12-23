@@ -72,19 +72,19 @@ class Finalize[out R = dynamic]:
     init(
         self,
         obj: None,
-        callback: (...) -> R,
+        callback: Callable[dynamic, R],
         *,
         args: Sequence[dynamic] = (),
         kwargs: Mapping[str, dynamic]? = None,
         exitpriority: int,
     )
     init(
-        self, obj: None, callback: (...) -> R, args: Sequence[dynamic], kwargs: Mapping[str, dynamic]?, exitpriority: int
+        self, obj: None, callback: Callable[dynamic, R], args: Sequence[dynamic], kwargs: Mapping[str, dynamic]?, exitpriority: int
     )
     init(
         self,
         obj: dynamic,
-        callback: (...) -> R,
+        callback: Callable[dynamic, R],
         args: Sequence[dynamic] = (),
         kwargs: Mapping[str, dynamic]? = None,
         exitpriority: int? = None,
@@ -94,7 +94,7 @@ class Finalize[out R = dynamic]:
         self,
         wr: Unused = None,
         _finalizer_registry: MutableMapping[Incomplete, Incomplete] = {},
-        sub_debug: (...) -> object = ...,
+        sub_debug: Callable[dynamic, object] = ...,
         getpid: () -> int = ...,
     ) -> R:
         """

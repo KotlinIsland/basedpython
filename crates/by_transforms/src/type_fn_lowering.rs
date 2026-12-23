@@ -1,5 +1,6 @@
 //! lowers the body of a `type def`, which the checker runs in python while it checks
 
+use ruff_python_ast::helpers::{ParameterField, is_top_parameters, is_top_star_marker};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, PySourceType, PythonVersion, Stmt};
 use ruff_python_parser::{ParseOptions, parse_unchecked};
@@ -38,8 +39,9 @@ fn lower(source: &str, python_version: PythonVersion) -> Result<String, String> 
     })
 }
 
-/// `source` with each `(id: int, name: str)` and `(int) -> str` that is evaluated written as a
-/// call, `__by_fields__` or `__by_callable__`, which `worker.py` defines.
+/// `source` with each `(id: int, name: str)`, `(int, *: str)` and `(int) -> str` that is evaluated
+/// written as a call, `__by_fields__`, `__by_tuple__` or `__by_callable__`, which `worker.py`
+/// defines. `Callable[dynamic, str]` becomes a call of `__by_subscript__`.
 ///
 /// a program gets a class or a `Callable` for one, chosen for what reads its annotations. neither
 /// tells the checker all that was written, and the class is one the checker has never seen
@@ -82,7 +84,20 @@ impl<'a> Visitor<'a> for Forms<'_> {
     fn visit_expr(&mut self, expr: &'a Expr) {
         let call = match expr {
             Expr::Tuple(tuple) if tuple.is_anon_named_tuple => self.fields(tuple),
+            Expr::Tuple(tuple) if tuple.has_parameter_shape() => self.tuple(tuple),
             Expr::CallableType(callable) => self.callable(callable),
+            Expr::Subscript(subscript)
+                if subscript.ctx.is_load()
+                    && let Expr::Tuple(arguments) = &*subscript.slice
+                    && let [parameters, returns] = arguments.elts.as_slice()
+                    && is_one_argument(parameters)
+                    && is_one_argument(returns) =>
+            {
+                self.subscript(&subscript.value, parameters, returns)
+            }
+            Expr::Starred(starred) if starred.ctx.is_load() && !starred.is_annotated => self
+                .text(&starred.value)
+                .map(|value| format!("*__by_unpacked__({value})")),
             _ => {
                 walk_expr(self, expr);
                 return;
@@ -93,6 +108,12 @@ impl<'a> Visitor<'a> for Forms<'_> {
             Err(error) => self.error = Some(error),
         }
     }
+}
+
+/// whether `argument` of a subscript is a value of its own: not a `*Xs`, a `name=X` or a slice
+fn is_one_argument(argument: &Expr) -> bool {
+    !argument.is_slice_expr()
+        && matches!(ParameterField::of(argument), ParameterField::Positional(_))
 }
 
 impl Forms<'_> {
@@ -141,6 +162,39 @@ impl Forms<'_> {
         Ok(format!("__by_fields__({})", fields.join(", ")))
     }
 
+    /// `value[parameters, returns]`, which only its value tells to be a `Callable`
+    fn subscript(&self, value: &Expr, parameters: &Expr, returns: &Expr) -> Result<String, String> {
+        Ok(format!(
+            "__by_subscript__({}, {}, {})",
+            self.text(value)?,
+            self.text(parameters)?,
+            self.text(returns)?
+        ))
+    }
+
+    /// a tuple type with a run in it, `(int, *: str)`
+    fn tuple(&self, tuple: &ast::ExprTuple) -> Result<String, String> {
+        let elements = tuple
+            .elts
+            .iter()
+            .map(|element| match ParameterField::of(element) {
+                ParameterField::Positional(ty) => Ok(format!("(\"one\", {})", self.text(ty)?)),
+                ParameterField::Variadic {
+                    name: None,
+                    annotation,
+                } if !annotation.is_starred_expr() => {
+                    Ok(format!("(\"any\", {})", self.text(annotation)?))
+                }
+                ParameterField::Unpack(run) => Ok(format!("(\"unpacked\", {})", self.text(run)?)),
+                _ => Err(format!(
+                    "`{}` is not a tuple type a type def can make",
+                    &self.source[tuple.range()]
+                )),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(format!("__by_tuple__({})", elements.join(", ")))
+    }
+
     /// each parameter as `_by_callable` in `worker.py` takes it, by the rules of
     /// `infer_parameter_spec_elements`
     fn callable(&self, callable: &ast::ExprCallableType) -> Result<String, String> {
@@ -157,7 +211,9 @@ impl Forms<'_> {
             ));
         }
         let returns = self.text(&callable.returns)?;
-        if matches!(callable.args.as_slice(), [Expr::EllipsisLiteral(_)]) {
+        if matches!(callable.args.as_slice(), [Expr::EllipsisLiteral(_)])
+            || is_top_parameters(&callable.args)
+        {
             return Ok(format!("__by_callable__(None, {returns})"));
         }
         let is_past = |marker: Option<u32>, index: usize| {
@@ -170,37 +226,40 @@ impl Forms<'_> {
             .iter()
             .enumerate()
             .map(|(index, parameter)| {
-                let (kind, name, ty): (_, Option<&Expr>, &Expr) = match parameter {
-                    Expr::Named(named) => match named.target.as_ref() {
-                        Expr::Starred(starred) => match starred.value.as_ref() {
-                            Expr::Starred(inner) => {
-                                ("keywords", Some(inner.value.as_ref()), named.value.as_ref())
-                            }
-                            _ => (
-                                "variadic",
-                                Some(starred.value.as_ref()),
-                                named.value.as_ref(),
-                            ),
-                        },
-                        _ if is_past(star, index) => {
-                            ("keyword", Some(named.target.as_ref()), named.value.as_ref())
+                let (kind, name, ty) = match ParameterField::of(parameter) {
+                    ParameterField::Positional(ty) => ("positional", None, ty),
+                    ParameterField::Named { name, annotation } => {
+                        let kind = if is_past(star, index) {
+                            "keyword"
+                        } else if slash.is_some() && !is_past(slash, index) {
+                            "positional"
+                        } else {
+                            "either"
+                        };
+                        (kind, Some(name), annotation)
+                    }
+                    ParameterField::Variadic { name, annotation } => match annotation {
+                        Expr::Starred(run) if !is_top_star_marker(annotation) => {
+                            ("unpacked", name, run.value.as_ref())
                         }
-                        _ if slash.is_some() && !is_past(slash, index) => (
-                            "positional",
-                            Some(named.target.as_ref()),
-                            named.value.as_ref(),
-                        ),
-                        _ => ("either", Some(named.target.as_ref()), named.value.as_ref()),
+                        _ => ("variadic", name, annotation),
                     },
-                    Expr::Starred(starred) => match starred.value.as_ref() {
-                        Expr::Starred(inner) if inner.value.is_name_expr() => {
-                            ("unpacked_keywords", None, inner.value.as_ref())
+                    ParameterField::Unpack(run) => ("unpacked", None, run),
+                    ParameterField::KeywordVariadic { name, annotation } => {
+                        match ParameterField::of(annotation) {
+                            ParameterField::KeywordUnpack(run) => ("unpacked_keywords", name, run),
+                            _ => ("keywords", name, annotation),
                         }
-                        Expr::Starred(inner) => ("keywords", None, inner.value.as_ref()),
-                        _ => ("variadic", None, starred.value.as_ref()),
-                    },
-                    _ => ("positional", None, parameter),
+                    }
+                    ParameterField::KeywordUnpack(run) => ("unpacked_keywords", None, run),
                 };
+                if is_top_star_marker(ty) {
+                    return Err(format!(
+                        "`{}` leaves a parameter unknown, which a callable made in a type def \
+                         cannot, unless it is `(...)`",
+                        &self.source[callable.range()]
+                    ));
+                }
                 let name = name.map_or_else(
                     || "None".to_string(),
                     |name| format!("{:?}", &self.source[name.range()]),

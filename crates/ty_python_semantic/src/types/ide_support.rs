@@ -5191,7 +5191,8 @@ fn inherited_signature<'db>(
             // type parameter is never written
             TypeVarKind::TypingSelf { .. }
             | TypeVarKind::Pep613Alias
-            | TypeVarKind::InferredParameter => {}
+            | TypeVarKind::InferredParameter
+            | TypeVarKind::Hole { .. } => {}
             TypeVarKind::LegacyTypeVar | TypeVarKind::Pep695TypeVar => {
                 let (bound, constraints) = match typevar.bound_or_constraints(db, env) {
                     Some(TypeVarBoundOrConstraints::UpperBound(bound)) => (Some(bound), Vec::new()),
@@ -6077,14 +6078,17 @@ fn generic_context_of<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<GenericCont
 /// The names of the type parameters `ty` declares, in declaration order.
 ///
 /// Only generic class literals and generic type aliases have spellable type
-/// parameter names; everything else returns `None`.
+/// parameter names; everything else returns `None`. So does one with a type
+/// parameter that takes any number of arguments, whose arguments are not one
+/// to a parameter.
 pub fn type_parameter_names<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<Vec<Name>> {
-    Some(
-        generic_context_of(db, ty)?
-            .variables(db)
-            .map(|variable| variable.name(db).clone())
-            .collect(),
-    )
+    generic_context_of(db, ty)?
+        .variables(db)
+        .map(|variable| {
+            (!variable.is_typevartuple(db) && !variable.is_keyword_variadic(db))
+                .then(|| variable.name(db).clone())
+        })
+        .collect()
 }
 
 /// The type a `for` loop over a value of type `ty` binds, or `None` when `ty`

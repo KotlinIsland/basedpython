@@ -4,10 +4,15 @@
 //! the checker, the transpiler and the editor all read a subscript like `A[int, D=bytes]`
 //! through [`bind_type_arguments`], so a name resolves to the same type parameter in each of them
 
+use ruff_python_ast::helpers::{ParameterField, UseSiteVariance};
 use ruff_python_ast::{self as ast, name::Name};
 
 use crate::Db;
-use crate::types::{BoundTypeVarInstance, GenericContext, ProgramEnvironment, Type};
+use crate::types::visitor::any_over_type;
+use crate::types::{
+    BoundTypeVarInstance, GenericContext, KnownInstanceType, ProgramEnvironment, SpecialFormType,
+    Type,
+};
 
 /// how a type parameter takes type arguments
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +23,100 @@ pub enum TypeParameterShape {
     Variadic,
     /// a `**Kwargs`, which takes every keyword type argument as one of its fields
     KeywordVariadic,
+}
+
+/// basedpython: what a type parameter of a bare generic is open to
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenTypeParameter {
+    /// one type
+    Single,
+    /// any number of types
+    Run,
+    /// a parameter list
+    Parameters,
+}
+
+/// basedpython: whether `ty`, written on its own as a type, is a generic that some of the type
+/// arguments are left out of. one whose type parameters all have a default is complete without any
+pub(crate) fn leaves_type_arguments_out<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
+    match ty {
+        Type::ClassLiteral(class) => class
+            .generic_context(db)
+            .is_some_and(|context| lacks_a_default(db, context)),
+        Type::KnownInstance(KnownInstanceType::TypeAliasType(alias)) => {
+            alias.specialization(db).is_none()
+                && alias
+                    .generic_context(db)
+                    .is_some_and(|context| lacks_a_default(db, context))
+        }
+        Type::SpecialForm(
+            SpecialFormType::TypingCallable
+            | SpecialFormType::CollectionsAbcCallable
+            | SpecialFormType::Tuple
+            | SpecialFormType::LegacyStdlibAlias(_),
+        ) => true,
+        _ => false,
+    }
+}
+
+/// whether a type parameter of `context` has to be given a type argument
+pub(crate) fn lacks_a_default<'db>(db: &'db dyn Db, context: GenericContext<'db>) -> bool {
+    context
+        .variables(db)
+        .any(|typevar| !typevar.typevar(db).has_default(db))
+}
+
+/// basedpython: the top of `bare`, a generic class written without type arguments, over the
+/// arguments that are left out, where a default that takes their place is gradual.
+///
+/// A default is given rather than left out, so `class A[S, T = dynamic]` written `A` is an
+/// `A[out object, dynamic]`, where the top materialization of all of it would leave `T` nothing
+/// unchecked. `None` where no default is gradual, as the top materialization is then the same.
+pub(crate) fn top_of_left_out_arguments<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    bare: Type<'db>,
+) -> Option<Type<'db>> {
+    let (class, specialization) = bare.class_specialization(db, env)?;
+    let context = specialization.generic_context(db);
+    let is_given = |typevar: BoundTypeVarInstance<'db>| typevar.typevar(db).has_default(db);
+    let given_is_gradual =
+        context
+            .variables(db)
+            .zip(specialization.types(db))
+            .any(|(typevar, given)| {
+                is_given(typevar) && any_over_type(db, env, *given, false, |ty| ty.is_dynamic())
+            });
+    if !given_is_gradual {
+        return None;
+    }
+    let mut types = Vec::with_capacity(context.len(db));
+    let mut projections = Vec::with_capacity(context.len(db));
+    for (typevar, given) in context.variables(db).zip(specialization.types(db)) {
+        if is_given(typevar) {
+            types.push(*given);
+            projections.push(None);
+        } else if typevar.is_typevartuple(db) || typevar.is_parameter_pack(db) {
+            types.push(given.top_materialization(db, env));
+            projections.push(None);
+        } else {
+            let bound = typevar.typevar(db).upper_bound(db, env);
+            types.push(
+                bound
+                    .filter(|bound| !bound.has_typevar(db, env))
+                    .unwrap_or_else(Type::object),
+            );
+            projections.push(Some(UseSiteVariance::Out));
+        }
+    }
+    let specialization = context
+        .specialize(db, types)
+        .with_projections(db, projections.into_boxed_slice());
+    Some(Type::instance(
+        db,
+        env,
+        class.apply_specialization(db, |_| specialization),
+    ))
 }
 
 impl TypeParameterShape {
@@ -77,8 +176,13 @@ pub enum TypeArgumentSlot<'a> {
     Given(&'a ast::Expr),
     /// the run of positional type arguments a `*Ts` takes, in source order, which may be empty
     Run(Vec<&'a ast::Expr>),
-    /// the `name=type` fields of a keyword-variadic pack, in source order
-    Pack(Vec<(&'a Name, &'a ast::Expr)>),
+    /// what a keyword-variadic pack holds
+    Pack {
+        /// the `name=type` fields, in source order
+        fields: Vec<(&'a Name, &'a ast::Expr)>,
+        /// the `**=type` argument, which stands for any number of fields under other names
+        rest: Option<&'a ast::Expr>,
+    },
     /// a keyword names a `*Ts`, which only takes a run of positional type arguments
     NamedVariadic(&'a ast::Expr),
     /// nothing, so it takes its declared default
@@ -104,6 +208,8 @@ pub enum TypeArgumentError<'a> {
         parameter: usize,
         argument: &'a ast::Expr,
     },
+    /// a `**=type` where there is no keyword-variadic pack for it to give fields to
+    RestWithoutPack(&'a ast::Expr),
     /// a positional argument no type parameter takes
     Unmatched(&'a ast::Expr),
     /// a keyword names a type parameter an earlier keyword named, which the parser reports
@@ -136,7 +242,7 @@ pub struct TypeArgumentBinding<'a> {
 /// `*Ts` takes the run of them the parameters after it leave, and a parameter given nothing takes
 /// its default. a parameter after a bare `*` is meant to be given by name, and one before a `/` by
 /// position: an argument given the other way is still bound, and reported. with a keyword-variadic
-/// pack every keyword is one of the pack's fields
+/// pack every keyword is one of the pack's fields, and a `**=type` any number of them
 ///
 /// a keyword is an element of the subscript written `name=type`, which the parser spells as a
 /// named expression whose target is an invalid name (see [`ast::ExprNamed::label`])
@@ -155,12 +261,13 @@ pub fn bind_type_arguments<'a>(
         .map(|assigned| match assigned {
             Assigned::Given(index) => TypeArgumentSlot::Given(value(index)),
             Assigned::Run(run) => TypeArgumentSlot::Run(run.into_iter().map(value).collect()),
-            Assigned::Pack(fields) => TypeArgumentSlot::Pack(
-                fields
+            Assigned::Pack { fields, rest } => TypeArgumentSlot::Pack {
+                fields: fields
                     .into_iter()
                     .map(|(name, index)| (name, value(index)))
                     .collect(),
-            ),
+                rest: rest.map(value),
+            },
             Assigned::NamedVariadic(index) => TypeArgumentSlot::NamedVariadic(value(index)),
             Assigned::Default => TypeArgumentSlot::Default,
         })
@@ -190,6 +297,9 @@ pub fn bind_type_arguments<'a>(
                 parameter,
                 argument: value(argument),
             },
+            AssignmentError::RestWithoutPack(argument) => {
+                TypeArgumentError::RestWithoutPack(value(argument))
+            }
             AssignmentError::Unmatched(argument) => TypeArgumentError::Unmatched(value(argument)),
             AssignmentError::DuplicateName {
                 parameter,
@@ -257,6 +367,8 @@ enum TypeArgument<'a> {
         name: &'a Name,
         value: &'a ast::Expr,
     },
+    /// `**=type`, any number of keywords
+    KeywordRest(&'a ast::Expr),
     Positional(&'a ast::Expr),
 }
 
@@ -269,6 +381,8 @@ impl<'a> TypeArgument<'a> {
                 name: &label.id,
                 value: &named.value,
             }
+        } else if let ParameterField::KeywordVariadic { .. } = ParameterField::of(argument) {
+            Self::KeywordRest(argument)
         } else {
             Self::Positional(argument)
         }
@@ -277,13 +391,16 @@ impl<'a> TypeArgument<'a> {
     /// the type the argument writes: a keyword's value, or the positional argument itself
     fn value(&self) -> &'a ast::Expr {
         match *self {
-            Self::Keyword { value, .. } | Self::Positional(value) => value,
+            Self::Keyword { value, .. } | Self::KeywordRest(value) | Self::Positional(value) => {
+                value
+            }
         }
     }
 
     fn kind(&self) -> ArgumentKind<'a> {
         match *self {
             Self::Keyword { name, .. } => ArgumentKind::Keyword(name),
+            Self::KeywordRest(_) => ArgumentKind::KeywordRest,
             Self::Positional(_) => ArgumentKind::Positional,
         }
     }
@@ -294,6 +411,8 @@ impl<'a> TypeArgument<'a> {
 enum ArgumentKind<'a> {
     /// a keyword, with the name it gives
     Keyword(&'a Name),
+    /// any number of keywords
+    KeywordRest,
     Positional,
 }
 
@@ -301,7 +420,10 @@ enum ArgumentKind<'a> {
 enum Assigned<'a> {
     Given(usize),
     Run(Vec<usize>),
-    Pack(Vec<(&'a Name, usize)>),
+    Pack {
+        fields: Vec<(&'a Name, usize)>,
+        rest: Option<usize>,
+    },
     NamedVariadic(usize),
     Default,
 }
@@ -311,6 +433,7 @@ enum AssignmentError<'a> {
     VariadicByName { parameter: usize, argument: usize },
     PositionalOnlyByName { parameter: usize, argument: usize },
     KeywordOnlyByPosition { parameter: usize, argument: usize },
+    RestWithoutPack(usize),
     Unmatched(usize),
     DuplicateName { parameter: usize, argument: usize },
     UnknownName { name: &'a Name, argument: usize },
@@ -335,14 +458,21 @@ fn assign<'a>(
     // each keyword, and each positional argument, by its index in source order
     let mut keywords: Vec<(usize, &'a Name)> = Vec::new();
     let mut positional: Vec<usize> = Vec::new();
+    let mut rest = None;
+    let mut errors = Vec::new();
+    let mut argument_parameters = vec![None; arguments.len()];
     for (index, argument) in arguments.iter().enumerate() {
         match *argument {
             ArgumentKind::Keyword(name) => keywords.push((index, name)),
+            // the parser reports a second one
+            ArgumentKind::KeywordRest if pack_index.is_some() => {
+                argument_parameters[index] = pack_index;
+                rest = rest.or(Some(index));
+            }
+            ArgumentKind::KeywordRest => errors.push(AssignmentError::RestWithoutPack(index)),
             ArgumentKind::Positional => positional.push(index),
         }
     }
-    let mut argument_parameters = vec![None; arguments.len()];
-    let mut errors = Vec::new();
 
     let mut pack_fields = Vec::new();
     if let Some(pack_index) = pack_index {
@@ -361,7 +491,10 @@ fn assign<'a>(
     let mut assigned = Vec::with_capacity(parameters.len());
     for (parameter_index, parameter) in parameters.iter().enumerate() {
         if Some(parameter_index) == pack_index {
-            assigned.push(Assigned::Pack(std::mem::take(&mut pack_fields)));
+            assigned.push(Assigned::Pack {
+                fields: std::mem::take(&mut pack_fields),
+                rest: rest.take(),
+            });
             continue;
         }
         if let Some(at) = named(&keywords, parameter) {

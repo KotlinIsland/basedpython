@@ -420,7 +420,7 @@ class SSLSocket(socket.socket):
 
     let session_reused: bool?
 
-    init(self, *args: dynamic, **kwargs: dynamic)
+    init(self, *args: *dynamic, **kwargs: **dynamic)
     override def connect(self, addr: socket._Address):
         """Connects to remote ADDR, and then wraps the connection in
         an SSL channel.
@@ -647,9 +647,9 @@ class SSLContext(_SSLContext):
     security_level: int
     """The current security level."""
 
-    def __new__(cls, protocol: int, *args: dynamic, **kwargs: dynamic) -> Self
+    def __new__(cls, protocol: int, *args: *dynamic, **kwargs: **dynamic) -> Self
     @deprecated("Deprecated since Python 3.10. Use a specific version of the SSL protocol.")
-    def __new__(cls, protocol: None = None, *args: dynamic, **kwargs: dynamic) -> Self
+    def __new__(cls, protocol: None = None, *args: *dynamic, **kwargs: **dynamic) -> Self
 
     def load_default_certs(self, purpose: Purpose = Purpose.SERVER_AUTH)
     override def load_verify_locations(
@@ -769,7 +769,7 @@ class SSLObject:
 
     let session_reused: bool
 
-    init(self, *args: dynamic, **kwargs: dynamic)
+    init(self, *args: *dynamic, **kwargs: **dynamic)
 
     def read(self, len: int = 1024, buffer: None = None) -> bytes:
         """Read up to 'len' bytes from the SSL object and return them.

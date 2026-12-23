@@ -62,3 +62,13 @@ print(tuple[int, str])
 def shadowed():
     tuple = list
     shadow: tuple[int, str]
+
+
+# a run is spelled `*: str` in a tuple type
+run: tuple[int, *=str]
+only_run: tuple[*=str]
+spaced_run: tuple[*  =  str, bool]
+unpacked_run: tuple[int, *=*Ts]
+
+# a named argument has no place in a tuple type
+named: tuple[foo=int]

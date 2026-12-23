@@ -253,6 +253,7 @@ const BASEDPYTHON_EXTENSIONS_CORE: ExtensionModule = ExtensionModule {
         ),
         ("Overlapping", RuntimeValue::Helper(TY_EXT_MARKER)),
         ("UnsafeUnion", RuntimeValue::Helper(TY_EXT_MARKER)),
+        ("Repeating", RuntimeValue::Helper(TY_EXT_MARKER)),
         ("LiteralRange", RuntimeValue::Helper(LITERAL_RANGE)),
         // a call rather than a name, so an import inside a function can bind it
         ("Character", RuntimeValue::Returned(CHARACTER_CLASS)),

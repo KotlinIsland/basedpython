@@ -925,6 +925,55 @@ assert v(Out[tuple[int, str]]()) is Out[tuple]
 assert v(Out[tuple[()]]()) is Out[tuple[int, ...]]
 assert not v(Out[tuple[()]]()) is Out[tuple[int]]
 
+# every run of a tuple is read, wherever its elements fall
+assert v(Out[(int, int, str)]()) is Out[(*: int, *: str)]
+assert v(Out[(str,)]()) is Out[(*: int, *: str)]
+assert v(Out[()]()) is Out[(*: int, *: str)]
+assert not v(Out[(str, int)]()) is Out[(*: int, *: str)]
+assert not v(Out[(int, bytes)]()) is Out[(*: int, *: str)]
+assert v(Out[(int, bytes, str)]()) is Out[(*: int, bytes, *: str)]
+assert not v(Out[(int, str)]()) is Out[(*: int, bytes, *: str)]
+assert v(Out[(*: bool, *: str)]()) is Out[(*: int, *: str)]
+assert v(Out[(*: int, *: str)]()) is Out[(*: int | str)]
+assert not v(Out[(*: int | str)]()) is Out[(*: int, *: str)]
+assert v(Out[(int, *: int, *: str)]()) is Out[(*: int, int, *: str)]
+
+# a generic on its own is any specialization of it, as `list[*]` is
+class Listed[P: (...)]:
+    call: (**P) -> None
+assert v(Out[list[int]]()) is Out[list[*]]
+assert v(Out[list[int]]()) is Out[list]
+assert v(Out[list]()) is Out[list[*]]
+assert v(Out[list[*]]()) is Out[list]
+assert v(Out[list[*]]()) is Out[Sequence[*]]
+assert v(Out[list[*]]()) is Out[Sequence[object]]
+assert not v(Out[list[*]]()) is Out[set[*]]
+assert v([1]) is list[*] | set[*]
+assert (v([1]) cast? Sequence[*]) is not None
+assert (v([1]) cast? set[*]) is None
+assert (v([1]) cast! list[*]) == [1]
+assert v([1]) is Sequence[*]
+assert v([1]) is Sequence[object]
+assert not v([1]) is Sequence[int]
+assert not v({1}) is Sequence[*]
+assert not v(Out[list[*]]()) is Out[list[int]]
+assert not v(Out[list]()) is Out[list[int]]
+assert not v(Out[dict[str, *]]()) is Out[dict[str, int]]
+assert v(Out[dict[str, *]]()) is Out[dict[*, *]]
+assert v(Box[list[*]]()) is Box[list]
+assert not v(Box[list[int]]()) is Box[list[*]]
+assert not v(Box[list[int]]()) is Box[list]
+assert not v(Box[tuple[int]]()) is Box[tuple]
+assert v(Out[tuple]()) is Out[tuple[object, ...]]
+assert not v(Out[tuple]()) is Out[tuple[int, ...]]
+assert v(Out[Callable]()) is Out[(...) -> object]
+assert v(Out[(...) -> int]()) is Out[Callable]
+assert not v(Out[Callable]()) is Out[(int) -> object]
+assert not v(Out[(...) -> object]()) is Out[() -> object]
+assert v(Out[Listed[(int, str)]]()) is Out[Listed[*]]
+assert v(Out[Listed[(int, str)]]()) is Out[Listed]
+assert not v(Out[Listed[*]]()) is Out[Listed[(int, str)]]
+
 # a class of the program's maps to the target's arguments through its bases
 class Fixed(Out[int]): pass
 class Swap[A, B](dict[B, A]): pass
@@ -1740,6 +1789,10 @@ assert not chk[A & C](A())
 assert chk[Out[(bool) -> object]](Out[type[int]]())
 assert chk[Out[() -> int]](Out[type[int]]())
 assert chk[Out[(...) -> int]](Out[type[bool]]())
+assert chk[Out[(...) -> int]](Out[(str) -> bool]())
+assert not chk[Out[(...) -> int]](Out[(str) -> str]())
+assert chk[Out[(...) -> int]](Out[(...) -> bool]())
+assert not chk[Out[(str) -> int]](Out[(...) -> int]())
 assert chk[Out[() -> bool]](Out[type[bool]]())
 assert not chk[Out[() -> bool]](Out[type[int]]())
 assert not chk[Out[(object) -> int]](Out[type[int]]())
@@ -1866,6 +1919,7 @@ assert not chk[Sequence[bool]]((1,))
 
 assert chk[V[()]](V[()]())
 assert not chk[V[()]](V[int]())
+assert not chk[V[object]](V[int, str]())
 assert not chk[V[int]](V[()]())
 assert chk[V[int, str]](V[int, str]())
 assert chk[V[*tuple[int, ...]]](V[int, int]())
@@ -2422,15 +2476,15 @@ fn a_constructor_the_source_grouped_is_specialized_whole() {
     run_program(&python, CONSTRUCTED_PROGRAM);
 }
 
-/// a target that leaves arguments open, by a `*` or by the `...` of a `ParamSpec`, holds for
+/// a target that leaves arguments open, by a `*` or by a `dynamic` given to a `ParamSpec`, holds for
 /// every specialization with the arguments it does write
 const OPEN_TARGET_PROGRAM: &str = r#"
-class A[P: (*: *, **: *)]:
+class A[P: (...)]:
     fn: ((**P) -> None)? = None
 
 class AB(A[(int, str)]): ...
 
-class C[P: (*: *, **: *), R]:
+class C[P: (...), R]:
     fn: ((**P) -> R)? = None
 
 class D[K, V]:
@@ -2445,18 +2499,18 @@ class Out[out T]:
         raise ValueError
 
 def is_a(x: object) -> list[bool]:
-    return [x is A[*], x is A[...], x is A[(int,)], x is A[(int, str)]]
+    return [x is A[*], x is A[dynamic], x is A[(int,)], x is A[(int, str)]]
 
 assert is_a(A[(int,)]()) == [True, True, True, False]
 assert is_a(A[(int, str)]()) == [True, True, False, True]
 assert is_a(AB()) == [True, True, False, True]
 assert is_a(A[()]()) == [True, True, False, False]
-assert is_a(A[...]()) == [True, True, True, True]
+assert is_a(A[dynamic]()) == [True, True, True, True]
 assert is_a(A()) == [True, True, False, False]
 assert is_a(1) == [False, False, False, False]
 
 def is_c(x: object) -> list[bool]:
-    return [x is C[*, *], x is C[*, str], x is C[..., str], x is C[(int,), *], x is C[(int,), str]]
+    return [x is C[*, *], x is C[*, str], x is C[dynamic, str], x is C[(int,), *], x is C[(int,), str]]
 
 assert is_c(C[(int,), str]()) == [True, True, True, True, True]
 assert is_c(C[(str,), str]()) == [True, True, True, False, False]
@@ -2499,7 +2553,7 @@ print("ok")
 /// a reified type parameter's cell answers for an argument the target writes, and an open one
 /// holds whatever the cell has. reified type parameters need python 3.12
 const OPEN_TARGET_CELL_PROGRAM: &str = r#"
-class C[P: (*: *, **: *), R]:
+class C[P: (...), R]:
     fn: ((**P) -> R)? = None
 
 class D[K, V]:
@@ -2514,7 +2568,7 @@ assert cells[int, int](D[int, int]()) == [False, True, True, False]
 assert cells[str, str](D[str, str]()) == [True, False, True, True]
 
 def cell_beside_a_list[R](x: C[(int,), R]) -> list[bool]:
-    return [x is C[(int,), *], x is C[..., int], x is C[(int,), int]]
+    return [x is C[(int,), *], x is C[dynamic, int], x is C[(int,), int]]
 
 assert cell_beside_a_list[int](C[(int,), int]()) == [True, True, True]
 assert cell_beside_a_list[str](C[(int,), str]()) == [True, False, False]
@@ -2541,11 +2595,11 @@ fn an_open_argument_holds_whatever_a_reified_cell_has() {
 const OPEN_PROTOCOL_PROGRAM: &str = r#"
 from typing import Protocol, runtime_checkable
 
-class Named[P: (*: *, **: *)](Protocol):
+class Named[P: (...)](Protocol):
     name: str
 
 @runtime_checkable
-class Checkable[P: (*: *, **: *)](Protocol):
+class Checkable[P: (...)](Protocol):
     name: str
 
 class Text:
@@ -2555,7 +2609,7 @@ class Number:
     name: int = 1
 
 def is_named(x: object) -> list[bool]:
-    return [x is Named[...], x is Checkable[...], (x cast? Named[...]) is not None]
+    return [x is Named[dynamic], x is Checkable[dynamic], (x cast? Named[dynamic]) is not None]
 
 assert is_named(Text()) == [True, True, True]
 assert is_named(Number()) == [False, False, False]
@@ -2584,4 +2638,208 @@ fn a_target_that_leaves_arguments_open_holds_for_every_one_of_them() {
             run_program_for(&python, OPEN_TARGET_PROGRAM, target);
         }
     }
+}
+
+/// a generic on its own is every instance of its class, whatever its type parameters are, and
+/// whether or not a value recorded its arguments
+const BARE_TARGET_PROGRAM: &str = r#"
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+
+class Covariant[out T]
+class Bounded[out T: int]
+class Contravariant[in T]
+class Invariant[T]
+class Mixed[K, out V]
+class Pack[*Ts]
+class Parameters[P: (...)]
+
+class Pair(tuple[int, str])
+
+def is_tuple(x: object) -> list[bool]:
+    return [x is tuple, x is (*: object), x is not list, x is tuple | None, (x cast? tuple) is not None]
+
+for held in [(), (1, 2), Pair((1, "a"))]:
+    assert is_tuple(held) == [True] * 5
+assert is_tuple([1]) == [False] * 5
+
+def cast(x: object) -> list[bool]:
+    return [(x cast? Sequence[*]) is not None, (x cast? Covariant[*]) is not None, (x cast? Covariant) is not None]
+
+class Holder[T]:
+    held: T | None = None
+
+# however it is written, it is one type to the class it is an argument of
+def sequences(x: object) -> list[bool]:
+    return [
+        x is Holder[Sequence], x is Holder[Sequence[object]], x is Holder[Sequence[*]],
+        (x cast? Holder[Sequence]) is not None,
+    ]
+
+def mappings(x: object) -> list[bool]:
+    return [x is Holder[Mapping], x is Holder[Mapping[*, *]], x is Holder[Mapping[*, object]]]
+
+for one in [Holder[Sequence](), Holder[Sequence[object]](), Holder[Sequence[*]]()]:
+    assert sequences(one) == [True] * 4
+    assert mappings(one) == [False] * 3
+for one in [Holder[Mapping](), Holder[Mapping[*, *]]()]:
+    assert mappings(one) == [True] * 3
+    assert sequences(one) == [False] * 4
+assert sequences(Holder[Sequence[int]]()) == [False] * 4
+
+def checked(x: dynamic) -> object:
+    held: Holder[Sequence] = x
+    return held
+
+checked(Holder[Sequence]())
+
+assert cast([1]) == [True, False, False]
+assert cast(Covariant[int]()) == [False, True, True]
+
+def builtin(x: object) -> list[bool]:
+    return [x is frozenset, x is frozenset | None, x is list, x is dict, x is range]
+
+assert builtin(frozenset({1})) == [True, True, False, False, False]
+assert builtin([1]) == [False, False, True, False, False]
+assert builtin({1: 2}) == [False, False, False, True, False]
+assert builtin(range(3)) == [False, False, False, False, True]
+assert builtin({1}) == [False] * 5
+
+def interface(x: object) -> list[bool]:
+    return [x is Sequence, x is Mapping, x is Iterable, x is Iterator, x is Collection, x is Iterable | None]
+
+assert interface([1]) == [True, False, True, False, True, True]
+assert interface({1: 2}) == [False, True, True, False, True, True]
+assert interface(iter([1])) == [False, False, True, True, False, True]
+assert interface(1) == [False] * 6
+
+def own(x: object) -> list[bool]:
+    return [
+        x is Covariant, x is Bounded, x is Contravariant, x is Invariant, x is Mixed, x is Pack,
+        x is Parameters,
+    ]
+
+made = [
+    Covariant[int](), Bounded[int](), Contravariant[int](), Invariant[int](), Mixed[int, str](),
+    Pack[int, str](), Parameters[(int,)](),
+]
+for place, value in enumerate(made):
+    assert own(value) == [index == place for index in range(7)], place
+
+def called(x: object) -> list[bool]:
+    return [x is Callable, x is Callable | None]
+
+assert called(print) == [True, True]
+assert called(None) == [False, True]
+assert called(1) == [False, False]
+
+print("ok")
+"#;
+
+/// [`BARE_TARGET_PROGRAM`] for a protocol and an alias, which below python 3.12 come from a
+/// backport the interpreter may not have
+const BARE_PROTOCOL_PROGRAM: &str = r#"
+from typing import Protocol, runtime_checkable
+
+@runtime_checkable
+class Gets[out T](Protocol):
+    def get(self) -> T: ...
+
+class Getter:
+    def get(self) -> int:
+        return 1
+
+class Data[T](Protocol):
+    a: T
+
+class Holds:
+    a: int = 1
+
+def data(x: object) -> list[bool]:
+    return [x is Data, x is Data | None, (x cast? Data) is not None]
+
+assert data(Holds()) == [True, True, True]
+assert data(1) == [False, False, False]
+
+class Bounded[T: str](Protocol):
+    a: T
+
+class Puts[T](Protocol):
+    a: T
+    def put(self, value: T) -> None: ...
+
+class Puttable:
+    a: int = 1
+    def put(self, value: int) -> None: ...
+
+# `Data[*]` is a `Data` of anything, where `Data[object]` takes a write of anything
+def tops(x: object) -> list[bool]:
+    return [x is Data[*], x is Data[object], x is Data[int], x is Bounded, x is Puts]
+
+assert tops(Holds()) == [True, False, True, False, False]
+assert tops(Puttable()) == [True, False, True, False, True]
+
+type Alias = tuple
+
+def aliased(x: object) -> bool:
+    return x is Alias
+
+assert aliased((1, 2))
+assert not aliased([1])
+
+def gets(x: object) -> list[bool]:
+    return [x is Gets, x is Gets | None]
+
+assert gets(Getter()) == [True, True]
+assert gets(None) == [False, True]
+assert gets(1) == [False, False]
+
+print("ok")
+"#;
+
+#[test]
+fn a_bare_protocol_target_holds_for_every_instance_of_it() {
+    let Some(python) = common::python(PythonVersion::PY312) else {
+        return;
+    };
+    run_program_for(&python, BARE_PROTOCOL_PROGRAM, python.version);
+}
+
+#[test]
+fn a_bare_target_holds_for_every_instance_of_its_class() {
+    let Some(python) = common::python(PythonVersion::PY39) else {
+        return;
+    };
+    for target in [python.version, PythonVersion::PY311] {
+        if target <= python.version {
+            run_program_for(&python, BARE_TARGET_PROGRAM, target);
+        }
+    }
+}
+
+/// `typing` refuses two unbounded unpacks as the type arguments of a class, so a program that
+/// writes them has to reach python as something it evaluates
+const SEVERAL_RUNS_PROGRAM: &str = r#"
+class V[*Ts]:
+    var held: (*Ts)? = None
+
+class PR[P: (...), R]:
+    pass
+
+assert v(V[*=int, *=str]()) is V[*=int, *=str]
+assert not v(V[*=int, *=str]()) is V[*=str, *=int]
+PR[(int, str), int]()
+PR[(int, *: *dynamic, **: **dynamic), int]()
+
+print("ok")
+"#;
+
+#[test]
+fn a_class_given_several_runs_is_constructed() {
+    let Some(python) = common::python(PythonVersion::PY312) else {
+        return;
+    };
+    run_program(
+        &python,
+        &format!("def v(x: object) -> object:\n    return x\n{SEVERAL_RUNS_PROGRAM}"),
+    );
 }

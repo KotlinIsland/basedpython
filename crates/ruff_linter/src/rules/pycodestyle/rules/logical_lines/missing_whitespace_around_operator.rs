@@ -204,6 +204,11 @@ pub(crate) fn missing_whitespace_around_operator(line: &LogicalLine, context: &L
             // Allow keyword args, defaults: foo(bar=None) and f-strings: f'{foo=}'
             // Also ignore `foo[T=int]`, which is handled by E251.
             NeedsSpace::No
+        } else if matches!(kind, TokenKind::StarEqual | TokenKind::DoubleStarEqual)
+            && matches!(prev_token.kind(), TokenKind::Lsqb | TokenKind::Comma)
+        {
+            // basedpython: `A[*=int, **=str]` gives a run of type arguments, and assigns nothing.
+            NeedsSpace::No
         } else if kind == TokenKind::Slash {
             // Tolerate the "/" operator in function definition
             // For more info see PEP570

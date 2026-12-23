@@ -13,6 +13,9 @@ no element can be written, because the element type is not known
 
 a class with several type parameters takes one `*` for each: `dict[*, *]`
 
+`list` alone in an annotation is the same type as `list[*]`. a type parameter with a default takes its
+default there
+
 ## what `*` stands for
 
 | variance of the type parameter | `X[*]` is                                                     |
@@ -52,3 +55,5 @@ and error messages still show it
 ## transpilation
 
 `list[*]` transpiles to `Top[list[Any]]`, where `Top` is `ty_extensions.Top` for the type checker
+
+`list` alone stays `list`, so a library that reads annotations at runtime finds what it expects

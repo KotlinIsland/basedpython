@@ -485,7 +485,7 @@ Version information as a named tuple.
 """
 
 @builtin_function
-def call_tracing[Element](func: (...) -> Element, args: dynamic, /) -> Element:
+def call_tracing[Element](func: Callable[dynamic, Element], args: dynamic, /) -> Element:
     """Call func(*args), while tracing is enabled.
 
     The tracing state is saved, and restored afterwards.  This is intended
@@ -759,7 +759,7 @@ def is_finalizing() -> bool:
     """Return True if Python is exiting."""
 
 @builtin_function
-def breakpointhook(*args: dynamic, **kwargs: dynamic) -> dynamic:
+def breakpointhook(*args: *dynamic, **kwargs: **dynamic) -> dynamic:
     """This hook function is called by built-in breakpoint()."""
 
 __breakpointhook__ = breakpointhook  # Contains the original value of breakpointhook
@@ -836,7 +836,7 @@ def __unraisablehook__(unraisable: UnraisableHookArgs, /) -> dynamic:
     """
 
 @builtin_function
-def addaudithook(hook: (str, (*: dynamic)) -> dynamic):
+def addaudithook(hook: (str, (*dynamic)) -> dynamic):
     """Adds a new audit hook callback."""
 
 @builtin_function

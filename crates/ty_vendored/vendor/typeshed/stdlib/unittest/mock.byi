@@ -62,12 +62,12 @@ class _Sentinel:
 sentinel: _Sentinel
 DEFAULT: dynamic
 
-private type ArgsKwargs = ((*: dynamic), Mapping[str, dynamic])
-private type NameArgsKwargs = (str, (*: dynamic), Mapping[str, dynamic])
-private type CallValue = str | (*: dynamic) | Mapping[str, dynamic] | ArgsKwargs | NameArgsKwargs
+private type ArgsKwargs = ((*dynamic), Mapping[str, dynamic])
+private type NameArgsKwargs = (str, (*dynamic), Mapping[str, dynamic])
+private type CallValue = str | (*dynamic) | Mapping[str, dynamic] | ArgsKwargs | NameArgsKwargs
 
 if sys.version_info >= (3, 12):
-    class _Call((*: dynamic)):
+    class _Call((*dynamic)):
         """
         A tuple for holding the results of a call to a mock, either in the form
         `(args, kwargs)` or `(name, args, kwargs)`.
@@ -106,10 +106,10 @@ if sys.version_info >= (3, 12):
         __hash__: ClassVar[None]
         override def __eq__(self, other: object) -> bool
         override def __ne__(self, value: object, /) -> bool
-        def __call__(self, *args: dynamic, **kwargs: dynamic) -> _Call
+        def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> _Call
         def __getattr__(self, attr: str) -> dynamic
         override def __getattribute__(self, attr: str) -> dynamic
-        let args: (*: dynamic)
+        let args: (*dynamic)
         let kwargs: Mapping[str, dynamic]
         def call_list(self) -> dynamic:
             """For a call object that represents multiple calls, `call_list`
@@ -119,7 +119,7 @@ if sys.version_info >= (3, 12):
 
 else:
     @disjoint_base
-    class _Call((*: dynamic)):
+    class _Call((*dynamic)):
         """
         A tuple for holding the results of a call to a mock, either in the form
         `(args, kwargs)` or `(name, args, kwargs)`.
@@ -158,10 +158,10 @@ else:
         __hash__: ClassVar[None]
         def __eq__(self, other: object) -> bool
         def __ne__(self, value: object, /) -> bool
-        def __call__(self, *args: dynamic, **kwargs: dynamic) -> _Call
+        def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> _Call
         def __getattr__(self, attr: str) -> dynamic
         def __getattribute__(self, attr: str) -> dynamic
-        let args: (*: dynamic)
+        let args: (*dynamic)
         let kwargs: Mapping[str, dynamic]
         def call_list(self) -> dynamic:
             """For a call object that represents multiple calls, `call_list`
@@ -175,7 +175,7 @@ class _CallList(list[_Call]):
     override def __contains__(self, value: dynamic) -> bool
 
 class Base:
-    init(self, *args: dynamic, **kwargs: dynamic)
+    init(self, *args: *dynamic, **kwargs: **dynamic)
 
 # We subclass with "Any" because mocks are explicitly designed to stand in for other types,
 # something that can't be expressed with our static type system.
@@ -199,7 +199,7 @@ class NonCallableMock(Base, dynamic):
             **kwargs: dynamic,
         ) -> Self
     else:
-        def __new__(cls, /, *args: dynamic, **kw: dynamic) -> Self
+        def __new__(cls, /, *args: *dynamic, **kw: **dynamic) -> Self
 
     init(
         self,
@@ -222,7 +222,7 @@ class NonCallableMock(Base, dynamic):
     override def __dir__(self) -> list[str]:
         """Filter the output of `dir(mock)` to only useful members."""
 
-    def assert_called_with(self, *args: dynamic, **kwargs: dynamic):
+    def assert_called_with(self, *args: *dynamic, **kwargs: **dynamic):
         """Assert that the last call was made with the specified arguments.
 
         Raises an AssertionError if the args and keyword args passed in are
@@ -232,7 +232,7 @@ class NonCallableMock(Base, dynamic):
     def assert_not_called(self):
         """Assert that the mock was never called."""
 
-    def assert_called_once_with(self, *args: dynamic, **kwargs: dynamic):
+    def assert_called_once_with(self, *args: *dynamic, **kwargs: **dynamic):
         """Assert that the mock was called exactly once and that call was
         with the specified arguments.
         """
@@ -260,7 +260,7 @@ class NonCallableMock(Base, dynamic):
         and can be safely exited.
         """
 
-    def assert_any_call(self, *args: dynamic, **kwargs: dynamic):
+    def assert_any_call(self, *args: *dynamic, **kwargs: **dynamic):
         """Assert the mock has been called with the specified arguments.
 
         The assert passes if the mock has *ever* been called, unlike
@@ -374,7 +374,7 @@ class CallableMixin(Base):
         _new_parent: dynamic? = None,
         **kwargs: dynamic,
     )
-    def __call__(self, *args: dynamic, **kwargs: dynamic) -> dynamic
+    def __call__(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic
 
 class Mock(CallableMixin, NonCallableMock):
     """
@@ -468,14 +468,14 @@ class _patch[in out Element]:
     def __call__[TT: type[dynamic]](self, func: TT) -> TT
     # If new==DEFAULT, this should add a MagicMock parameter to the function
     # arguments. See the _patch_default_new class below for this functionality.
-    def __call__[Parameters: (*: *, **: *), R](self, func: (**Parameters) -> R) -> (**Parameters) -> R
+    def __call__[Parameters: (...), R](self, func: (**Parameters) -> R) -> (**Parameters) -> R
 
     def decoration_helper(
         self, patched: _patch[dynamic], args: Sequence[dynamic], keywargs: dynamic
     ) -> _GeneratorContextManager[(Sequence[dynamic], dynamic)]
     def decorate_class[TT: type[dynamic]](self, klass: TT) -> TT
-    def decorate_callable[R](self, func: (...) -> R) -> (...) -> R
-    def decorate_async_callable[R](self, func: (...) -> Awaitable[R]) -> (...) -> Awaitable[R]
+    def decorate_callable[R](self, func: Callable[dynamic, R]) -> Callable[dynamic, R]
+    def decorate_async_callable[R](self, func: Callable[dynamic, Awaitable[R]]) -> Callable[dynamic, Awaitable[R]]
     def get_original(self) -> (dynamic, bool)
     target: dynamic
     temp_original: dynamic
@@ -502,7 +502,7 @@ class _patch_pass_arg[in out Element](_patch[Element]):
     override def __call__[TT: type[dynamic]](self, func: TT) -> TT
     # Can't use the following as ParamSpec is only allowed as last parameter:
     #   def __call__(self, func: Callable[_P, _R]) -> Callable[Concatenate[_P, MagicMock], _R]: ...
-    def __call__[R](self, func: (...) -> R) -> (...) -> R
+    def __call__[R](self, func: Callable[dynamic, R]) -> Callable[dynamic, R]
 
 class _patch_dict:
     """
@@ -538,15 +538,15 @@ class _patch_dict:
     values: dynamic
     clear: dynamic
     init(self, in_dict: dynamic, values: dynamic = (), clear: dynamic = False, **kwargs: dynamic)
-    def __call__[F: (...) -> dynamic](self, f: F) -> F
+    def __call__[F: Callable[dynamic, dynamic]](self, f: F) -> F
     def __enter__(self) -> dynamic:
         """Patch the dict."""
 
     def __exit__(self, *args: object) -> dynamic:
         """Unpatch the dict."""
 
-    def decorate_callable[F: (...) -> dynamic](self, f: F) -> F
-    def decorate_async_callable[AF: (...) -> Coroutine[dynamic, dynamic, dynamic]](self, f: AF) -> AF
+    def decorate_callable[F: Callable[dynamic, dynamic]](self, f: F) -> F
+    def decorate_async_callable[AF: Callable[dynamic, Coroutine[dynamic, dynamic, dynamic]]](self, f: AF) -> AF
     def decorate_class(self, klass: dynamic) -> dynamic
     start: dynamic
     """Activate a patch, returning any created mock."""
@@ -586,7 +586,7 @@ class _patcher:
         # If not False or None, this is passed to new_callable
         spec_set: dynamic | False | None = None,
         autospec: False? = None,
-        new_callable: (...) -> Element,
+        new_callable: Callable[dynamic, Element],
         unsafe: bool = False,
         # kwargs are passed to new_callable
         **kwargs: dynamic,
@@ -630,7 +630,7 @@ class _patcher:
         # If not False or None, this is passed to new_callable
         spec_set: dynamic | False | None = None,
         autospec: False? = None,
-        new_callable: (...) -> Element,
+        new_callable: Callable[dynamic, Element],
         unsafe: bool = False,
         # kwargs are passed to new_callable
         **kwargs: dynamic,
@@ -658,7 +658,7 @@ class _patcher:
         spec_set: dynamic | False | None = None,
         autospec: False? = None,
         *,
-        new_callable: (...) -> Element,
+        new_callable: Callable[dynamic, Element],
         # The kwargs must be DEFAULT
         **kwargs: dynamic,
     ) -> _patch_pass_arg[Element]
@@ -670,7 +670,7 @@ class _patcher:
         # If not False or None, this is passed to new_callable
         spec_set: dynamic | False | None,
         autospec: False?,
-        new_callable: (...) -> Element,
+        new_callable: Callable[dynamic, Element],
         # The kwargs must be DEFAULT
         **kwargs: dynamic,
     ) -> _patch_pass_arg[Element]
@@ -761,7 +761,7 @@ available for alternate use-cases.
 """
 
 class MagicMixin(Base):
-    init(self, *args: dynamic, **kw: dynamic)
+    init(self, *args: *dynamic, **kw: **dynamic)
 
 class NonCallableMagicMock(MagicMixin, NonCallableMock):
     """A version of `MagicMock` that isn't callable."""
@@ -779,8 +779,8 @@ class MagicMock(MagicMixin, Mock):
     """
 
 class AsyncMockMixin(Base):
-    init(self, *args: dynamic, **kwargs: dynamic)
-    async def _execute_mock_call(self, *args: dynamic, **kwargs: dynamic) -> dynamic
+    init(self, *args: *dynamic, **kwargs: **dynamic)
+    async def _execute_mock_call(self, *args: *dynamic, **kwargs: **dynamic) -> dynamic
     def assert_awaited(self):
         """
         Assert that the mock was awaited at least once.
@@ -791,18 +791,18 @@ class AsyncMockMixin(Base):
         Assert that the mock was awaited exactly once.
         """
 
-    def assert_awaited_with(self, *args: dynamic, **kwargs: dynamic):
+    def assert_awaited_with(self, *args: *dynamic, **kwargs: **dynamic):
         """
         Assert that the last await was with the specified arguments.
         """
 
-    def assert_awaited_once_with(self, *args: dynamic, **kwargs: dynamic):
+    def assert_awaited_once_with(self, *args: *dynamic, **kwargs: **dynamic):
         """
         Assert that the mock was awaited exactly once and with the specified
         arguments.
         """
 
-    def assert_any_await(self, *args: dynamic, **kwargs: dynamic):
+    def assert_any_await(self, *args: *dynamic, **kwargs: **dynamic):
         """
         Assert the mock has ever been awaited with the specified arguments.
         """
@@ -825,7 +825,7 @@ class AsyncMockMixin(Base):
         Assert that the mock was never awaited.
         """
 
-    def reset_mock(self, *args: dynamic, **kwargs: dynamic):
+    def reset_mock(self, *args: *dynamic, **kwargs: **dynamic):
         """
         See :func:`.Mock.reset_mock()`
         """
@@ -835,7 +835,7 @@ class AsyncMockMixin(Base):
     await_args_list: _CallList
 
 class AsyncMagicMixin(MagicMixin):
-    init(self, *args: dynamic, **kw: dynamic)
+    init(self, *args: *dynamic, **kw: **dynamic)
 
 class AsyncMock(AsyncMockMixin, AsyncMagicMixin, Mock):
     """
@@ -984,7 +984,7 @@ if sys.version_info >= (3, 13):
     class ThreadingMixin(Base):
         DEFAULT_TIMEOUT: ClassVar[float | int | None] = None
 
-        init(self, /, *args: dynamic, timeout: FloatInt | _SentinelObject | None = ..., **kwargs: dynamic)
+        init(self, /, *args: *dynamic, timeout: FloatInt | _SentinelObject | None = ..., **kwargs: **dynamic)
         # Same as `NonCallableMock.reset_mock.`
         def reset_mock(self, visited: dynamic = None, *, return_value: bool = False, side_effect: bool = False):
             """
@@ -999,7 +999,7 @@ if sys.version_info >= (3, 13):
             Use None to block undefinetively.
             """
 
-        def wait_until_any_call_with(self, *args: dynamic, **kwargs: dynamic):
+        def wait_until_any_call_with(self, *args: *dynamic, **kwargs: **dynamic):
             """Wait until the mock object is called with given args.
 
             Waits for the timeout in seconds provided in the constructor.

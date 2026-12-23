@@ -2324,11 +2324,16 @@ impl LengthComparison {
         (actual.cmp(&i128::from(expected)) == self.ordering) == self.is_positive
     }
 
-    fn matches_tuple_length(self, actual: TupleLength, expected: i64) -> bool {
-        match actual {
+    fn matches_tuple_length<'db>(
+        self,
+        db: &'db dyn Db,
+        tuple: &TupleSpec<'db>,
+        expected: i64,
+    ) -> bool {
+        match tuple.len() {
             TupleLength::Fixed(actual) => self.matches(actual as i128, expected),
             TupleLength::Variable(..) => {
-                let minimum = actual.minimum() as i128;
+                let minimum = tuple.minimum_len(db) as i128;
                 let expected = i128::from(expected);
                 match (self.ordering, self.is_positive) {
                     (Ordering::Equal, true) | (Ordering::Greater, false) => minimum <= expected,
@@ -4528,7 +4533,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                             let narrowed =
                                 Type::tuple(TupleType::new(db, env.program(db), resized));
                             if let TupleSpec::Variable(variable) = tuple.as_ref()
-                                && variable.variable().typevartuple().is_some()
+                                && variable.variable().typevartuples(db).next().is_some()
                             {
                                 // Resizing forgets which TypeVarTuple these elements came from.
                                 // Retain that identity alongside the observed length and elements.
@@ -4540,7 +4545,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                         Err(_) => Type::Never,
                     }
                 } else {
-                    let tuple_length = resolved.tuple_instance_spec(db, env).map(|spec| spec.len());
+                    let tuple = resolved.tuple_instance_spec(db, env);
                     let satisfies_comparison = |length_type: Type<'db>| {
                         length_type
                             .as_int_literal()
@@ -4556,8 +4561,7 @@ impl<'db> NarrowingConstraintsBuilder<'db, '_> {
                             _ => satisfies_comparison(length_type),
                         })
                         .or_else(|| {
-                            tuple_length
-                                .map(|actual| comparison.matches_tuple_length(actual, length))
+                            tuple.map(|tuple| comparison.matches_tuple_length(db, &tuple, length))
                         });
 
                     if comparison_possible == Some(false) {

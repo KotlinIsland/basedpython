@@ -9,11 +9,11 @@ exactly this shape.
 ## `it` takes the solved type
 
 ```by
-def each[T](items: tuple[T, ...], local block: (T) -> None):
+def each[T](items: (*: T), local block: (T) -> None):
     for item in items:
         block(item)
 
-def use(names: tuple[str, ...], counts: tuple[int, ...]):
+def use(names: (*: str), counts: (*: int)):
     each(names):
         reveal_type(it)  # revealed: str
 
@@ -26,7 +26,7 @@ def use(names: tuple[str, ...], counts: tuple[int, ...]):
 A literal display solves `T` to its literal elements.
 
 ```by
-def each[T](items: tuple[T, ...], local block: (T) -> None):
+def each[T](items: (*: T), local block: (T) -> None):
     for item in items:
         block(item)
 
@@ -37,11 +37,11 @@ each(("a", "b")):
 ## a keyword argument solves it too
 
 ```by
-def each[T](items: tuple[T, ...], local block: (T) -> None):
+def each[T](items: (*: T), local block: (T) -> None):
     for item in items:
         block(item)
 
-def use(names: tuple[str, ...]):
+def use(names: (*: str)):
     each(items=names):
         reveal_type(it)  # revealed: str
 ```
@@ -49,11 +49,11 @@ def use(names: tuple[str, ...]):
 ## the receiver takes the solved type
 
 ```by
-def with_each[T](items: tuple[T, ...], block: T.() -> None):
+def with_each[T](items: (*: T), block: T.() -> None):
     for item in items:
         item.block()
 
-def use(names: tuple[str, ...]):
+def use(names: (*: str)):
     with_each(names):
         reveal_type(upper())  # revealed: str
 ```
@@ -61,7 +61,7 @@ def use(names: tuple[str, ...]):
 ## the solved `it` fills a `context` parameter
 
 ```by
-def each[T](items: tuple[T, ...], local block: (T) -> None):
+def each[T](items: (*: T), local block: (T) -> None):
     for item in items:
         block(item)
 
@@ -88,11 +88,11 @@ The block is not solved from a call whose arguments cannot be bound statically, 
 declared type variable.
 
 ```by
-def each[T](items: tuple[T, ...], local block: (T) -> None):
+def each[T](items: (*: T), local block: (T) -> None):
     for item in items:
         block(item)
 
-def use(args: tuple[tuple[str, ...]]):
+def use(args: ((*: str),)):
     each(*args):
         reveal_type(it)  # revealed: T
 ```

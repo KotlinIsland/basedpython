@@ -581,7 +581,7 @@ mod tests {
     #[test]
     fn a_repeated_underscore_option_is_refused() {
         let error = transpile(
-            "decorator def d(fn: (...) -> object, _: int = 1, _: int = 2) -> int:\n    return 7\n",
+            "decorator def d(fn: Callable[dynamic, object], _: int = 1, _: int = 2) -> int:\n    return 7\n",
             &Config::test_default(),
         )
         .unwrap_err();
@@ -595,7 +595,7 @@ mod tests {
     fn basic_decorator_with_option() {
         check(
             indoc! {"
-                decorator def d(fn: (...) -> object, option: bool = False) -> int:
+                decorator def d(fn: Callable[dynamic, object], option: bool = False) -> int:
                     return 1 if option else len(str(fn))
             "},
             indoc! {"
@@ -622,7 +622,7 @@ mod tests {
     fn the_decorated_parameter_keeps_its_name() {
         check(
             indoc! {"
-                decorator def d(func: (...) -> object, option: bool = False) -> int:
+                decorator def d(func: Callable[dynamic, object], option: bool = False) -> int:
                     return len(str(func))
             "},
             indoc! {"
@@ -649,7 +649,7 @@ mod tests {
     fn an_option_named_inner_keeps_its_value() {
         check(
             indoc! {"
-                decorator def d(fn: (...) -> object, inner: bool = False) -> str:
+                decorator def d(fn: Callable[dynamic, object], inner: bool = False) -> str:
                     return f\"inner={inner}\"
             "},
             indoc! {"
@@ -675,7 +675,7 @@ mod tests {
     fn an_option_named_as_the_decorator_does_not_shadow_it() {
         check(
             indoc! {"
-                decorator def d(fn: (...) -> object, d: bool = False) -> str:
+                decorator def d(fn: Callable[dynamic, object], d: bool = False) -> str:
                     return f\"d={d}\"
             "},
             indoc! {"
@@ -702,7 +702,7 @@ mod tests {
             indoc! {"
                 _by_d = 1
 
-                decorator def d(fn: (...) -> object) -> int:
+                decorator def d(fn: Callable[dynamic, object]) -> int:
                     return _by_d
             "},
             indoc! {"
@@ -728,7 +728,7 @@ mod tests {
     fn decorator_no_options() {
         check(
             indoc! {"
-                decorator def d(fn: (...) -> object) -> int:
+                decorator def d(fn: Callable[dynamic, object]) -> int:
                     return len(str(fn))
             "},
             indoc! {"
@@ -752,7 +752,7 @@ mod tests {
     fn decorator_multiple_options() {
         check(
             indoc! {"
-                decorator def d(fn: (...) -> object, a: int = 1, b: str = \"x\") -> int:
+                decorator def d(fn: Callable[dynamic, object], a: int = 1, b: str = \"x\") -> int:
                     return a + len(b)
             "},
             indoc! {"
@@ -796,7 +796,7 @@ mod tests {
     #[test]
     fn bodyless_decorator_declaration_with_options() {
         check(
-            "decorator def d(fn: (...) -> object, option: bool = False) -> int\n",
+            "decorator def d(fn: Callable[dynamic, object], option: bool = False) -> int\n",
             indoc! {"
                 from typing import Callable, overload
                 @overload
@@ -880,7 +880,7 @@ mod tests {
     fn a_mutable_option_default_reaches_the_guard_and_not_the_signature() {
         check_beside_runtime(
             indoc! {"
-                decorator def d(fn: (...) -> object, tags: list[str] = []) -> int:
+                decorator def d(fn: Callable[dynamic, object], tags: list[str] = []) -> int:
                     return len(tags)
             "},
             indoc! {"
@@ -909,7 +909,7 @@ mod tests {
     #[test]
     fn a_lowering_inside_a_mutable_option_default_survives_the_relocation() {
         let out = transpile(
-            "env: str? = None\n\ndecorator def d(fn: (...) -> object, tag: str = env ?? \"b\") -> int:\n    return len(tag)\n",
+            "env: str? = None\n\ndecorator def d(fn: Callable[dynamic, object], tag: str = env ?? \"b\") -> int:\n    return len(tag)\n",
             &Config::test_default(),
         )
         .unwrap();
@@ -932,14 +932,14 @@ mod tests {
     #[test]
     fn a_parameter_modifier_leaves_the_overloads_as_they_were() {
         let plain = transpile(
-            "decorator def d(fn: (...) -> object, tag: str = \"x\") -> int:\n    return 1\n",
+            "decorator def d(fn: Callable[dynamic, object], tag: str = \"x\") -> int:\n    return 1\n",
             &Config::test_default(),
         )
         .unwrap();
         for modified in [
-            "decorator def d(local fn: (...) -> object, tag: str = \"x\") -> int:\n    return 1\n",
-            "decorator def d(once fn: (...) -> object, tag: str = \"x\") -> int:\n    return 1\n",
-            "decorator def d(fn: (...) -> object, context tag: str = \"x\") -> int:\n    return 1\n",
+            "decorator def d(local fn: Callable[dynamic, object], tag: str = \"x\") -> int:\n    return 1\n",
+            "decorator def d(once fn: Callable[dynamic, object], tag: str = \"x\") -> int:\n    return 1\n",
+            "decorator def d(fn: Callable[dynamic, object], context tag: str = \"x\") -> int:\n    return 1\n",
         ] {
             assert_eq!(
                 transpile(modified, &Config::test_default()).unwrap(),
@@ -957,7 +957,7 @@ mod tests {
     fn an_option_declared_context_is_filled_where_there_is_an_argument_list() {
         check(
             indoc! {r#"
-                decorator def d(fn: (...) -> object, context tag: str = "x") -> int:
+                decorator def d(fn: Callable[dynamic, object], context tag: str = "x") -> int:
                     return len(tag)
 
                 context t: str = "hello"
@@ -1003,7 +1003,7 @@ mod tests {
     fn an_unwritten_return_type_reaches_the_overloads() {
         check(
             indoc! {"
-                decorator def d(fn: (...) -> object):
+                decorator def d(fn: Callable[dynamic, object]):
                     return len(str(fn))
             "},
             indoc! {"
@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn a_bodyless_declaration_returns_none() {
         let out = transpile(
-            "decorator def d(fn: (...) -> object)\n",
+            "decorator def d(fn: Callable[dynamic, object])\n",
             &Config::test_default(),
         )
         .unwrap();
@@ -1043,7 +1043,7 @@ mod tests {
     #[test]
     fn a_literal_the_body_returns_widens_in_the_return_type() {
         let out = transpile(
-            "decorator def d(fn: (...) -> object):\n    return 1\n",
+            "decorator def d(fn: Callable[dynamic, object]):\n    return 1\n",
             &Config::test_default(),
         )
         .unwrap();
@@ -1059,7 +1059,7 @@ mod tests {
     fn a_return_type_the_output_could_not_resolve_stays_object() {
         // ty's answer here is an intersection, which python has no spelling for
         let out = transpile(
-            "decorator def d(fn: (...) -> object):\n    assert isinstance(fn, int)\n    return fn\n",
+            "decorator def d(fn: Callable[dynamic, object]):\n    assert isinstance(fn, int)\n    return fn\n",
             &Config::test_default(),
         )
         .unwrap();
@@ -1098,7 +1098,7 @@ mod tests {
     #[test]
     fn a_stub_with_a_body_declares_the_overloads_alone() {
         let out = transpile(
-            "decorator def d(fn: (...) -> object) -> int:\n    return 1\n",
+            "decorator def d(fn: Callable[dynamic, object]) -> int:\n    return 1\n",
             &Config {
                 is_stub: true,
                 ..Config::test_default()

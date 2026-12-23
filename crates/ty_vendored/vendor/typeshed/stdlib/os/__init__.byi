@@ -556,10 +556,10 @@ error = OSError
 
 supports_bytes_environ: bool
 
-supports_dir_fd: set[(...) -> dynamic]
-supports_fd: set[(...) -> dynamic]
-supports_effective_ids: set[(...) -> dynamic]
-supports_follow_symlinks: set[(...) -> dynamic]
+supports_dir_fd: set[Callable[dynamic, dynamic]]
+supports_fd: set[Callable[dynamic, dynamic]]
+supports_effective_ids: set[Callable[dynamic, dynamic]]
+supports_follow_symlinks: set[Callable[dynamic, dynamic]]
 
 if sys.platform != "win32":
     # Unix only
@@ -2499,14 +2499,14 @@ def abort() -> Never:
     """
 
 # These are defined as execl(file, *args) but the first *arg is mandatory.
-def execl(file: StrOrBytesPath, *args: *(StrOrBytesPath, Unpack[tuple[StrOrBytesPath, ...]])) -> Never:
+def execl(file: StrOrBytesPath, *args: *(StrOrBytesPath, *: StrOrBytesPath)) -> Never:
     """execl(file, *args)
 
     Execute the executable file with argument list args, replacing the
     current process.
     """
 
-def execlp(file: StrOrBytesPath, *args: *(StrOrBytesPath, Unpack[tuple[StrOrBytesPath, ...]])) -> Never:
+def execlp(file: StrOrBytesPath, *args: *(StrOrBytesPath, *: StrOrBytesPath)) -> Never:
     """execlp(file, *args)
 
     Execute the executable file (which is searched for along $PATH)
@@ -2514,14 +2514,14 @@ def execlp(file: StrOrBytesPath, *args: *(StrOrBytesPath, Unpack[tuple[StrOrByte
     """
 
 # These are: execle(file, *args, env) but env is pulled from the last element of the args.
-def execle(file: StrOrBytesPath, *args: *(StrOrBytesPath, Unpack[tuple[StrOrBytesPath, ...]], ExecEnv)) -> Never:
+def execle(file: StrOrBytesPath, *args: *(StrOrBytesPath, *: StrOrBytesPath, ExecEnv)) -> Never:
     """execle(file, *args, env)
 
     Execute the executable file with argument list args and
     environment env, replacing the current process.
     """
 
-def execlpe(file: StrOrBytesPath, *args: *(StrOrBytesPath, Unpack[tuple[StrOrBytesPath, ...]], ExecEnv)) -> Never:
+def execlpe(file: StrOrBytesPath, *args: *(StrOrBytesPath, *: StrOrBytesPath, ExecEnv)) -> Never:
     """execlpe(file, *args, env)
 
     Execute the executable file (which is searched for along $PATH)
@@ -2949,7 +2949,7 @@ else:
             env: ExecEnv?,
             /,
             *,
-            file_actions: Sequence[(*: dynamic)]? = (),
+            file_actions: Sequence[(*dynamic)]? = (),
             setpgroup: int? = None,  # None allowed starting in 3.15
             resetids: bool = False,
             setsid: bool = False,
@@ -2989,7 +2989,7 @@ else:
             env: ExecEnv?,
             /,
             *,
-            file_actions: Sequence[(*: dynamic)]? = (),
+            file_actions: Sequence[(*dynamic)]? = (),
             setpgroup: int? = None,  # None allowed starting in 3.15
             resetids: bool = False,
             setsid: bool = False,
@@ -3030,7 +3030,7 @@ else:
             env: ExecEnv?,  # None allowed starting in 3.13
             /,
             *,
-            file_actions: Sequence[(*: dynamic)]? = (),
+            file_actions: Sequence[(*dynamic)]? = (),
             setpgroup: int = ...,
             resetids: bool = False,
             setsid: bool = False,
@@ -3070,7 +3070,7 @@ else:
             env: ExecEnv?,  # None allowed starting in 3.13
             /,
             *,
-            file_actions: Sequence[(*: dynamic)]? = (),
+            file_actions: Sequence[(*dynamic)]? = (),
             setpgroup: int = ...,
             resetids: bool = False,
             setsid: bool = False,
@@ -3111,7 +3111,7 @@ else:
             env: ExecEnv,
             /,
             *,
-            file_actions: Sequence[(*: dynamic)]? = (),
+            file_actions: Sequence[(*dynamic)]? = (),
             setpgroup: int = ...,
             resetids: bool = False,
             setsid: bool = False,
@@ -3150,7 +3150,7 @@ else:
             env: ExecEnv,
             /,
             *,
-            file_actions: Sequence[(*: dynamic)]? = (),
+            file_actions: Sequence[(*dynamic)]? = (),
             setpgroup: int = ...,
             resetids: bool = False,
             setsid: bool = False,
@@ -3316,9 +3316,9 @@ if sys.platform != "win32":
     @builtin_function
     def register_at_fork(
         *,
-        before: (...) -> dynamic? = ...,
-        after_in_parent: (...) -> dynamic? = ...,
-        after_in_child: (...) -> dynamic? = ...,
+        before: Callable[dynamic, dynamic]? = ...,
+        after_in_parent: Callable[dynamic, dynamic]? = ...,
+        after_in_child: Callable[dynamic, dynamic]? = ...,
     ):
         """Register callables to be called when forking a new process.
 

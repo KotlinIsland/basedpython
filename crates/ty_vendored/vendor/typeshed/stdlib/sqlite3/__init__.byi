@@ -255,7 +255,7 @@ private type AdaptedInputData = SqliteData | dynamic
 type _Parameters = SupportsLenAndGetItem[AdaptedInputData] | Mapping[str, AdaptedInputData]
 # Controls the legacy transaction handling mode of sqlite3.
 type _IsolationLevel = "DEFERRED" | "EXCLUSIVE" | "IMMEDIATE"?
-private type RowFactoryOptions = type[Row] | ((Cursor, (*: dynamic)) -> object) | None
+private type RowFactoryOptions = type[Row] | ((Cursor, (*dynamic)) -> object) | None
 
 @type_check_only
 private protocol AnyParamWindowAggregateClass:
@@ -266,8 +266,8 @@ private protocol AnyParamWindowAggregateClass:
 
 @type_check_only
 private protocol WindowAggregateClass:
-    step: (...) -> object
-    inverse: (...) -> object
+    step: Callable[dynamic, object]
+    inverse: Callable[dynamic, object]
     def value(self) -> SqliteData
     def finalize(self) -> SqliteData
 
@@ -436,13 +436,13 @@ class Connection:
 
     if sys.version_info >= (3, 15):
         def create_function(
-            self, name: str, narg: int, func: (...) -> SqliteData?, /, *, deterministic: bool = False
+            self, name: str, narg: int, func: Callable[dynamic, SqliteData]?, /, *, deterministic: bool = False
         ) -> None:
             """Creates a new function."""
 
     else:
         def create_function(
-            self, name: str, narg: int, func: (...) -> SqliteData?, *, deterministic: bool = False
+            self, name: str, narg: int, func: Callable[dynamic, SqliteData]?, *, deterministic: bool = False
         ) -> None:
             """Creates a new function.
 
@@ -713,13 +713,13 @@ final class PrepareProtocol:
 
 @disjoint_base
 class Row(Sequence[dynamic]):
-    def __new__(cls, cursor: Cursor, data: (*: dynamic), /) -> Self
+    def __new__(cls, cursor: Cursor, data: (*dynamic), /) -> Self
     def keys(self) -> list[str]:
         """Returns the keys of the row."""
 
     override def __getitem__(self, key: int | str, /) -> dynamic:
         """Return self[key]."""
-    def __getitem__(self, key: slice[SupportsIndex?], /) -> (*: dynamic)
+    def __getitem__(self, key: slice[SupportsIndex?], /) -> (*dynamic)
 
     override def __hash__(self) -> int
     override def __iter__(self) -> Iterator[dynamic]:

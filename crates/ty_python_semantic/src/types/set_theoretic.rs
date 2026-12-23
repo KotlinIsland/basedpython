@@ -384,7 +384,8 @@ impl<'db> UnionType<'db> {
         builder.build()
     }
 
-    /// Widen tuple unions that acquire new lengths between successive cycle results.
+    /// Widen tuple unions that acquire new lengths, or more runs of unknown length, between
+    /// successive cycle results.
     ///
     /// Normalizing an existing union during cycle recovery does not imply that its tuple lengths
     /// are growing. Compare the results of successive iterations so stable, finite unions keep
@@ -406,15 +407,16 @@ impl<'db> UnionType<'db> {
             Type::Union(union) => union.elements(db),
             ty => std::slice::from_ref(ty),
         };
-        let previous_lengths: Vec<_> = previous_types
-            .iter()
-            .filter_map(|ty| ty.exact_tuple_instance_spec(db).map(|tuple| tuple.len()))
-            .collect();
-        if previous_lengths.is_empty()
-            || !current_types.iter().any(|ty| {
-                ty.exact_tuple_instance_spec(db)
-                    .is_some_and(|tuple| !previous_lengths.contains(&tuple.len()))
-            })
+        let shape = |ty: &Type<'db>| {
+            ty.exact_tuple_instance_spec(db)
+                .map(|tuple| (tuple.len(), tuple.run_part_count(db)))
+        };
+        let previous_shapes: Vec<_> = previous_types.iter().filter_map(shape).collect();
+        if previous_shapes.is_empty()
+            || !current_types
+                .iter()
+                .filter_map(shape)
+                .any(|shape| !previous_shapes.contains(&shape))
         {
             return None;
         }

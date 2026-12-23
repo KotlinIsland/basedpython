@@ -241,10 +241,13 @@ class TypeInfo:
         if "args" not in self._answers:
             answer = _ask("args", type=self._id)
             parameters = answer["parameters"]
-            self._answers["args"] = (
-                ... if parameters is None else list(map(_argument, parameters)),
-                TypeInfo(answer["returns"]),
-            )
+            if parameters is None:
+                parameters = ...
+            elif parameters == "dynamic":
+                parameters = typing.Any
+            else:
+                parameters = list(map(_argument, parameters))
+            self._answers["args"] = (parameters, TypeInfo(answer["returns"]))
         return self._answers["args"]
 
     @property
@@ -1114,11 +1117,9 @@ def _hashed_as(info):
     if found is None and info._get("structural"):
         return "structural"
     named = _class_key(info.module, info.qualname)
-    given = [argument for argument in arguments if argument is not ...]
-    # `list` is a list of anything, and `tuple[()]` is a tuple of nothing
-    if all(repr(argument) == "Unknown" for argument in given) and (
-        given or found is not tuple
-    ):
+    # `list` is a list of anything, `tuple` one of objects and `Sequence` a sequence of them. a
+    # class that takes no arguments has none either, but `tuple[()]` is a tuple of nothing
+    if info._get("bare") or (not arguments and found is not tuple):
         return named
     # an argument that has no hash is no reason to say that the class takes none
     hash(arguments)
@@ -1137,18 +1138,53 @@ def _by_fields(*fields):
     return _made({"k": "fields", "v": encoded})
 
 
+def _by_tuple(*elements):
+    """a tuple as basedpython writes one with a run in it: `(int, *: str)`"""
+    encoded = []
+    for kind, value in elements:
+        if kind == "one":
+            encoded.append(_encode(value))
+        elif kind == "any":
+            encoded.append({"k": "unpack", "v": {"k": "tuple_of", "v": _encode(value)}})
+        else:
+            encoded.append({"k": "unpack", "v": _encode(value)})
+    return _made({"k": "tuple", "v": encoded})
+
+
 def _by_callable(parameters, returns):
-    """a callable as basedpython writes one: `(a: int, *str) -> bool`"""
+    """a callable as basedpython writes one: `(a: int, *: str) -> bool`. `parameters` is `None`
+    for `(...)`, which is any parameter list
+    """
     if parameters is None:
         return _made({"k": "callable", "parameters": None, "returns": _encode(returns)})
     encoded = []
     for kind, name, value in parameters:
-        # `*Xs` with the types of a `*Xs` parameter passes each, and `*int` any number of `int`s
-        if kind == "variadic" and name is None and type(value) is tuple:
+        if kind != "unpacked":
+            encoded.append([kind, name, _encode(value)])
+        # `*Xs` with the types of a `*Xs` parameter passes each
+        elif name is None and type(value) is tuple:
             encoded.extend(["positional", None, _encode(element)] for element in value)
         else:
-            encoded.append([kind, name, _encode(value)])
+            encoded.append(["variadic", name, {"k": "unpack", "v": _encode(value)}])
     return _made({"k": "callable", "parameters": encoded, "returns": _encode(returns)})
+
+
+def _by_unpacked(value):
+    """what the `*` of `*value` unpacks. `*dynamic` is any number of types, which is unchecked"""
+    return (_Unpacked(value),) if value is typing.Any else value
+
+
+def _by_subscript(value, parameters, returns):
+    """`value[parameters, returns]`. `typing` cannot tell the unchecked parameters of
+    `Callable[dynamic, X]` from the one parameter of `Callable[[dynamic], X]`
+    """
+    if parameters is typing.Any and (
+        value is typing.Callable or value is collections.abc.Callable
+    ):
+        return _made(
+            {"k": "callable", "parameters": "dynamic", "returns": _encode(returns)}
+        )
+    return value[parameters, returns]
 
 
 def _bind(binding):
@@ -1302,7 +1338,7 @@ def _encode_form(value, origin, arguments):
     # `tuple[()]` has no arguments either
     if not arguments and not isinstance(value, types.GenericAlias):
         if origin is collections.abc.Callable:
-            return {"k": "callable", "parameters": None, "returns": _encode(typing.Any)}
+            return {"k": "callable", "parameters": None, "returns": _encode(object)}
         return _encode(origin)
     if origin is typing.Literal:
         return {"k": "union", "v": [_encode(argument) for argument in arguments]}
@@ -1405,6 +1441,7 @@ def _evaluate(message):
         "__name__": filename,
         "__file__": message["file"],
         "__by_fields__": _by_fields,
+        "__by_tuple__": _by_tuple,
         "__by_callable__": _by_callable,
         "__by_type_info__": TypeInfo,
         "__by_are_types__": _are_types,
@@ -1414,6 +1451,9 @@ def _evaluate(message):
         "__by_operand__": _Operand,
         "__by_attributes__": _Attributes,
         "__by_items__": _Items,
+        "__by_subscript__": _by_subscript,
+        "__by_unpacked__": _by_unpacked,
+        "dynamic": typing.Any,
     }
     namespace.update(
         {name: _bind(binding) for name, binding in message["names"].items()}

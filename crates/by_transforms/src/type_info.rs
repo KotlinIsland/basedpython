@@ -25,7 +25,9 @@ use ty_python_semantic::types::ide_support::SealedListing;
 use ty_python_semantic::types::repeated_underscore::{
     RepeatedUnderscoreRead, UnderscoreLowering, UnderscoreRefusal,
 };
-use ty_python_semantic::types::type_arguments::{TypeParameterShape, fixed_default};
+use ty_python_semantic::types::type_arguments::{
+    OpenTypeParameter, TypeParameterShape, fixed_default,
+};
 use ty_python_semantic::types::{
     DisplaySettings, DynamicType, KnownClass, KnownInstanceType, NameResolution,
     OptionalWrapperAccess, SpecialFormType, Type, UnpackedKwargs, character,
@@ -726,6 +728,10 @@ pub(crate) trait TypeInfo {
     /// [`SemanticModel::is_read_as_type_form`]
     fn is_read_as_type_form(&self, expr: &Expr) -> bool;
 
+    /// the type parameters `expr` leaves open, where it is a generic written without the type
+    /// arguments it needs, as the `list` of `x: list`
+    fn bare_generic_parameters(&self, expr: &Expr) -> Option<Vec<OpenTypeParameter>>;
+
     /// how a bare name in a class body is emitted, when it names a member the
     /// class declares with a visibility keyword — `y = x + 1` after `private x =
     /// 1`. `None` for any other name
@@ -781,13 +787,6 @@ pub(crate) trait TypeInfo {
     /// what lets the forward lowering emit the stdlib name and the reverse
     /// transform read it back
     fn is_literal_string(&self, expr: &Expr) -> bool;
-
-    /// whether `expr` resolves to a `TypeVarTuple`. a callable's parameter list spells an
-    /// unpacked variadic and an anonymous variadic identically — `(*Ts)` and `(*: T)` both
-    /// parse to `Starred(_)` — so the lowering resolves them the way ty does: a
-    /// `TypeVarTuple` is never a valid annotation for the individual arguments of a
-    /// `*args`, so a starred one can only be an unpack
-    fn is_typevartuple(&self, expr: &Expr) -> bool;
 
     /// whether `expr` is a type alias — a `type` statement's, or a `TypeAliasType` — which below
     /// 3.12 is the `typing_extensions` backport, and cannot be unpacked by a star
@@ -903,26 +902,18 @@ pub(crate) trait TypeInfo {
         subscript: &ruff_python_ast::ExprSubscript,
     ) -> Option<Vec<SubscriptTypeParam>>;
 
+    /// the arguments of `subscript` given to a `ParamSpec`, each a parameter list: the
+    /// `(int, str)` of `A[(int, str), R]` where `class A[P: (...), R]`
+    fn parameter_list_arguments<'a>(
+        &self,
+        subscript: &'a ruff_python_ast::ExprSubscript,
+    ) -> Vec<&'a Expr>;
+
     /// whether subscripting `expr` is a runtime `__getitem__` call rather than
     /// a type specialization, which decides what a keyword subscript on it
     /// lowers to. `false` for a value ty could not resolve — the specialization
     /// reading is the one it also checks
     fn subscript_is_getitem_call(&self, expr: &Expr) -> bool;
-
-    /// the type arguments of `subscript` that write a parameter list as a tuple: each
-    /// parenthesized tuple given to a `ParamSpec`, `(int, str)` in `C[(int, str), R]` with
-    /// `class C[P: (*: *, **: *), R]`. python writes each as a list, `C[[int, str], R]`
-    fn parameter_list_arguments<'a>(
-        &self,
-        subscript: &'a ruff_python_ast::ExprSubscript,
-    ) -> Vec<&'a ExprTuple>;
-
-    /// the `dynamic` or `*` that gives a `ParamSpec` standing alone any parameter list, which
-    /// python writes `...` — see [`SemanticModel::unspecified_parameter_list`]
-    fn unspecified_parameter_list<'a>(
-        &self,
-        subscript: &'a ruff_python_ast::ExprSubscript,
-    ) -> Option<&'a Expr>;
 
     /// how the bare `**X` of a callable arrow expands, resolved by the same classifier the
     /// type checker uses so the lowering can't disagree with it, as every path that reaches `X`
@@ -1599,12 +1590,6 @@ impl TypeInfo for LoweringModel<'_> {
             .is_some_and(ty_python_semantic::types::Type::is_literal_string)
     }
 
-    fn is_typevartuple(&self, expr: &Expr) -> bool {
-        expr.inferred_type(self).is_some_and(
-            |ty| matches!(ty, Type::TypeVar(typevar) if typevar.is_typevartuple(self.db())),
-        )
-    }
-
     fn is_type_alias(&self, expr: &Expr) -> bool {
         // read as a type expression the alias is the `TypeAlias` it names, and read as a value
         // the `TypeAliasType` object python binds
@@ -1771,6 +1756,14 @@ impl TypeInfo for LoweringModel<'_> {
         SemanticModel::is_read_as_type_form(self, expr)
     }
 
+    fn bare_generic_parameters(&self, expr: &Expr) -> Option<Vec<OpenTypeParameter>> {
+        if !self.is_bare_generic(expr) {
+            return None;
+        }
+        expr.inferred_type(self)?
+            .open_type_parameters(self.db(), &self.program_environment())
+    }
+
     fn class_body_member_name(&self, name: &ExprName) -> Option<String> {
         SemanticModel::class_body_member_name(self, name)
     }
@@ -1868,7 +1861,9 @@ impl TypeInfo for LoweringModel<'_> {
         // resolves to `Any`), but not the `Unknown` / Todo dynamics an
         // *unsupported* operation (`A + B` between two classes) resolves to —
         // leave those untouched so ty's own diagnostic stands
-        if ty.is_dynamic() && !matches!(ty, Type::Dynamic(DynamicType::Any)) {
+        if ty.is_type_hole(self.db())
+            || (ty.is_dynamic() && !matches!(ty, Type::Dynamic(DynamicType::Any)))
+        {
             return None;
         }
         // the fold is written where `expr` stands, so a name bound there — a type
@@ -1909,6 +1904,15 @@ impl TypeInfo for LoweringModel<'_> {
         )
     }
 
+    fn parameter_list_arguments<'a>(
+        &self,
+        subscript: &'a ruff_python_ast::ExprSubscript,
+    ) -> Vec<&'a Expr> {
+        self.subscript_type_arguments(subscript)
+            .map(|arguments| arguments.parameter_lists(self.db()))
+            .unwrap_or_default()
+    }
+
     fn unpacked_kwargs(&self, expr: &Expr) -> Reading<Option<UnpackedKwargsLowering>> {
         let readings = unpacked_kwargs_readings(self, expr);
         let Some((first, first_reading)) = readings.first() else {
@@ -1935,26 +1939,6 @@ impl TypeInfo for LoweringModel<'_> {
 
     fn subscript_is_getitem_call(&self, expr: &Expr) -> bool {
         SemanticModel::subscript_is_getitem_call(self, expr)
-    }
-
-    fn parameter_list_arguments<'a>(
-        &self,
-        subscript: &'a ruff_python_ast::ExprSubscript,
-    ) -> Vec<&'a ExprTuple> {
-        // python writes a parameter list as a list, and `A[(int, str)]` is `A[int, str]` to it
-        if !self.file().source_type(self.db()).is_basedpython() {
-            return Vec::new();
-        }
-        self.subscript_type_arguments(subscript)
-            .map(|arguments| arguments.parameter_lists(self.db()))
-            .unwrap_or_default()
-    }
-
-    fn unspecified_parameter_list<'a>(
-        &self,
-        subscript: &'a ruff_python_ast::ExprSubscript,
-    ) -> Option<&'a Expr> {
-        SemanticModel::unspecified_parameter_list(self, subscript)
     }
 
     fn propagate_absent_test(&self, expr: &Expr) -> Option<AbsentTest> {

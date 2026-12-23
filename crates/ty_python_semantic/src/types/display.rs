@@ -25,7 +25,7 @@ use ty_module_resolver::{KnownModule, Module, file_to_module};
 
 use crate::Db;
 use crate::place::{DefinedPlace, Place, builtins_symbol, global_symbol};
-use crate::types::callable::CallableTypeKind;
+use crate::types::callable::{CallableTypeKind, KeywordPack};
 use crate::types::class::{ClassLiteral, ClassType, GenericAlias};
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::function::{FunctionType, OverloadLiteral};
@@ -35,10 +35,12 @@ use crate::types::protocol_class::{InlineProtocolMemberForm, ProtocolInterface};
 use crate::types::recursive::RecursiveType;
 use crate::types::reified_infer::class_subscript_is_refused;
 use crate::types::signatures::{
-    ConcatenateTail, NarrowingGuard, NarrowingGuardKind, Parameter, Parameters, ParametersKind,
-    Signature, SignatureRaises,
+    ConcatenateTail, NarrowingGuard, NarrowingGuardKind, Parameter, ParameterKind, Parameters,
+    ParametersKind, Signature, SignatureRaises,
 };
-use crate::types::tuple::{RepeatedUnit, TupleSpec, VariableLengthTuple, VariableSegment};
+use crate::types::tuple::{
+    RepeatedUnit, TuplePart, TupleSpec, VariableLengthTuple, VariableSegment,
+};
 use crate::types::type_alias::QualifiedTypeAliasName;
 use crate::types::typevar::{BoundTypeVarIdentity, BoundTypeVarInstance, TypeVarInstance};
 use crate::types::visibility::{private_symbols, type_parameter_list_of};
@@ -3178,7 +3180,41 @@ impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
                             .display_with(db, self.env, settings.clone())
                             .fmt_detailed(f)?;
                     }
-                    segment @ (VariableSegment::Homogeneous(_) | VariableSegment::Repeated(_)) => {
+                    VariableSegment::Several(several) => {
+                        let tuple_class = KnownClass::Tuple.to_class_literal(db, self.env);
+                        for (index, part) in several.parts(db).iter().enumerate() {
+                            if index != 0 {
+                                f.write_str(", ")?;
+                            }
+                            match part {
+                                TuplePart::Element(element) => element
+                                    .display_with(db, self.env, settings.clone())
+                                    .fmt_detailed(f)?,
+                                TuplePart::Run(VariableSegment::TypeVarTuple(typevar)) => {
+                                    f.write_char('*')?;
+                                    Type::TypeVar(*typevar)
+                                        .display_with(db, self.env, settings.clone())
+                                        .fmt_detailed(f)?;
+                                }
+                                TuplePart::Run(VariableSegment::Bottom) => {
+                                    f.write_char('*')?;
+                                    display_bottom(f)?;
+                                }
+                                TuplePart::Run(run) => {
+                                    f.write_char('*')?;
+                                    f.with_type(tuple_class).write_str("tuple")?;
+                                    f.write_char('[')?;
+                                    run.element_type(db)
+                                        .display_with(db, self.env, settings.clone())
+                                        .fmt_detailed(f)?;
+                                    f.write_str(", ...]")?;
+                                }
+                            }
+                        }
+                    }
+                    segment @ (VariableSegment::Homogeneous(_)
+                    | VariableSegment::Exact(_)
+                    | VariableSegment::Repeated(_)) => {
                         let variable = segment.element_type(db);
                         if !tuple.prefix_elements().is_empty()
                             || !tuple.suffix_elements().is_empty()
@@ -3214,6 +3250,75 @@ impl<'db> FmtDetailed<'db> for DisplayTuple<'_, 'db> {
 }
 
 impl<'db> DisplayTuple<'_, 'db> {
+    /// basedpython: the run of elements a tuple of unknown length holds, where `any_number_of`
+    /// opens one whose elements all have the same type: `*: int` in a tuple type, and `*=int` in
+    /// the arguments of a `*Ts`
+    fn fmt_run(
+        &self,
+        f: &mut TypeWriter<'_, '_, 'db>,
+        run: VariableSegment<'db>,
+        any_number_of: &str,
+    ) -> fmt::Result {
+        let db = self.db;
+        let env = self.env;
+        let settings = self.settings.singleline();
+        match run {
+            VariableSegment::Homogeneous(_)
+            | VariableSegment::Exact(_)
+            | VariableSegment::Repeated(_) => {
+                // a run whose length is gradual is `*dynamic`, and `*: dynamic` is any number of
+                // gradual elements
+                f.write_str(if run.has_gradual_length(db, env) {
+                    "*"
+                } else {
+                    any_number_of
+                })?;
+                run.element_type(db)
+                    .display_with(db, env, settings)
+                    .fmt_detailed(f)
+            }
+            VariableSegment::TypeVarTuple(typevar) => {
+                f.write_char('*')?;
+                Type::TypeVar(typevar)
+                    .display_with(db, env, settings)
+                    .fmt_detailed(f)
+            }
+            VariableSegment::Several(several) => {
+                for (index, part) in several.parts(db).iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+                    match part {
+                        TuplePart::Element(element) => element
+                            .display_with(db, env, settings.clone())
+                            .fmt_detailed(f)?,
+                        TuplePart::Run(VariableSegment::Repeated(unit)) => {
+                            f.write_str("*(")?;
+                            unit.elements(db)
+                                .display_with(db, env, settings.clone())
+                                .fmt_detailed(f)?;
+                            f.write_str(") * int")?;
+                        }
+                        TuplePart::Run(run) => self.fmt_run(f, *run, any_number_of)?,
+                    }
+                }
+                Ok(())
+            }
+            // the bottom materialization of an unbounded run has no element type to write, so it
+            // is written as the unpacking of the bottom tuple
+            VariableSegment::Bottom => {
+                f.write_char('*')?;
+                f.with_type(Type::SpecialForm(SpecialFormType::Bottom))
+                    .write_str("Bottom")?;
+                f.write_char('[')?;
+                TupleSpec::homogeneous(Type::any())
+                    .display_with(db, env, settings)
+                    .fmt_detailed(f)?;
+                f.write_char(']')
+            }
+        }
+    }
+
     /// basedpython: a tuple whose variable segment repeats a unit, spelled as the
     /// multiplication that produces it:
     ///   (T1, T2) * int
@@ -3305,33 +3410,7 @@ impl<'db> DisplayTuple<'_, 'db> {
                 if !first {
                     f.write_str(", ")?;
                 }
-                match tuple.variable() {
-                    segment @ (VariableSegment::Homogeneous(_) | VariableSegment::Repeated(_)) => {
-                        f.write_str("*: ")?;
-                        segment
-                            .element_type(self.db)
-                            .display_with(self.db, env, self.settings.singleline())
-                            .fmt_detailed(f)?;
-                    }
-                    VariableSegment::TypeVarTuple(typevar) => {
-                        f.write_str("*: ")?;
-                        Type::TypeVar(typevar)
-                            .display_with(self.db, env, self.settings.singleline())
-                            .fmt_detailed(f)?;
-                    }
-                    // the bottom materialization of an unbounded run has no element type to write
-                    // after `*:`, so it is written as the unpacking of the bottom tuple
-                    VariableSegment::Bottom => {
-                        f.write_char('*')?;
-                        f.with_type(Type::SpecialForm(SpecialFormType::Bottom))
-                            .write_str("Bottom")?;
-                        f.write_char('[')?;
-                        TupleSpec::homogeneous(Type::any())
-                            .display_with(self.db, env, self.settings.singleline())
-                            .fmt_detailed(f)?;
-                        f.write_char(']')?;
-                    }
-                }
+                self.fmt_run(f, tuple.variable(), "*: ")?;
                 for suffix in tuple.suffix_elements() {
                     f.write_str(", ")?;
                     suffix
@@ -3995,6 +4074,37 @@ impl<'db> DisplaySpecialization<'_, 'db> {
                             wrote_any = true;
                         }
                     }
+                    // basedpython: a run reads back the way it is written, `A[int, *=str]`
+                    TupleSpec::Variable(variable)
+                        if basedpython_display_enabled()
+                            && !matches!(variable.variable(), VariableSegment::Repeated(_)) =>
+                    {
+                        let settings = self.settings.singleline();
+                        for element in variable.prefix_elements() {
+                            if wrote_any {
+                                f.write_str(", ")?;
+                            }
+                            element
+                                .display_with(db, env, settings.clone())
+                                .fmt_detailed(f)?;
+                            wrote_any = true;
+                        }
+                        if wrote_any {
+                            f.write_str(", ")?;
+                        }
+                        tuple.display_with(db, env, settings.clone()).fmt_run(
+                            f,
+                            variable.variable(),
+                            "*=",
+                        )?;
+                        wrote_any = true;
+                        for element in variable.suffix_elements() {
+                            f.write_str(", ")?;
+                            element
+                                .display_with(db, env, settings.clone())
+                                .fmt_detailed(f)?;
+                        }
+                    }
                     TupleSpec::Variable(_) => {
                         if wrote_any {
                             f.write_str(", ")?;
@@ -4014,9 +4124,9 @@ impl<'db> DisplaySpecialization<'_, 'db> {
             // first, so each reads back as its parameter list instead, which keeps them apart
             if typevar.is_keyword_variadic(self.db)
                 && keyword_packs == 1
-                && let Some(fields) = ty.keyword_pack_fields(self.db)
+                && let Some(KeywordPack { fields, rest }) = ty.keyword_pack(self.db)
             {
-                if fields.is_empty() {
+                if fields.is_empty() && rest.is_none() {
                     if variables.len() == 1 {
                         if wrote_any {
                             f.write_str(", ")?;
@@ -4032,6 +4142,19 @@ impl<'db> DisplaySpecialization<'_, 'db> {
                     }
                     write!(f, "{name}=")?;
                     field_type
+                        .display_with(self.db, env, self.settings.clone())
+                        .fmt_detailed(f)?;
+                    wrote_any = true;
+                }
+                if let Some(rest) = rest {
+                    if wrote_any {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str("**=")?;
+                    if rest.has_starred_annotation() {
+                        f.write_str("**")?;
+                    }
+                    rest.annotated_type()
                         .display_with(self.db, env, self.settings.clone())
                         .fmt_detailed(f)?;
                     wrote_any = true;
@@ -4150,7 +4273,8 @@ impl<'db> FmtDetailed<'db> for DisplayCallableType<'_, 'db> {
         match self.ty.signatures(db).overloads.as_slice() {
             [signature] => {
                 if matches!(self.ty.kind(db), CallableTypeKind::ParamSpecValue) {
-                    if signature.parameters().is_top() {
+                    let is_wrapped = is_displayed_in_top(signature.parameters());
+                    if is_wrapped {
                         f.write_str("Top[")?;
                     }
                     DisplayParameters {
@@ -4160,7 +4284,7 @@ impl<'db> FmtDetailed<'db> for DisplayCallableType<'_, 'db> {
                             .display_with(db, self.env, settings.clone())
                     }
                     .fmt_detailed(f)?;
-                    if signature.parameters().is_top() {
+                    if is_wrapped {
                         f.write_str("]")?;
                     }
                 } else {
@@ -4214,7 +4338,7 @@ impl<'db> Signature<'db> {
             hide_unused_self: self.should_hide_self_from_display(db, env),
         }
         .fmt_detailed(f)?;
-        if self.parameters().is_top() {
+        if is_displayed_in_top(self.parameters()) {
             // The signature starts with `Top[` instead of an opening parenthesis.
             f.write_str(": ")?;
         }
@@ -4358,7 +4482,7 @@ impl<'db> FmtDetailed<'db> for DisplaySignature<'_, 'db> {
         // When we exit this function, write a marker signaling we're ending a signature
         let mut f = f.with_detail(TypeDetail::SignatureEnd);
 
-        if self.parameters.is_top() {
+        if is_displayed_in_top(self.parameters) {
             f.write_str("Top[")?;
         }
 
@@ -4378,6 +4502,30 @@ impl<'db> FmtDetailed<'db> for DisplaySignature<'_, 'db> {
         }
 
         let settings = self.settings.with_generic_context(db, self.generic_context);
+
+        // basedpython: `(...) -> R` is the top callable, so the gradual one is written with what
+        // its parameters are, `Callable[Any, R]`
+        if !is_declaration
+            && !self.settings.hide_return_type
+            && let Some(parameters) = callable_form_parameters(
+                self.parameters,
+                self.generic_context,
+                self.raises,
+                self.narrowing_guards,
+            )
+        {
+            f.with_type(Type::SpecialForm(SpecialFormType::TypingCallable))
+                .write_str("Callable")?;
+            f.write_char('[')?;
+            parameters
+                .display_with(db, env, settings.singleline())
+                .fmt_detailed(&mut f)?;
+            f.write_str(", ")?;
+            self.return_ty
+                .display_with(db, env, settings.singleline())
+                .fmt_detailed(&mut f)?;
+            return f.write_char(']');
+        }
 
         // Display type parameters if present, but only when the caller hasn't
         // already displayed them.
@@ -4546,9 +4694,37 @@ impl<'db> FmtDetailed<'db> for DisplaySignature<'_, 'db> {
     }
 }
 
+/// Whether top parameters are displayed as the top materialization of gradual ones, `Top[(...)]`.
+///
+/// basedpython: `(...)` is the top parameters themselves in a `.by` file
+fn is_displayed_in_top(parameters: &Parameters<'_>) -> bool {
+    parameters.is_top() && !basedpython_display_enabled()
+}
+
+/// basedpython: the type written for the parameters of a gradual callable, for a signature that
+/// `Callable[Any, R]` says everything about
+fn callable_form_parameters<'db>(
+    parameters: &Parameters<'db>,
+    generic_context: Option<&GenericContext<'db>>,
+    raises: Option<Type<'db>>,
+    narrowing_guards: &[NarrowingGuard<'db>],
+) -> Option<Type<'db>> {
+    if !basedpython_display_enabled()
+        || !parameters.is_fully_gradual()
+        || generic_context.is_some()
+        || raises.is_some()
+        || !narrowing_guards.is_empty()
+    {
+        return None;
+    }
+    parameters
+        .variadic()
+        .map(|(_, variadic)| variadic.annotated_type())
+}
+
 impl<'db> DisplaySignature<'_, 'db> {
     fn close_top(&self, f: &mut TypeWriter<'_, '_, 'db>) -> fmt::Result {
-        if self.parameters.is_top() {
+        if is_displayed_in_top(self.parameters) {
             f.write_str("]")?;
         }
         Ok(())
@@ -4687,12 +4863,27 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
                     f.write_str(arg_separator)?;
                 }
 
+                // basedpython: the halves of a gradual pair hold the type each argument is
+                // checked against, and are written as the unpacking that makes them gradual
+                let gradual_star = if basedpython_display_enabled()
+                    && display.parameters.is_gradual()
+                    && parameter.should_annotation_be_displayed()
+                {
+                    match parameter.kind() {
+                        ParameterKind::Variadic { .. } => "*",
+                        ParameterKind::KeywordVariadic { .. } => "**",
+                        _ => "",
+                    }
+                } else {
+                    ""
+                };
+
                 // Write parameter with range tracking
                 let param_name = parameter
                     .display_name()
                     .map_or_default(|name| name.to_string());
                 parameter
-                    .display_with(db, display.env, display.settings.singleline())
+                    .display_with(db, display.env, gradual_star, display.settings.singleline())
                     .fmt_detailed(&mut f.with_detail(TypeDetail::Parameter(param_name)))?;
 
                 after_synthetic_unpack |= is_synthetic_unpack;
@@ -4784,7 +4975,34 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
                 // TODO: Remove `...`, always display all the parameters
                 // Top parameters are displayed the same as gradual parameters, we just wrap the
                 // entire signature in `Top[]`
-                f.write_str("...")?;
+                if self.parameters.is_fully_top() {
+                    f.write_str("...")?;
+                } else if basedpython_display_enabled() {
+                    let fixed: Vec<_> = self
+                        .parameters
+                        .iter()
+                        .filter(|parameter| {
+                            !parameter.is_variadic() && !parameter.is_keyword_variadic()
+                        })
+                        .cloned()
+                        .collect();
+                    display_parameters(self, f, &fixed, arg_separator, false)?;
+                    write!(f, "{arg_separator}*: *, **: *")?;
+                } else {
+                    display_parameters(self, f, self.parameters.as_slice(), arg_separator, false)?;
+                }
+            }
+            // basedpython: `(...)` is the top parameters, so the gradual ones are written out
+            ParametersKind::Gradual
+                if self.parameters.is_fully_gradual() && basedpython_display_enabled() =>
+            {
+                for (index, parameter) in self.parameters.iter().enumerate() {
+                    f.write_str(if index == 0 { "*: *" } else { ", **: **" })?;
+                    parameter
+                        .annotated_type()
+                        .display_with(db, self.env, self.settings.singleline())
+                        .fmt_detailed(f)?;
+                }
             }
             ParametersKind::Gradual if self.parameters.len() == 2 => {
                 // TODO: Remove `...`, always display all the parameters
@@ -4829,12 +5047,14 @@ impl<'db> Parameter<'db> {
         &'a self,
         db: &'db dyn Db,
         env: &'a ProgramEnvironment<'db>,
+        gradual_star: &'static str,
         settings: DisplaySettings<'db>,
     ) -> DisplayParameter<'a, 'db> {
         DisplayParameter {
             param: self,
             db,
             env,
+            gradual_star,
             settings,
         }
     }
@@ -4875,6 +5095,8 @@ struct DisplayParameter<'a, 'db> {
     param: &'a Parameter<'db>,
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
+    /// basedpython: what unpacks the annotation of one half of a gradual pair, if this is one
+    gradual_star: &'static str,
     settings: DisplaySettings<'db>,
 }
 
@@ -4886,6 +5108,17 @@ impl<'db> FmtDetailed<'db> for DisplayParameter<'_, 'db> {
             && self.param.is_variadic()
             && self.param.has_starred_annotation()
         {
+            // basedpython: a run of gradual elements is written as the gradual half it is
+            if basedpython_display_enabled()
+                && let Some(tuple) = self.param.annotated_type().exact_tuple_instance_spec(db)
+                && tuple.is_gradual_run(db, env)
+                && let Some(element) = tuple.variable_element_type(db)
+            {
+                f.write_str("*: *")?;
+                return element
+                    .display_with(db, env, self.settings.clone())
+                    .fmt_detailed(f);
+            }
             if !writes_own_pack_star(db, self.param.annotated_type()) {
                 f.write_str("*")?;
             }
@@ -4925,6 +5158,7 @@ impl<'db> FmtDetailed<'db> for DisplayParameter<'_, 'db> {
                     Some(SomeHoleBound::Unbounded) => {}
                     None => {
                         f.write_str(": ")?;
+                        f.write_str(self.gradual_star)?;
                         if self.param.is_variadic()
                             && self.param.has_starred_annotation()
                             && !writes_own_pack_star(self.db, annotated_type)
@@ -5676,7 +5910,21 @@ fn should_parenthesize_callable_type<'db>(
             return true;
         }
         let overloads = &callable.signatures(db).overloads;
-        overloads.len() == 1 && !overloads[0].parameters().is_top()
+        let [signature] = overloads.as_slice() else {
+            return false;
+        };
+        // basedpython: a gradual callable displays as `Callable[Any, R]`, which is unambiguous too
+        !is_displayed_in_top(signature.parameters())
+            && callable_form_parameters(
+                signature.parameters(),
+                signature.generic_context.as_ref(),
+                match signature.raises {
+                    SignatureRaises::Clause(raises) => Some(raises),
+                    _ => None,
+                },
+                &signature.narrowing_guards,
+            )
+            .is_none()
     } else {
         false
     }

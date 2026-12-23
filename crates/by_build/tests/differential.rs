@@ -53332,7 +53332,7 @@ def own() -> object:
 
 def builtins() -> object:
     return (list[int], dict[str, int], set[int](), frozenset[str], type[int],
-            tuple[int, ...], tuple[int, str], tuple[()])
+            tuple[int, str], tuple[()])
 
 def outside() -> object:
     return (collections.deque[int]([1]), deque[str], collections.OrderedDict[str, int],
@@ -53340,8 +53340,11 @@ def outside() -> object:
 
 def forms() -> object:
     return (typing.Optional[int], typing.Union[int, str], typing.Callable[[int], str],
-            typing.Callable[..., str], typing.List[int], typing.Literal['a', 1, None, -1],
+            typing.List[int], typing.Literal['a', 1, None, -1],
             typing.Annotated[int, len('abc'), {'k': int}])
+
+def unchecked() -> object:
+    return typing.Callable[typing.Any, str]
 
 def called() -> int:
     return Box[int](1).x
@@ -53401,6 +53404,7 @@ def top() -> object:
             "m.builtins()",
             "m.outside()",
             "m.forms()",
+            "m.unchecked()",
             "m.called()",
             "m.stored()",
             "m.passed()",
@@ -53414,7 +53418,7 @@ def top() -> object:
             "m.Box[int].__origin__ is m.Box and m.bare().__origin__ is m.Box",
             "m.Box[int](1).__orig_class__",
         ],
-        &[],
+        &["unchecked"],
     ) else {
         return;
     };
@@ -54362,6 +54366,9 @@ def kind[T](x: T) -> object:
 def boxes_int(x: object) -> bool:
     return x is Box[int]
 
+def holds_int(x: object) -> bool:
+    return x is Held[int]
+
 def holds_object(x: object) -> bool:
     return x is Held[object]
 ";
@@ -54442,7 +54449,7 @@ from lib import Base, Box, Cell, Kelvin, kind
             "Base",
             "kind",
             "boxes_int",
-            "holds_object",
+            "holds_int",
             "subscripted",
             "received",
             "Derived",
@@ -54461,6 +54468,7 @@ asked = [m.solved, m.keyword_solved, m.unpacked_solved, m.in_a_lambda]
 print([f().__orig_class__ for f in asked], m.solved_call())
 print(m.in_a_comprehension()[0].__orig_class__, next(m.yielded()).__orig_class__)
 print(lib.boxes_int(m.solved()), lib.boxes_int(m.keyword_solved()))
+print([f(x) for f in (lib.holds_int, lib.holds_object) for x in (lib.Held[int](1), lib.Held[str]('a'), 1)])
 print(m.subscripted(lib.Cell()), m.received(lambda n, s: s * n))
 print(m.Derived().protected_read(), m.Below().f(1), m.Warm().k.degrees, m.Plain().kept())
 print(m.Names.__orig_bases__, m.Names().get(1) == '')
@@ -54469,6 +54477,7 @@ print(m.Names.__orig_bases__, m.Names().get(1) == '')
 [lib.Box[int], lib.Box[str], lib.Box[int], lib.Box[str]] typing.Literal[2]
 lib.Box[int] lib.Box[float]
 True False
+[True, False, False, True, True, False]
 (1, True) xx
 11 11 3.0 3.0
 (m.Store[ForwardRef('int'), ForwardRef('str')],) True",
@@ -56968,7 +56977,7 @@ def keyed(n: int, names: list[str]) -> object:
 #[test]
 fn a_literal_the_transpiler_leaves_in_a_type_expression_is_lowered() {
     // in a `.by` file `1` is `Literal[1]` and a string is `Literal['a']`, so the ones left as
-    // they are written are `None`, `...` and the arguments of `Literal`
+    // they are written are `None` and the arguments of `Literal`
     agree_leaving(
         "typeliteralsby",
         "\
@@ -56976,7 +56985,7 @@ from typing import Annotated, Any, Callable, Literal, NamedTuple, NewType, TypeA
 
 class Box[T]:
     def kept(self) -> object:
-        return (Box[None], Literal[-1, 'a', None, True, b'x'], tuple[int, ...], Callable[..., None])
+        return (Box[None], Literal[-1, 'a', None, True, b'x'], Callable[[int], None])
 
 def casts(x: Any) -> object:
     return cast(None, x)
