@@ -18,7 +18,7 @@ short for that reason:
 | a `float` subclass read into a `float` place    | keeps its type and its methods       | narrowed to its value                 | a double has nothing to point at; see [runtime](runtime.md#a-float-subclass-read-into-a-place-declared-float)                    |
 | a wrong annotation on non-compiled code         | `TypeError` (soundness checks)       | `TypeError`                           | same mechanism, already shipped                                                                                                  |
 | `__dict__` on an instance                       | present unless `__slots__`           | present, over the whole state         | a real `dict` every write updates, and a `del` of a field removes from                                                           |
-| `if __name__ == "__main__"`                     | n/a                                  | n/a                                   | the entry point is [`main`](../../features/main-function.md)                                                                     |
+| `if __name__ == "__main__"`                     | n/a                                  | n/a                                   | the entry point is [`main`](../../basedpython/features/main-function.md)                                                         |
 | stack depth on deep recursion                   | python's limit                       | python's limit, and the C stack's     | a native frame lives on the stack; see [runtime](runtime.md#how-deep-a-recursion-goes)                                           |
 | `f.__code__` for a compiled function            | the definition's                     | the forwarder's                       | the module publishes a `function` that forwards to the native, and that is its code                                              |
 | `f.__wrapped__` for a compiled function         | absent                               | the interpreted definition            | which is where `inspect` reads the signature, the source and the file from                                                       |
@@ -341,7 +341,7 @@ M0, M1 and M2 are done. what exists:
     keeps the object identical between the two halves. a call that hands the
     boundary the very object the interpreted definition holds as a default is handed
     to that definition too: in `.by` that object is the
-    [marker](../../features/mutable-defaults.md#what-inspectsignature-shows) a call
+    [marker](../../basedpython/features/mutable-defaults.md#what-inspectsignature-shows) a call
     gets from `inspect.signature`, which only the definition's guard reads as the
     argument not given — evaluating the default per call, or raising for a required
     parameter after a defaulted one

@@ -342,7 +342,7 @@ after the passes run, the driver assembles the output in one pass:
     call
 1. `required_imports` prepended (deduped, `from`-imports merged)
 1. `__all__` epilogue appended for a module that binds none itself (see
-    [module exports](../features/export-imports.md))
+    [module exports](../basedpython/features/export-imports.md))
 
 ## source maps
 
@@ -350,7 +350,7 @@ after the passes run, the driver assembles the output in one pass:
 `None` for generated lines), composed from the phase-0 table plus the count of
 generated preamble lines. a line appended after the body is charged to the source
 it runs for, when one place in the source asks for it: each line of the
-[`__main__` guard](../features/main-function.md#the-guards-line) is charged to the
+[`__main__` guard](../basedpython/features/main-function.md#the-guards-line) is charged to the
 line `main` is defined on, and the generated `__all__` is charged to no line. it powers `by run`'s traceback rewriting and the
 `.by` source span on transpiler-error diagnostics. the table is line-level only;
 the byte-accurate, bidirectional design is in
@@ -640,7 +640,7 @@ whole beside the transpile, named as it is with `.json` for `.py`, because the r
 passes it to nothing else: a debugger reading the run directory can learn there of a
 module the program had transpiled again by itself, as it was reloaded, and check the
 answer as it checks an entry of the map. an editor's language server answers
-`by/retranspile` (see [the editor](../features/editor.md#reloading-a-module-of-a-program-run-in-place))
+`by/retranspile` (see [the editor](../basedpython/features/editor.md#reloading-a-module-of-a-program-run-in-place))
 as `by retranspile` answers, for a client reloading a module into the program
 without starting `by` itself. a `.by` added since the run started is transpiled the same
 way, and its answer names the directories above it the checker reads as packages; a file

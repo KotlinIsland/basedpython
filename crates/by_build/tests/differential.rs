@@ -16,9 +16,9 @@
 //! supplying the behaviour of a program ty had already said was wrong, which is
 //! not an expected value for anything. the opt-in `parameters` soundness gate is
 //! what lets the twin enforce the same contract; see
-//! docs/basedpython/development/compilation/index.md.
+//! docs/development/compilation/index.md.
 //!
-//! see docs/basedpython/development/compilation/plan.md#differential-testing
+//! see docs/development/compilation/plan.md#differential-testing
 
 #![expect(
     clippy::print_stderr,
@@ -40010,7 +40010,7 @@ fn a_recursion_through_equality_stops_where_python_stops_it() {
     // with the same message. what the skipped entry costs is one level of headroom, once,
     // in a program that has raised the limit far enough for the stack to run out first —
     // and that is written down in
-    // docs/basedpython/development/compilation/runtime.md#how-deep-a-recursion-goes
+    // docs/development/compilation/runtime.md#how-deep-a-recursion-goes
     agree_python(
         "eqrecursion",
         "\

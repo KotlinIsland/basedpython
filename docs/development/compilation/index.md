@@ -156,7 +156,7 @@ transpiler gains is refused until a lowering makes what it writes
 
 - compiling the standard library or third-party packages. calls out of the unit
     use the python calling convention and are guarded by the
-    [soundness checks](../../features/soundness.md) that already exist
+    [soundness checks](../../basedpython/features/soundness.md) that already exist
 - a JIT. we compile ahead of time, and the ahead-of-time facts are the ones we
     have
 - replacing cpython's object model, allocator, or GC
@@ -181,7 +181,7 @@ a larger interpreted program. the one tier-2 assumption the build makes today is
 on its own: a call to one of a module's own functions is late-bound unless the project
 sets `bind-functions-early` in its `[tool.ty.compile]` table — see
 [runtime](runtime.md#a-module-function-rebound-from-outside). tier 3 requires a current
-[api lockfile](../../features/api-lock.md) — the lockfile stops being only a
+[api lockfile](../../basedpython/features/api-lock.md) — the lockfile stops being only a
 review artifact and becomes the ABI contract. see
 [optimizations](optimizations.md#the-lockfile-as-a-closed-world-boundary)
 
@@ -199,18 +199,18 @@ always defined — it already infers that by dataflow where it can
 the difference is not that mypyc cannot work these facts out; it is that it has
 nowhere to read them from:
 
-| mypyc must infer or give up        | basedpython declares it                                   |
-| ---------------------------------- | --------------------------------------------------------- |
-| integer ranges                     | literal types, `Array[Dim + 1]`                           |
-| always-defined attributes          | `data class`, `init` modifiers                            |
-| whether a value escapes            | `local`, `once`                                           |
-| whether a call can raise           | `raises Never`                                            |
-| the subclass set                   | `sealed`                                                  |
-| the public surface                 | `api.lock`                                                |
-| a precise type for `x = 1`         | `analysis.sound-types`                                    |
-| that `float` is not `int`          | by default                                                |
-| the exact runtime class at a place | [`final T`](../../features/type-modifiers.md#final-t)     |
-| a compile-time constant argument   | [`literal T`](../../features/type-modifiers.md#literal-t) |
+| mypyc must infer or give up        | basedpython declares it                                               |
+| ---------------------------------- | --------------------------------------------------------------------- |
+| integer ranges                     | literal types, `Array[Dim + 1]`                                       |
+| always-defined attributes          | `data class`, `init` modifiers                                        |
+| whether a value escapes            | `local`, `once`                                                       |
+| whether a call can raise           | `raises Never`                                                        |
+| the subclass set                   | `sealed`                                                              |
+| the public surface                 | `api.lock`                                                            |
+| a precise type for `x = 1`         | `analysis.sound-types`                                                |
+| that `float` is not `int`          | by default                                                            |
+| the exact runtime class at a place | [`final T`](../../basedpython/features/type-modifiers.md#final-t)     |
+| a compile-time constant argument   | [`literal T`](../../basedpython/features/type-modifiers.md#literal-t) |
 
 the whole of [optimizations](optimizations.md) is that table, expanded
 

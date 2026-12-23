@@ -293,7 +293,7 @@ the statement erases in both forms. the emitted python keeps the import that
 named the protocol — it may be needed by annotations, and dropping it would
 change the emitted module's own surface — so a package whose `__init__` carries
 rules pays a real import at runtime for a purely static declaration. a
-[lazy import](../features/lazy-imports.md) of the interface is the answer where
+[lazy import](../basedpython/features/lazy-imports.md) of the interface is the answer where
 that matters, and the feature doc should say so rather than leaving it to be
 discovered
 

@@ -39,7 +39,7 @@ standing between a checker bug and a segfault. so it comes with a hard rule:
 > inserted **check**. never a hope
 
 and a pleasant consequence — the positions that need checks are exactly the
-positions [runtime soundness checks](../../features/soundness.md) already
+positions [runtime soundness checks](../../basedpython/features/soundness.md) already
 enumerates:
 
 | soundness position | what it becomes when compiled              |
@@ -89,10 +89,10 @@ three `RType`s exist because basedpython's type system produces facts mypyc's
 does not:
 
 **`RUnion` driven by `sealed`.** a union over a
-[sealed hierarchy](../../features/sealed-classes.md) has a statically complete
+[sealed hierarchy](../../basedpython/features/sealed-classes.md) has a statically complete
 member list, so it becomes a tagged union — a `u8` discriminant plus the widest
 payload — rather than a `PyObject *` with `isinstance` chains. an
-[enum class](../../features/enums.md) is the same thing with nicer syntax:
+[enum class](../../basedpython/features/enums.md) is the same thing with nicer syntax:
 
 ```by
 enum class Shape:
@@ -111,14 +111,14 @@ a `Shape` that never escapes to interpreted code never allocates at all
 
 **`RRange`-annotated integers.** an `i32` carries the interval that justified
 it. the interval comes from a declaration
-([symbolic type operations](../../features/symbolic-type-ops.md)) or from the range pass, and it
+([symbolic type operations](../../basedpython/features/symbolic-type-ops.md)) or from the range pass, and it
 survives into codegen so that overflow checks and bounds checks can be dropped
 individually rather than all-or-nothing
 
 **`RBorrowed`.** a modifier on any boxed `RType` meaning *this register does not
 own a reference*. mypyc infers borrows within a function; here it is also a
 **declared, interprocedural** fact, because
-[`local`](../../features/local-lifetimes.md) says so in the signature
+[`local`](../../basedpython/features/local-lifetimes.md) says so in the signature
 
 **an `exact` bit on `RInstance`**, meaning the value's runtime class is exactly
 this class and not a subclass. it comes either from a `@final` class or from a
@@ -228,15 +228,15 @@ the ops that exist, beyond the arithmetic and control-flow ones above:
 
 the ops that exist because of basedpython:
 
-| op                       | comes from                                             | does                                                           |
-| ------------------------ | ------------------------------------------------------ | -------------------------------------------------------------- |
-| `TagOf` / `SealedSwitch` | `sealed`, `enum class`                                 | read a discriminant; branch on it as a jump table              |
-| `CallInfallible`         | `raises Never`                                         | a call with **no error check emitted after it**                |
-| `StackAlloc`             | `local`, escape analysis                               | allocate an instance in the caller's frame                     |
-| `Borrow` / `EndBorrow`   | `local` parameters                                     | mark a register as non-owning across a call boundary           |
-| `ReifiedArg`             | [reified generics](../../features/reified-generics.md) | pass a type as a runtime value                                 |
-| `AssertRange`            | literal types, the range pass                          | a checked narrowing that later ops may assume                  |
-| `Intrinsic`              | extensions, `Character`, regex                         | a direct call into `by_rt` in place of a python-level polyfill |
+| op                       | comes from                                                         | does                                                           |
+| ------------------------ | ------------------------------------------------------------------ | -------------------------------------------------------------- |
+| `TagOf` / `SealedSwitch` | `sealed`, `enum class`                                             | read a discriminant; branch on it as a jump table              |
+| `CallInfallible`         | `raises Never`                                                     | a call with **no error check emitted after it**                |
+| `StackAlloc`             | `local`, escape analysis                                           | allocate an instance in the caller's frame                     |
+| `Borrow` / `EndBorrow`   | `local` parameters                                                 | mark a register as non-owning across a call boundary           |
+| `ReifiedArg`             | [reified generics](../../basedpython/features/reified-generics.md) | pass a type as a runtime value                                 |
+| `AssertRange`            | literal types, the range pass                                      | a checked narrowing that later ops may assume                  |
+| `Intrinsic`              | extensions, `Character`, regex                                     | a direct call into `by_rt` in place of a python-level polyfill |
 
 `CallInfallible` deserves emphasis: in mypyc-style output, roughly one branch
 per call exists solely to propagate errors. removing it where `raises Never`

@@ -6,7 +6,7 @@
     scripts/native-bench/bench.py --baseline last-week.json
 
 the method it enforces is written up in
-`docs/basedpython/development/compilation/benchmarks.md`. the short version:
+`docs/development/compilation/benchmarks.md`. the short version:
 
 - **the ratio is the measurement.** absolute times on this suite move by a
   factor of four with machine load, so nothing is reported from one build's

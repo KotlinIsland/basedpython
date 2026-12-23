@@ -1,31 +1,31 @@
 # features
 
-the basedpython language reference — one page per feature, each with the
-surface syntax, what it checks, and the python it lowers to
+the basedpython language reference. each feature has a page covering its syntax,
+what is checked, and the python it transpiles to
 
 !!! tip "new here?"
 
     [getting started](../getting-started.md) installs `by` and walks a `.by`
-    file through to running python. this page is the reference you come back to
+    file through to running python
 
 ## python compatibility
 
-`.by` is not a superset of `.py`
+some python source means something different in a `.by` file
 
 <div class="by-index" markdown>
 
-- [differences from python](differences-from-python.md) — every place the same
-    source reads differently
+- [differences from python](differences-from-python.md): every construct that
+    differs
 
 </div>
 
 ## runtime compatibility
 
-what the transpiled python does at runtime, beyond what you wrote
+code the transpiler adds to the python it writes
 
 <div class="by-index" markdown>
 
-- [polyfills](polyfills.md) — write modern python, run it on older interpreters
+- [polyfills](polyfills.md): write modern python, run it on older versions
 - [runtime type-soundness checks](soundness.md)
 
 </div>
@@ -37,75 +37,77 @@ features that apply to a project rather than to a file
 <div class="by-index" markdown>
 
 - [api lockfile (`api.lock`)](api-lock.md)
-- [declared dependencies](dependencies.md) — imports checked against
+- [declared dependencies](dependencies.md): imports checked against
     `pyproject.toml`, and a quick fix that declares them
-- [editor support](editor.md) — postfix templates, completions, inlay hints
+- [editor support](editor.md): postfix templates, completions, inlay hints
     and the outline
-- [the intellij plugin](intellij-plugin.md) — `.by` as a first-class language
-    in PyCharm and IntelliJ IDEA
-- [debugging](debugger.md) — breakpoints and stepping at `.by` lines, and `bpd`
-- [language injection](language-injection.md) — a string that says what
-    language is written inside it
-- [linting](linter.md) — the `BY` rules, and how ruff's own rules read `.by`
+- [the intellij plugin](intellij-plugin.md): `.by` support in PyCharm and
+    IntelliJ IDEA
+- [debugging](debugger.md): breakpoints and stepping at `.by` lines, and `bpd`
+- [language injection](language-injection.md): mark which language a string
+    contains
+- [linting](linter.md): the `BY` rules, and how ruff's own rules read `.by`
     source
-- [unused imports](unused-imports.md) — an import nothing uses, counting the extensions it brings
-    into scope
-- [packages without `__init__.by`](packages.md) — below `src/`, a directory
+- [unused imports](unused-imports.md): report imports that nothing uses, including
+    imports of extensions
+- [packages without `__init__.by`](packages.md): below `src/`, a directory
     holding a module is a package, and the build writes its `__init__.py`
-- [the project server](project-server.md) — `by check` answered out of the
-    language server's warm state
-- [the repl](repl.md) — an interactive session in basedpython, checked as one
+- [the project server](project-server.md): `by check` reusing the results
+    of a running language server
+- [the repl](repl.md): an interactive session in basedpython, checked as one
     module
-- [native compilation](compilation.md) — `by compile` builds native extension
+- [native compilation](compilation.md): `by compile` builds native extension
     modules
 
 </div>
 
 ## standard library
 
-what basedpython's vendored typeshed says that upstream's does not
+where basedpython's standard library stubs differ from typeshed's
 
 <div class="by-index" markdown>
 
-- [typeshed improvements](typeshed.md) — covariant mapping keys, honest `re`
-    groups, precise `functools.cache`, and the rest
+- [typeshed improvements](typeshed.md): covariant mapping keys, optional `re`
+    groups, precise `functools.cache` and others
 
 </div>
 
 ## enhancements that also apply to python
 
-type-checking improvements with no new syntax — they work in `.by` and `.py` files alike
+type checking with no new syntax, which applies to `.by` and `.py` files alike
 
 <div class="by-index" markdown>
 
 - [fluid specializations](fluid-specializations.md)
-- [sound types](sound-types.md) — infer precise types instead of gradual ones
-- [modules checked against their stubs](stub-checking.md) — a module's body held to what its
-    stub declares
-- [precise unsolved type variables](precise-unsolved-typevars.md) — an unsolved type variable is
+- [sound types](sound-types.md): infer precise types instead of gradual ones
+- [modules checked against their stubs](stub-checking.md): a module's body is checked
+    against its stub
+- [precise unsolved type variables](precise-unsolved-typevars.md): an unsolved type variable is
     `Never`, not `Unknown`
-- [precise raising literal operations](precise-raising-literal-operations.md) — `1 / 0` is `Never`,
+- [precise raising literal operations](precise-raising-literal-operations.md): `1 / 0` is `Never`,
     not `float`
-- [lexical return callable type variables](lexical-return-callable-typevars.md) — a type variable
+- [lexical return callable type variables](lexical-return-callable-typevars.md): a type variable
     only a returned callable mentions still belongs to the function
-- [regex group types](regex-groups.md) — type a match from the pattern it came from
-- [boolean conditions](conditions.md) — catch a test that conflates two members, or asks nothing
-- [refutable unpacking](refutable-unpacking.md) — catch `a, b = ...` over a value of unknown length
-- [unused return value](unused-return-value.md) — catch a call whose answer is thrown away
-- [non-terminating functions](non-terminating-functions.md) — catch a return type on a function
-    a loop keeps from ever returning
-- [string formatting](string-formatting.md) — check the format spec, and the value that has no
-    rendering of its own
-- [operator dispatch](operator-dispatch.md) — an operand of the right class reaches the dunder,
-    whatever its type arguments
-- [descriptor overrides](descriptor-overrides.md) — a subclass's `__get__` can't change what an
-    attribute typed as its base reads as
+- [regex group types](regex-groups.md): a match's groups are typed from its pattern
+- [boolean conditions](conditions.md): report a condition that is always true or false, or that
+    treats two different values alike
+- [refutable unpacking](refutable-unpacking.md): report `a, b = ...` over a value of
+    unknown length
+- [unused return value](unused-return-value.md): report a call whose result is discarded
+- [non-terminating functions](non-terminating-functions.md): report a return type on a
+    function that never returns
+- [string formatting](string-formatting.md): check format specs, and report values
+    with no `__str__` or `__format__` of their own
+- [operator dispatch](operator-dispatch.md): check a dunder's operand, which python passes
+    whatever its type
+- [descriptor overrides](descriptor-overrides.md): report a subclass's `__get__` that changes what
+    an attribute typed as its base reads as
 
 </div>
 
 ## type system
 
-what a type is allowed to say
+type syntax, and how types are interpreted
 
 <div class="by-index" markdown>
 
@@ -123,7 +125,7 @@ what a type is allowed to say
 - [infinity and nan float literals](float-literals.md)
 - [literal type promotion](literal-types.md)
 - [template literal types](template-literal-types.md)
-- [integer range types (`LiteralRange[start, stop]`)](range-types.md) — the bounds of an `int`, from
+- [integer range types (`LiteralRange[start, stop]`)](range-types.md): the bounds of an `int`, from
     `range(...)`, arithmetic and comparisons
 - [use-site type modifiers (`literal T`, `final T`)](type-modifiers.md)
 - [symbolic operations in types](symbolic-type-ops.md)
@@ -143,7 +145,7 @@ what a type is allowed to say
 
 ## generics
 
-type parameters — their bounds, their variance, and what survives to runtime
+type parameters, their bounds and variance, and their values at runtime
 
 <div class="by-index" markdown>
 
@@ -201,7 +203,7 @@ syntax inside a function body
 
 <div class="by-index" markdown>
 
-- [context-sensitive resolution](context-sensitive-resolution.md) — `a: Color = Red`
+- [context-sensitive resolution](context-sensitive-resolution.md): `a: Color = Red`
 - [type tests and identity (`is` / `===` / `!==`)](identity-swap.md)
 - [optional chaining (`?.`)](optional-chaining.md)
 - [none-coalesce operator (`??`)](none-coalesce.md)
@@ -211,31 +213,31 @@ syntax inside a function body
 - [`super` keyword](super.md)
 - [tuple member access (`expr.N`)](tuple-index.md)
 - [keyword arguments in subscripts](kw-subscript.md)
-- [flexible keyword argument names](flexible-keyword-names.md) — `f(a.b=1, "x-y"=2)`
-- [destructuring](destructuring.md) — `let`, and patterns in every binding position
+- [flexible keyword argument names](flexible-keyword-names.md): `f(a.b=1, "x-y"=2)`
+- [destructuring](destructuring.md): `let`, and patterns in every binding position
 - [destructuring with `if let`](if-let.md)
-- [starred wildcards in class patterns](class-pattern-star.md) — `case A(x, *_, y)`
+- [starred wildcards in class patterns](class-pattern-star.md): `case A(x, *_, y)`
 - [statement expressions](statement-expressions.md)
-- [anonymous functions](anonymous-functions.md) — `let f = def (x: int) -> int:`
+- [anonymous functions](anonymous-functions.md): `let f = def (x: int) -> int:`
 - [trailing lambda blocks](trailing-lambdas.md)
 - [unpack syntax](unpack-syntax.md)
 - [mutable default arguments](mutable-defaults.md)
-- [unique loop bindings](unique-loop-bindings.md) — a closure captures its own iteration
+- [unique loop bindings](unique-loop-bindings.md): a closure captures the value of its own iteration
 - [dedented triple-quoted strings](dedent-strings.md)
 - [custom string tags](string-tags.md)
-- [strings and characters](character.md) — grapheme-aware `str` api
+- [strings and characters](character.md): grapheme-aware `str` api
 - [repeated `_` parameters](repeated-underscore.md)
 - [lazy imports](lazy-imports.md)
-- [module exports](export-imports.md) — the generated `__all__`, `from x export y` and
+- [module exports](export-imports.md): the generated `__all__`, `from x export y` and
     `from x export *`
-- [static resources](static-resources.md) — `import "data/config.yaml" as config`
-- [extensions](extensions.md) — add members to an existing type, and declare that
+- [static resources](static-resources.md): `import "data/config.yaml" as config`
+- [extensions](extensions.md): add members to an existing type, and declare that
     it conforms to an existing protocol
-- [conversions (`__from__` / `__into__` / `__of__`)](conversions.md) — and
-    discarding a callable's return where the site asked for `None`
-- [frozen container displays](frozen-displays.md) — `{1}` for a `frozenset`
+- [conversions (`__from__` / `__into__` / `__of__`)](conversions.md): also covers
+    passing a callable that returns a value where one returning `None` is expected
+- [frozen container displays](frozen-displays.md): `{1}` for a `frozenset`
 - [context parameters](context-parameters.md)
-- [call sites (`CallSite`)](call-sites.md) — a `context` parameter filled with where the
+- [call sites (`CallSite`)](call-sites.md): a `context` parameter filled with where the
     call is written, for reporting the caller's line or keying state by the call
 - [local lifetimes (`local` / `once`)](local-lifetimes.md)
 - [exception tracking (`raises`)](exceptions.md)
@@ -248,6 +250,6 @@ how the formatter lays basedpython out
 
 <div class="by-index" markdown>
 
-- [assignment alignment](assignment-alignment.md) — line up the `=` of consecutive assignments
+- [assignment alignment](assignment-alignment.md): line up the `=` of consecutive assignments
 
 </div>

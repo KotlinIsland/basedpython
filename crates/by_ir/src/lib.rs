@@ -1,7 +1,7 @@
 //! BIR — the basedpython intermediate representation
 //!
 //! a typed, block-structured register machine that sits between `.by` source and
-//! emitted C. the design is in `docs/basedpython/development/compilation/ir.md`
+//! emitted C. the design is in `docs/development/compilation/ir.md`
 //!
 //! this crate deliberately depends on nothing from the checker: once a fact is
 //! not in BIR, it does not exist, so anything a later pass needs has to be

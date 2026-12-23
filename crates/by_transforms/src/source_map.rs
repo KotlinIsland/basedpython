@@ -278,7 +278,7 @@ impl Table {
 /// or, where it re-emits none, to the line of the construct the edit rewrote
 /// (see `Table`). This is the line-level primitive the run-time traceback
 /// rewriter composes; column-accurate mapping is future work (see
-/// `docs/basedpython/development/sourcemaps.md`).
+/// `docs/development/sourcemaps.md`).
 ///
 /// A line, and not a `\n`. The two only differ at the end of a file that has no
 /// terminator on its last line, and there the difference is the whole thing: that

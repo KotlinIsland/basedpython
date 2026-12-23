@@ -27,19 +27,17 @@ and build it:
 uv build
 ```
 
-that produces a wheel and a source distribution in `dist/`, publishable with
-`uv publish` and installable by anyone, whether or not they have ever heard of
-basedpython
+that writes a wheel and a source distribution to `dist/`, ready for `uv publish`
 
-the wheel needs nothing of basedpython to install. building the source
-distribution needs the backend: uv finds it through the index the source
-distribution's `pyproject.toml` names, and pip when it is given the index, with
+installing the wheel does not need basedpython. installing from the source
+distribution does, to build it. uv finds the backend through the index named in the
+source distribution's `pyproject.toml`. pip has to be given the index, with
 `--extra-index-url https://kotlinisland.github.io/basedpython/simple/` or
 `PIP_EXTRA_INDEX_URL`
 
 ## starting from scratch
 
-`by init` writes a project already shaped this way:
+`by init` writes a project with this configuration:
 
 ```sh
 by init my-library --lib
@@ -52,32 +50,30 @@ my-library/README.md
 my-library/src/my_library/__init__.by
 ```
 
-leave off `--lib` and you get a `main.by` in place of the `__init__.by`, and a
-configured entry point, so `by run` works immediately. below `src/`, a directory
-holding a module is a package without an `__init__.by` (see
+without `--lib`, it writes a `main.by` in place of the `__init__.by` and configures
+the entry point, so `by run` works immediately. a directory below `src/` that holds a
+module is a package even without an `__init__.by` (see
 [packages without `__init__.by`](features/packages.md))
 
-it then runs `uv sync` in the new project, which creates its `.venv` on the python
-`.python-version` names, fetching that python if it isn't installed, and installs the
-project into it, so the first `by init` needs the network. that `.venv` is the
-environment `by run` and `by check` use, unless an activated one comes first (see
-[running on the right python](#running-on-the-right-python)). the sync only adds:
-a `.venv` that is already in the directory is left as it is, and in a uv workspace
-nothing the workspace's environment holds is removed
+`by init` then runs `uv sync` in the new project. that creates a `.venv` with the
+python `.python-version` names, and installs the project into it. it needs the network
+the first time, and downloads the python if it isn't installed. `by run` and
+`by check` use that `.venv`, unless another environment is activated (see
+[running on the right python](#running-on-the-right-python)). an existing `.venv` is
+left as it is, and nothing is removed from a uv workspace's environment
 
-`--no-sync` leaves the environment out. without `uv` on `PATH`, `by init` writes
-nothing and says so. a sync that fails leaves the project written, and `uv sync`
-finishes it once what uv reported is fixed
+`--no-sync` skips the environment. without `uv` on `PATH`, `by init` fails and writes
+nothing. if the sync fails, the project is still written: fix what uv reported and run
+`uv sync`
 
-in a git repository, `by init` also asks whether to set up git's merges of the
-project with [`by merge-driver`](cli-reference.md#by-merge-driver); `--git-merge`
-and `--no-git-merge` answer for a script. `by init --git-merge` in a project that
-is already there sets that up and writes nothing else
+in a git repository, `by init` also asks whether to set up
+[`by merge-driver`](cli-reference.md#by-merge-driver) for the project. pass
+`--git-merge` or `--no-git-merge` to answer in a script. in an existing project,
+`by init --git-merge` sets up the merge driver and writes nothing else
 
 ## what a build produces
 
-`by build` writes the project to `build/` as python. that is the whole project,
-not only its `.by` files:
+`by build` writes the whole project to `build/` as python:
 
 ```text
 src/app/main.by        ->  build/src/app/main.py
@@ -87,29 +83,21 @@ src/app/py.typed       ->  build/src/app/py.typed
 templates/base.html    ->  build/templates/base.html
 ```
 
-a `.by` file is transpiled; everything else is carried across unchanged, to the
-same place, so a path a module works out from its `__file__` leads where it does in
-the project. the module roots stay directories, so the program is started through
-`build/_by_launch.py`, which gives it them on `sys.path` as `by run` does (see
+`.by` files are transpiled. every other file is copied unchanged to the same relative
+path, so paths computed from `__file__` still work. start the program through
+`build/_by_launch.py`, which puts the project's module roots on `sys.path` (see
 [`by build`](cli-reference.md#by-build))
 
-`build/` is a mirror, not a pile: what a previous build wrote and this one did not
-is deleted, so a module you renamed does not go on being importable
+files a previous build wrote that the current one does not are deleted, so a renamed
+module is no longer importable under its old name
 
-a stub stays a stub. `a.byi` builds to `a.pyi`, never to `a.py`, and it holds
-declarations only: a `.pyi` is read by a type checker and never run, so nothing
-that exists for running — a deferred import, the `main` entry point, a runtime
-check, a registration — is written into it
+a stub `a.byi` builds to `a.pyi`. it holds declarations only, without the lazy
+imports, runtime checks and entry point code a transpiled module may have
 
 ### two sources, one module
 
-`main.by` and a hand-written `main.py` are both the module `main`, and a build
-that quietly picked one would disagree with what python imports. so it says so:
-
-```text
-`main.by` and `main.py` both build to `main.py` — they are the same module, so
-one of them has to be renamed
-```
+`main.by` and `main.py` are both the module `main`, so a project with both does not
+build. `by check` reports it as `shadowed-first-party-module`. rename one of them
 
 ## what a wheel carries
 
@@ -122,20 +110,18 @@ app/main.by
 app/by.typed
 ```
 
-the wheel holds the packages of the packaging roots alone, the module roots the
-project declares, or the project root where it declares none, and the
-[namespace packages](features/packages.md#namespace-packages) the project declares
-there: a module outside a package is not shipped, and an import of one from a module the wheel ships, or a
-package two roots provide, is reported by `by check` and refused by `uv build`
-(see [a name a wheel installs differently](features/packages.md#a-name-a-wheel-installs-differently))
+the wheel ships the packages in the project's module roots, or in the project root when
+no module root is configured, along with the
+[namespace packages](features/packages.md#namespace-packages) declared there. a module
+outside a package is not shipped. `by check` reports, and `uv build` refuses, a shipped
+module that imports one, and a package that two roots provide (see
+[a name a wheel installs differently](features/packages.md#a-name-a-wheel-installs-differently))
 
-python only ever imports the `.py`. the `.by` is there for the next basedpython
-project along — see [depending on a basedpython
-library](#depending-on-a-basedpython-library)
+python imports the `.py`. the `.by` is read by basedpython projects that depend on this
+one (see [depending on a basedpython library](#depending-on-a-basedpython-library))
 
-a stub ships the same way: `app/api.byi` goes out beside the `app/api.pyi` built
-from it, and under the marker the `.byi` is the stub a basedpython project reads,
-as the `.by` is the source. a python type checker reads the `.pyi`
+stubs ship the same way: `app/api.byi` goes beside the `app/api.pyi` built from it.
+basedpython projects read the `.byi`, and python type checkers read the `.pyi`
 
 to ship python only:
 
@@ -144,35 +130,39 @@ to ship python only:
 sources = false
 ```
 
-the marker still goes out either way. without the sources there is no `.by` for a
-consumer to prefer, but the marker's contents are what declare which of this
-project's dependencies are part of its interface — see
-[declared dependencies](features/dependencies.md)
+the `by.typed` marker is shipped either way, because it also declares which of the
+project's dependencies are part of its interface (see
+[declared dependencies](features/dependencies.md))
 
 ## choosing what goes in
 
-`build.exclude` keeps files out, `build.include` narrows to a subset, and
-exclusions win over inclusions:
+`src.exclude` leaves files out of the project, so they are not checked, built or shipped:
+
+```toml
+[tool.basedpython.src]
+exclude = ["scripts"]
+```
+
+`build.exclude` leaves out files that the build would copy, such as data files and `.py`
+modules:
 
 ```toml
 [tool.basedpython.build]
-exclude = ["tests", "**/*.snapshot"]
+exclude = ["**/*.snapshot"]
 ```
 
-`src.exclude` already bounds the build — a file the project excludes from itself
-is not part of what it ships — so `build.exclude` is for the things that belong
-in the project but not in the artifact
+a `.by` file that `build.exclude` matches is still transpiled. only its source is left out,
+so use `src.exclude` to keep the module out
 
-a basedpython source or stub an ignore file hides, a `.gitignore` in a git
-repository among them, is no part of the project, as for `by check`: it is not
-built, and neither the wheel nor the source distribution holds it. an import of one
-is reported by `by check` and refused. any other file goes in whatever an ignore
-file says, so a generated `.py` a `.gitignore` names is shipped, and `build.exclude`
-is what keeps one out
+`build.include` copies only the files it matches, and `build.exclude` wins over it. every
+`.by` file is still transpiled
 
-caches, virtual environments, version-control directories, `target`, and the
-output directory itself are excluded to begin with — by `src.exclude`, so a negation
-there takes them back for the build too:
+ignore files such as `.gitignore` apply to `.by` and `.byi` files only. an ignored one
+is not checked, built or shipped, and importing it is an error. any other ignored file
+is still shipped, including a generated `.py`: list it in `build.exclude` to keep it out
+
+caches, virtual environments, version control directories, `target` and the output
+directory are excluded by default. negate a pattern in `src.exclude` to include one:
 
 ```toml
 [tool.basedpython.src]
@@ -198,13 +188,10 @@ exclude = ["**/*.swp"]
 
 ## a wheel for each python
 
-one wheel, lowered to the oldest python the project supports, runs everywhere —
-and that is what `uv build` produces. it also means a reader on 3.13 gets code
-written around 3.9's limits, and a `typing_extensions` dependency they have no
-use for
-
-`by build --wheels` builds one wheel per version instead, each lowered to the
-python it is tagged for:
+`uv build` produces one wheel, lowered to the oldest python the project supports.
+`by build --wheels` builds one wheel per python version, each lowered to the version
+it is tagged for, so newer pythons get newer syntax and fewer `typing_extensions`
+dependencies:
 
 ```sh
 by build --wheels
@@ -219,31 +206,24 @@ dist/lib9-0.3.0-py313-none-any.whl
 dist/lib9-0.3.0-py314-none-any.whl
 ```
 
-an installer picks the best wheel each interpreter can use, and a python with no
-wheel of its own takes the newest one below it — so 3.15 takes the 3.14 wheel,
-and nothing is left uncovered
+an installer picks the newest wheel the interpreter can use, so 3.15 takes the 3.14
+wheel here
 
-the versions come from `requires-python`, up to the newest this release can emit
-for. to ship fewer:
+the versions run from the `requires-python` lower bound to the newest version `by`
+supports. to build fewer:
 
 ```toml
 [tool.basedpython.build]
 wheel-versions = ["3.12", "3.14"]
 ```
 
-`uv` does the packaging, called once per version; `by` runs the loop and checks
-the result. nothing reaches `dist/` unless the whole set built, because a release
-missing one of its wheels hands that interpreter an older one without saying so
+`by build --wheels` needs `uv` on `PATH`. nothing is written to `dist/` unless every
+wheel built. lowering flags such as `--soundness none` apply to every wheel
 
-the lowering flags apply to the whole release. `by build --wheels --soundness none` settles that once and every wheel in the set is lowered with it, so the
-artifacts of one release are lowered alike rather than each wheel answering for
-itself
-
-`dist/` itself is checked too, since that is where a release is published *from*.
-an artifact of this release that this build did not produce — an untagged wheel
-from an earlier `uv build`, or a version no longer built — is refused, because
-`uv publish` takes the directory as it finds it and an untagged wheel outranks
-every wheel that is tagged. remove them and build again
+the build is refused when `dist/` holds another artifact of the same release that this
+build does not produce, such as a wheel from an earlier `uv build`. `uv publish` would
+upload it too, and installers would pick it over the tagged wheels. remove it and build
+again
 
 ## a rust extension
 
@@ -325,23 +305,19 @@ imports the module, keep a compiled copy of it in the package, such as
 
 ## dependencies lowering adds
 
-Building for an older python can put a name in the output that only
-`typing_extensions` has there — `Self` on 3.9, say. The project never asked for
-it, so it cannot have declared it, and a wheel that shipped without it would
-install cleanly and fail on the first import. The build reports what it reached
-for and the wheel declares it:
+output for an older python can import names from `typing_extensions`, such as `Self` on
+3.9. the build then adds the dependency to the wheel:
 
 ```text
 Requires-Dist: typing-extensions>=4.12
 ```
 
-Only when lowering actually needed it. The same project built for a python that
-has the name in its own `typing` gets no such dependency. A project that already
-names the distribution keeps its own constraint
+the dependency is added only when the output needs it, and a project that already
+depends on `typing_extensions` keeps its own constraint
 
 ## a version that lives in the source
 
-declare it dynamic and say where to read it from:
+declare the version as dynamic, and set the file to read `__version__` from:
 
 ```toml
 [project]
@@ -357,12 +333,11 @@ __version__ = "1.4.0"
 
 ## depending on a basedpython library
 
-a python project depends on a basedpython library the way it depends on any
-other. nothing about the dependency is unusual: it is python in the wheel
+a python project uses a basedpython library like any other python package
 
-a *basedpython* project gets more. the `.by` sources travel with the wheel, and
-the `by.typed` marker beside them says they are the authoritative surface — so
-the declarations that have no python spelling survive the trip:
+a basedpython project reads the `.by` sources in the wheel instead of the `.py` files,
+because of the `by.typed` marker beside them. so it also sees declarations python
+cannot express:
 
 ```by
 extension FlowContent:
@@ -373,19 +348,15 @@ def load(path: str) -> Config raises ParseError:
     return Config.parse(read_text(path))
 ```
 
-a consumer reading only the transpiled python sees `load` returning a `Config`.
-a consumer reading the `.by` sees that it raises, and that `card` is available
-on every `FlowContent`
+a python project sees that `load` returns a `Config`. a basedpython project also sees
+that it raises `ParseError`, and that every `FlowContent` has `card`
 
-the marker is per package, and inherited by everything under it. it is the same
-bargain [`py.typed`](https://peps.python.org/pep-0561/) strikes for inline
-annotations: the package declares its own sources authoritative, rather than a
-checker guessing
+the marker applies to its package and everything below it, like
+[`py.typed`](https://peps.python.org/pep-0561/)
 
-the marker also records how the library was lowered. a library built with
-`lowering.compatibility` ships its `protocol`s as `typing.Protocol`s, and a
-project depending on it reads them that way, whatever that project sets for
-itself
+the marker also records whether the library was built with `lowering.compatibility`,
+which lowers a `protocol` to a `typing.Protocol`. a dependent project reads the
+library's protocols accordingly, whatever its own setting is
 
 ## editable installs
 
@@ -393,54 +364,37 @@ itself
 uv sync
 ```
 
-installs the project pointing at `build/` — `by build`'s own output directory, so
-a plain `by build` is what refreshes an editable install. run it after editing, the same way any compiled language
-rebuilds before its changes are visible, a package the build adds included
+installs the project so that it is imported from `build/`. run `by build` after each
+edit to refresh it
 
-an editable install imports what a wheel of the project installs, where the wheel
-installs it: the packages of its packaging roots and the namespace packages it
-declares there, among the installed packages, each from `build/`. that is what
-`by check` asks of an installed project (see
-[a name a wheel installs differently](features/packages.md#a-name-a-wheel-installs-differently)).
-the rest of `build/` mirrors the project too, its tests, its scripts and the modules
-at the top of the project root, but none of it is something an install of the
-project imports, so none of it is importable through one: a top-level `helpers.py`
-of the project is not the `helpers` of the environment, any more than it is once
-the wheel is installed. the install's `.pth` runs an import hook it ships beside it,
-which reads what to import from the build, rather than naming directories of it.
-`by check` of another project with the install in its environment reads the same
-`.pth` and resolves the same names from `build/`, where the hook finds them
+an editable install provides the same packages as the project's wheel. tests, scripts
+and modules at the top of the project root are in `build/` too, but they are not
+importable through the install. `by check` resolves the same names when it checks
+another project whose environment has the editable install
 
 ## a single-module project
 
-a wheel needs at least one importable package. a project whose only module is
-`app.by` at the top level has nothing to package, and the build says so — move
-it to `app/__init__.by` and it builds
+a wheel needs at least one package. a project whose only module is a top-level `app.by`
+is refused: move the module to `app/__init__.by`
 
 ## running on the right python
 
-`by run` uses the project environment — the same one `by check` resolves imports
-against, resolved the same way:
+`by run` uses the first of these it finds:
 
-1. `by run --python`, for one run
-1. the `environment.python` the project configures — and if that names something
-    that is not an environment, `by run` refuses it, the way `by check` does
+1. the `--python` option
+1. the project's `environment.python` setting. it is an error if that is not an
+    environment
 1. an activated virtual environment, a conda environment, or a `.venv` beside the
     project's `pyproject.toml`
 1. `$PYTHON`
 1. `python3` on `PATH`
 
-the check `by run` makes first is against the same python: a package only the
-interpreter `--python` or `$PYTHON` names has installed is found by the check as it
-is by the run, rather than reported as an unresolved import because the project's
-own environment lacks it
+the check `by run` makes before running uses the same python, so it finds the packages
+installed there. `by run` in a subdirectory of the project uses the same environment as
+in the project root
 
-all of it relative to the project, not to where the command was run: `by run` in a
-subdirectory is still this project, uses the project's `.venv`, and builds the
-project's modules
-
-a project that targets a newer python than the interpreter can run is reported
-before anything executes:
+a project that targets a newer python than the interpreter is refused before anything
+runs:
 
 ```text
 this project targets python 3.13, but the interpreter this would run on is 3.9

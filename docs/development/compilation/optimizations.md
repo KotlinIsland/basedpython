@@ -36,7 +36,7 @@ change the design rather than extend it. they are worked out separately in
 
 ## sound types, the enabler
 
-python's [gradual guarantee](../../features/sound-types.md) forces a checker to
+python's [gradual guarantee](../../basedpython/features/sound-types.md) forces a checker to
 infer `Any` for anything unannotated. for a compiler, `Any` means: box it, look
 it up at runtime, check it on the way back in. mypyc spends most of its
 performance ceiling on this, and the only fix available to a mypy user is to
@@ -76,7 +76,7 @@ CPyTagged r2 = g(r1);
 if (r2 == CPY_INT_TAG) goto error;
 ```
 
-[exception tracking](../../features/exceptions.md) makes that check *typed*. a
+[exception tracking](../../basedpython/features/exceptions.md) makes that check *typed*. a
 `raises Never` function cannot fail, so it gets the
 [`native-infallible`](ir.md#calling-conventions) convention and its callers emit
 nothing:
@@ -120,7 +120,7 @@ runtime". mypyc answers it with a compilation-unit heuristic and a pile of
 documented caveats
 
 basedpython already has an artifact that answers it exactly. the
-[api lockfile](../../features/api-lock.md) is a committed, reviewed, line-oriented
+[api lockfile](../../basedpython/features/api-lock.md) is a committed, reviewed, line-oriented
 statement of the public type-level surface. at tier 3 it stops being only a
 review artifact and becomes the **ABI contract**:
 
@@ -153,7 +153,7 @@ everyone else
 
 ## escape analysis that crosses calls
 
-[local lifetimes](../../features/local-lifetimes.md) already implement a static
+[local lifetimes](../../basedpython/features/local-lifetimes.md) already implement a static
 escape analysis, checked by ty today. its purpose is expressing intent, but a
 compiler reads it as something else entirely: a **declared, interprocedural,
 type-checked non-escape proof**
@@ -216,8 +216,8 @@ heap-allocated environment object — becomes frame slots
 
 ## sealed hierarchies become tagged unions
 
-an [enum class](../../features/enums.md) is an algebraic sum type whose variants
-subclass the enum, and a [sealed class](../../features/sealed-classes.md)
+an [enum class](../../basedpython/features/enums.md) is an algebraic sum type whose variants
+subclass the enum, and a [sealed class](../../basedpython/features/sealed-classes.md)
 publishes the complete subclass set. compiled, that is a discriminated union:
 
 ```by
@@ -259,7 +259,7 @@ is worth designing the sealed representation to be reusable now
 ## monomorphization
 
 standard python erases type parameters, so mypyc compiles one boxed body per
-generic function. [reified generics](../../features/reified-generics.md) make the
+generic function. [reified generics](../../basedpython/features/reified-generics.md) make the
 type argument a real runtime value, and — more usefully for a compiler — make
 the instantiation **syntactically explicit at the call site**:
 
@@ -286,7 +286,7 @@ policy, because monomorphization is how compilers get slow:
 - the erased body is **always** emitted, so cross-unit and interpreted callers
     have something to call, and so the cap is never a correctness cliff
 
-[type mappings](../../features/type-mappings.md) are the ideal case: `T in (int, float)`
+[type mappings](../../basedpython/features/type-mappings.md) are the ideal case: `T in (int, float)`
 bounds the instantiation set to two, statically, with no call-site analysis needed at
 all
 
@@ -304,8 +304,8 @@ mypyc's [future work](https://github.com/python/mypy/blob/master/mypyc/doc/futur
 asks for integer range analysis, to pick untagged representations, skip overflow
 checks, and remove index checks. it is an inference problem there. basedpython
 already carries part of the answer in the annotations, through
-[literal types](../../features/literal-types.md),
-[symbolic type operations](../../features/symbolic-type-ops.md), and integer
+[literal types](../../basedpython/features/literal-types.md),
+[symbolic type operations](../../basedpython/features/symbolic-type-ops.md), and integer
 type parameters:
 
 ```by
@@ -341,7 +341,7 @@ def get[N: int](a: Array[N], i: int < N) -> Element: ...   # proposed, does not 
 that turns a bounds check into a static proof, which is the single most valuable
 thing range analysis can do for numeric loops — a per-element bounds check is
 what blocks vectorization. the type system already has the pieces
-([bound ranges](../../features/bound-ranges.md) for two-ended bounds, symbolic
+([bound ranges](../../basedpython/features/bound-ranges.md) for two-ended bounds, symbolic
 operations for the arithmetic); what is missing is the surface syntax and the
 comparison-as-bound semantics. it is worth designing as a language feature on
 its own merits, and the compiler is the reason to prioritize it
@@ -353,7 +353,7 @@ python's typing spec special-cases `float` to mean `int | float`. so mypy sees
 branch and a conversion at every use, and a boxed representation for anything
 stored
 
-[basedpython does not do this](../../features/no-number-promotions.md). in a
+[basedpython does not do this](../../basedpython/features/no-number-promotions.md). in a
 `.by` file `float` is exactly `float`:
 
 | `x: float` under        | representation                               |
@@ -368,7 +368,7 @@ language already made for clarity, and the compiler just gets to keep it
 
 ## trailing lambdas are inline functions
 
-a [trailing lambda](../../features/trailing-lambdas.md) block binds exactly one
+a [trailing lambda](../../basedpython/features/trailing-lambdas.md) block binds exactly one
 argument, and its parameter can be declared `local` or `once` in the callee's
 signature — which constrains what the block may do with the receiver:
 
@@ -394,8 +394,8 @@ keyword and we can derive it from `local` / `once`
 
 ## narrowing is a proof
 
-ty's narrowing already produces [intersections](../../features/intersection.md)
-and [negations](../../features/not-type.md). a compiler reads them as removed
+ty's narrowing already produces [intersections](../../basedpython/features/intersection.md)
+and [negations](../../basedpython/features/not-type.md). a compiler reads them as removed
 checks:
 
 | after narrowing       | what the compiler drops                        |
@@ -405,7 +405,7 @@ checks:
 | `A & B` on a protocol | the structural lookup — both members are known |
 | a `sealed` match arm  | the discriminant is a constant in the arm      |
 
-[parametric type tests](../../features/parametric-type-tests.md) go further: an
+[parametric type tests](../../basedpython/features/parametric-type-tests.md) go further: an
 `is list[int]` check that ty accepts as reifying `T` gives the branch a concrete
 element representation, so the container read inside it is unboxed
 
@@ -467,7 +467,7 @@ is the condition that makes its failure unobservable
 
 ### regex shapes
 
-[regex group types](../../features/regex-groups.md) mean the pattern is parsed
+[regex group types](../../basedpython/features/regex-groups.md) mean the pattern is parsed
 at check time and its group structure is statically known. when the pattern is a
 literal, we can go further and **compile the pattern itself** into the extension:
 `m.group(1)` becomes a struct field read on a match object with a fixed layout,
@@ -484,10 +484,10 @@ assignment. it lists "always defined attributes" as future work
 
 basedpython gets it from declarations:
 
-- a [`data class`](../../features/modifiers.md) already emits `slots=True` and a
+- a [`data class`](../../basedpython/features/modifiers.md) already emits `slots=True` and a
     generated `__init__` that assigns every field — every attribute is always
     defined, so the bitfield and its check disappear
-- [`init` method modifiers](../../features/init-method.md) declare and assign in
+- [`init` method modifiers](../../basedpython/features/init-method.md) declare and assign in
     one place, with the same consequence
 - a `private` field is name-mangled and cannot be assigned from outside, so its
     definedness is a whole-class property rather than a per-instance one

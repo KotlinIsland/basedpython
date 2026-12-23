@@ -47,7 +47,7 @@ type def Widen[X: int]:      # `Widen[str]` is an ordinary invalid-argument erro
 ```
 
 variadics and keyword type arguments map onto the corresponding parameter kinds,
-reusing [keyword subscripts](../features/kw-subscript.md):
+reusing [keyword subscripts](../basedpython/features/kw-subscript.md):
 
 ```by
 type def Shape[T, *Dims, order: str = "c"]: ...
@@ -145,7 +145,7 @@ def f2[Dim: int]() -> Pad[Dim + 4]     # deferred, nothing runs
 
 `Dim + 4` is a symbolic operation whose reduced form is `int`. checking the
 `literal int` bound against that reduced form would reject `f2`, which must be
-legal — the whole point of [symbolic operations](../features/symbolic-type-ops.md)
+legal — the whole point of [symbolic operations](../basedpython/features/symbolic-type-ops.md)
 is that `Dim + 4` folds to `Literal[7]` once `Dim` is `Literal[3]`. so the rule
 is the one the existing machinery already implies:
 
@@ -168,7 +168,7 @@ the specialization that broke it — or it will be unreadable
 - variance markers (`in`/`out`) are rejected on a `type def` parameter. a type
     function has no variance to declare — `F[A]` and `F[B]` are unrelated until
     both reduce — so accepting the syntax would be a lie
-- [separators](../features/type-param-separators.md) (`/`, `*`) work, since the
+- [separators](../basedpython/features/type-param-separators.md) (`/`, `*`) work, since the
     parameter list really is a parameter list
 
 ## when a type function runs
@@ -185,7 +185,7 @@ def push[T](xs: list[T], x: T) -> F[T]:  # `F[T]` is not evaluated here
 push([1], 2)                             # `F[Literal[1] | Literal[2]]` → evaluated → int
 ```
 
-this is exactly the existing [symbolic type operation](../features/symbolic-type-ops.md)
+this is exactly the existing [symbolic type operation](../basedpython/features/symbolic-type-ops.md)
 machinery: `DeferredType` already keeps `Dim + 1` symbolic until a specialization
 substitutes `Dim`, and already re-runs the fold on substitution. a type-function
 application is one more `DeferredOperation` variant, with two differences from the
@@ -582,7 +582,7 @@ that can fail. the type function plays the constraint's part
 
 ### the cheaper 80%
 
-[explicit type application](../features/reified-generics.md) already exists, and
+[explicit type application](../basedpython/features/reified-generics.md) already exists, and
 covers the checkable-contract case with no context plumbing, no cycles and no
 per-call-site signatures:
 
@@ -670,7 +670,7 @@ would delete outright
 note the module-level consequence: the worker **imports the defining module** to
 get at the function, so that module's import side effects run. keeping type
 functions in cheap-to-import modules is a documented recommendation, and
-[lazy imports](../features/lazy-imports.md) already help
+[lazy imports](../basedpython/features/lazy-imports.md) already help
 
 ## configuration
 

@@ -15,7 +15,7 @@ takes its source as written, while the interpreted and mypyc builds run the
 python `by transpile` lowers it to, produced outside every clock
 
 the method, the guardrails and the reason for every benchmark in the set are in
-[the docs](../../docs/basedpython/development/compilation/benchmarks.md). read
+[the docs](../../docs/development/compilation/benchmarks.md). read
 that before changing anything here, and before quoting a number out of it
 
 `--python` takes anything `uv python find` accepts, including a free-threaded

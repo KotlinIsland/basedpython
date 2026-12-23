@@ -3,7 +3,7 @@
  * header-only on purpose: every operation here is a few instructions whose whole
  * value is that it inlines into generated code, and a separately compiled library
  * could only inline through cross-language LTO. see
- * docs/basedpython/development/compilation/technology.md
+ * docs/development/compilation/technology.md
  *
  * ## ownership
  *

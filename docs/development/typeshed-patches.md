@@ -113,7 +113,7 @@ the transform that strips python's redundant grouping)
 `optional-marker` is that case: `T | None` → `T?` is an ordinary reverse
 transform, and it is written once, in `by_transforms`. the patch is a four-line
 adapter over
-[`by_transforms::optional_marker_edits`](../../../crates/by_transforms/src/lib.rs),
+[`by_transforms::optional_marker_edits`](../../crates/by_transforms/src/lib.rs),
 which runs that single transform and hands back its edits. it ignores the
 `parsed` module it is given and works from `source` alone, because the transform
 does its own parse — and it needs to, since the rule turns on a question the

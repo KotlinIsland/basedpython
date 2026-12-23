@@ -22,15 +22,12 @@ main = "app.cli"
 override-raise = "ignore"
 ```
 
-a project has one configuration, not one per command: `by check`, `by run` and
-`by build` all read the same options
+`by check`, `by run`, `by build` and the other commands all read the same options
 
 ## experimental features
 
-a feature under `[experimental]` is still being designed. it is off unless the
-project asks for it by name, and it may change or be withdrawn without the
-deprecation period a settled feature gets — opting in says you would rather have
-the feature than that guarantee:
+a feature under `[experimental]` is off unless the project turns it on by name. it
+may change or be removed without a deprecation period:
 
 ```toml
 # basedpython.toml
@@ -43,12 +40,9 @@ module-api = true
 | `module-api`   | [`implements` declarations](features/module-api.md) are enforced |
 | `build-stamps` | a [`build:` block](features/build-stamps.md) declares stamps     |
 
-the opt-in is per project, not per file: an experimental feature is a language
-feature, and a module's meaning cannot depend on which file is asking about it. so
-`[[overrides]]` does not read this section
+the setting applies to the whole project: `[[overrides]]` does not read this section
 
-writing an experimental construct without opting in is an error rather than a
-no-op, so nothing silently does nothing
+using an experimental construct without turning it on is an error
 
 ## the preset
 
@@ -60,11 +54,10 @@ type-checking-preset = "ty-compatible"
 
 | preset          | what it means                                                                                                |
 | --------------- | ------------------------------------------------------------------------------------------------------------ |
-| `strict`        | every diagnostic is enabled, and every analysis option that buys soundness is on. this is the default        |
+| `strict`        | basedpython's diagnostics and its stricter analysis options are on. this is the default                      |
 | `ty-compatible` | [ty](https://github.com/astral-sh/ty)'s own defaults: basedpython's diagnostics and analysis options are off |
 
-a preset is a starting point, not a straitjacket — `rules` and `analysis` are still
-read, and both still win over it:
+`rules` and `analysis` settings win over the preset:
 
 ```toml
 type-checking-preset = "ty-compatible"
@@ -74,10 +67,9 @@ type-checking-preset = "ty-compatible"
 precise-unsolved-typevars = true
 ```
 
-the one thing a preset does that no other option can undo is decide which diagnostics
-exist at all. a basedpython-only rule is absent under `ty-compatible`, so naming it in
-`rules` is reported the same way a misspelled rule is, and `rules = { all = "error" }`
-does not resurrect it
+the preset also decides which diagnostics exist. a basedpython-only rule does not exist
+under `ty-compatible`: naming it in `rules` is reported as an unknown rule, and
+`rules = { all = "error" }` does not turn it on
 
 ## option groups
 
@@ -85,13 +77,17 @@ does not resurrect it
 | ------------- | -------------------------------------------------------------------------------- |
 | `environment` | the python version, platform, and where to find dependencies                     |
 | `src`         | which files belong to the project (`include`, `exclude`, `respect-ignore-files`) |
-| `rules`       | the severity of each diagnostic — `ignore`, `warn` or `error`                    |
+| `rules`       | the severity of each diagnostic: `ignore`, `warn` or `error`                     |
 | `analysis`    | how types are inferred, including the basedpython-only strictness switches       |
 | `terminal`    | diagnostic output format, and whether warnings fail the run                      |
 | `run`         | the project entry point for [`by run`](cli-reference.md#by-run)                  |
+| `build`       | what a build and a wheel hold (see [packaging](packaging.md))                    |
+| `lowering`    | how the transpiler writes some constructs as python                              |
+| `compile`     | what [native compilation](features/compilation.md) may assume                    |
+| `editor`      | editor behaviour                                                                 |
 | `overrides`   | per-path variations of `rules` and `analysis`                                    |
 
-individual options are documented with the feature they belong to — for example
+individual options are documented with the feature they belong to, for example
 [`analysis.sound-types`](features/sound-types.md),
 [`analysis.precise-unsolved-typevars`](features/precise-unsolved-typevars.md) and
 [`rules.override-raise`](features/exceptions.md#overrides). `by check --help`
@@ -106,8 +102,8 @@ migration
 
 where both appear, basedpython's name wins:
 
-- a `basedpython.toml` supersedes a `ty.toml` in the same directory — the whole
-    file, not option by option. the ignored file is named in a warning
+- a `basedpython.toml` replaces a `ty.toml` in the same directory as a whole. a
+    warning names the ignored file
 - within one `pyproject.toml`, `[tool.basedpython]` beats `[tool.ty]` option by
     option, so the two sections can be mixed
 
@@ -115,15 +111,14 @@ where both appear, basedpython's name wins:
 
 for a given project, highest precedence first:
 
-1. command line options — `--python-version`, `--error`, `--config KEY=VALUE`
+1. command line options, such as `--python-version`, `--error` and `--config KEY=VALUE`
 1. the file given to `--config-file`, which replaces the project's own configuration
 1. the project's `basedpython.toml`, else its `ty.toml`, else its `pyproject.toml` sections
 1. the [user-level configuration](#user-level-configuration)
 
-a configuration file supersedes the `pyproject.toml` *sections*, but the
-`[project]` table is still read — the project keeps its name, and a
-`requires-python` lower bound still supplies the python version when
-`environment.python-version` is unset
+where a configuration file replaces the `pyproject.toml` sections, the `[project]`
+table is still read: the project keeps its name, and the `requires-python` lower
+bound still supplies the python version when `environment.python-version` is unset
 
 ## project discovery
 
@@ -133,8 +128,8 @@ a `basedpython.toml`, a `ty.toml`, or a `pyproject.toml` with a
 directory with any `pyproject.toml`, and failing that the path itself, checked
 with default options
 
-a nested package with its own configuration is therefore its own project, and is
-not governed by the configuration above it
+a nested package with its own configuration is its own project, and does not read
+the configuration above it
 
 ## user-level configuration
 
@@ -150,9 +145,8 @@ directory is read as a fallback. any project setting beats it
 
 ## per-path overrides
 
-an override applies `rules` and `analysis` settings to the files it matches,
-which is how a strictness option is relaxed for the part of a project that is
-not ready for it yet:
+an override applies `rules` and `analysis` settings to the files it matches. use one
+to turn a strict option on or off for part of a project:
 
 ```toml
 [analysis]
@@ -165,7 +159,7 @@ include = ["src/core/**"]
 sound-types = true
 ```
 
-an override varies `rules` and `analysis`, never the preset those start from
+an override cannot set the preset
 
 `include` defaults to everything and `exclude` to nothing; within one override
 `exclude` wins. later overrides beat earlier ones, and all of them beat the

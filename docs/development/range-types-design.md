@@ -239,7 +239,7 @@ the arithmetic folds sit with the int literal folds in `literal_binary_op` /
 folds sit both in `infer_binary_type_comparison_inner` and in
 `fold_literal_rich_comparison` (`infer/comparisons.rs`), the second copy that
 type expressions use. so they apply in value expressions and, through
-[symbolic type ops](../features/symbolic-type-ops.md), in type expressions too:
+[symbolic type ops](../basedpython/features/symbolic-type-ops.md), in type expressions too:
 `x: LiteralRange[0, 10] + 1` is `LiteralRange[1, 11]`
 
 ### arithmetic

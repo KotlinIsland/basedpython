@@ -7,7 +7,7 @@
 //! `TypeVar(...)` + `Generic[...]` form, where typevars appear as plain name
 //! references in class bases and method signatures
 //!
-//! see `docs/basedpython/development/typeshed-patches.md` for the full design
+//! see `docs/development/typeshed-patches.md` for the full design
 //! and the ongoing typeshed sync workflow
 
 pub mod patches;

@@ -343,7 +343,7 @@ setup(ext_modules=bycompile(["src/app/hot.by"]))
 the extension embeds its own transpiled python as the interpreted fallback, so it
 needs whatever that python needs at import time. that turns out to be nothing
 extra, but only because the transpiler is configured the same way `by build`
-configures it: the [lazy-import pass](../../features/lazy-imports.md) binds
+configures it: the [lazy-import pass](../../basedpython/features/lazy-imports.md) binds
 `JustFloat = float` locally rather than emitting a `from ty_extensions import …`
 that has no module behind it
 
@@ -368,7 +368,7 @@ just the declined ones
 
 mypyc's most-cited wart is that `if __name__ == "__main__":` cannot work in a
 compiled module, so `python -m mod` breaks. basedpython's entry point is already
-[a `main` function](../../features/main-function.md), not a `__name__` guard, so
+[a `main` function](../../basedpython/features/main-function.md), not a `__name__` guard, so
 `by compile` emits a console-script shim that imports the extension and calls
 `main()` with the parsed arguments. the wart is designed out rather than
 documented around

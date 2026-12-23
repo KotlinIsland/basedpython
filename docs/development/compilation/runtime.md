@@ -28,7 +28,7 @@ typedef struct {
 
 attribute access is a field read at a compile-time offset, not two dict lookups.
 this is the same trade `__slots__` makes, and basedpython already emits
-`slots=True` for [`data class`](../../features/modifiers.md), so for the most
+`slots=True` for [`data class`](../../basedpython/features/modifiers.md), so for the most
 common class form the semantics are unchanged
 
 #### what the layout is made of
@@ -578,7 +578,7 @@ the elements, retires 15% more instructions for it (10.2M to 11.7M a call), and 
 
 - **`float`** is an unboxed `double` wherever it is not stored in an
     `object`-typed slot. `.by`'s
-    [exact float typing](../../features/no-number-promotions.md) means no
+    [exact float typing](../../basedpython/features/no-number-promotions.md) means no
     int-check guards
 - **`str`** stays a `PyUnicodeObject`, with direct access to its internal
     representation for length, indexing, and comparison. grapheme-level
@@ -588,7 +588,7 @@ the elements, retires 15% more instructions for it (10.2M to 11.7M a call), and 
     inside compiled code may be a `u32` code point plus a cluster length, boxed
     only when it escapes
 - **fixed-length tuples** are unboxed C structs. `(count: int, total: int)` — an
-    [anonymous named tuple](../../features/anonymous-named-tuple.md) — is two
+    [anonymous named tuple](../../basedpython/features/anonymous-named-tuple.md) — is two
     machine words in registers, not an allocation. variable-length `tuple[T, ...]`
     stays a real tuple object
 
@@ -680,7 +680,7 @@ a compiled module's `PyInit_` function, in order:
 1. execute module-level statements as compiled code
 1. publish the module namespace
 
-module-level `let` bindings are [`Final`](../../features/modifiers.md), so they
+module-level `let` bindings are [`Final`](../../basedpython/features/modifiers.md), so they
 are early-bound: a reference from a compiled function reads a static slot rather
 than doing a namespace lookup
 
@@ -1132,7 +1132,7 @@ the boundary is symmetric and both directions are guarded
 **calling out** — into the stdlib, a third-party package, or an interpreted
 module — uses the `python` convention: box the arguments, call, then check the
 result against its declared type. that check is not new machinery; it is the
-`generic-calls` / `returns` [soundness check](../../features/soundness.md) the
+`generic-calls` / `returns` [soundness check](../../basedpython/features/soundness.md) the
 transpiled build already inserts. the pleasant consequence is that a wrong
 typeshed annotation produces the same `TypeError` in both builds
 
@@ -2135,7 +2135,7 @@ Own.__parameters__  # python: (); compiled: (T,)
 
 the interpreted build checks a value whose type nothing verified where it meets a
 declared type — an `Any`, a generic call's result, an element read out of a container —
-and a compiled module makes each of those [soundness checks](../../features/soundness.md)
+and a compiled module makes each of those [soundness checks](../../basedpython/features/soundness.md)
 in the same place, against the same classes, raising the same `TypeError`. a check the
 value's own representation already proves is not made again: an element unboxed out of a
 `list[int]` passed the unbox's own test, and one that fails it is refused by the module's

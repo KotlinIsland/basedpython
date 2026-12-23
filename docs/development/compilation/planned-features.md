@@ -66,7 +66,7 @@ compiler may not treat `final` as a proof**
 this is the [representation invariant](ir.md#the-representation-invariant) doing
 its job rather than a flaw: exactness is narrowing, narrowing needs a proof or a
 check, and the gradual edge has no proof. the check goes at the existing
-`arguments` / `assignments` [soundness positions](../../features/soundness.md)
+`arguments` / `assignments` [soundness positions](../../basedpython/features/soundness.md)
 
 the pleasant part is that the check `final` needs is *cheaper* than the one it
 replaces. a subtype check walks the MRO; an exactness check is one pointer
@@ -222,7 +222,7 @@ the instance immutable in its `T` slot, which feeds
 
 this is the sharpest single win available anywhere in this design
 
-[parametric type tests](../../features/parametric-type-tests.md) fall back, for
+[parametric type tests](../../basedpython/features/parametric-type-tests.md) fall back, for
 an undecidable user-generic target, to reading the value's `__orig_class__` — an
 attribute lookup, a tuple index, and a type comparison. under `single`, the same
 question is answered by the witness:
@@ -237,7 +237,7 @@ CPyTagged_CheckShort(((BoxObject *)x)->witness)     /* one load, one test */
 ```
 
 and the win compounds backwards into construction. `__orig_class__` is stamped by
-routing the call through `A[int](…)`, which [type reification](../../features/type-reification.md)
+routing the call through `A[int](…)`, which [type reification](../../basedpython/features/type-reification.md)
 emits for every inferred specialization. if no test needs the stamp, the
 construction does not need to pay for it
 
@@ -320,7 +320,7 @@ this one is not a feature, it is an interaction, and it is the most likely of
 anything here to produce a wrong answer rather than a slow one
 
 a register's `RType` is fixed for its whole live range. a
-[fluid specialization](../../features/fluid-specializations.md) is not:
+[fluid specialization](../../basedpython/features/fluid-specializations.md) is not:
 
 ```by
 a = A(1)        # A[int]

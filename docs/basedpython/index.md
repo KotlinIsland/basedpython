@@ -1,18 +1,22 @@
 # basedpython
 
 <p class="by-tagline" markdown>
-a python-like language that transpiles to pure python — sum types, extensions,
-optional chaining and a type system that knows what your code means, lowered to
-files any python tool can read
+advanced python tooling, and a python-like language that transpiles to pure
+python: sum types, extensions, optional chaining and a type system that knows
+what your code means, lowered to files any python tool can read
 </p>
 
-- **a python type checker with [framework support](frameworks/index.md)** —
-    pydantic, sqlalchemy, pytest and django are modelled directly, so the magic
-    they do at runtime checks like ordinary code
-- **polyfill and transpilation** — write code against the latest version of python, and ship wheels that are compatible with old ones, no more waiting for 5 years to use new features
-- **basedpython-language** — based on Python, powerful and modern. fully backwards compatible
-- **compiles into high performance python [extension modules](features/compilation.md)** — or ordinary Python
-- **a language server, formatter and linter** — high performance and feature rich tooling
+- **a python type checker with [framework support](frameworks/index.md)**:
+    pydantic, sqlalchemy, pytest and django are checked with the types they have
+    at runtime
+- **transpilation and polyfills**: write for the latest version of python, and
+    ship wheels that run on older ones
+- **the basedpython language**: python with more syntax and a stricter type
+    system. every place it treats python source differently is
+    [listed](features/differences-from-python.md)
+- **native compilation**: build python
+    [extension modules](features/compilation.md) instead of `.py` files
+- **a language server, formatter and linter** for both `.py` and `.by` files
 
 <div class="by-actions" markdown>
 [get started](getting-started.md){ .md-button .md-button--primary }
@@ -149,12 +153,12 @@ we want to close that gap
 
 <div class="grid cards" markdown>
 
-- :lucide-file-code-2:{ .lg .middle } **plain python out the other end**
+- :lucide-file-code-2:{ .lg .middle } **plain python output**
 
     ______________________________________________________________________
 
     `by build` writes ordinary `.py` files. pytest, mypy, ruff and everything
-    else in your stack keep working, because what they see is python
+    else in your stack read them as they read any python
 
     [:octicons-arrow-right-24: how to build](cli-reference.md)
 
@@ -167,21 +171,21 @@ we want to close that gap
 
     [:octicons-arrow-right-24: the language reference](features/index.md)
 
-- :lucide-shield-check:{ .lg .middle } **a type system that keeps up**
+- :lucide-shield-check:{ .lg .middle } **a more expressive type system**
 
     ______________________________________________________________________
 
-    intersections, negations, match types, symbolic arithmetic in type
-    parameters, and inference that narrows instead of shrugging
+    intersections, negations, match types and symbolic arithmetic in type
+    parameters
 
     [:octicons-arrow-right-24: type system features](features/index.md#type-system)
 
-- :lucide-blocks:{ .lg .middle } **frameworks understood, not tolerated**
+- :lucide-blocks:{ .lg .middle } **framework support**
 
     ______________________________________________________________________
 
-    pydantic, sqlalchemy, pytest and django are modelled directly, so
-    synthesized constructors and injected fixtures check like real code
+    synthesized constructors, injected fixtures, querysets and mapped columns
+    have their real types
 
     [:octicons-arrow-right-24: framework support](frameworks/index.md)
 

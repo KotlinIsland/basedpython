@@ -1,7 +1,6 @@
 # getting started
 
-install `by`, write a `.by` file, and run it. everything below takes about five
-minutes
+install `by`, write a `.by` file, and run it
 
 ## installation
 
@@ -72,11 +71,10 @@ pip reads no index from `pyproject.toml`, so name it on the command line:
 pip install --extra-index-url https://kotlinisland.github.io/basedpython/simple/ basedpython
 ```
 
-the older release on pypi still installs with `uv add --dev basedpython` and no index. pypi caps
-a project's size, so the releases that reach it from 0.0.10 on have wheels for 64-bit x86 and arm
-alone (linux, macos and windows). on any other architecture, 32-bit arm or x86, ppc64le, s390x or
-riscv64, pypi has only the sdist, and building `by` from it takes a rust toolchain, a lot of memory
-and a long time, and fails on a 32-bit host, so use the index there
+the older release on pypi still installs with `uv add --dev basedpython` and no index. from
+0.0.10 on, pypi has wheels only for 64-bit x86 and arm, on linux, macos and windows. for any other
+architecture (32-bit arm or x86, ppc64le, s390x, riscv64) use the index: pypi has only the sdist
+there, which needs a rust toolchain to build and does not build on a 32-bit host
 
 the rest of these docs write `by` on its own
 
@@ -98,12 +96,13 @@ by run main
 `by run main` finds `main.by` in the current directory, transpiles it (and all
 other `.by` files in the project), then executes it with your python interpreter
 
-!!! note "`by run` takes a module, not a path"
+!!! note "module names and paths"
 
-    the argument is what you would pass to `python -m`, so it is `main`, not
-    `main.by` — and a nested entry point is `pkg.main`
+    the argument is what you would pass to `python -m`: `main`, or `pkg.main`
+    for a module in a package. a path such as `./main.by` also works, and runs
+    the file as a script
 
-naming the module every time gets old once a project has an entry point. configure one and `by run` alone is enough:
+with an entry point configured, `by run` needs no argument:
 
 ```toml
 [tool.basedpython.run]
@@ -129,15 +128,14 @@ by build
 ```
 
 ```text
-main.by -> build/main.py
-utils.by -> build/utils.py
+/home/me/hello/main.by -> /home/me/hello/build/main.py
+/home/me/hello/utils.by -> /home/me/hello/build/utils.py
 
 build complete (2 files)
 ```
 
-that is the whole project, not only its `.by` files — a hand-written `.py`
-module, a `py.typed`, a data file the program reads are all carried across to
-the same place, so `build/` runs the way the source does
+the build also copies every other file of the project to the same place: `.py`
+modules, `py.typed`, data files the program reads
 
 the generated `.py` files are ordinary python. run them with any python tool:
 
@@ -147,8 +145,7 @@ pytest build/
 mypy build/
 ```
 
-to ship the project rather than run it, build a wheel — see
-[packaging](packaging.md):
+to publish the project, build a wheel (see [packaging](packaging.md)):
 
 ```sh
 uv build
@@ -157,8 +154,8 @@ uv build
 ## compiling
 
 `by compile` writes the same tree with native extension modules beside the python, and python
-imports those instead. it takes no change to the source, and a function it cannot compile still
-runs interpreted:
+imports those instead. the source needs no changes, and a function that cannot be compiled runs
+interpreted:
 
 ```sh
 by compile
@@ -198,9 +195,7 @@ the project's own environment, so its dependencies resolve as they do for `uv ru
 
 ## converting python to basedpython
 
-you don't have to start from an empty file. `by transpile --reverse` runs the
-transpiler backwards, rewriting python source into the basedpython idiom it
-would have lowered from:
+`by transpile --reverse` rewrites python source as basedpython:
 
 ```sh
 by transpile --reverse legacy.py
@@ -244,15 +239,12 @@ class Node:
 on_visit: (Node) -> None
 ```
 
-the identity fast path became [`===`](features/identity-swap.md). the
-`isinstance` call stays a call: basedpython's `x is Node` is a type test that
-the value's static type can settle, and a python check is there to run
-whatever the annotations say. the quotes came off the
-[forward references](features/forward-references.md),
-`Callable[[Node], None]` became an [arrow type](features/callable.md), and the
-now-unused `Callable` import was pruned. the `: ...` body stayed: it is a body
-the method is entitled to, and only in a stub does dropping it leave a
-[declaration](features/empty-declarations.md) that says the same thing
+- `is` became [`===`](features/identity-swap.md), because `is` in basedpython is a
+    type test
+- the quotes came off the [forward references](features/forward-references.md)
+- `Callable[[Node], None]` became an [arrow type](features/callable.md), and the
+    unused `Callable` import was removed
+- the `isinstance` call and the `...` body are unchanged
 
 point it at a directory to convert a whole tree in place, every `.py` to a
 `.by`:
@@ -261,22 +253,19 @@ point it at a directory to convert a whole tree in place, every `.py` to a
 by transpile --reverse src/
 ```
 
-each reverse transform mirrors a forward one, so a converted file transpiles
-back to the program you started with
+a converted file transpiles back to an equivalent python program
 
 !!! warning "read the diff"
 
-    reversing converts the constructs that have a reverse transform and leaves
-    the rest alone — `__init__` does not become
-    [`init(...)`](features/init-method.md), `Optional[T]` does not become `T?`.
-    it is a head start, not a port. run `by check` on the result, and read
+    not every construct is converted: `__init__` does not become
+    [`init(...)`](features/init-method.md), and `Optional[T]` does not become
+    `T?`. run `by check` on the result, and read
     [differences from python](features/differences-from-python.md) before you
     commit it
 
-## low-level: single file transpilation
+## transpiling a single file
 
-`by transpile` is the low-level command for single-file transforms. it reads a
-file (or stdin) and writes the transpiled python to stdout:
+`by transpile` reads a file (or stdin) and writes the transpiled python to stdout:
 
 ```sh
 by transpile hello.by
@@ -284,27 +273,24 @@ echo 'a = b ?? 1' | by transpile
 # → a = b if b is not None else 1
 ```
 
-output goes to stdout - redirect it to a file if you want to keep it
-(`by transpile hello.by > hello.py`). use `by build` to transpile a whole
-project into `build/`
+redirect the output to keep it: `by transpile hello.by > hello.py`. use `by build`
+to transpile a whole project into `build/`
 
 ## forward references
 
-basedpython has no manual forward-reference syntax — a string in an
-annotation is a string-literal type, not a deferred name. so when a class
-refers to itself before its definition finishes, the transpiler quotes the
-reference for you:
+a string in a basedpython annotation is a string-literal type, not a forward
+reference. write the name itself, and the transpiler quotes it where python needs
+the quotes:
 
 ```by
 class Node:
-    def next(self) -> Node: ...   # → def next(self) -> "Node": ...
+    def next(self) -> Node | None: ...   # → def next(self) -> "Node | None": ...
 ```
 
-quoting only happens when it's needed. on python 3.14+ annotations are
-evaluated lazily (PEP 649), and if you target an older runtime but want
-every annotation deferred anyway you can opt into a blanket
-`from __future__ import annotations` — in either case the reference is left
-as-is
+the reference is left unquoted when the target is python 3.14 or later, which
+evaluates annotations lazily (PEP 649), and in a file with
+`from __future__ import annotations`. see
+[forward references](features/forward-references.md)
 
 ## next
 
@@ -326,12 +312,6 @@ as-is
 
     ______________________________________________________________________
 
-    every command and flag, including the ones inherited from `ty`
-
-- :lucide-arrow-right-left:{ .lg .middle } **[how transpilation works](development/how-transpilation-works.md)**
-
-    ______________________________________________________________________
-
-    what happens between the `.by` file and the python that runs
+    the commands and flags of `by`
 
 </div>

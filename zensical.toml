@@ -1,6 +1,6 @@
 [project]
 site_name = "basedpython"
-site_description = "a python-like language that transpiles to pure python"
+site_description = "advanced python tooling, and a python-like language that transpiles to pure python"
 site_author = "KotlinIsland"
 site_url = "https://kotlinisland.github.io/basedpython/"
 docs_dir = "docs/basedpython"
@@ -245,28 +245,6 @@ features = [
   { "Django" = "frameworks/django.md" },
   { "Django templates" = "frameworks/django-templates.md" },
   { "basedpython-ui" = "frameworks/basedpython-ui.md" },
-]
-
-[[project.nav]]
-development = [
-  { "error traces" = "development/error-traces.md" },
-  { "how transpilation works" = "development/how-transpilation-works.md" },
-  { "module api enforcement" = "development/module-api-design.md" },
-  { "range types" = "development/range-types-design.md" },
-  { "reverse transforms" = "development/reverse-transforms.md" },
-  { "sourcemaps" = "development/sourcemaps.md" },
-  { "type functions" = "development/type-def-design.md" },
-  { "typeshed patches" = "development/typeshed-patches.md" },
-  { "native compilation" = [
-    "development/compilation/index.md",
-    "development/compilation/technology.md",
-    "development/compilation/ir.md",
-    "development/compilation/optimizations.md",
-    "development/compilation/planned-features.md",
-    "development/compilation/runtime.md",
-    "development/compilation/benchmarks.md",
-    "development/compilation/plan.md",
-  ] },
 ]
 
 [[project.nav]]

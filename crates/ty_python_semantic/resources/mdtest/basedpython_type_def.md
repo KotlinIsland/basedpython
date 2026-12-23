@@ -5,7 +5,7 @@ the application is evaluated by *executing the body* in a real python interprete
 
 an application whose arguments are all known is evaluated (and memoized); one that still mentions a
 type parameter stays symbolic until specialization. the body itself is not yet type-checked — see
-`docs/basedpython/development/type-def-design.md` for the full design and what remains.
+`docs/development/type-def-design.md` for the full design and what remains.
 
 **these tests execute `python3`**, which must be on `PATH`. a type function is only executed when it
 is first-party; setting `BY_NO_TYPE_FUNCTIONS` disables execution entirely.

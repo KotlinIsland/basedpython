@@ -1,13 +1,14 @@
 # basedpython
 
-a python type checker and a python-like language that transpiles to pure python
+advanced python tooling, and a python-like language that transpiles to pure
+python: sum types, extensions, optional chaining and a type system that knows
+what your code means, lowered to files any python tool can read
 
-- **a python type checker with framework support** — pydantic, sqlalchemy,
-    pytest and django are modelled directly, so the magic they do at runtime
-    checks like ordinary code
+- **a python type checker with framework support**: pydantic, sqlalchemy,
+    pytest and django are checked with the types they have at runtime
 - **basedpython, a python-like language that builds into python wheels**
-- **compiles into high performance python extension modules**
-- **a language server, formatter and linter** — high performance and feature rich tooling
+- **native compilation** of `.by` files into python extension modules
+- **a language server, formatter and linter** for both `.py` and `.by` files
 
 ```by
 enum class Shape:

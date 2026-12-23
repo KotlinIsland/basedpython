@@ -112,7 +112,7 @@ above the catch point has to be recorded when the error is caught
 
 ### an error that is never raised has no traceback at all
 
-a [wrapped result](../features/wrapped-results.md) carries its error as a value:
+a [wrapped result](../basedpython/features/wrapped-results.md) carries its error as a value:
 
 ```by
 def parse_port(text: str) -> int ? ValueError:
@@ -166,7 +166,7 @@ except KeyError:  # nothing recorded
 ```
 
 **an error made as a value.** returning an error from a function that returns a
-[result](../features/wrapped-results.md) records the stack where it was created.
+[result](../basedpython/features/wrapped-results.md) records the stack where it was created.
 an error that already has an origin keeps it, so a result returned through ten
 functions records once
 
@@ -185,7 +185,7 @@ created in. the path earns its place in two other cases
 
 **conversion.** when `^` propagates an error that the enclosing function's
 result does not name, it converts it through the enclosing error type's
-[`__from__`](../features/conversions.md), links the original as the new error's
+[`__from__`](../basedpython/features/conversions.md), links the original as the new error's
 `__cause__`, and records the site:
 
 ```by
@@ -289,8 +289,8 @@ names
 ### where the tree is printed
 
 the tree is printed by basedpython's own tools: an error that ends `by run`, a
-failing test under the [pytest integration](../frameworks/pytest.md), and the
-[debugger](../features/debugger.md). `traceback.print_exception`, `logging`,
+failing test under the [pytest integration](../basedpython/frameworks/pytest.md), and the
+[debugger](../basedpython/features/debugger.md). `traceback.print_exception`, `logging`,
 pytest's own report and error trackers keep printing python's format, since they
 walk `__cause__` and `__traceback__`, which keep meaning what they mean in
 python
