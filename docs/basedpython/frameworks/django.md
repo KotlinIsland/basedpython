@@ -130,6 +130,8 @@ against `Book`
 | `select_related()`                                          | that each step is a foreign key or one-to-one field                                 |
 | `prefetch_related()`                                        | on a manager, a name that is a single attribute                                     |
 | `F("...")`, `Sum("...")` and other aggregates               | the field path                                                                      |
+| `Lower("...")` and other database functions, `Window(...)`  | the field path                                                                      |
+| `OuterRef("...")`                                           | the field path, in the query outside the subquery                                   |
 
 `pk` and `author_id` work in lookups as they do in django. an `in` or `range` lookup needs an
 iterable, so `filter(pages__in=5)` is an error
@@ -265,7 +267,8 @@ reported as `unresolved-reference`:
 
 field names written as strings in these places are checked with `invalid-field-lookup`:
 
-- a model's `Meta.ordering`, `Meta.indexes`, `Meta.unique_together` and `Meta.constraints`
+- a model's `Meta.ordering`, `Meta.indexes`, `Meta.unique_together` and `Meta.constraints`,
+    including the expressions and conditions in an index or a constraint
 - a `ModelForm`'s `Meta.fields` and `Meta.exclude`, and the `fields` of an edit view. a field that is
     not editable is reported, as django refuses it
 - a `ModelSerializer`'s `Meta.fields` and `Meta.exclude`. methods and properties of the model are
