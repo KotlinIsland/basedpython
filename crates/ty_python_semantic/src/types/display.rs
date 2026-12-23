@@ -1,6 +1,7 @@
 //! Display implementations for types.
 
 use crate::ProgramEnvironment;
+use crate::types::deferred::CallTypeArgument;
 use crate::types::implicit_names::implicit_name;
 use crate::types::typevar::TypeVarSet;
 use std::borrow::Cow;
@@ -2042,6 +2043,41 @@ fn fmt_deferred_operation<'db>(
         _ => ty.display_with(db, env, settings.clone()).fmt_detailed(f),
     };
 
+    let call_arguments =
+        |f: &mut TypeWriter<'_, '_, 'db>, kinds: &[CallTypeArgument], arguments: &[Type<'db>]| {
+            f.write_char('(')?;
+            for (index, (kind, argument)) in kinds.iter().zip(arguments).enumerate() {
+                if index > 0 {
+                    f.write_str(", ")?;
+                }
+                match kind {
+                    CallTypeArgument::Positional => {}
+                    CallTypeArgument::Variadic => {
+                        f.write_char('*')?;
+                        // the operand is `tuple[*Ts]`, which was written as `*Ts`
+                        if let Some(tuple) = argument.exact_tuple_instance_spec(db)
+                            && let TupleSpec::Variable(tuple) = tuple.as_ref()
+                            && tuple.prefix_elements().is_empty()
+                            && tuple.suffix_elements().is_empty()
+                            && let Some(pack) = tuple.variable().typevartuple()
+                        {
+                            operand(f, Type::TypeVar(pack), 0)?;
+                            continue;
+                        }
+                    }
+                    CallTypeArgument::Keyword(name) => {
+                        f.write_str(name)?;
+                        f.write_char('=')?;
+                    }
+                    CallTypeArgument::Keywords | CallTypeArgument::Parameters => {
+                        f.write_str("**")?;
+                    }
+                }
+                operand(f, *argument, 0)?;
+            }
+            f.write_char(')')
+        };
+
     // a receiver has to bind tighter than every operator, so an arithmetic one is
     // parenthesised while a nested access or call is not
     let receiver = u8::MAX;
@@ -2064,26 +2100,19 @@ fn fmt_deferred_operation<'db>(
         // was written against — `s.startswith` reads back as `s@f.startswith`. a class
         // member carries it as the bound method's instance, a structural one as the
         // attribute type's own receiver
-        (DeferredOperation::Call, [callee, args @ ..])
+        (DeferredOperation::Call(kinds), [callee, args @ ..])
             if let Some((callee_receiver, method_name)) = deferred_call_receiver(db, *callee) =>
         {
             operand(f, callee_receiver, receiver)?;
             f.write_char('.')?;
             f.write_str(method_name)?;
-            f.write_char('(')?;
-            for (index, arg) in args.iter().enumerate() {
-                if index > 0 {
-                    f.write_str(", ")?;
-                }
-                operand(f, *arg, 0)?;
-            }
-            f.write_char(')')?;
+            call_arguments(f, kinds, args)?;
         }
         // a plain call reads back as the call type it was written as, `Fn@f(A@f, B)`. a
         // specialization can make the callee a function, which reads as its name, or any
         // other callable type, which is parenthesised since it would otherwise run into the
         // argument list
-        (DeferredOperation::Call, [callee, args @ ..]) => {
+        (DeferredOperation::Call(kinds), [callee, args @ ..]) => {
             match callee {
                 Type::FunctionLiteral(function) => f.write_str(function.name(db))?,
                 Type::TypeVar(_) => operand(f, *callee, receiver)?,
@@ -2093,14 +2122,7 @@ fn fmt_deferred_operation<'db>(
                     f.write_char(')')?;
                 }
             }
-            f.write_char('(')?;
-            for (index, arg) in args.iter().enumerate() {
-                if index > 0 {
-                    f.write_str(", ")?;
-                }
-                operand(f, *arg, 0)?;
-            }
-            f.write_char(')')?;
+            call_arguments(f, kinds, args)?;
         }
         // `is_checked` admits no other shape; a deferral built with the wrong operand
         // count is still better shown reduced than not at all

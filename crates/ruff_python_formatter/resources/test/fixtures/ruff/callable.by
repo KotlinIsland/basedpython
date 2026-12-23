@@ -53,3 +53,7 @@ x: list[[T](t: T) -> T]
 
 def partial[A, Y, Fn: (A, Y) -> object](fn: Fn, a: A) -> [B: Y](b: B) -> Fn(A, B):
     return lambda b: fn(a, b)
+
+
+# a call type takes the arguments a call does
+def spread[A, *Bs, **K, Fn: (A, *Bs, **K) -> object](fn: Fn) -> Fn(A,*Bs,key = A,**K): ...

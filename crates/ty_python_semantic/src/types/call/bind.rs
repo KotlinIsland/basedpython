@@ -41,10 +41,12 @@ use crate::dunder_all::dunder_all_names;
 use crate::lint::LintMetadata;
 use crate::place::{DefinedPlace, Definedness, Place};
 use crate::subscript::PyIndex;
+use crate::types::ApplyTypeMappingVisitor;
 use crate::types::TypedDictType;
 use crate::types::call::arguments::{
     CallArgument, CallArgumentExpansions, Expansion, KeywordArgument, VariadicArgument,
 };
+use crate::types::callable::CallableTypeKind;
 use crate::types::constraints::projection::{ProjectionTypeBudget, SolutionBudget};
 use crate::types::constraints::resolution::SolutionType;
 use crate::types::constraints::{
@@ -61,6 +63,7 @@ use crate::types::conversions;
 use crate::types::cyclic::PairVisitor;
 use crate::types::dedicated::pydantic::{self, ConfigBoolean};
 use crate::types::dedicated::{attrs, django};
+use crate::types::deferred::{DeferredType, walk_deferred_type};
 use crate::types::diagnostic::{
     AMBIGUOUS_CONTEXT_ARGUMENT, CALL_TO_FUNCTION_WITH_UNKNOWN_SIGNATURE, INVALID_ARGUMENT_TYPE,
     INVALID_DATACLASS, MISSING_ARGUMENT, MISSING_CONTEXT_ARGUMENT, NO_MATCHING_OVERLOAD,
@@ -73,6 +76,7 @@ use crate::types::function::{
     DataclassTransformerFlags, DataclassTransformerParams, FunctionType, KnownFunction,
     OverloadLiteral,
 };
+use crate::types::generics::AliasPolicy;
 use crate::types::generics::{
     ApplySpecialization, GenericContext, Specialization, SpecializationBuilder,
     SpecializationError, TypeVarInference, TypeVarInferenceSolutions, walk_specialization_types,
@@ -107,6 +111,7 @@ enum KeywordAggregateKind {
 use crate::types::ProgramEnvironment;
 use crate::types::typevar::{
     BoundTypeVarIdentity, TypeVarFreshening, TypeVarKind, TypeVarNonceGenerator, TypeVarSet,
+    freshening_delta,
 };
 use crate::types::variance::VarianceInferable;
 use crate::types::visitor::{
@@ -1468,6 +1473,29 @@ impl<'db> Bindings<'db> {
     /// individual `Binding`s via `CallableBinding`'s `IntoIterator` implementation.
     pub(crate) fn iter_flat(&self) -> impl Iterator<Item = &CallableBinding<'db>> {
         self.elements.iter().flat_map(BindingsElement::callables)
+    }
+
+    /// basedpython: renames the type parameters of each callable that `types` mention too, so that
+    /// solving one doesn't confuse it with the argument it is solved from.
+    ///
+    /// The parameters of `[Y](y: Y) -> Y` passed back to the same function are such a collision:
+    /// the argument is a `Y`, and so is what it is matched to.
+    pub(crate) fn freshen_typevars_mentioned_in(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        types: &[Type<'db>],
+    ) {
+        for overload in self
+            .iter_flat_mut()
+            .flat_map(|callable| callable.overloads.iter_mut())
+        {
+            if let Some(context) = overload.signature.generic_context
+                && let Some(delta) = freshening_delta(db, types.iter().copied(), context)
+            {
+                overload.freshen_bound_typevars(db, env, delta);
+            }
+        }
     }
 
     /// Returns a mutable iterator over all `CallableBinding`s, flattening the two-level structure.
@@ -7463,6 +7491,21 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
         argument_index: usize,
         keywords: &KeywordArgument<'db>,
     ) {
+        // `f(**kwargs, **kwargs)` with `**kwargs: P.kwargs` passes each keyword of `P` twice
+        if let Some(Type::TypeVar(source)) = keywords.source_type()
+            && source.paramspec_attr(db) == Some(ParamSpecAttrKind::Kwargs)
+            && let Some((parameter_index, parameter)) = self.parameters.keyword_variadic()
+            && self.arguments.iter().take(argument_index).any(|previous| {
+                matches!(previous.kind(), Argument::Keywords)
+                    && previous.source_type() == Some(Type::TypeVar(source))
+            })
+        {
+            self.errors.push(BindingError::ParameterAlreadyAssigned {
+                argument_index: self.get_argument_index(argument_index),
+                parameter: ParameterContext::new(parameter, parameter_index, false),
+            });
+        }
+
         if let Some(unpacked) = keywords.unpack(db, env) {
             let openness = unpacked.openness;
             let mut matched = true;
@@ -7784,7 +7827,13 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
         // For ParamSpec parameters, both *args and **kwargs are required since we don't know
         // what arguments the underlying callable expects. For all other callables, variadic
         // and keyword_variadic parameters are optional.
-        let paramspec = self.parameters.as_paramspec();
+        let paramspec = self.parameters.as_paramspec().or_else(|| {
+            // basedpython: `(int, **K)` needs the keywords of `K` as much as `(**K)` does
+            self.parameters
+                .as_paramspec_with_prefix_and_suffix()
+                .map(|(_, pack, _)| pack)
+                .filter(|pack| pack.is_keyword_variadic(db))
+        });
 
         let mut missing = vec![];
         for (index, info) in self.parameter_info.iter().enumerate() {
@@ -7794,9 +7843,11 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
             let param = &self.parameters[index];
             if paramspec.is_none() && (param.is_variadic() || param.is_keyword_variadic())
                 || param.has_default()
+                || param.is_variadic() && paramspec.is_some_and(|pack| pack.is_keyword_variadic(db))
             {
                 // variadic/keywords and defaulted arguments are not required
-                // (unless the parameters represent a ParamSpec)
+                // (unless the parameters represent a ParamSpec). basedpython's keyword-variadic
+                // pack has no positional half to require
                 continue;
             }
             missing.push(ParameterContext::new(param, index, false));
@@ -10164,7 +10215,15 @@ impl<'db> CallInference<'_, 'db> {
                 // when the named type variable had no solution of its own the substitution
                 // collapses to `Never`, which names nothing the reader wrote. fall back to what
                 // the declarations say — `R: T` where `T: int` reads as `int`
-                let bound = if bound.is_never() || bound.has_typevar(db, env) {
+                // the type parameters an argument brings are no such leftovers: `P` solved from
+                // `pair[X, Y]` puts `[X, Y](y: Y)` into the bound, and a callable may mention
+                // the type parameters of the function making the call
+                let bound = if bound.is_never() || {
+                    let free = bound.free_typevars(db, env).0;
+                    generic_context
+                        .variables(db)
+                        .any(|variable| variable.is_inferable(db, free))
+                } {
                     declared_bound_ceiling(db, env, generic_context, declared)
                 } else {
                     bound
@@ -10174,9 +10233,29 @@ impl<'db> CallInference<'_, 'db> {
                 } else {
                     (solved, bound)
                 };
-                if source.is_assignable_to(db, env, target) {
+                let is_satisfied = source.is_assignable_to(db, env, target);
+                let unsolved = if is_lower {
+                    None
+                } else {
+                    self.bound_with_unsolved_typevars(generic_context, specialization, declared)
+                };
+                if is_satisfied
+                    && unsolved.is_none_or(|unsolved| {
+                        SpecializationBuilder::new(
+                            db,
+                            env,
+                            &ConstraintSetBuilder::new(),
+                            generic_context,
+                        )
+                        .infer_from_declared_bound(unsolved, solved)
+                    })
+                {
                     continue;
                 }
+                // name a type parameter the call found no type for as it is declared
+                let bound = unsolved
+                    .filter(|unsolved| unsolved.as_typevar().is_none())
+                    .unwrap_or(bound);
                 // blame the argument that actually falls outside the bound. several arguments
                 // can fill the same type variable, and the ones that fit are not at fault
                 let mut blamed = None;
@@ -10269,6 +10348,38 @@ impl<'db> CallInference<'_, 'db> {
                 });
             }
         }
+    }
+
+    /// basedpython: `declared`, a type variable's bound, with the types the call solved in place of
+    /// the type variables it names, or `None` if the call solved all of them.
+    ///
+    /// A type variable solved to `Never` or a dynamic type counts as unsolved. Almost any function
+    /// satisfies `(Never) -> object` or `(Unknown) -> object`, which says nothing about whether
+    /// one satisfies `(T) -> object` for a `T` its declaration allows.
+    fn bound_with_unsolved_typevars(
+        &self,
+        generic_context: GenericContext<'db>,
+        specialization: Specialization<'db>,
+        declared: Type<'db>,
+    ) -> Option<Type<'db>> {
+        let db = self.db;
+        let env = self.env;
+        let named = declared.free_typevars(db, env).0;
+        let mut has_unsolved = false;
+        let mut bound = declared;
+        for variable in generic_context
+            .variables(db)
+            .filter(|variable| variable.is_inferable(db, named))
+        {
+            match specialization.get(db, variable) {
+                Some(ty) if !ty.is_never() && !ty.is_dynamic() => {
+                    bound =
+                        bound.substitute_one_typevar(db, env, variable, ty, AliasPolicy::Preserve);
+                }
+                _ => has_unsolved = true,
+            }
+        }
+        has_unsolved.then_some(bound)
     }
 
     /// basedpython: reports a `ParamSpec` solved to parameters that already take a keyword the
@@ -10534,16 +10645,49 @@ impl<'db> CallInference<'_, 'db> {
             });
         let keyword_pack_parameter = keyword_aggregate.map(|(index, _)| index);
         let mut keyword_pack_fields: Vec<Parameter<'db>> = Vec::new();
+        let mut forwarded_packs: Vec<BoundTypeVarInstance<'db>> = Vec::new();
+        let mut has_unknown_keywords = false;
         if let Some(pack_parameter_index) = keyword_pack_parameter {
             for (argument_index, _, argument, call_argument) in
                 enumerate_argument_types(self.arguments)
             {
+                if let CallArgument::Keywords(keywords) = call_argument
+                    && self.argument_matches[argument_index]
+                        .iter()
+                        .any(|matched| matched.index == pack_parameter_index)
+                {
+                    // the `**kwargs` of a function's own pack is that whole pack. any other
+                    // mapping gives the pack the keys it is known to hold, when it is known to
+                    // hold no others
+                    if let Some(Type::TypeVar(pack)) = keywords.source_type()
+                        && pack.is_keyword_variadic(db)
+                        && pack.paramspec_attr(db) == Some(ParamSpecAttrKind::Kwargs)
+                    {
+                        forwarded_packs.push(pack.without_paramspec_attr(db));
+                    } else if let Some(unpacked) = keywords.unpack(db, env)
+                        && matches!(unpacked.openness, TypedDictOpenness::Closed)
+                        && unpacked.keys.iter().all(|(_, key)| key.is_required)
+                    {
+                        keyword_pack_fields.extend(
+                            unpacked
+                                .keys
+                                .iter()
+                                .filter(|(name, _)| parameters.keyword_by_name(name).is_none())
+                                .map(|(name, key)| {
+                                    Parameter::keyword_only(name.clone()).with_annotated_type(
+                                        key.value_ty.promote_numbers(db, env, self.numeric()),
+                                    )
+                                }),
+                        );
+                    } else {
+                        has_unknown_keywords = true;
+                    }
+                    continue;
+                }
                 for matched_parameter in self.argument_matches[argument_index].iter() {
                     if matched_parameter.index != pack_parameter_index {
                         continue;
                     }
-                    // a splatted `**other` contributes no statically-known field names, so the
-                    // pack cannot be solved from it; leave it to the ordinary arity checks
                     if let Argument::Keyword(name) = argument {
                         let field_type = matched_parameter
                             .argument_type
@@ -10599,7 +10743,18 @@ impl<'db> CallInference<'_, 'db> {
             let aggregate_value = match kind {
                 KeywordAggregateKind::ParameterPack => Type::paramspec_value_callable(
                     self.db,
-                    Parameters::standard(keyword_pack_fields),
+                    match forwarded_packs.as_slice() {
+                        _ if has_unknown_keywords => Parameters::unknown(),
+                        [] => Parameters::standard(keyword_pack_fields),
+                        [pack] => Parameters::paramspec_with_suffix(
+                            db,
+                            Vec::new(),
+                            *pack,
+                            keyword_pack_fields,
+                        ),
+                        // no parameter list holds two packs
+                        [_, _, ..] => Parameters::unknown(),
+                    },
                 ),
                 KeywordAggregateKind::TypedDict => {
                     // every key was actually passed, so each is required
@@ -11036,7 +11191,20 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
 
     fn check_argument_types(&mut self, constraints: &ConstraintSetBuilder<'db>) {
         self.check_repeated_variadic_arguments();
-        let paramspec = self.signature.parameters().as_paramspec_with_prefix();
+        let parameters = self.signature.parameters();
+        let paramspec = parameters.as_paramspec_with_prefix().or_else(|| {
+            // basedpython: the keywords that reach `**kwargs: **K` are what a callable taking
+            // `K` is called with, as the arguments of a `ParamSpec` are
+            let (index, parameter) = parameters.keyword_variadic()?;
+            let Type::TypeVar(pack) = parameter.annotated_type() else {
+                return None;
+            };
+            matches!(
+                keyword_aggregate_kind(self.db, self.env, parameter),
+                Some(KeywordAggregateKind::ParameterPack)
+            )
+            .then(|| (&parameters.as_slice()[..index], pack))
+        });
         let paramspec_component_start = paramspec.and_then(|(prefix, paramspec)| {
             self.evaluate_paramspec_sub_call(constraints, prefix, paramspec)
                 .then_some(prefix.len())
@@ -11214,11 +11382,46 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
         // result to the existing argument check so it can apply its usual return context
         // and literal promotion rules. Overloads may have different return types.
         let mut free_in_result = None;
-        if let Ok(callable) = bindings.iter_flat_mut().exactly_one()
+        // basedpython: the result of a wrapper returning `Fn(**P)` is a call of `Fn` with the
+        // parameters of the overload these arguments select, and this call solves the type
+        // parameters of a generic one
+        let mut has_call_result = false;
+        if let Type::Deferred(call) = self.signature.return_ty
+            && call.passes_parameters_of(db, paramspec)
+            && let Some(specialization) = self.merged_specialization()
+            && let Ok(callable) = bindings.iter_flat_mut().exactly_one()
+        {
+            has_call_result = true;
+            let mapping = TypeMapping::ApplySpecialization(ApplySpecialization::specialization(
+                specialization,
+            ));
+            for binding in &mut callable.overloads {
+                let selected = Type::Callable(CallableType::new(
+                    db,
+                    CallableSignature::single(binding.signature.clone()),
+                    CallableTypeKind::ParamSpecValue,
+                ));
+                let result = call.apply_type_mapping_impl(
+                    db,
+                    self.env,
+                    &mapping,
+                    TypeContext::default(),
+                    &ApplyTypeMappingVisitor::new(self.env),
+                    Some((paramspec, selected)),
+                );
+                binding.set_return_type(match result {
+                    Type::Deferred(call) => call.answered_by_known_callee(db, self.env),
+                    result => result,
+                });
+            }
+        } else if let Ok(callable) = bindings.iter_flat_mut().exactly_one()
             && let [binding] = callable.overloads.as_mut_slice()
             && let Some(context) = binding.signature.generic_context
         {
             let free = self.return_ty.free_typevars(db, self.env).0;
+            // the result of a call type mentions neither the callee nor the parameters it was
+            // written with
+            let mentioned = typevars_outside_call_types(db, self.env, self.signature.return_ty);
             if context.variables(db).any(|var| var.is_inferable(db, free))
                 // An indeterminate unpack may change which argument binds to a parameter.
                 && sub_arguments.iter().all(|arg| match arg {
@@ -11230,7 +11433,7 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                 })
                 // Substitution would also specialize the callback if the wrapper returns P.
                 // Enforcing the wrapper's own bounds requires solving both calls together.
-                && !self.signature.return_ty.free_typevars(db, self.env).0.iter(db).any(|var| {
+                && !mentioned.iter().any(|var| {
                     var.is_same_typevar_as(db, paramspec)
                         || var.typevar(db).bound_or_constraints(db, self.env).is_some()
                 })
@@ -11250,6 +11453,9 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                 &[],
             ) {
             Ok(bindings) => {
+                if has_call_result {
+                    self.return_ty = bindings.return_type(db, self.env);
+                }
                 // An unsolved variable with no default would become Unknown and could
                 // hide an incompatible assignment.
                 if let Some(free) = free_in_result
@@ -11751,6 +11957,58 @@ impl<'db> ArgumentTypeContext<'db> {
 struct ParamSpecArgumentSource {
     argument_index: usize,
     parameter_index: usize,
+}
+
+/// basedpython: the free type variables `ty` mentions anywhere but in a call type, `Fn(**P)`.
+fn typevars_outside_call_types<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> Vec<BoundTypeVarInstance<'db>> {
+    struct OutsideCallTypes<'a, 'db> {
+        env: &'a ProgramEnvironment<'db>,
+        found: RefCell<Vec<BoundTypeVarInstance<'db>>>,
+        recursion_guard: TypeCollector<'db>,
+    }
+
+    impl<'db> TypeVisitor<'db> for OutsideCallTypes<'_, 'db> {
+        fn program_environment(&self) -> &ProgramEnvironment<'db> {
+            self.env
+        }
+
+        fn should_visit_lazy_type_attributes(&self) -> bool {
+            false
+        }
+
+        fn visit_bound_type_var_type(
+            &self,
+            _db: &'db dyn Db,
+            bound_typevar: BoundTypeVarInstance<'db>,
+        ) {
+            self.found.borrow_mut().push(bound_typevar);
+        }
+
+        fn visit_deferred_type(&self, db: &'db dyn Db, deferred: DeferredType<'db>) {
+            if !deferred.operation(db).is_call() {
+                walk_deferred_type(db, deferred, self);
+            }
+        }
+
+        fn visit_type(&self, db: &'db dyn Db, ty: Type<'db>) {
+            walk_type_with_recursion_guard(db, ty, self, &self.recursion_guard);
+        }
+    }
+
+    let visitor = OutsideCallTypes {
+        env,
+        found: RefCell::default(),
+        recursion_guard: TypeCollector::default(),
+    };
+    visitor.visit_type(db, ty);
+    let free = ty.free_typevars(db, env).0;
+    let mut found = visitor.found.into_inner();
+    found.retain(|typevar| typevar.is_inferable(db, free));
+    found
 }
 
 /// Select the arguments forwarded to a `ParamSpec` sub-call. Each selected argument

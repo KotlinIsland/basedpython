@@ -35,6 +35,9 @@
 //! [`DeferredOperation`]); the fold for each kind is shared with value inference
 //! rather than reimplemented here.
 
+use std::cell::Cell;
+
+use itertools::Itertools;
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -46,20 +49,24 @@ use super::infer::{
     LiteralFolding, deferred_comparison, fold_tuple_concat, fold_tuple_multiplication,
     literal_binary_op, literal_unary_op,
 };
-use super::visitor::{self, any_over_type};
-use crate::types::ProgramEnvironment;
-use crate::types::call::CallArguments;
+use super::visitor::{
+    self, TypeCollector, TypeVisitor, any_over_type, walk_type_with_recursion_guard,
+};
+use crate::types::call::{Argument, CallArgument, CallArguments};
 use crate::types::callable::{CallableType, CallableTypeKind};
-use crate::types::constraints::max_constructor_and_typevar_depth;
+use crate::types::constraints::{ConstraintSetBuilder, max_constructor_and_typevar_depth};
 use crate::types::function::FunctionType;
 use crate::types::generics::AliasPolicy;
 use crate::types::gradual::GradualReading;
 use crate::types::inferred_signature::RETURN_TYPE_NESTING_LIMIT;
 use crate::types::match_type::{MatchTypeOutcome, evaluate_match_type};
-use crate::types::signatures::CallableSignature;
+use crate::types::signatures::{CallableSignature, ParameterKind, Parameters};
+use crate::types::tuple::TupleType;
 use crate::types::type_fn::{TypeFnArguments, TypeFnOutcome, evaluate_type_fn, unevaluated_type};
+use crate::types::typevar::TypeVarInstance;
 use crate::types::typevar::{BoundTypeVarInstance, TypeVarSet};
-use crate::types::{KnownClass, KnownInstanceType, TypeContext};
+use crate::types::{ApplyTypeMappingVisitor, ProgramEnvironment, TypeMapping, UnionType};
+use crate::types::{KnownClass, KnownInstanceType, ParamSpecAttrKind, ParamSpecValue, TypeContext};
 use crate::{Db, FxOrderMap, Program};
 
 /// The kind of a [`DeferredType`]'s pending operation. Each variant fixes how many
@@ -81,9 +88,10 @@ pub enum DeferredOperation {
     /// time. It is what a type expression names as `T.a`, and also what a method member
     /// of a structural protocol reads back as, so that a call on it keeps its receiver.
     Attribute(Name),
-    /// `callee(arg0, arg1, ...)`; operands are `[callee, arg0, arg1, ...]`. Covers
-    /// method calls too — the callee is the (typevar-receiver) bound method.
-    Call,
+    /// `callee(arg0, arg1, ...)`; operands are `[callee, arg0, arg1, ...]`, passed as the
+    /// arguments here say, one for each operand after the callee. Covers method calls too —
+    /// the callee is the (typevar-receiver) bound method.
+    Call(Box<[CallTypeArgument]>),
     /// basedpython: `F[arg0, arg1, ...]` where `F` is a `type def`; operands are
     /// `[Type::FunctionLiteral(F), arg0, arg1, ...]`. Unlike the other kinds this
     /// one cannot be reduced by evaluating against upper bounds — running the
@@ -98,7 +106,286 @@ pub enum DeferredOperation {
     MatchType,
 }
 
+/// basedpython: how a [`DeferredOperation::Call`] passes one of its operands.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, get_size2::GetSize)]
+pub enum CallTypeArgument {
+    /// `F(A)`
+    Positional,
+    /// `F(*Ts)`; the operand is the type of the unpacked value, `tuple[*Ts]`.
+    Variadic,
+    /// `F(name=A)`
+    Keyword(Name),
+    /// `F(**Kwargs)`; the operand is the type of the unpacked mapping.
+    Keywords,
+    /// `F(**P)`: every parameter of `P`, which is the operand and a `ParamSpec` or a
+    /// keyword-variadic pack. A body makes the call as `f(*args, **kwargs)`, with the `args` and
+    /// `kwargs` of a `ParamSpec`, or as `f(**kwargs)` for a pack, which has no positional half.
+    Parameters,
+}
+
+/// The operands and operation of a call of `callee` with `arguments`.
+///
+/// The order keyword arguments are written in doesn't change what a call means, so they are kept
+/// in the order of their names: `F(a=A, b=B)` and `F(b=B, a=A)` are one type.
+pub(crate) fn call_operation<'db>(
+    callee: Type<'db>,
+    arguments: impl IntoIterator<Item = (CallTypeArgument, Type<'db>)>,
+) -> (DeferredOperation, Box<[Type<'db>]>) {
+    let mut arguments: Vec<_> = arguments.into_iter().collect();
+    arguments.sort_by(|(left, _), (right, _)| {
+        let rank = |argument: &CallTypeArgument| match argument {
+            CallTypeArgument::Positional | CallTypeArgument::Variadic => 0,
+            CallTypeArgument::Keyword(_) => 1,
+            CallTypeArgument::Keywords | CallTypeArgument::Parameters => 2,
+        };
+        rank(left)
+            .cmp(&rank(right))
+            .then_with(|| match (left, right) {
+                (CallTypeArgument::Keyword(left), CallTypeArgument::Keyword(right)) => {
+                    left.cmp(right)
+                }
+                _ => std::cmp::Ordering::Equal,
+            })
+    });
+    let (kinds, types): (Vec<_>, Vec<_>) = arguments.into_iter().unzip();
+    (
+        DeferredOperation::Call(kinds.into_boxed_slice()),
+        std::iter::once(callee).chain(types).collect(),
+    )
+}
+
+/// The arguments of a [`DeferredOperation::Call`], from the operands after its callee.
+///
+/// A `ParamSpec` solved to an overloaded function's parameters stands for several parameter lists,
+/// and each gives a call of its own.
+pub(crate) fn call_type_arguments<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    kinds: &'a [CallTypeArgument],
+    types: &[Type<'db>],
+) -> Vec<CallArguments<'a, 'db>> {
+    let mut calls = vec![CallArguments::none()];
+    for (kind, ty) in kinds.iter().zip(types) {
+        let argument = match kind {
+            CallTypeArgument::Positional => Argument::Positional,
+            CallTypeArgument::Variadic => Argument::Variadic,
+            CallTypeArgument::Keyword(name) => Argument::Keyword(name),
+            CallTypeArgument::Keywords => Argument::Keywords,
+            CallTypeArgument::Parameters => {
+                let mut lists = Vec::new();
+                push_parameter_lists(db, env, *ty, &mut lists);
+                calls = calls
+                    .iter()
+                    .cartesian_product(&lists)
+                    .map(|(call, list)| {
+                        let mut call = call.clone();
+                        for argument in list.iter() {
+                            call.push_argument(argument.clone());
+                        }
+                        call
+                    })
+                    .collect();
+                continue;
+            }
+        };
+        for call in &mut calls {
+            call.push(argument, *ty);
+        }
+    }
+    calls
+}
+
+/// The arguments that pass every parameter of `pack`, once for each parameter list it stands for.
+fn push_parameter_lists<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    pack: Type<'db>,
+    lists: &mut Vec<CallArguments<'static, 'db>>,
+) {
+    let mut arguments = CallArguments::none();
+    match pack.as_paramspec_value(db) {
+        Some(ParamSpecValue::ParamSpec(paramspec)) => {
+            for (argument, half) in [
+                (Argument::Variadic, ParamSpecAttrKind::Args),
+                (Argument::Keywords, ParamSpecAttrKind::Kwargs),
+            ] {
+                if half == ParamSpecAttrKind::Args && paramspec.is_keyword_variadic(db) {
+                    continue;
+                }
+                arguments.push(
+                    argument,
+                    Type::TypeVar(paramspec.with_paramspec_attr(db, half)),
+                );
+            }
+        }
+        Some(ParamSpecValue::Callable(callable)) => {
+            for signature in callable.signatures(db) {
+                let mut arguments = CallArguments::none();
+                push_parameters_as_arguments(db, env, signature.parameters(), &mut arguments);
+                lists.push(arguments);
+            }
+            return;
+        }
+        Some(ParamSpecValue::Intersection(intersection)) => {
+            for element in intersection.positive(db) {
+                push_parameter_lists(db, env, *element, lists);
+            }
+            return;
+        }
+        None => {
+            arguments.push(
+                Argument::Variadic,
+                Type::homogeneous_tuple(db, env, Type::unknown()),
+            );
+            arguments.push(Argument::Keywords, Type::unknown());
+        }
+    }
+    lists.push(arguments);
+}
+
+/// What a call of `callee` as a [`DeferredOperation::Call`] writes it returns, or `None` when
+/// `callee` can't be called that way.
+fn try_call_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+    kinds: &[CallTypeArgument],
+    arguments: &[Type<'db>],
+) -> Option<Type<'db>> {
+    let results = call_type_arguments(db, env, kinds, arguments)
+        .iter()
+        .map(|arguments| {
+            let mentioned: Vec<_> = arguments
+                .iter()
+                .filter_map(CallArgument::source_type)
+                .collect();
+            let mut bindings = callee.bindings(db, env);
+            bindings.freshen_typevars_mentioned_in(db, env, &mentioned);
+            bindings
+                .match_parameters(db, env, arguments)
+                .check_types(
+                    db,
+                    env,
+                    &ConstraintSetBuilder::new(),
+                    arguments,
+                    TypeContext::default(),
+                    &[],
+                )
+                .ok()
+                .map(|bindings| bindings.return_type(db, env))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(UnionType::from_elements(db, env, results))
+}
+
+/// Pass a value of each of `parameters`' types to the parameter itself.
+fn push_parameters_as_arguments<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    parameters: &Parameters<'db>,
+    arguments: &mut CallArguments<'_, 'db>,
+) {
+    let mut keywords = Vec::new();
+    let mut keyword_variadic = None;
+    for parameter in parameters {
+        let ty = parameter.annotated_type();
+        // `*args: *Ts`, `*args: *P` and their `**kwargs` say what the whole of `args` or `kwargs`
+        // is, and any other annotation what each value in it is
+        let is_whole = parameter.has_starred_annotation()
+            || matches!(ty, Type::TypeVar(typevar) if typevar.paramspec_attr(db).is_some());
+        match parameter.kind() {
+            ParameterKind::PositionalOnly { .. } | ParameterKind::PositionalOrKeyword { .. } => {
+                arguments.push(Argument::Positional, ty);
+            }
+            ParameterKind::Variadic { .. } => {
+                let whole = match ty {
+                    Type::TypeVar(typevar) if is_whole && typevar.is_typevartuple(db) => {
+                        Type::tuple(TupleType::unpacked_typevartuple(db, env, typevar))
+                    }
+                    _ if is_whole => ty,
+                    _ => Type::homogeneous_tuple(db, env, ty),
+                };
+                arguments.push(Argument::Variadic, whole);
+            }
+            ParameterKind::KeywordOnly { name, .. } => {
+                keywords.push((name.clone(), ty, !parameter.has_default()));
+            }
+            ParameterKind::KeywordVariadic { .. } => {
+                keyword_variadic = Some(match ty {
+                    Type::TypeVar(pack)
+                        if is_whole
+                            && pack.is_keyword_variadic(db)
+                            && pack.paramspec_attr(db).is_none() =>
+                    {
+                        Type::TypeVar(pack.with_paramspec_attr(db, ParamSpecAttrKind::Kwargs))
+                    }
+                    _ if is_whole => ty,
+                    _ => KnownClass::Dict.to_specialized_instance(
+                        db,
+                        env,
+                        &[KnownClass::Str.to_instance(db, env), ty],
+                    ),
+                });
+            }
+        }
+    }
+    arguments.push_keywords(keywords);
+    // last, so that it is not taken to pass one of the keywords before it
+    if let Some(ty) = keyword_variadic {
+        arguments.push(Argument::Keywords, ty);
+    }
+}
+
+/// Whether `ty` mentions a dynamic type anywhere but in the bound of a type variable.
+///
+/// The bound of `P.kwargs` is a mapping of any values, which doesn't make `P.kwargs` gradual.
+pub(super) fn mentions_dynamic_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    struct MentionsDynamicType<'a, 'db> {
+        env: &'a ProgramEnvironment<'db>,
+        found: Cell<bool>,
+        recursion_guard: TypeCollector<'db>,
+    }
+
+    impl<'db> TypeVisitor<'db> for MentionsDynamicType<'_, 'db> {
+        fn program_environment(&self) -> &ProgramEnvironment<'db> {
+            self.env
+        }
+
+        fn should_visit_lazy_type_attributes(&self) -> bool {
+            false
+        }
+
+        fn visit_type_var_type(&self, _db: &'db dyn Db, _typevar: TypeVarInstance<'db>) {}
+
+        fn visit_type(&self, db: &'db dyn Db, ty: Type<'db>) {
+            if ty.is_dynamic() {
+                self.found.set(true);
+            }
+            if !self.found.get() {
+                walk_type_with_recursion_guard(db, ty, self, &self.recursion_guard);
+            }
+        }
+    }
+
+    let visitor = MentionsDynamicType {
+        env,
+        found: Cell::new(false),
+        recursion_guard: TypeCollector::default(),
+    };
+    visitor.visit_type(db, ty);
+    visitor.found.get()
+}
+
 impl DeferredOperation {
+    /// Whether this is a [`DeferredOperation::Call`].
+    pub(crate) const fn is_call(&self) -> bool {
+        matches!(self, DeferredOperation::Call(_))
+    }
+
     /// basedpython: whether [`LinearForm`] takes this operation apart rather than treating
     /// it as an atom — which is also what makes it worth building at the value level.
     ///
@@ -125,7 +412,7 @@ impl DeferredOperation {
     /// type — the annotation its author wrote to make it checkable — and a match type
     /// reduces to a gradual type because which case applies is the whole question.
     const fn is_checked(&self) -> bool {
-        self.is_checked_arithmetic() || matches!(self, DeferredOperation::Call)
+        self.is_checked_arithmetic() || self.is_call()
     }
 
     /// The operands that decide whether the operation can be evaluated yet.
@@ -354,6 +641,87 @@ impl<'db> DeferredType<'db> {
         leading_back
     }
 
+    /// Whether this is a call that passes every parameter of `pack`, `Fn(**P)`.
+    pub(super) fn passes_parameters_of(
+        self,
+        db: &'db dyn Db,
+        pack: BoundTypeVarInstance<'db>,
+    ) -> bool {
+        let DeferredOperation::Call(kinds) = self.operation(db) else {
+            return false;
+        };
+        kinds
+            .iter()
+            .zip(self.operands(db).iter().skip(1))
+            .any(|(kind, operand)| {
+                matches!(kind, CallTypeArgument::Parameters)
+                    && matches!(operand, Type::TypeVar(typevar) if typevar.is_same_typevar_as(db, pack))
+            })
+    }
+
+    /// What this call returns when its callee no longer waits for a specialization, or the call
+    /// itself. Arguments that mention the type parameters of the function making the call don't
+    /// keep it from being answered there.
+    pub(super) fn answered_by_known_callee(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Type<'db> {
+        match self.operands(db) {
+            [callee, ..] if !operand_is_symbolic(db, env, *callee) => self.reduced(db, env),
+            _ => Type::Deferred(self),
+        }
+    }
+
+    /// Map the operands and evaluate the operation again.
+    ///
+    /// `selected` is a parameter pack and the one of its parameter lists to call with. A wrapper
+    /// of an overloaded function has an overload for each parameter list, and `Fn(**P)` as the
+    /// return type of one of them is the result of a call with that list alone.
+    pub(crate) fn apply_type_mapping_impl(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        type_mapping: &TypeMapping<'_, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+        selected: Option<(BoundTypeVarInstance<'db>, Type<'db>)>,
+    ) -> Type<'db> {
+        let map = |ty: Type<'db>| ty.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor);
+        if let Some(mapped) = self.map_call_through_receiver(db, env, map) {
+            return mapped;
+        }
+        let is_call = self.operation(db).is_call();
+        let operands = self
+            .operands(db)
+            .iter()
+            .enumerate()
+            .map(|(position, operand)| {
+                let is_callee = is_call && position == 0;
+                // basedpython: a call's callee that is a method whose callable mentions no type
+                // parameter of its own is the same callable bound to the mapped receiver: mapping
+                // would change nothing in it but would still walk its signature, and the return
+                // type there can hold this same call, `k` returning `t.m(t)` and `m` returning
+                // `t.k(t)`. a callable that does mention one, a method of a class specialized
+                // with a type parameter, is mapped
+                if is_callee
+                    && let Type::BoundMethod(method) = operand
+                    && matches!(method.func(db).free_typevars(db, env).0, TypeVarSet::None)
+                {
+                    return Type::BoundMethod(method.map_receiver(db, map));
+                }
+                if let Some((pack, parameters)) = selected
+                    && let Type::TypeVar(typevar) = operand
+                    && typevar.is_same_typevar_as(db, pack)
+                {
+                    return parameters;
+                }
+                map(*operand)
+            })
+            .collect();
+        self.re_evaluate(db, env, operands)
+    }
+
     /// Re-evaluate the operation against operands to which a type-mapping has already
     /// been applied. Folds when the operands became concrete, stays symbolic while
     /// still unresolved.
@@ -401,7 +769,7 @@ impl<'db> DeferredType<'db> {
     /// mapped arguments, so `s.startswith(p)` still folds once both `s` and `p` are literals.
     /// returns `None` for any other operation, and for a call whose receiver `map` leaves
     /// symbolic, which [`reduce_method_call`] reduces the same way.
-    pub(crate) fn map_call_through_receiver(
+    fn map_call_through_receiver(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -427,7 +795,7 @@ impl<'db> DeferredType<'db> {
         env: &ProgramEnvironment<'db>,
         value: impl Fn(BoundTypeVarInstance<'db>) -> Option<Type<'db>>,
     ) -> Option<Self> {
-        if !matches!(self.operation(db), DeferredOperation::Call) {
+        if !self.operation(db).is_call() {
             return None;
         }
         let [Type::BoundMethod(method), arguments @ ..] = self.operands(db) else {
@@ -462,7 +830,7 @@ impl<'db> DeferredType<'db> {
         let operands: Box<[Type<'db>]> = std::iter::once(callee)
             .chain(arguments.iter().map(|argument| substitute(*argument)))
             .collect();
-        Some(Self::new(db, DeferredOperation::Call, operands, false))
+        Some(Self::new(db, self.operation(db).clone(), operands, false))
     }
 
     /// The value of a call whose receiver no longer mentions a type parameter, against
@@ -515,6 +883,9 @@ impl<'db> DeferredType<'db> {
     pub(crate) fn is_checked(self, db: &'db dyn Db) -> bool {
         if !self.operation(db).is_checked() {
             return false;
+        }
+        if self.operation(db).is_call() {
+            return true;
         }
         // A tuple repetition, `(T, U) * int`, folds to a tuple type that still holds its type
         // parameters and names exactly the same values, so a body is checked against that fold.
@@ -818,7 +1189,7 @@ fn may_return_a_call<'db>(
         let Type::Deferred(deferred) = ty else {
             return false;
         };
-        matches!(deferred.operation(db), DeferredOperation::Call)
+        deferred.operation(db).is_call()
     };
     !function.has_explicit_return_annotation(db)
         || function
@@ -844,6 +1215,7 @@ fn may_return_a_call<'db>(
 fn reduce_method_call<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
+    kinds: &[CallTypeArgument],
     operands: &[Type<'db>],
 ) -> Option<Type<'db>> {
     let [Type::BoundMethod(method), arguments @ ..] = operands else {
@@ -871,18 +1243,7 @@ fn reduce_method_call<'db>(
         method.typing_self_type(db),
     );
     let callee = Type::Callable(CallableType::new(db, signature, CallableTypeKind::Regular));
-    Some(
-        callee
-            .try_call(
-                db,
-                env,
-                &CallArguments::positional(arguments.iter().copied()),
-            )
-            .map_or_else(
-                |_| Type::unknown(),
-                |bindings| bindings.return_type(db, env),
-            ),
-    )
+    Some(try_call_type(db, env, callee, kinds, arguments).unwrap_or_else(Type::unknown))
 }
 
 /// The return type of `function`, a method that may return a call, with each call at its top
@@ -907,7 +1268,9 @@ fn reduced_return_type<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> Typ
     // only the calls are reduced: an operation of another kind leads to no call, and left as it
     // is it folds against the call's arguments, `u + 1` reading as `6` for `5`
     substitute_top_level_deferrals(db, env, signature.return_ty, &|operation| {
-        matches!(operation.operation(db), DeferredOperation::Call)
+        operation
+            .operation(db)
+            .is_call()
             .then(|| operation.reduced(db, env))
     })
 }
@@ -1069,8 +1432,8 @@ fn reduce<'db>(
         .map(|operand| operand.reduce_deferred(db, env))
         .collect();
 
-    if matches!(operation, DeferredOperation::Call)
-        && let Some(reduced) = reduce_method_call(db, env, &operands)
+    if let DeferredOperation::Call(kinds) = operation
+        && let Some(reduced) = reduce_method_call(db, env, kinds, &operands)
     {
         return reduced;
     }
@@ -1164,7 +1527,7 @@ fn evaluate<'db>(
                 .ok()
                 .map(|bindings| bindings.return_type(db, env))
         }
-        DeferredOperation::Call => {
+        DeferredOperation::Call(ref kinds) => {
             let [callee, args @ ..] = operands else {
                 return None;
             };
@@ -1181,10 +1544,7 @@ fn evaluate<'db>(
                     .unwrap_or(*callee),
                 _ => *callee,
             };
-            callee
-                .try_call(db, env, &CallArguments::positional(args.iter().copied()))
-                .ok()
-                .map(|bindings| bindings.return_type(db, env))
+            try_call_type(db, env, callee, kinds, args)
         }
         DeferredOperation::TypeFn => {
             let [Type::FunctionLiteral(function), arguments @ ..] = operands else {

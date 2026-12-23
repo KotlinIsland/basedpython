@@ -392,9 +392,10 @@ pub(super) fn walk_type_var_type<'db, V: visitor::TypeVisitor<'db> + ?Sized>(
         typevar.bound_or_constraints(db, visitor.program_environment())
     } else {
         match typevar._bound_or_constraints(db) {
-            Some(TypeVarBoundOrConstraintsEvaluation::Eager(bound_or_constraints)) => {
-                Some(bound_or_constraints)
-            }
+            Some(
+                TypeVarBoundOrConstraintsEvaluation::Eager(bound_or_constraints)
+                | TypeVarBoundOrConstraintsEvaluation::PackComponent(bound_or_constraints, _),
+            ) => Some(bound_or_constraints),
             Some(
                 TypeVarBoundOrConstraintsEvaluation::LazyUpperBound
                 | TypeVarBoundOrConstraintsEvaluation::LazyConstraints,
@@ -575,7 +576,8 @@ impl<'db> TypeVarInstance<'db> {
             TypeVarBoundOrConstraintsEvaluation::Eager(TypeVarBoundOrConstraints::Constraints(
                 _,
             ))
-            | TypeVarBoundOrConstraintsEvaluation::LazyConstraints => None,
+            | TypeVarBoundOrConstraintsEvaluation::LazyConstraints
+            | TypeVarBoundOrConstraintsEvaluation::PackComponent(..) => None,
         }
     }
 
@@ -713,6 +715,11 @@ impl<'db> TypeVarInstance<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Option<TypeVarBoundOrConstraints<'db>> {
+        if let Some(TypeVarBoundOrConstraintsEvaluation::PackComponent(bound_or_constraints, _)) =
+            self._bound_or_constraints(db)
+        {
+            return Some(bound_or_constraints);
+        }
         // basedpython: a variadic pack's bound is never an upper bound on the pack's own value,
         // so it is kept out of the type lattice entirely — reach it through
         // [`pack_bound`](Self::pack_bound) instead
@@ -720,7 +727,8 @@ impl<'db> TypeVarInstance<'db> {
             return None;
         }
         self._bound_or_constraints(db).and_then(|w| match w {
-            TypeVarBoundOrConstraintsEvaluation::Eager(bound_or_constraints) => {
+            TypeVarBoundOrConstraintsEvaluation::Eager(bound_or_constraints)
+            | TypeVarBoundOrConstraintsEvaluation::PackComponent(bound_or_constraints, _) => {
                 Some(bound_or_constraints)
             }
             TypeVarBoundOrConstraintsEvaluation::LazyUpperBound => self
@@ -805,6 +813,18 @@ impl<'db> TypeVarInstance<'db> {
                             .materialize_impl(db, env, materialization_kind, visitor)
                             .into(),
                     ),
+                    TypeVarBoundOrConstraintsEvaluation::PackComponent(
+                        bound_or_constraints,
+                        declared,
+                    ) => Some(TypeVarBoundOrConstraintsEvaluation::PackComponent(
+                        bound_or_constraints.materialize_impl(
+                            db,
+                            env,
+                            materialization_kind,
+                            visitor,
+                        ),
+                        declared,
+                    )),
                     TypeVarBoundOrConstraintsEvaluation::LazyUpperBound => {
                         self.lazy_bound(db, visitor.env).map(|bound| {
                             TypeVarBoundOrConstraints::UpperBound(bound)
@@ -1746,6 +1766,22 @@ pub struct BoundTypeVarInstance<'db> {
 // The Salsa heap is tracked separately.
 impl get_size2::GetSize for BoundTypeVarInstance<'_> {}
 
+impl<'db> Type<'db> {
+    /// basedpython: this type with `Unknown` in place of every type variable it mentions.
+    pub(super) fn with_unknown_typevars(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Self {
+        self.free_typevars(db, env)
+            .0
+            .iter(db)
+            .fold(self, |ty, typevar| {
+                ty.substitute_one_typevar(db, env, typevar, Type::unknown(), AliasPolicy::Preserve)
+            })
+    }
+}
+
 impl<'db> BoundTypeVarInstance<'db> {
     pub(crate) fn new(
         db: &'db dyn Db,
@@ -1929,14 +1965,18 @@ impl<'db> BoundTypeVarInstance<'db> {
         );
 
         let env = ProgramEnvironment::from_program(self.binding_context(db).program(db));
+        // basedpython: `**K: int` bounds each value of the pack
+        let value_bound = self
+            .typevar(db)
+            .pack_bound(db, &env)
+            .filter(|_| self.is_keyword_variadic(db) && !self.typevar(db).has_whole_pack_bound(db));
+        let value = value_bound.map_or(Type::any(), |bound| {
+            IntersectionType::from_two_elements(db, &env, Type::any(), bound)
+        });
         let upper_bound = TypeVarBoundOrConstraints::UpperBound(match kind {
             ParamSpecAttrKind::Args => Type::homogeneous_tuple(db, &env, Type::object()),
             ParamSpecAttrKind::Kwargs => KnownClass::Dict
-                .to_specialized_instance(
-                    db,
-                    &env,
-                    &[KnownClass::Str.to_instance(db, &env), Type::any()],
-                )
+                .to_specialized_instance(db, &env, &[KnownClass::Str.to_instance(db, &env), value])
                 .top_materialization(db, &env),
         });
 
@@ -1944,7 +1984,23 @@ impl<'db> BoundTypeVarInstance<'db> {
         let typevar = TypeVarInstance::new(
             db,
             typevar.identity(db),
-            Some(TypeVarBoundOrConstraintsEvaluation::Eager(upper_bound)),
+            Some(if self.is_keyword_variadic(db) {
+                let declared = match typevar._bound_or_constraints(db) {
+                    Some(TypeVarBoundOrConstraintsEvaluation::LazyUpperBound) => {
+                        Some(DeclaredPackBound::Lazy)
+                    }
+                    Some(TypeVarBoundOrConstraintsEvaluation::Eager(
+                        TypeVarBoundOrConstraints::UpperBound(bound),
+                    )) => Some(DeclaredPackBound::Eager(bound)),
+                    Some(TypeVarBoundOrConstraintsEvaluation::PackComponent(_, declared)) => {
+                        declared
+                    }
+                    _ => None,
+                };
+                TypeVarBoundOrConstraintsEvaluation::PackComponent(upper_bound, declared)
+            } else {
+                TypeVarBoundOrConstraintsEvaluation::Eager(upper_bound)
+            }),
             None, // `P.args` and `P.kwargs` have no lower bound
             typevar.explicit_variance(db),
             None, // `P.args` and `P.kwargs` cannot have defaults even though `P` can
@@ -1953,6 +2009,107 @@ impl<'db> BoundTypeVarInstance<'db> {
         let mut identity = self.identity(db);
         identity.paramspec_attr = Some(kind);
         Self::new_internal(db, typevar, identity)
+    }
+
+    /// basedpython: whether a declared bound of this type variable names `other`, as that of `R`
+    /// names `T` in `def f[T, R: T]`.
+    pub(super) fn declared_bounds_name(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        other: BoundTypeVarInstance<'db>,
+    ) -> bool {
+        let typevar = self.typevar(db);
+        if !typevar.bound_mentions_typevars(db) {
+            return false;
+        }
+        // a bound names a parameter pack through its `args` and `kwargs`
+        let whole = |typevar: BoundTypeVarInstance<'db>| {
+            if typevar.is_parameter_pack(db) {
+                typevar.without_paramspec_attr(db)
+            } else {
+                typevar
+            }
+        };
+        let names = |bound: Type<'db>| {
+            any_over_type(
+                db,
+                env,
+                bound,
+                false,
+                |ty| matches!(ty, Type::TypeVar(named) if whole(named).is_same_typevar_as(db, whole(other))),
+            )
+        };
+        typevar.upper_bound(db, env).is_some_and(names)
+            || typevar.lower_bound(db).is_some_and(names)
+    }
+
+    /// basedpython: whether `ty` is outside the bound, the constraints or the bound range this type
+    /// variable is declared with, whatever the type variables they name turn out to be.
+    pub(super) fn declaration_rules_out(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        ty: Type<'db>,
+    ) -> bool {
+        // a pack's bound is about its members, and is checked where the pack is specialized
+        if !matches!(self.domain(db), TypeVarDomain::Type) {
+            return false;
+        }
+        let typevar = self.typevar(db);
+        let above = match typevar.bound_or_constraints(db, env) {
+            None => false,
+            Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
+                !ty.is_assignable_to(db, env, bound.with_unknown_typevars(db, env))
+            }
+            Some(TypeVarBoundOrConstraints::Constraints(constraints)) => {
+                !constraints.elements(db).iter().any(|constraint| {
+                    ty.is_assignable_to(db, env, constraint.with_unknown_typevars(db, env))
+                })
+            }
+        };
+        above
+            || typevar.lower_bound(db).is_some_and(|lower| {
+                !lower
+                    .with_unknown_typevars(db, env)
+                    .is_assignable_to(db, env, ty)
+            })
+    }
+
+    /// basedpython: the types this type variable's declaration allows that are the closest to
+    /// `ty`, which it rules out: each constraint, or the ends of its bound and the part of `ty`
+    /// inside them.
+    pub(super) fn declared_alternatives(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        ty: Type<'db>,
+    ) -> Vec<Type<'db>> {
+        let typevar = self.typevar(db);
+        let lower = typevar
+            .lower_bound(db)
+            .map(|lower| lower.with_unknown_typevars(db, env));
+        let mut alternatives = match typevar.bound_or_constraints(db, env) {
+            None => vec![],
+            Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
+                let bound = bound.with_unknown_typevars(db, env);
+                vec![
+                    IntersectionType::from_two_elements(db, env, ty, bound),
+                    bound,
+                ]
+            }
+            Some(TypeVarBoundOrConstraints::Constraints(constraints)) => {
+                constraints.elements(db).to_vec()
+            }
+        };
+        if let Some(lower) = lower {
+            alternatives.push(UnionType::from_two_elements(db, env, ty, lower));
+            alternatives.push(lower);
+        }
+        alternatives.retain(|alternative| {
+            !alternative.is_never() && !self.declaration_rules_out(db, env, *alternative)
+        });
+        alternatives
     }
 
     /// Returns a new bound typevar instance without any `ParamSpec` attribute set.
@@ -1969,13 +2126,30 @@ impl<'db> BoundTypeVarInstance<'db> {
             self.kind(db)
         );
 
+        if self.is_keyword_variadic(db) && self.paramspec_attr(db).is_none() {
+            return self;
+        }
+
         let typevar = self.typevar(db);
         Self::new_internal(
             db,
             TypeVarInstance::new(
                 db,
                 typevar.identity(db),
-                None, // Remove the upper bound set by `with_paramspec_attr`
+                // Remove the upper bound set by `with_paramspec_attr`
+                match typevar._bound_or_constraints(db) {
+                    Some(TypeVarBoundOrConstraintsEvaluation::PackComponent(_, declared)) => {
+                        declared.map(|declared| match declared {
+                            DeclaredPackBound::Lazy => {
+                                TypeVarBoundOrConstraintsEvaluation::LazyUpperBound
+                            }
+                            DeclaredPackBound::Eager(bound) => {
+                                TypeVarBoundOrConstraints::UpperBound(bound).into()
+                            }
+                        })
+                    }
+                    _ => None,
+                },
                 None, // _lower_bound
                 typevar.explicit_variance(db),
                 None, // `P.args` and `P.kwargs` cannot have defaults even though `P` can
@@ -2179,7 +2353,14 @@ impl<'db> BoundTypeVarInstance<'db> {
         let typevar = TypeVarInstance::new(
             db,
             typevar.identity(db),
-            bound_or_constraints.map(TypeVarBoundOrConstraintsEvaluation::Eager),
+            // `bound_or_constraints` hides an ordinary bound of a pack
+            bound_or_constraints.map(|bound| {
+                if typevar.is_pack(db) {
+                    TypeVarBoundOrConstraintsEvaluation::PackComponent(bound, None)
+                } else {
+                    TypeVarBoundOrConstraintsEvaluation::Eager(bound)
+                }
+            }),
             typevar._lower_bound(db),
             typevar.explicit_variance(db),
             typevar._default(db),
@@ -2433,17 +2614,21 @@ impl<'db> BoundTypeVarInstance<'db> {
     ) -> Type<'db> {
         let mapped_specialization_type =
             |specialization: &ApplySpecialization<'a, 'db>| -> Option<Type<'db>> {
-                let typevar = if self.is_paramspec(db) {
+                let attr = self.paramspec_attr(db);
+                let typevar = if self.is_paramspec(db) || attr.is_some() {
                     self.without_paramspec_attr(db)
                 } else {
                     self
                 };
                 specialization.get(db, typevar).map(|ty| {
-                    if let Some(attr) = self.paramspec_attr(db)
+                    if let Some(attr) = attr
                         && let Type::TypeVar(typevar) = ty
-                        && typevar.is_paramspec(db)
+                        && typevar.is_parameter_pack(db)
                     {
                         return Type::TypeVar(typevar.with_paramspec_attr(db, attr));
+                    }
+                    if attr.is_some() && self.is_keyword_variadic(db) {
+                        return ty.keyword_pack_mapping(db, env);
                     }
                     ty
                 })
@@ -3553,6 +3738,22 @@ pub enum TypeVarBoundOrConstraintsEvaluation<'db> {
     LazyConstraints,
     /// The upper bound/constraints are eagerly specified.
     Eager(TypeVarBoundOrConstraints<'db>),
+    /// basedpython: the bound of the `kwargs` of a keyword-variadic pack, which is a mapping. The
+    /// pack's own bound describes its fields instead, and is reached through
+    /// [`TypeVarInstance::pack_bound`]. It is kept beside this one, for the pack to have again
+    /// when it is taken from its `kwargs`.
+    PackComponent(
+        TypeVarBoundOrConstraints<'db>,
+        Option<DeclaredPackBound<'db>>,
+    ),
+}
+
+/// basedpython: the bound a keyword-variadic pack is declared with, `int` in `**K: int`.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub enum DeclaredPackBound<'db> {
+    /// The bound is inferred from the declaration when it is needed.
+    Lazy,
+    Eager(Type<'db>),
 }
 
 impl<'db> From<TypeVarBoundOrConstraints<'db>> for TypeVarBoundOrConstraintsEvaluation<'db> {

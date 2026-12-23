@@ -1077,7 +1077,7 @@ impl<'db> GenericContext<'db> {
                 db: &'db dyn Db,
                 bound_typevar: BoundTypeVarInstance<'db>,
             ) {
-                let bound_typevar = if bound_typevar.is_paramspec(db) {
+                let bound_typevar = if bound_typevar.is_parameter_pack(db) {
                     bound_typevar.without_paramspec_attr(db)
                 } else {
                     bound_typevar
@@ -1160,12 +1160,26 @@ impl<'db> GenericContext<'db> {
         find_typevar_locations.in_return_type = true;
         find_typevar_locations.visit_type(db, return_type);
 
+        // basedpython: a typevar's bound relates it to the typevars the bound names, so in
+        // `def f[Y, Fn: (int, Y) -> object](f: Fn) -> (Y) -> None` the argument for `f` decides
+        // `Y` too, though no parameter mentions `Y` itself.
+        let mut locations = find_typevar_locations.locations.into_inner();
+        let mut related: Vec<_> = locations
+            .found_outside_callable_return
+            .iter()
+            .copied()
+            .collect();
+        while let Some(bound_typevar) = related.pop() {
+            related.extend(generic_context.variables(db).filter(|named| {
+                bound_typevar.declared_bounds_name(db, &env, *named)
+                    && locations.found_outside_callable_return.insert(*named)
+            }));
+        }
+
         // Then update those return type Callables to be generic, with their generic context
         // containing the typevars that don't appear outside any return type Callable.
-        let (found_only_inside_callable_return, replacements) = find_typevar_locations
-            .locations
-            .into_inner()
-            .finalize(db, function_definition);
+        let (found_only_inside_callable_return, replacements) =
+            locations.finalize(db, function_definition);
         let type_mapping = TypeMapping::RescopeReturnCallables(&replacements);
         let return_type =
             return_type.apply_type_mapping(db, &env, &type_mapping, TypeContext::default());
@@ -4301,6 +4315,135 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         }
     }
 
+    /// basedpython: infers the type variables that no argument did from the bounds that name them,
+    /// as `K` is from `describe` here:
+    ///
+    /// ```by
+    /// def forward[**K, Fn: (int, **K) -> object](f: Fn) -> (**K) -> Fn(int, **K): ...
+    ///
+    /// forward(describe)
+    /// ```
+    ///
+    /// The pending constraint set holds these relations, but the legacy type mappings do not. A
+    /// type variable an argument did infer keeps its type, and whether that type satisfies the
+    /// bound is checked once the call is solved.
+    ///
+    /// A bound that is a type variable itself, `R: T`, needs none of this from the constraint
+    /// solver, which orders the two directly. `include_plain` is for the compatibility mappings,
+    /// which are all there is when the call is not solved from the constraint set.
+    fn infer_unmapped_from_declared_bounds(&mut self, include_plain: bool) {
+        let db = self.db;
+        let env = self.env;
+        // a bound only names type variables declared before its own, so going backwards reaches
+        // the ones a later bound infers
+        let variables: Vec<_> = self.generic_context.variables(db).collect();
+        for variable in variables.iter().rev() {
+            let typevar = variable.typevar(db);
+            if !typevar.bound_mentions_typevars(db) {
+                continue;
+            }
+            let Some(bound) = typevar
+                .upper_bound(db, env)
+                .filter(|bound| include_plain || bound.as_typevar().is_none())
+            else {
+                continue;
+            };
+            let LegacyTypeMappings::Available(types) = &mut self.types else {
+                return;
+            };
+            let Some(solution) = types
+                .get_mut(&variable.identity(db))
+                .map(|accumulator| accumulator.get_or_build(db, env))
+            else {
+                continue;
+            };
+            let mapped = std::mem::take(types);
+            // the check of `variable` against its bound reports a bound it cannot satisfy
+            self.infer_from_declared_bound(bound, solution);
+            let LegacyTypeMappings::Available(types) = &mut self.types else {
+                return;
+            };
+            types.extend(mapped);
+        }
+    }
+
+    /// Infers the type variables `bound` names from `solution`, the type of the type variable
+    /// declared with that bound. Returns whether each of them has a type its own declaration
+    /// allows, and infers nothing when one does not.
+    ///
+    /// ```by
+    /// def keep[T: int, F: (T) -> object](f: F) -> T: ...
+    /// ```
+    ///
+    /// A function taking an `object` infers `object` for `T`, which its declaration rules out,
+    /// but the function also takes the `int` it allows. A function taking `bytes` has no such
+    /// type.
+    pub(super) fn infer_from_declared_bound(
+        &mut self,
+        bound: Type<'db>,
+        solution: Type<'db>,
+    ) -> bool {
+        let db = self.db;
+        let env = self.env;
+        let pending = self.pending;
+        let named = bound.free_typevars(db, env).0;
+        let is_inferred = self.infer(bound, solution).is_ok();
+        let LegacyTypeMappings::Available(types) = &mut self.types else {
+            return true;
+        };
+        let is_allowed = is_inferred
+            && self.generic_context.variables(db).all(|variable| {
+                if !variable.is_inferable(db, named) {
+                    return true;
+                }
+                let inferred = types
+                    .get_mut(&variable.identity(db))
+                    .map(|accumulator| accumulator.get_or_build(db, env))
+                    // every function that takes one argument is a `(Never) -> object`
+                    .filter(|inferred| {
+                        !inferred.is_never()
+                            || !bound
+                                .variance_of(db, env, variable.identity(db))
+                                .evaluate(db)
+                                .is_contravariant()
+                    });
+                if inferred
+                    .is_some_and(|inferred| !variable.declaration_rules_out(db, env, inferred))
+                {
+                    return true;
+                }
+                let alternatives =
+                    variable.declared_alternatives(db, env, inferred.unwrap_or(Type::Never));
+                // nothing was inferred for a type variable that is declared without a bound
+                if inferred.is_none() && alternatives.is_empty() {
+                    return true;
+                }
+                let Some(allowed) = alternatives.into_iter().find(|alternative| {
+                    let bound = bound
+                        .substitute_one_typevar(
+                            db,
+                            env,
+                            variable,
+                            *alternative,
+                            AliasPolicy::Preserve,
+                        )
+                        .with_unknown_typevars(db, env);
+                    solution.is_assignable_to(db, env, bound)
+                }) else {
+                    return false;
+                };
+                if inferred.is_some() {
+                    types.insert(variable.identity(db), UnionAccumulator::new(allowed));
+                }
+                true
+            });
+        if !is_allowed {
+            types.clear();
+            self.pending = pending;
+        }
+        is_allowed
+    }
+
     /// Shares recovery and normalization between streaming merged projection and correlated
     /// solution collection. The projection decides which solved evidence it needs to retain.
     fn solve_pending_projection<T, Choose>(
@@ -4322,10 +4465,11 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         let generic_context = self.generic_context;
         // TODO: Move `TypeVarTuple` and keyword-variadic pack handling to the new constraint
         // solver.
-        if generic_context
+        let has_pack = generic_context
             .variables(db)
-            .any(|typevar| typevar.is_keyword_variadic(db) || typevar.is_typevartuple(db))
-        {
+            .any(|typevar| typevar.is_keyword_variadic(db) || typevar.is_typevartuple(db));
+        self.infer_unmapped_from_declared_bounds(has_pack);
+        if has_pack {
             return Ok(
                 self.compatibility_inference_with(TypeVarInferenceFallback::TypeVarTuple, choose)
             );
@@ -4918,17 +5062,9 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
     /// Whether another type variable of this generic context declares a bound that names
     /// `bound_typevar` — `T` in `def f[T, R: T]`.
     fn is_named_by_declared_relation(&self, bound_typevar: BoundTypeVarInstance<'db>) -> bool {
-        let db = self.db;
-        let env = self.env;
-        let names = |ty: Type<'db>| {
-            any_over_type(db, env, ty, false, |ty| ty == Type::TypeVar(bound_typevar))
-        };
-        self.generic_context.variables(db).any(|variable| {
-            let typevar = variable.typevar(db);
-            typevar.bound_mentions_typevars(db)
-                && (typevar.upper_bound(db, env).is_some_and(names)
-                    || typevar.lower_bound(db).is_some_and(names))
-        })
+        self.generic_context
+            .variables(self.db)
+            .any(|variable| variable.declared_bounds_name(self.db, self.env, bound_typevar))
     }
 
     /// Converts a solver-reported solution violation into a diagnostic failure.

@@ -910,6 +910,30 @@ mod tests {
     }
 
     #[test]
+    fn call_type_with_named_and_unpacked_arguments_folds_to_its_reduced_type() {
+        check_py312(
+            indoc! {"
+                def apply[*Bs, Fn: (*Bs) -> object](fn: Fn, *bs: *Bs) -> Fn(*Bs):
+                    return fn(*bs)
+                def f(x: int, key: str) -> str:
+                    return ''
+                y: (typeof f)(int, key=str) = ''
+            "},
+            indoc! {"
+                from typing import Protocol
+                class _Callable_020d2c17(Protocol):
+                    def __call__(self, *args: \"*apply.__type_params__[0]\") -> \"object\": ...
+
+                def apply[*Bs, Fn: _Callable_020d2c17](fn: Fn, *bs: *Bs) -> object:
+                    return fn(*bs)
+                def f(x: int, key: str) -> str:
+                    return ''
+                y: str = ''
+            "},
+        );
+    }
+
+    #[test]
     fn concrete_call_type_folds_to_its_result() {
         check_py312(
             indoc! {"

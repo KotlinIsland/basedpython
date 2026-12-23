@@ -679,6 +679,34 @@ impl<'a, 'db> CallArguments<'a, 'db> {
         self.items.push(CallArgument::new(argument, Some(ty)));
     }
 
+    /// basedpython: append keyword arguments that no source names, each with its type and whether
+    /// it is always passed, as one unpacked mapping known to hold nothing else.
+    pub(crate) fn push_keywords(&mut self, keywords: Vec<(Name, Type<'db>, bool)>) {
+        if keywords.is_empty() {
+            return;
+        }
+        self.items
+            .push(CallArgument::Keywords(KeywordArgument::Known {
+                types: CallArgumentTypes::new(Some(Type::unknown())),
+                keywords: UnpackedKeywords {
+                    keys: keywords
+                        .into_iter()
+                        .map(|(name, value_ty, is_required)| {
+                            (
+                                name,
+                                UnpackedTypedDictKey {
+                                    value_ty,
+                                    is_required,
+                                    definition: None,
+                                },
+                            )
+                        })
+                        .collect(),
+                    openness: TypedDictOpenness::Closed,
+                },
+            }));
+    }
+
     /// Create `CallArguments` from AST arguments. We will use the provided callback to obtain the
     /// type of each splatted argument, so that we can determine its length. All other arguments
     /// will remain uninitialized.
@@ -872,7 +900,7 @@ impl<'a, 'db> CallArguments<'a, 'db> {
             .collect()
     }
 
-    pub(super) fn push_argument(&mut self, argument: CallArgument<'a, 'db>) {
+    pub(crate) fn push_argument(&mut self, argument: CallArgument<'a, 'db>) {
         self.items.push(argument);
     }
 

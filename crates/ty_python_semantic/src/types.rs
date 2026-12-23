@@ -9143,7 +9143,12 @@ impl<'db> Type<'db> {
     /// If this type is a `ParamSpec` type variable, returns it. Otherwise, returns `None`.
     fn as_paramspec_typevar(self, db: &'db dyn Db) -> Option<Type<'db>> {
         match self {
-            Type::TypeVar(tv) if tv.is_paramspec(db) => Some(self),
+            Type::TypeVar(tv)
+                if tv.is_paramspec(db)
+                    || (tv.is_keyword_variadic(db) && tv.paramspec_attr(db).is_some()) =>
+            {
+                Some(self)
+            }
             _ => None,
         }
     }
@@ -12465,6 +12470,7 @@ impl<'db> Type<'db> {
 
         if let Type::TypeVar(typevar) = self
             && !typevar.is_paramspec(db)
+            && typevar.paramspec_attr(db).is_none()
         {
             match specialization.get(db, typevar) {
                 Some(mapped) if specialization.materialization_kind(db).is_none() => return mapped,
@@ -12923,43 +12929,7 @@ impl<'db> Type<'db> {
             // specialization substitutes the type parameter, `Dim + 1` with `Dim = 5`
             // folds to `Literal[6]` (and stays symbolic while still unresolved).
             Type::Deferred(deferred) => {
-                if let Some(mapped) = deferred.map_call_through_receiver(db, env, |ty| {
-                    ty.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
-                }) {
-                    return mapped;
-                }
-                let is_call = matches!(deferred.operation(db), DeferredOperation::Call);
-                let operands = deferred
-                    .operands(db)
-                    .iter()
-                    .enumerate()
-                    .map(|(position, operand)| {
-                        let is_callee = is_call && position == 0;
-                        // basedpython: a call's callee that is a method whose callable mentions
-                        // no type parameter of its own is the same callable bound to the mapped
-                        // receiver: mapping would change nothing in it but would still walk its
-                        // signature, and the return type there can hold this same call, `k`
-                        // returning `t.m(t)` and `m` returning `t.k(t)`. a callable that does
-                        // mention one, a method of a class specialized with a type parameter, is
-                        // mapped
-                        if is_callee
-                            && let Type::BoundMethod(method) = operand
-                            && matches!(method.func(db).free_typevars(db, env).0, TypeVarSet::None)
-                        {
-                            return Type::BoundMethod(method.map_receiver(db, |receiver| {
-                                receiver.apply_type_mapping_impl(
-                                    db,
-                                    env,
-                                    type_mapping,
-                                    tcx,
-                                    visitor,
-                                )
-                            }));
-                        }
-                        operand.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor)
-                    })
-                    .collect();
-                deferred.re_evaluate(db, env, operands)
+                deferred.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor, None)
             }
 
             Type::FunctionLiteral(function) => {

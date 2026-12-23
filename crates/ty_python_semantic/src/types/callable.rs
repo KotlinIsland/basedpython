@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
 use crate::ProgramEnvironment;
+use crate::types::TypedDictType;
+use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictOpenness};
 use ruff_python_ast::name::Name;
 use rustc_hash::FxHashSet;
 use smallvec::{SmallVec, smallvec_inline};
@@ -246,6 +248,44 @@ impl<'db> Type<'db> {
             }
         }
         Some(pack)
+    }
+
+    /// basedpython: the type of `kwargs` in a function with `**kwargs: **K`, for a `K` that is
+    /// this parameter list: a mapping with a key for each of its keywords.
+    pub(super) fn keyword_pack_mapping(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Type<'db> {
+        let schema = self.keyword_pack_fields(db).and_then(|fields| {
+            let [signature] = self.as_callable()?.signatures(db).overloads.as_slice() else {
+                return None;
+            };
+            Some(
+                fields
+                    .into_iter()
+                    .zip(signature.parameters())
+                    .map(|((name, ty), parameter)| {
+                        let field = TypedDictFieldBuilder::new(ty)
+                            .required(!parameter.has_default())
+                            .build();
+                        (name.clone(), field)
+                    })
+                    .collect(),
+            )
+        });
+        match schema {
+            Some(schema) => Type::TypedDict(TypedDictType::from_schema_items_with_openness(
+                db,
+                schema,
+                TypedDictOpenness::Closed,
+            )),
+            None => KnownClass::Dict.to_specialized_instance(
+                db,
+                env,
+                &[KnownClass::Str.to_instance(db, env), Type::unknown()],
+            ),
+        }
     }
 
     pub(crate) fn try_upcast_to_callable(

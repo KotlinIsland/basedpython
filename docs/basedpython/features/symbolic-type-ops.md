@@ -156,6 +156,42 @@ reveal_type(partial(choose, None)(2))  # 2 | None
 partial(concat, 1)(b"x")               # error: `b"x"` is not a `str`
 ```
 
+the arguments are written as they are in a call. `Fn(A, key=B)` passes a `B` by name, and
+`Fn(A, *Bs)` passes the types of a pack:
+
+```by
+def apply[A, B, Fn: (A, *, key: B) -> object](fn: Fn, a: A, b: B) -> Fn(A, key=B):
+    return fn(a, key=b)
+
+def describe(a: int, *, key: str) -> bytes:
+    return b""
+
+reveal_type(apply(describe, 1, "x"))  # bytes
+```
+
+`Fn(A, **P)` passes every parameter of `P`, including the ones that have a default. this gives a
+`partial` that takes the rest of the parameters of any function:
+
+```by
+def partial[A, P: (*: *, **: *), Fn: (A, **P) -> object](fn: Fn, a: A) -> (**P) -> Fn(A, **P):
+    def inner(*args: *P, **kwargs: **P) -> Fn(A, **P):
+        return fn(a, *args, **kwargs)
+    return inner
+
+def concat(a: int, b: str, *, c: bytes = b"") -> bytes:
+    return c
+
+def pair[X, Y](x: X, y: Y) -> (X, Y):
+    return (x, y)
+
+reveal_type(partial(concat, 1)("x", c=b"y"))  # bytes
+partial(concat, 1)(2)                         # error: `2` is not a `str`
+reveal_type(partial(pair, 1)("x"))            # (1, "x")
+```
+
+use `**P` rather than `*Bs` when the rest of the parameters come from the function. `*Bs` holds only
+types, so a default is lost, and so are the type parameters of a generic function
+
 to call a function rather than a type parameter, use `typeof`: `(typeof length)(str)` is `int`
 
 ## transpilation

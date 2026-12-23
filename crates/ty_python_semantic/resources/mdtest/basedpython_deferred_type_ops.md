@@ -1144,3 +1144,388 @@ def h[T: A, J: int](t: T, j: J):
 
 reveal_type(h(A(), 1))  # revealed: int
 ```
+
+## a call type with a keyword argument
+
+`Fn(A, key=B)` is what calling an `Fn` with an `A`, and a `B` named `key`, returns:
+
+```by
+def apply[A, B, Fn: (A, *, key: B) -> object](f: Fn, a: A, b: B) -> Fn(A, key=B):
+    return f(a, key=b)
+
+def pair[X, Y](x: X, key: Y) -> (X, Y):
+    return (x, key)
+
+def _(n: int, s: str):
+    reveal_type(apply(pair, n, s))  # revealed: (int, str)
+```
+
+keyword arguments are the same call in any order, and a different call under any other name:
+
+```by
+def reordered[A, Fn: (*, a: A, b: A) -> object](f: Fn, x: A) -> Fn(a=A, b=A):
+    return f(b=x, a=x)
+
+def positional[A, Fn: (key: A) -> object](f: Fn, a: A) -> Fn(key=A):
+    return f(a)  # error: [invalid-explicit-return]
+```
+
+the call is checked against the parameter's bound:
+
+```by
+def unknown_name[A, Fn: (A) -> object](f: Fn, a: A) -> Fn(A, other=A):  # error: [unknown-argument]
+    return f(a)
+```
+
+## a call type with an unpacked pack
+
+`*Bs` passes the values of a `TypeVarTuple`, as `f(*bs)` does:
+
+```by
+def apply[A, *Bs, Fn: (A, *Bs) -> object](f: Fn, a: A, *bs: *Bs) -> Fn(A, *Bs):
+    return f(a, *bs)
+
+def triple[X, Y, Z](x: X, y: Y, z: Z) -> (X, Y, Z):
+    return (x, y, z)
+
+def _(n: int, s: str, b: bytes):
+    reveal_type(apply(triple, n, s, b))  # revealed: (int, str, bytes)
+```
+
+the pack is also found from the function alone, when no argument is passed for it:
+
+```by
+def bind[A, *Bs, Fn: (A, *Bs) -> object](f: Fn, a: A) -> (*Bs) -> Fn(A, *Bs):
+    def inner(*bs: *Bs) -> Fn(A, *Bs):
+        return f(a, *bs)
+    return inner
+
+def describe(a: int, b: str) -> float:
+    return 1.0
+
+def _(n: int):
+    reveal_type(bind(describe, n))  # revealed: (str) -> float
+    bind(describe, n)(1)  # error: [invalid-argument-type]
+```
+
+## a call type with a `ParamSpec`
+
+`**P` passes every parameter of `P`, as `f(*args, **kwargs)` does with the `args` and `kwargs` of
+`P`:
+
+```by
+def forward[A, P: (*: *, **: *), Fn: (A, **P) -> object](f: Fn, a: A) -> (**P) -> Fn(A, **P):
+    def inner(*args: *P, **kwargs: **P) -> Fn(A, **P):
+        return f(a, *args, **kwargs)
+    return inner
+
+def describe(a: int, b: str, *, c: bytes = b"") -> float:
+    return 1.0
+
+def _(n: int):
+    g = forward(describe, n)
+    reveal_type(g("x"))  # revealed: float
+    reveal_type(g("x", c=b"y"))  # revealed: float
+    g(1)  # error: [invalid-argument-type]
+    g("x", d=1)  # error: [unknown-argument]
+```
+
+passing one half without the other is not that call:
+
+```by
+def half[A, P: (*: *, **: *), Fn: (A, **P) -> object](f: Fn, a: A, *args: *P, **kwargs: **P) -> Fn(A, **P):
+    return f(a, *args)  # error: [invalid-explicit-return]
+```
+
+a generic function keeps its type parameters, so each argument passed later keeps its own type:
+
+```by
+def pair[X, Y](x: X, y: Y) -> (X, Y):
+    return (x, y)
+
+def _(n: int, s: str):
+    reveal_type(forward(pair, n))  # revealed: [X, Y](y: Y) -> (int, Y)
+    reveal_type(forward(pair, n)(s))  # revealed: (int, str)
+```
+
+so does one that is wrapped again:
+
+```by
+def wrap[P: (*: *, **: *), Fn: (**P) -> object](f: Fn) -> (**P) -> Fn(**P):
+    def inner(*args: *P, **kwargs: **P) -> Fn(**P):
+        return f(*args, **kwargs)
+    return inner
+
+def _():
+    reveal_type(wrap(wrap(pair)))  # revealed: [X, Y](x: X, y: Y) -> (X, Y)
+```
+
+a keyword-only parameter and `**kwargs` are both passed by name:
+
+```by
+def named(*, k: int, **kw: bytes) -> bytes:
+    return b""
+
+def _():
+    reveal_type(wrap(named))  # revealed: (*, k: int, **kw: bytes) -> bytes
+```
+
+`**P` can only be passed once:
+
+```by
+def twice[P: (*: *, **: *), Fn: (**P) -> object](f: Fn) -> (**P) -> Fn(**P, **P):  # error: [parameter-already-assigned]
+    raise NotImplementedError
+```
+
+## a call type with a `ParamSpec`, called in one step
+
+the arguments decide the type parameters of a generic function, as they do when it is called
+directly:
+
+```by
+def call[P: (*: *, **: *), Fn: (**P) -> object](f: Fn, *args: *P, **kwargs: **P) -> Fn(**P):
+    return f(*args, **kwargs)
+
+def pair[X, Y](x: X, y: Y) -> (X, Y):
+    return (x, y)
+
+def _(n: int, s: str):
+    reveal_type(call(pair, n, s))  # revealed: (int, str)
+    call(pair, n)  # error: [missing-argument]
+```
+
+## a call type with the `ParamSpec` of an overloaded function
+
+each overload returns what the function returns for the parameters of that overload:
+
+```by
+from typing import overload
+
+def wrap[P: (*: *, **: *), Fn: (**P) -> object](f: Fn) -> (**P) -> Fn(**P):
+    def inner(*args: *P, **kwargs: **P) -> Fn(**P):
+        return f(*args, **kwargs)
+    return inner
+
+@overload
+def convert(x: int) -> int: ...
+@overload
+def convert(x: str, base: int = 10) -> str: ...
+def convert(x: int | str, base: int = 10) -> int | str:
+    return x
+
+def _(n: int, s: str):
+    reveal_type(wrap(convert))  # revealed: Overload[(x: int) -> int, (x: str, base: int = 10) -> str]
+    reveal_type(wrap(convert)(n))  # revealed: int
+    reveal_type(wrap(convert)(s, 2))  # revealed: str
+```
+
+a type that the call is only part of has no overload to go by, so it holds what any of them returns:
+
+```by
+def listed[P: (*: *, **: *), Fn: (**P) -> object](f: Fn) -> (**P) -> list[Fn(**P)]:
+    raise NotImplementedError
+
+def _(n: int):
+    reveal_type(listed(convert)(n))  # revealed: list[int | str]
+```
+
+## a bound that names a type parameter of its own function
+
+a type parameter that only the bound of another mentions is found from the argument for that other
+one, as it is when the parameter is annotated with the bound itself:
+
+```by
+def direct[T](f: (T) -> object) -> (T) -> T:
+    return lambda x: x
+
+def through_bound[T, Fn: (T) -> object](f: Fn) -> (T) -> T:
+    return lambda x: x
+
+def anything(x: object) -> None: ...
+
+reveal_type(direct(anything))  # revealed: (object) -> object
+reveal_type(through_bound(anything))  # revealed: (object) -> object
+```
+
+## a callable that mentions a type parameter of the function around the call
+
+```by
+def one[A, Fn: (A) -> object](f: Fn) -> (A) -> int:
+    raise NotImplementedError
+
+def several[*Bs, Fn: (*Bs) -> object](f: Fn) -> (*Bs) -> int:
+    raise NotImplementedError
+
+def whole[P: (*: *, **: *), Fn: (**P) -> object](f: Fn) -> (**P) -> int:
+    raise NotImplementedError
+
+def keywords[**K, Fn: (**K) -> object](f: Fn) -> (**K) -> int:
+    raise NotImplementedError
+
+def outer[X](x: X, h: (*, x: X) -> int):
+    def g(z: X): ...
+    reveal_type(one(g))  # revealed: (X) -> int
+    reveal_type(several(g))  # revealed: (X) -> int
+    reveal_type(whole(g))  # revealed: (z: X) -> int
+    reveal_type(keywords(h))  # revealed: (*, x: X) -> int
+```
+
+## a call type with a keyword-variadic pack
+
+`**K` passes the fields of a [keyword-variadic pack](basedpython_keyword_variadic.md), as
+`f(**kwargs)` does:
+
+```by
+def forward[A, **K, Fn: (A, **K) -> object](f: Fn, a: A) -> (**K) -> Fn(A, **K):
+    def inner(**kwargs: **K) -> Fn(A, **K):
+        return f(a, **kwargs)
+    return inner
+
+def describe(a: int, *, c: bytes) -> float:
+    return 1.0
+
+def _(n: int):
+    g = forward(describe, n)
+    reveal_type(g)  # revealed: (*, c: bytes) -> float
+    reveal_type(g(c=b"y"))  # revealed: float
+    g(c=1)  # error: [invalid-argument-type]
+    g()  # error: [missing-argument]
+```
+
+## a call type with a tuple argument
+
+a body is checked against the call when an argument is a tuple type, as it is for any other
+argument:
+
+```by
+def apply[A, B, Fn: ((A, B)) -> object](f: Fn, a: A, b: B) -> Fn((A, B)):
+    return f((a, b))
+
+def wrong[A, B, Fn: ((A, B)) -> object](f: Fn, a: A, b: B) -> Fn((A, B)):
+    return 1  # error: [invalid-explicit-return]
+```
+
+## a method call type with a keyword argument
+
+```by
+def split[S: str](s: S, n: int) -> S.split(maxsplit=int):
+    return s.split(maxsplit=n)
+
+def _(line: str):
+    reveal_type(split(line, 1))  # revealed: list[str]
+```
+
+## a call through a bound that no type satisfies
+
+a type parameter that only the bound of a callable mentions is inferred from the function. it is an
+error when none of the types its declaration allows fit:
+
+```by
+def constrained[T in (int, str), F: (T) -> object](f: F) -> F:
+    return f
+
+def bounded[T: int, F: (T) -> object](f: F) -> F:
+    return f
+
+def ranged[T: bool..int, F: (T) -> object](f: F) -> F:
+    return f
+
+def from_bytes(x: bytes) -> bytes:
+    return x
+
+def from_object(x: object) -> int:
+    return 1
+
+constrained(from_bytes)  # error: [invalid-argument-type]
+bounded(from_bytes)  # error: [invalid-argument-type]
+ranged(from_bytes)  # error: [invalid-argument-type]
+
+constrained(from_object)  # ok
+bounded(from_object)  # ok
+ranged(from_object)  # ok
+```
+
+a function that takes only some of the types is accepted for those:
+
+```by
+def narrowed[T: int, F: (T) -> object](f: F) -> (T) -> object:
+    return f
+
+def from_object(x: object) -> int:
+    return 1
+
+def from_bool_or_bytes(x: bool | bytes) -> int:
+    return 1
+
+reveal_type(narrowed(from_object))  # revealed: (int) -> object
+reveal_type(narrowed(from_bool_or_bytes))  # revealed: (bool) -> object
+```
+
+## a body that passes the arguments in another order
+
+nothing can follow `*args` by position in `Fn(A, **P)`, so a body that puts `a` there does not make
+that call:
+
+```by
+def first[A, P: (*: *, **: *), Fn: Callable[dynamic, object]](f: Fn, a: A, *args: *P, **kwargs: **P) -> Fn(A, **P):
+    return f(a, *args, **kwargs)
+
+def last[A, P: (*: *, **: *), Fn: Callable[dynamic, object]](f: Fn, a: A, *args: *P, **kwargs: **P) -> Fn(A, **P):
+    return f(*args, a, **kwargs)  # error: [invalid-explicit-return]
+```
+
+passing `args` and `kwargs` themselves is not a call with their contents:
+
+```by
+def packed[P: (*: *, **: *), Fn: Callable[dynamic, object]](f: Fn, *args: *P, **kwargs: **P) -> Fn(**P):
+    return f(args, kwargs)  # error: [invalid-explicit-return]
+```
+
+## a call type of a function with an unpacked `*args`
+
+```by
+def wrap[P: (*: *, **: *), Fn: (**P) -> object](f: Fn) -> (**P) -> Fn(**P):
+    def inner(*args: *P, **kwargs: **P) -> Fn(**P):
+        return f(*args, **kwargs)
+    return inner
+
+def collect[*Ts](*args: *Ts) -> (*Ts):
+    return args
+
+reveal_type(wrap(collect)(1, "s"))  # revealed: (1, "s")
+```
+
+## an overloaded function called in one step
+
+the overload that the arguments select decides the result:
+
+```by
+from typing import overload
+
+@overload
+def first[T](x: list[T]) -> T | None: ...
+@overload
+def first(x: int) -> int: ...
+def first(x: object) -> object:
+    return x
+
+def call[P: (*: *, **: *), Fn: (**P) -> object](f: Fn, *args: *P, **kwargs: **P) -> Fn(**P):
+    return f(*args, **kwargs)
+
+def _(names: list[str]):
+    reveal_type(call(first, names))  # revealed: str | None
+    reveal_type(call(first, 1))  # revealed: int
+```
+
+## a one-step call inside a generic function
+
+```by
+def bind[A, P: (*: *, **: *), Fn: (A, **P) -> object](f: Fn, a: A, *args: *P, **kwargs: **P) -> Fn(A, **P):
+    return f(a, *args, **kwargs)
+
+def pair[X, Y](x: X, y: Y) -> (X, Y):
+    return (x, y)
+
+def with_one[X](x: X) -> None:
+    reveal_type(bind(pair, x, 1))  # revealed: (X, 1)
+```

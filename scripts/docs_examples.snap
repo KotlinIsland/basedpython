@@ -569,14 +569,19 @@ features/keyword-variadic.md example 3
   5 Revealed type: `final A[()]`: reveal_type(A())            # final A[()]
 
 features/keyword-variadic.md example 4
+  7 warning[unused-return-value]: call(area, width=2, height=3)
+  8 error[missing-argument]: call(area, width=2)            # error: `height` is missing
+  8 warning[unused-return-value]: call(area, width=2)            # error: `height` is missing
+
+features/keyword-variadic.md example 5
   4 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> {"tag": int, **Kwargs}: ...
   7 Revealed type: `{"a": int, "b": str, "tag": int}`: reveal_type(a.get())  # {"a": int, "b": str, "tag": int}
 
-features/keyword-variadic.md example 5
+features/keyword-variadic.md example 6
   2 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> (T, **Kwargs) -> None: ...
   5 Revealed type: `(bytes, *, foo: int) -> None`: reveal_type(t.get())  # (bytes, *, foo: int) -> None
 
-features/keyword-variadic.md example 6
+features/keyword-variadic.md example 7
   2 error[invalid-implicit-return-in-function-with-stub-body]: def second(self) -> (**Q) -> None: ...
   5 Revealed type: `(*, foo: int) -> None`: reveal_type(a.second())  # (*, foo: int) -> None
 
@@ -1021,6 +1026,15 @@ features/symbolic-type-ops.md example 11
  11 Revealed type: `2 | None`: reveal_type(partial(choose, None)(2))  # 2 | None
  12 error[invalid-argument-type]: partial(concat, 1)(b"x")               # error: `b"x"` is not a `str`
  12 warning[unused-return-value]: partial(concat, 1)(b"x")               # error: `b"x"` is not a `str`
+
+features/symbolic-type-ops.md example 12
+  7 Revealed type: `bytes`: reveal_type(apply(describe, 1, "x"))  # bytes
+
+features/symbolic-type-ops.md example 13
+ 12 Revealed type: `bytes`: reveal_type(partial(concat, 1)("x", c=b"y"))  # bytes
+ 13 error[invalid-argument-type]: partial(concat, 1)(2)                         # error: `2` is not a `str`
+ 13 warning[unused-return-value]: partial(concat, 1)(2)                         # error: `2` is not a `str`
+ 14 Revealed type: `(1, "x")`: reveal_type(partial(pair, 1)("x"))            # (1, "x")
 
 features/template-literal-types.md example 1
   2 error[invalid-assignment]: b: f"asdf{int}fdsa" = "asdfXfdsa"  # error

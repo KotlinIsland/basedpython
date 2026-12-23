@@ -17,6 +17,7 @@ use crate::types::constraints::{
 };
 use crate::types::cyclic::{HasIdentity, PairVisitor, TypeIdentity};
 use crate::types::deferred::LinearForm;
+use crate::types::deferred::mentions_dynamic_type;
 use crate::types::enums::is_single_member_enum;
 use crate::types::function::FunctionDecorators;
 use ruff_python_ast::helpers::TypeModifier;
@@ -35,9 +36,9 @@ use crate::types::typevar::{
 use crate::types::visitor::{any_over_type, any_over_type_expanding_aliases};
 use crate::types::{
     ApplyTypeMappingVisitor, CallableType, ClassBase, ClassLiteral, ClassType, CycleDetector,
-    DeferredOperation, IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType,
-    LiteralValueType, LiteralValueTypeKind, MaterializationKind, MemberLookupPolicy,
-    OverlappingType, PropertyInstanceType, ProtocolInstanceType, SubclassOfInner, SubclassOfType,
+    IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueType,
+    LiteralValueTypeKind, MaterializationKind, MemberLookupPolicy, OverlappingType,
+    PropertyInstanceType, ProtocolInstanceType, SubclassOfInner, SubclassOfType,
     TypeVarBoundOrConstraints, UnionType, UnsafeUnionType, UpcastPolicy,
 };
 use crate::{
@@ -3175,8 +3176,8 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             // inferable: `[B](b: B) -> Fn(A, B)` is compared under a fresh `B'`, which only a
             // constraint can equate with the `B` of the other call
             (Type::Deferred(source_deferred), Type::Deferred(target_deferred))
-                if *target_deferred.operation(db) == DeferredOperation::Call
-                    && *source_deferred.operation(db) == DeferredOperation::Call
+                if target_deferred.operation(db).is_call()
+                    && source_deferred.operation(db) == target_deferred.operation(db)
                     && source_deferred.operands(db).len() == target_deferred.operands(db).len() =>
             {
                 source_deferred
@@ -3197,9 +3198,8 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                     })
             }
             (_, Type::Deferred(target_deferred)) if target_deferred.is_checked(db) => {
-                let names_another_value =
-                    !any_over_type(db, env, source, false, |ty| ty.is_dynamic())
-                        && LinearForm::same_value(db, source, target) == Some(false);
+                let names_another_value = !mentions_dynamic_type(db, env, source)
+                    && LinearForm::same_value(db, source, target) == Some(false);
                 if names_another_value {
                     self.never()
                 } else {

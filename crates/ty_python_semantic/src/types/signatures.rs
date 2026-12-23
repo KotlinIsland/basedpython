@@ -428,6 +428,7 @@ impl<'db> CallableSignature<'db> {
             env: &ProgramEnvironment<'db>,
             self_signature: &Signature<'db>,
             prefix_parameters: &[Parameter<'db>],
+            paramspec: BoundTypeVarInstance<'db>,
             suffix_parameters: &[Parameter<'db>],
             paramspec_value: ParamSpecValue<'db>,
             type_mapping: &TypeMapping<'_, 'db>,
@@ -500,6 +501,7 @@ impl<'db> CallableSignature<'db> {
                     }))
                 }
                 ParamSpecValue::Callable(callable) => {
+                    let is_overloaded = callable.signatures(db).overloads.len() > 1;
                     Some(CallableSignature::from_overloads(
                         callable.signatures(db).iter().map(|signature| Signature {
                             generic_context: GenericContext::merge_optional(
@@ -541,6 +543,23 @@ impl<'db> CallableSignature<'db> {
                                 .with_keyword_suffix(db, map_parameters(suffix_parameters)),
                             return_ty: if self_signature.is_paramspec_value() {
                                 self_signature.return_ty
+                            } else if is_overloaded
+                                && let Type::Deferred(call) = self_signature.return_ty
+                                && call.operation(db).is_call()
+                            {
+                                let selected = Type::Callable(CallableType::new(
+                                    db,
+                                    CallableSignature::single(signature.clone()),
+                                    callable.kind(db),
+                                ));
+                                call.apply_type_mapping_impl(
+                                    db,
+                                    env,
+                                    type_mapping,
+                                    tcx,
+                                    visitor,
+                                    Some((paramspec, selected)),
+                                )
                             } else {
                                 self_signature.return_ty.apply_type_mapping_impl(
                                     db,
@@ -583,6 +602,7 @@ impl<'db> CallableSignature<'db> {
                         env,
                         signature,
                         prefix,
+                        paramspec,
                         suffix,
                         value,
                         type_mapping,

@@ -18,7 +18,9 @@ use super::{DeferredExpressionState, InferenceRegion, TypeHoles, TypeInferenceBu
 use crate::types::ClassType;
 use crate::types::call::{CallArguments, CallError};
 use crate::types::dedicated::django;
-use crate::types::deferred::is_symbolic_operand;
+use crate::types::deferred::{
+    CallTypeArgument, call_operation, call_type_arguments, is_symbolic_operand,
+};
 use crate::types::diagnostic::{
     self, CYCLIC_TYPE_ALIAS_DEFINITION, EXPERIMENTAL_SYNTAX, INVALID_INIT_TYPE_VARIABLE,
     INVALID_PARAMSPEC, INVALID_TYPE_FORM, MISSING_ATTRIBUTE, NOT_SUBSCRIPTABLE,
@@ -348,23 +350,19 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let db = self.db();
         let env = self.program_environment();
         let callee = self.infer_type_expression(&call_expr.func);
-        let arguments: Vec<Type<'db>> = call_expr
-            .arguments
-            .args
-            .iter()
-            .map(|argument| self.infer_type_expression(argument))
-            .collect();
-        let return_type = match callee.try_call(
-            db,
-            env,
-            &CallArguments::positional(arguments.iter().copied()),
-        ) {
-            Ok(bindings) => bindings.return_type(db, env),
-            Err(CallError(_, bindings)) => {
-                bindings.report_diagnostics(&self.context, call_expr.into());
-                return Type::unknown();
+        let arguments = self.infer_call_type_arguments(&call_expr.arguments);
+        let (kinds, types): (Vec<_>, Vec<_>) = arguments.iter().cloned().unzip();
+        let mut results = Vec::new();
+        for call_arguments in &call_type_arguments(db, env, &kinds, &types) {
+            match callee.try_call(db, env, call_arguments) {
+                Ok(bindings) => results.push(bindings.return_type(db, env)),
+                Err(CallError(_, bindings)) => {
+                    bindings.report_diagnostics(&self.context, call_expr.into());
+                    return Type::unknown();
+                }
             }
-        };
+        }
+        let return_type = UnionType::from_elements(db, env, results);
         if !is_symbolic_operand(callee)
             || callee
                 .as_typevar()
@@ -372,8 +370,64 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         {
             return return_type;
         }
-        let operands = std::iter::once(callee).chain(arguments).collect();
-        DeferredType::build(db, env, &DeferredOperation::Call, operands)
+        let (operation, operands) = call_operation(callee, arguments);
+        DeferredType::build(db, env, &operation, operands)
+    }
+
+    /// basedpython: the arguments of a call type, in the order they are written.
+    fn infer_call_type_arguments(
+        &mut self,
+        arguments: &ast::Arguments,
+    ) -> Vec<(CallTypeArgument, Type<'db>)> {
+        let db = self.db();
+        let env = self.program_environment();
+        arguments
+            .iter_source_order()
+            .map(|argument| match argument {
+                ast::ArgOrKeyword::Arg(value @ ast::Expr::Starred(_)) => {
+                    let unpacked = match self.infer_type_expression(value) {
+                        Type::TypeVar(typevar) if typevar.is_typevartuple(db) => {
+                            Type::tuple(TupleType::unpacked_typevartuple(db, env, typevar))
+                        }
+                        unpacked => unpacked,
+                    };
+                    (CallTypeArgument::Variadic, unpacked)
+                }
+                ast::ArgOrKeyword::Arg(value) => (
+                    CallTypeArgument::Positional,
+                    self.infer_type_expression(value),
+                ),
+                ast::ArgOrKeyword::Keyword(ast::Keyword {
+                    arg: Some(name),
+                    value,
+                    ..
+                }) => (
+                    CallTypeArgument::Keyword(name.id.clone()),
+                    self.infer_type_expression(value),
+                ),
+                ast::ArgOrKeyword::Keyword(ast::Keyword { value, .. }) => {
+                    // the pack is named bare after the stars, as it is in `(**P) -> R`
+                    let previously_allowed_paramspec = self
+                        .context
+                        .inference_flags
+                        .replace(InferenceFlags::ALLOW_PARAMSPEC_TYPE_EXPR, true);
+                    let unpacked = self.infer_type_expression(value);
+                    self.context.inference_flags.set(
+                        InferenceFlags::ALLOW_PARAMSPEC_TYPE_EXPR,
+                        previously_allowed_paramspec,
+                    );
+                    let kind = if unpacked
+                        .as_typevar()
+                        .is_some_and(|typevar| typevar.is_parameter_pack(db))
+                    {
+                        CallTypeArgument::Parameters
+                    } else {
+                        CallTypeArgument::Keywords
+                    };
+                    (kind, unpacked)
+                }
+            })
+            .collect()
     }
 
     /// basedpython: an [attribute type](crate::types::deferred) whose receiver is
@@ -2174,16 +2228,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 // `S.startswith("foo")` (with `S: str`) re-folds once `S` is specialized.
                 // the receiver is inferred as a type expression, so a bare type parameter
                 // denotes an instance of its bound (`Type::TypeVar`), the same view a
-                // method body has of a value of that type. only plain positional method
-                // calls take this path
+                // method body has of a value of that type. a plain call of a type
+                // parameter is the arm below
                 if self.is_basedpython_file()
                     && !self.in_string_annotation()
-                    && call_expr.arguments.keywords.is_empty()
-                    && call_expr
-                        .arguments
-                        .args
-                        .iter()
-                        .all(|arg| !arg.is_starred_expr())
                     && let ast::Expr::Attribute(method) = &*call_expr.func
                 {
                     let db = self.db();
@@ -2195,31 +2243,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     // record a type for the method-access node so the expression map
                     // stays complete (the receiver and arguments store themselves)
                     self.store_expression_type(&call_expr.func, callee_ty);
-                    let mut operands = Vec::with_capacity(call_expr.arguments.args.len() + 1);
-                    operands.push(callee_ty);
-                    for arg in &call_expr.arguments.args {
-                        operands.push(self.infer_type_expression(arg));
-                    }
-                    return DeferredType::build(
-                        db,
-                        env,
-                        &DeferredOperation::Call,
-                        operands.into_boxed_slice(),
-                    );
+                    let arguments = self.infer_call_type_arguments(&call_expr.arguments);
+                    let (operation, operands) = call_operation(callee_ty, arguments);
+                    return DeferredType::build(db, env, &operation, operands);
                 }
                 // basedpython: a plain call names the type calling a value of the callee's
                 // type with values of the argument types returns, so `Fn(A, B)` (with
                 // `Fn: (A, object) -> object`) is what calling an `Fn` with an `A` and a `B`
                 // gives once `Fn` is known
-                if self.is_basedpython_file()
-                    && !self.in_string_annotation()
-                    && call_expr.arguments.keywords.is_empty()
-                    && call_expr
-                        .arguments
-                        .args
-                        .iter()
-                        .all(|arg| !arg.is_starred_expr())
-                {
+                if self.is_basedpython_file() && !self.in_string_annotation() {
                     return self.infer_call_type_expression(call_expr);
                 }
                 if !self.in_string_annotation() {

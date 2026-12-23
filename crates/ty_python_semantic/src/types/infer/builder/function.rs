@@ -2781,6 +2781,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .is_some()
             {
                 annotated_type
+            } else if let Type::TypeVar(pack) = annotated_type
+                && pack.is_keyword_variadic(db)
+            {
+                // the whole mapping the pack stands for, which a call can pass on as `**kwargs`
+                Type::TypeVar(pack.with_paramspec_attr(db, ParamSpecAttrKind::Kwargs))
             } else {
                 KnownClass::Dict.to_specialized_instance(
                     db,

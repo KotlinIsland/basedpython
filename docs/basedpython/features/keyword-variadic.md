@@ -45,6 +45,19 @@ reveal_type(A())            # final A[()]
 
 the literal types of the arguments are widened: `x=1` gives `int`
 
+pass `**kwargs` to anything that takes the same pack:
+
+```by
+def call[**Kwargs](f: (**Kwargs) -> int, **kwargs: **Kwargs) -> int:
+    return f(**kwargs)
+
+def area(*, width: int, height: int) -> int:
+    return width * height
+
+call(area, width=2, height=3)
+call(area, width=2)            # error: `height` is missing
+```
+
 ## in a dict literal type
 
 `{**Kwargs}` adds the fields to a [dict literal type](typed-dict-literal.md). a field replaces a

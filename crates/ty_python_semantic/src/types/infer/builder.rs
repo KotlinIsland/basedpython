@@ -86,7 +86,9 @@ use crate::types::context::{InferContext, InferContextResult};
 use crate::types::context_params;
 use crate::types::context_sensitive;
 use crate::types::dedicated::{django, playwright, pydantic, pytest};
-use crate::types::deferred::{is_integer_operand, is_symbolic_operand};
+use crate::types::deferred::{
+    CallTypeArgument, call_operation, is_integer_operand, is_symbolic_operand,
+};
 use crate::types::definition_resolution::AttributeRead;
 use crate::types::diagnostic::{
     self, ABSTRACT_CLASS_INSTANTIATION, AMBIGUOUS_CONVERSION, AMBIGUOUS_EXTENSION_MEMBER,
@@ -13098,14 +13100,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         return_type: Type<'db>,
     ) -> Type<'db> {
         let env = self.program_environment();
-        if !self.is_basedpython_file()
-            || !call_expression.arguments.keywords.is_empty()
-            || call_expression
-                .arguments
-                .args
-                .iter()
-                .any(ast::Expr::is_starred_expr)
-        {
+        if !self.is_basedpython_file() {
             return return_type;
         }
         // a method call is symbolic through its receiver, a plain call through its callee: a
@@ -13161,18 +13156,67 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return return_type;
         }
 
-        let mut operands = Vec::with_capacity(call_expression.arguments.args.len() + 1);
-        operands.push(callable_type);
-        for arg in &call_expression.arguments.args {
-            operands.push(self.expression_type(arg));
+        let db = self.db();
+        let mut arguments = Vec::with_capacity(call_expression.arguments.len());
+        let mut forwarded_args = None;
+        for argument in call_expression.arguments.iter_source_order() {
+            let (kind, value) = match argument {
+                ast::ArgOrKeyword::Arg(ast::Expr::Starred(starred)) => {
+                    (CallTypeArgument::Variadic, &*starred.value)
+                }
+                ast::ArgOrKeyword::Arg(value) => (CallTypeArgument::Positional, value),
+                ast::ArgOrKeyword::Keyword(keyword) => (
+                    keyword
+                        .arg
+                        .as_ref()
+                        .map_or(CallTypeArgument::Keywords, |name| {
+                            CallTypeArgument::Keyword(name.id.clone())
+                        }),
+                    &keyword.value,
+                ),
+            };
+            let ty = self.expression_type(value);
+            // `f(*args, **kwargs)`, with the two halves of a `ParamSpec` `P`, passes all of its
+            // parameters, which a call type writes as `F(**P)`. a keyword-variadic pack has no
+            // positional half, so its `**kwargs` alone does
+            let half = ty
+                .as_typevar()
+                .and_then(|typevar| Some((typevar, typevar.paramspec_attr(db)?)));
+            match (half, &kind) {
+                (Some((typevar, ParamSpecAttrKind::Args)), CallTypeArgument::Variadic)
+                    if forwarded_args.is_none() =>
+                {
+                    forwarded_args = Some(typevar.without_paramspec_attr(db));
+                }
+                // what follows `*args` by position comes after every positional argument of `P`,
+                // where a call type has no way to put it
+                (_, CallTypeArgument::Positional | CallTypeArgument::Variadic)
+                    if forwarded_args.is_some() =>
+                {
+                    return return_type;
+                }
+                (Some((typevar, ParamSpecAttrKind::Kwargs)), CallTypeArgument::Keywords)
+                    if forwarded_args == Some(typevar.without_paramspec_attr(db))
+                        || typevar.is_keyword_variadic(db) =>
+                {
+                    if !typevar.is_keyword_variadic(db) {
+                        forwarded_args = None;
+                    }
+                    arguments.push((
+                        CallTypeArgument::Parameters,
+                        Type::TypeVar(typevar.without_paramspec_attr(db)),
+                    ));
+                }
+                _ => arguments.push((kind, ty)),
+            }
         }
-        let deferred = DeferredType::build(
-            self.db(),
-            env,
-            &DeferredOperation::Call,
-            operands.into_boxed_slice(),
-        )
-        .into_promotable_deferred(self.db());
+        // one half without the other is not a call of the callee with `P`'s parameters
+        if forwarded_args.is_some() {
+            return return_type;
+        }
+        let (operation, operands) = call_operation(callable_type, arguments);
+        let deferred =
+            DeferredType::build(db, env, &operation, operands).into_promotable_deferred(db);
         // a call that turned out not to defer was already answered by the inference above,
         // which saw the arguments in context; re-deriving it from the operands could only
         // lose information

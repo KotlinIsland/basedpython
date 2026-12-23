@@ -732,3 +732,122 @@ def f(fn: (**kwargs: TD) -> None):
 def g(fn: (**kwargs: P) -> None):
     reveal_type(fn)  # revealed: (**kwargs: P) -> None
 ```
+
+## passing a pack on
+
+inside the function, `kwargs` is the whole pack, so a callable that takes the pack takes it:
+
+```by
+def call[**K](f: (**K) -> int, **kwargs: **K) -> int:
+    return f(**kwargs)
+
+def prefixed[**K](f: (int, **K) -> int, **kwargs: **K) -> int:
+    return f(1, **kwargs)
+```
+
+another pack is not the one the callable takes:
+
+```by
+def other[**K, **J](f: (**K) -> int, **kwargs: **J) -> int:
+    return f(**kwargs)  # error: [invalid-argument-type]
+```
+
+a function generic in a pack of its own takes the whole pack, along with any other keywords:
+
+```by
+def collect[**J](**kwargs: **J) -> (**J) -> int:
+    raise NotImplementedError
+
+def whole[**K](**kwargs: **K) -> (**K) -> int:
+    return collect(**kwargs)
+
+def added[**K](**kwargs: **K) -> (**K, extra: int) -> int:
+    return collect(extra=1, **kwargs)
+```
+
+the keys of a mapping literal are keywords too, and a mapping whose keys are not known leaves the
+pack unknown:
+
+```by
+def literal[**K](**kwargs: **K) -> (**K) -> int:
+    return collect(**{"extra": 1}, **kwargs)  # error: [invalid-explicit-return]
+
+def unknown(options: dict[str, int]):
+    reveal_type(collect(**options))  # revealed: Callable[Unknown, int]
+```
+
+passing the pack twice would pass each of its keywords twice:
+
+```by
+def twice[**K](f: (**K) -> int, **kwargs: **K) -> int:
+    return f(**kwargs, **kwargs)  # error: [parameter-already-assigned]
+```
+
+and a callable that takes the pack can't be called without it:
+
+```by
+def without[**K](f: (int, **K) -> int, **kwargs: **K) -> int:
+    return f(1)  # error: [missing-argument]
+```
+
+## a callable and the keywords for it
+
+when a callable decides the pack, the keywords are checked against its parameters:
+
+```by
+def call[**K](f: (**K) -> int, **kwargs: **K) -> int:
+    return f(**kwargs)
+
+def area(*, width: int, height: int = 1) -> int:
+    return width * height
+
+call(area, width=2)
+call(area, width=2, height=3)
+call(area)  # error: [missing-argument]
+call(area, width="2")  # error: [invalid-argument-type]
+call(area, width=2, depth=3)  # error: [unknown-argument]
+```
+
+inside another generic function too:
+
+```by
+def same[**K](f: (**K) -> int, **kwargs: **K) -> int:
+    return call(f, **kwargs)
+
+def different[**K, **J](f: (**K) -> int, **kwargs: **J) -> int:
+    return call(f, **kwargs)  # error: [invalid-argument-type]
+
+def missing[**K](f: (**K) -> int, **kwargs: **K) -> int:
+    return call(f)  # error: [missing-argument]
+```
+
+## reading a pack
+
+`kwargs` is a `dict` with the names of the pack as its keys:
+
+```by
+def names[**K](**kwargs: **K) -> list[str]:
+    reveal_type(len(kwargs))  # revealed: int
+    reveal_type(dict(kwargs))  # revealed: final dict[str, object]
+    return sorted(kwargs)
+```
+
+the bound of the pack is the type of each value:
+
+```by
+def total[**K: int](**kwargs: **K) -> int:
+    reveal_type(kwargs["a"])  # revealed: int
+    return sum(kwargs.values())
+```
+
+once the pack is known, `kwargs` has its keywords as keys:
+
+```by
+class Options[**K]:
+    init(**kwargs: **K):
+        self.values = kwargs
+
+options = Options(depth=1)
+reveal_type(options.values["depth"])  # revealed: int
+options.values["width"]  # error: [invalid-typed-dict-key]
+```
