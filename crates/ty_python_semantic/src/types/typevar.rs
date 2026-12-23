@@ -1850,7 +1850,7 @@ impl<'db> BoundTypeVarInstance<'db> {
         }
     }
 
-    pub fn is_paramspec(self, db: &'db dyn Db) -> bool {
+    pub(crate) fn is_paramspec(self, db: &'db dyn Db) -> bool {
         self.kind(db).is_paramspec()
     }
 

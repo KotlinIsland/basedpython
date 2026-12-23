@@ -1,6 +1,7 @@
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::{Expr, ExprSubscript, ExprTuple, Stmt, UnaryOp};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::Config;
 use crate::transforms::ast_driver::{Fragment, PassContext, TypeAwarePass};
@@ -8,7 +9,8 @@ use crate::transforms::callable::CallableSyntax;
 use crate::transforms::quotes::WrittenQuotes;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::{
-    Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, walk_type_positions,
+    ListedParameter, Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type,
+    listed_parameter, walk_type_positions,
 };
 use crate::type_info::TypeInfo;
 
@@ -28,6 +30,9 @@ pub(crate) struct TupleLiteralType<'src> {
     lowerer: CallableSyntax<'src>,
     edits: Vec<Fix>,
     templates: Vec<(TextRange, Vec<Fragment>)>,
+    /// set when a parameter list was written with an `Any`
+    needs_any_import: bool,
+    source: &'src str,
 }
 
 impl<'src> TupleLiteralType<'src> {
@@ -49,7 +54,55 @@ impl<'src> TupleLiteralType<'src> {
             lowerer,
             edits: Vec::new(),
             templates: Vec::new(),
+            needs_any_import: false,
+            source,
         }
+    }
+
+    /// a parameter list given to a `ParamSpec`, `(int, name: str)`, as the list python gives it,
+    /// `[int, Any]`, each type it writes passed through where it stands
+    fn parameter_spec_list(&mut self, parameters: &ExprTuple) -> Vec<Fragment> {
+        if let Some(last) = parameters.elts.last()
+            && parameters.parameter_slash().is_none()
+            && parameters.parameter_star().is_none()
+            && parameters.elts.iter().all(|parameter| {
+                matches!(listed_parameter(parameter), Some(ListedParameter::Type(_)))
+            })
+        {
+            return self.bracketed_types(parameters, last);
+        }
+        let mut listed = Vec::with_capacity(parameters.elts.len());
+        for parameter in parameters.elts.iter().filter_map(listed_parameter) {
+            listed.push(match parameter {
+                ListedParameter::Type(ty) => Fragment::Src(ty.range()),
+                ListedParameter::Any => {
+                    self.needs_any_import = true;
+                    Fragment::Lit(self.written.imported("typing", "Any"))
+                }
+            });
+        }
+        list_of(listed)
+    }
+
+    /// `(int, str)` as `[int, str]`, with the comments and line breaks it is written with. the
+    /// comma after `last` goes, which only a tuple of one needs
+    fn bracketed_types(&self, parameters: &ExprTuple, last: &Expr) -> Vec<Fragment> {
+        let inner = TextRange::new(
+            parameters.start() + TextSize::from(1),
+            parameters.end() - TextSize::from(1),
+        );
+        let after_last = TextRange::new(last.end(), inner.end());
+        let trailing_comma = SimpleTokenizer::new(self.source, after_last)
+            .find(|token| token.kind() == SimpleTokenKind::Comma);
+        let mut fragments = vec![Fragment::Lit("[".to_owned())];
+        if let Some(comma) = trailing_comma {
+            fragments.push(Fragment::Src(TextRange::new(inner.start(), comma.start())));
+            fragments.push(Fragment::Src(TextRange::new(comma.end(), inner.end())));
+        } else {
+            fragments.push(Fragment::Src(inner));
+        }
+        fragments.push(Fragment::Lit("]".to_owned()));
+        fragments
     }
 
     /// whether `expr` is a tuple type, or holds one the walk does not visit on its own: an arm
@@ -76,14 +129,6 @@ impl<'src> TupleLiteralType<'src> {
 
 impl TypeExprVisitor for TupleLiteralType<'_> {
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
-        // skip ParamSpec-targeted subscripts (`A[(int, str)]` where `class
-        // A[P: Parameters]`): the tuple slice there is a parameter list and
-        // is lowered separately by `generics.rs` to `[int, str]`
-        if let Expr::Subscript(s) = expr
-            && self.types.class_first_typevar_is_paramspec(&s.value)
-        {
-            return Recurse::Stop;
-        }
         // the `?` of an optional is written where it stands, around whatever its operand becomes
         if matches!(expr, Expr::UnaryOp(u) if u.op == UnaryOp::Optional) {
             return Recurse::Descend;
@@ -110,6 +155,16 @@ impl TypeExprVisitor for TupleLiteralType<'_> {
         // it lazily, wraps that argument's lowering rather than landing inside a rewrite of
         // the whole subscript
         if let Expr::Subscript(s) = expr {
+            // a tuple given to a `ParamSpec` is a parameter list, `C[(int, str), R]`, rather than
+            // a tuple type
+            let parameter_lists = self.types.parameter_list_arguments(s);
+            if !parameter_lists.is_empty() {
+                for parameters in parameter_lists {
+                    let list = self.parameter_spec_list(parameters);
+                    self.templates.push((parameters.range(), list));
+                }
+                return Recurse::Descend;
+            }
             if !matches!(s.slice.as_ref(), Expr::Tuple(t) if t.parenthesized && t.elts.is_empty()) {
                 return Recurse::Descend;
             }
@@ -180,6 +235,10 @@ impl TypeAwarePass for TupleLiteralTypePass<'_> {
             &type_substitutions,
         );
         walk_type_positions(stmts, Some(types), &mut inner);
+        if inner.needs_any_import {
+            ctx.required_imports
+                .push(self.written.import_from("typing", &["Any"]));
+        }
         ctx.template_edits.append(&mut inner.templates);
         for fix in inner.edits {
             for edit in fix.edits() {
@@ -222,17 +281,23 @@ pub(crate) fn is_unpacked_variadic(element: &Expr) -> bool {
 /// `(int, name: str)`, a `Callable` parameter list written as a tuple, as python's list
 /// `[int, str]`, each parameter's type passed through where it stands
 fn callable_parameter_list(parameters: &ExprTuple) -> Vec<Fragment> {
+    list_of(
+        parameters
+            .elts
+            .iter()
+            .filter_map(callable_parameter_type)
+            .map(|ty| Fragment::Src(ty.range())),
+    )
+}
+
+/// a list display of `elements`
+fn list_of(elements: impl IntoIterator<Item = Fragment>) -> Vec<Fragment> {
     let mut fragments = vec![Fragment::Lit("[".to_owned())];
-    for (index, ty) in parameters
-        .elts
-        .iter()
-        .filter_map(callable_parameter_type)
-        .enumerate()
-    {
+    for (index, element) in elements.into_iter().enumerate() {
         if index > 0 {
             fragments.push(Fragment::Lit(", ".to_owned()));
         }
-        fragments.push(Fragment::Src(ty.range()));
+        fragments.push(element);
     }
     fragments.push(Fragment::Lit("]".to_owned()));
     fragments
@@ -285,6 +350,67 @@ mod tests {
     #[test]
     fn simple_tuple_annotation() {
         check("a: (int, str)\n", "a: tuple[int, str]\n");
+    }
+
+    #[test]
+    fn a_parameter_list_keeps_its_comments_and_line_breaks() {
+        check_at(
+            PythonVersion::PY313,
+            indoc! {"
+                class A[P: (*: *, **: *)]: ...
+
+                def f(a: A[(
+                    int,  # first
+                    int?,  # second
+                )]): ...
+            "},
+            indoc! {"
+                class A[**P]: ...
+
+                def f(a: A[[
+                    int,  # first
+                    int | None  # second
+                ]]): ...
+            "},
+        );
+    }
+
+    #[test]
+    fn a_parameter_list_writes_any_for_what_a_list_has_no_place_for() {
+        check_at(
+            PythonVersion::PY313,
+            indoc! {"
+                from typing import Any
+
+                class A[P: (*: *, **: *)]: ...
+
+                def f(a: A[(int, *: *)], b: A[(int, *: int)], c: A[(int, **: *)], d: A[(int, name: str)]): ...
+            "},
+            indoc! {"
+                from typing import Any
+
+                class A[**P]: ...
+
+                def f(a: A[[int, Any]], b: A[[int, Any]], c: A[[int]], d: A[[int, Any]]): ...
+            "},
+        );
+    }
+
+    #[test]
+    fn a_walrus_in_a_parameter_list_still_binds() {
+        check_at(
+            PythonVersion::PY313,
+            indoc! {"
+                class A[P: (*: *, **: *)]: ...
+
+                v = A[((x := int), str)]
+            "},
+            indoc! {"
+                class A[**P]: ...
+
+                v = A[[(x := int), str]]
+            "},
+        );
     }
 
     #[test]

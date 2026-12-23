@@ -44,10 +44,10 @@
 //! 15. a value the checker reads as a type expression because a `TypeForm` is expected
 //!     of it — the argument of `g(1 or A)` where `g` takes a `TypeForm[T]`
 
-use ruff_python_ast::helpers::declaration_annotation_type;
+use ruff_python_ast::helpers::{declaration_annotation_type, is_top_star_marker};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{
-    CastKind, CmpOp, Expr, ExprCompare, Operator, Parameters, Stmt, TypeParam, UnaryOp,
+    CastKind, CmpOp, Expr, ExprCompare, ExprTuple, Operator, Parameters, Stmt, TypeParam, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange};
 
@@ -425,7 +425,11 @@ impl TypePosWalker<'_> {
                     self.descend_callable(&s.slice);
                     return;
                 }
-                self.descend_generic_subscript_slice(&s.slice);
+                let parameter_lists = self
+                    .types
+                    .map(|types| types.parameter_list_arguments(s))
+                    .unwrap_or_default();
+                self.descend_generic_subscript_slice(&s.slice, &parameter_lists);
             }
             // parenthesized tuple in a type position (`a: (int, str)`) — owned
             // by `annotation` (tuple-literal lowering) and `anon_named_tuple`.
@@ -452,16 +456,20 @@ impl TypePosWalker<'_> {
         }
     }
 
-    fn descend_generic_subscript_slice(&mut self, slice: &Expr) {
-        if let Expr::Tuple(t) = slice {
-            if !t.parenthesized {
-                for e in &t.elts {
-                    self.visit_type_expr(keyword_field_value(e), TypePos::Nested);
+    /// `parameter_lists` are the arguments that each write a parameter list
+    /// ([`TypeInfo::parameter_list_arguments`]), which lowers to python's list. the type of each
+    /// parameter the list writes is a type position of its own
+    fn descend_generic_subscript_slice(&mut self, slice: &Expr, parameter_lists: &[&ExprTuple]) {
+        for argument in subscript_arguments(slice) {
+            let argument = keyword_field_value(argument);
+            if let Some(list) = parameter_list_in(argument, parameter_lists) {
+                for ty in list.elts.iter().filter_map(listed_parameter_type) {
+                    self.visit_type_expr(ty, TypePos::Nested);
                 }
-                return;
+            } else {
+                self.visit_type_expr(argument, TypePos::Nested);
             }
         }
-        self.visit_type_expr(keyword_field_value(slice), TypePos::Nested);
     }
 
     /// whether `value` is `Callable`: the checker's answer where the walk has one, and the
@@ -516,7 +524,7 @@ impl TypePosWalker<'_> {
                 return;
             }
         }
-        self.descend_generic_subscript_slice(slice);
+        self.descend_generic_subscript_slice(slice, &[]);
     }
 
     fn visit_parameters(&mut self, params: &Parameters) {
@@ -775,6 +783,61 @@ pub(crate) fn keyword_field_value(argument: &Expr) -> &Expr {
     match argument {
         Expr::Named(named) if named.label().is_some() => &named.value,
         argument => argument,
+    }
+}
+
+/// the arguments of a subscript written `[slice]`: the elements of an unparenthesized tuple, or
+/// the whole slice
+pub(crate) fn subscript_arguments(slice: &Expr) -> &[Expr] {
+    match slice {
+        Expr::Tuple(arguments) if !arguments.parenthesized => &arguments.elts,
+        argument => std::slice::from_ref(argument),
+    }
+}
+
+/// `argument`, where it is one of the `parameter_lists` of its subscript
+/// ([`TypeInfo::parameter_list_arguments`])
+pub(crate) fn parameter_list_in<'a>(
+    argument: &Expr,
+    parameter_lists: &[&'a ExprTuple],
+) -> Option<&'a ExprTuple> {
+    parameter_lists
+        .iter()
+        .copied()
+        .find(|list| list.range() == argument.range())
+}
+
+/// how the list python gives a `ParamSpec` writes one parameter of a parameter list
+#[derive(Clone, Copy)]
+pub(crate) enum ListedParameter<'a> {
+    /// a parameter without a name is its type
+    Type(&'a Expr),
+    /// a list has no place for the name of `name: T` or for the run of `*: T`
+    Any,
+}
+
+/// see [`ListedParameter`]. `None` for `**: T`, which takes no position in the list
+pub(crate) fn listed_parameter(parameter: &Expr) -> Option<ListedParameter<'_>> {
+    let starred = match parameter {
+        Expr::Named(named) => match named.target.as_ref() {
+            Expr::Starred(starred) => starred,
+            _ if named.label().is_some() => return Some(ListedParameter::Any),
+            // `(x := int)` binds a name of the program rather than naming the parameter
+            _ => return Some(ListedParameter::Type(parameter)),
+        },
+        Expr::Starred(starred) => starred,
+        ty => return Some(ListedParameter::Type(ty)),
+    };
+    // the type of `*: *` is a star of its own, which `**: T` is not
+    let is_keyword_run = starred.value.is_starred_expr() && !is_top_star_marker(&starred.value);
+    (!is_keyword_run).then_some(ListedParameter::Any)
+}
+
+/// the type of `parameter` where the list writes it ([`listed_parameter`])
+pub(crate) fn listed_parameter_type(parameter: &Expr) -> Option<&Expr> {
+    match listed_parameter(parameter)? {
+        ListedParameter::Type(ty) => Some(ty),
+        ListedParameter::Any => None,
     }
 }
 

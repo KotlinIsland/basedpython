@@ -1,0 +1,9 @@
+class A[P: (*: *, **: *)]: ...
+class Pair[T, U]: ...
+
+# the parentheses make one type argument
+A[(int, str)]()
+Pair[(int, str), int]()
+
+# and without them there are two
+Pair[int, str]()

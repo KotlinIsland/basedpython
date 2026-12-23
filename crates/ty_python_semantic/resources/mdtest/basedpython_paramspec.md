@@ -125,6 +125,193 @@ def use(d: A[(int, *rest: str, **opts: bytes)]):
     reveal_type(d.get())  # revealed: (int, *rest: str, **opts: bytes) -> None
 ```
 
+## a parameter list is one type argument
+
+python lets a generic whose only type parameter is a `ParamSpec` leave out the brackets around the
+list, and reads `A[int, str]` as `A[[int, str]]`. basedpython doesn't: `A[int, str]` gives two type
+arguments, as it does for every other generic, and a list is written in parentheses
+
+```by
+class A[P: (*: *, **: *)]: ...
+
+def ok(two: A[(int, str)], one: A[(int,)], none: A[()], any_list: A[...]):
+    reveal_type(two)  # revealed: A[(int, str)]
+    reveal_type(one)  # revealed: A[(int,)]
+    reveal_type(none)  # revealed: A[()]
+    reveal_type(any_list)  # revealed: A[(...)]
+
+# error: [invalid-type-arguments] "Too many type arguments to class `A`: expected 1, got 2"
+def two(a: A[int, str]): ...
+
+# error: [invalid-type-arguments] "Type argument for `ParamSpec` must be a parameter list, such as `(int, str)`, another `ParamSpec`, or `...`"
+def one(a: A[int]): ...
+
+# error: [invalid-type-arguments] "Type argument for `ParamSpec` must be a parameter list, such as `(int, str)`, another `ParamSpec`, or `...`"
+def generic(a: A[list[int]]): ...
+```
+
+the same goes for a function given its type arguments
+
+```by
+def f[P: (*: *, **: *)](fn: (int, **P) -> None): ...
+
+f[(int, str)](lambda x, y, z: None)
+# error: [invalid-type-arguments] "expected 1, got 2"
+f[int, str](lambda x, y, z: None)
+```
+
+and for an alias, a method and a base class
+
+```by
+type X[P: (*: *, **: *)] = (**P) -> int
+
+def alias(x: X[int, str]): ...  # error: [invalid-type-arguments] "expected 1, got 2"
+
+class HasMethod:
+    def m[P: (*: *, **: *)](self, fn: (**P) -> None): ...
+
+HasMethod().m[int, str](lambda x, y: None)  # error: [invalid-type-arguments] "expected 1, got 2"
+
+class Base(A[int, str]): ...  # error: [invalid-type-arguments] "expected 1, got 2"
+```
+
+## the error for the shorthand shows the list to write
+
+each argument is written as it stands, without the comments between them
+
+```by
+class A[P: (*: *, **: *)]: ...
+
+def f(
+    a: A[
+        # snapshot: invalid-type-arguments
+        int,  # first
+        str,
+    ],
+): ...
+```
+
+```snapshot
+error[invalid-type-arguments]: Too many type arguments to class `A`: expected 1, got 2
+ --> src/mdtest_snippet.by:6:9
+  |
+6 | /         int,  # first
+7 | |         str,
+  | |____________^
+help: Write a parameter list in parentheses: `(int, str)`
+```
+
+another `ParamSpec` is no element of a list, so no list is suggested
+
+```by
+# error: [invalid-type-form]
+def g[Q: (*: *, **: *)](a: A[int, Q]): ...  # snapshot: invalid-type-arguments
+```
+
+```snapshot
+error[invalid-type-arguments]: Too many type arguments to class `A`: expected 1, got 2
+  --> src/mdtest_snippet.by:11:30
+   |
+11 | def g[Q: (*: *, **: *)](a: A[int, Q]): ...  # snapshot: invalid-type-arguments
+   |                              ^^^^^^
+```
+
+## the shorthand is an error in a stub too
+
+`stub.byi`:
+
+```byi
+class A[**P]: ...
+
+def f(a: A[(int, str)]) -> None: ...
+def g(a: A[int, str]) -> None: ...  # error: [invalid-type-arguments] "expected 1, got 2"
+```
+
+## `dynamic` is any parameter list
+
+```by
+class A[P: (*: *, **: *)]: ...
+class C[P: (*: *, **: *), R]: ...
+
+type Alias = dynamic
+
+def f(alone: A[dynamic], beside: C[dynamic, int], alias: A[Alias]):
+    reveal_type(alone)  # revealed: A[(...)]
+    reveal_type(beside)  # revealed: C[(...), int]
+    reveal_type(alias)  # revealed: A[(...)]
+```
+
+## the shorthand keeps its python meaning in a `.py` file
+
+`main.py`:
+
+```py
+class A[**P]: ...
+
+def f(two: A[int, str], one: A[int]):
+    reveal_type(two)  # revealed: A[(int, str, /)]
+    reveal_type(one)  # revealed: A[(int, /)]
+```
+
+## a `ParamSpec` beside other type parameters
+
+a parenthesized list is the `ParamSpec`'s wherever it stands, and a tuple type everywhere else
+
+```by
+class C[P: (*: *, **: *), R]:
+    def get(self) -> (**P) -> R:
+        raise NotImplementedError
+
+def f(plain: C[(int, str), str], named: C[(int, name: str), str], tuples: C[((int, str),), (int, str)]):
+    reveal_type(plain.get())  # revealed: (int, str) -> str
+    reveal_type(named.get())  # revealed: (int, name: str) -> str
+    reveal_type(tuples.get())  # revealed: ((int, str)) -> (int, str)
+
+# error: [invalid-type-arguments] "Type argument for `ParamSpec` must be a parameter list"
+def g(c: C[int, str]): ...
+
+class Last[T, P: (*: *, **: *)]:
+    def get(self) -> (**P) -> T:
+        raise NotImplementedError
+
+def h(last: Last[(int, str), (int, str)]):
+    reveal_type(last.get())  # revealed: (int, str) -> (int, str)
+
+class AfterPack[*Ts, P: (*: *, **: *)]:
+    def get(self) -> (**P) -> (*Ts,):
+        raise NotImplementedError
+
+def i(after: AfterPack[int, (int, str), (bool, str)]):
+    reveal_type(after.get())  # revealed: (bool, str) -> (int, (int, str))
+```
+
+an unpacked tuple can shift which parameter takes the list
+
+```by
+class Between[*Ts, P: (*: *, **: *), R]:
+    def get(self) -> (**P) -> R:
+        raise NotImplementedError
+
+type Nothing = tuple[()]
+
+def j(empty: Between[(int, str), *Nothing, bool]):
+    reveal_type(empty.get())  # revealed: (int, str) -> bool
+```
+
+## a `ParamSpec` given by keyword
+
+```by
+class C[P: (*: *, **: *), R]:
+    def get(self) -> (**P) -> R:
+        raise NotImplementedError
+
+def f(c: C[R=str, P=(int, name: str)]):
+    reveal_type(c.get())  # revealed: (int, name: str) -> str
+
+# error: [invalid-type-arguments] "Type argument for `ParamSpec` must be a parameter list"
+def g(c: C[P=int, R=str]): ...
+```
+
 ## how a `ParamSpec` is displayed
 
 the bound is part of the declaration, as `[**P]` declares a keyword-variadic pack

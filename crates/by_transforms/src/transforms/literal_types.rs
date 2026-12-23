@@ -27,7 +27,8 @@ use crate::transforms::ast_driver::{PassContext, TypeAwarePass};
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::type_expr_walker::{
     Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, keyword_field_value,
-    narrowing_predicate, walk_type_positions_skipping, walk_value,
+    listed_parameter_type, narrowing_predicate, parameter_list_in, subscript_arguments,
+    walk_type_positions_skipping, walk_value,
 };
 use crate::type_info::{Reading, TypeInfo, trailing_name};
 use ty_python_semantic::types::SpecialFormType;
@@ -249,19 +250,16 @@ impl<'src> LiteralType<'src> {
             // it as a forward reference to a name `a`
             // a slice the value is not specialized by is a value, an enum member's name
             let specializes = self.types.subscript_specializes(&s.value);
-            match s.slice.as_ref() {
-                Expr::Tuple(t) if !t.parenthesized => {
-                    for e in &t.elts {
-                        let e = keyword_field_value(e);
-                        if specializes || !matches!(e, Expr::StringLiteral(_)) {
-                            self.emit_type_argument_edits(e);
-                        }
+            let parameter_lists = self.types.parameter_list_arguments(s);
+            for argument in subscript_arguments(&s.slice) {
+                let argument = keyword_field_value(argument);
+                if let Some(parameters) = parameter_list_in(argument, &parameter_lists) {
+                    for ty in parameters.elts.iter().filter_map(listed_parameter_type) {
+                        self.emit_type_argument_edits(ty);
                     }
+                } else if specializes || !argument.is_string_literal_expr() {
+                    self.emit_type_argument_edits(argument);
                 }
-                slice => match keyword_field_value(slice) {
-                    Expr::StringLiteral(_) if !specializes => {}
-                    argument => self.emit_type_argument_edits(argument),
-                },
             }
         }
     }

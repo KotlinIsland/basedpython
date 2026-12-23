@@ -499,7 +499,10 @@ pub(crate) fn type_argument_nodes<'a>(
     context: Option<GenericContext<'_>>,
     basedpython: bool,
 ) -> (&'a [ast::Expr], bool) {
-    let exactly_one_paramspec = context.is_some_and(|context| context.exactly_one_paramspec(db));
+    // python reads the arguments of a generic whose one type parameter is a `ParamSpec` as the
+    // list it takes, `A[int, str]` as `A[[int, str]]`. a `.by` file writes `A[(int, str)]`
+    let reads_bare_parameters =
+        !basedpython && context.is_some_and(|context| context.exactly_one_paramspec(db));
     let has_keyword_pack = context.is_some_and(|context| {
         context
             .variables(db)
@@ -543,7 +546,7 @@ pub(crate) fn type_argument_nodes<'a>(
             (std::slice::from_ref(slice), false)
         }
         ast::Expr::Tuple(tuple) => {
-            if exactly_one_paramspec && !tuple.elts.is_empty() {
+            if reads_bare_parameters && !tuple.elts.is_empty() {
                 (std::slice::from_ref(slice), false)
             } else {
                 (tuple.elts.as_slice(), true)

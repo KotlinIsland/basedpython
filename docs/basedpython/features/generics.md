@@ -56,6 +56,16 @@ class A[P = (int, *: str)]
 a: A[(bool, a: str, b: str)]
 ```
 
+the parameter list is one type argument, so it always has its own parentheses. a list of one
+parameter needs a trailing comma. it can be written next to other type arguments:
+
+```by
+class Task[P: (*: *, **: *), R]
+
+a: Task[(int, name: str), bool]
+b: Task[(int,), bool]
+```
+
 a parameter specification includes the [`context`](context-parameters.md) modifier of each
 parameter. it does not include [`local` and `once`](local-lifetimes.md)
 

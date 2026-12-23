@@ -896,10 +896,20 @@ pub(crate) trait TypeInfo {
     /// reading is the one it also checks
     fn subscript_is_getitem_call(&self, expr: &Expr) -> bool;
 
-    /// whether the first type parameter of the class referenced by `expr`
-    /// is a `ParamSpec` (e.g. `class A[**P]` or `class A[P: Parameters]`).
-    /// returns `false` when `expr` is not a generic class
-    fn class_first_typevar_is_paramspec(&self, expr: &Expr) -> bool;
+    /// the type arguments of `subscript` that write a parameter list as a tuple: each
+    /// parenthesized tuple given to a `ParamSpec`, `(int, str)` in `C[(int, str), R]` with
+    /// `class C[P: (*: *, **: *), R]`. python writes each as a list, `C[[int, str], R]`
+    fn parameter_list_arguments<'a>(
+        &self,
+        subscript: &'a ruff_python_ast::ExprSubscript,
+    ) -> Vec<&'a ExprTuple>;
+
+    /// the `dynamic` or `*` that gives a `ParamSpec` standing alone any parameter list, which
+    /// python writes `...` — see [`SemanticModel::unspecified_parameter_list`]
+    fn unspecified_parameter_list<'a>(
+        &self,
+        subscript: &'a ruff_python_ast::ExprSubscript,
+    ) -> Option<&'a Expr>;
 
     /// how the bare `**X` of a callable arrow expands, resolved by the same classifier the
     /// type checker uses so the lowering can't disagree with it, as every path that reaches `X`
@@ -1892,19 +1902,24 @@ impl TypeInfo for LoweringModel<'_> {
         SemanticModel::subscript_is_getitem_call(self, expr)
     }
 
-    fn class_first_typevar_is_paramspec(&self, expr: &Expr) -> bool {
-        let Some(ty) = expr.inferred_type(self) else {
-            return false;
-        };
-        let Some(class) = ty.as_class_literal() else {
-            return false;
-        };
-        let Some(ctx) = class.generic_context(self.db()) else {
-            return false;
-        };
-        ctx.variables(self.db())
-            .next()
-            .is_some_and(|tv| tv.is_paramspec(self.db()))
+    fn parameter_list_arguments<'a>(
+        &self,
+        subscript: &'a ruff_python_ast::ExprSubscript,
+    ) -> Vec<&'a ExprTuple> {
+        // python writes a parameter list as a list, and `A[(int, str)]` is `A[int, str]` to it
+        if !self.file().source_type(self.db()).is_basedpython() {
+            return Vec::new();
+        }
+        self.subscript_type_arguments(subscript)
+            .map(|arguments| arguments.parameter_lists(self.db()))
+            .unwrap_or_default()
+    }
+
+    fn unspecified_parameter_list<'a>(
+        &self,
+        subscript: &'a ruff_python_ast::ExprSubscript,
+    ) -> Option<&'a Expr> {
+        SemanticModel::unspecified_parameter_list(self, subscript)
     }
 
     fn propagate_absent_test(&self, expr: &Expr) -> Option<AbsentTest> {

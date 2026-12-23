@@ -434,16 +434,16 @@ features/generic-calls.md example 5
 features/generics.md example 3
   1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (*: *, **: *)](fn: (**P) -> None) -> (**P) -> int: ...
 
-features/generics.md example 5
+features/generics.md example 6
   1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (*: *, **: *)](fn: (**P) -> None) -> (int, **P) -> None: ...
 
-features/generics.md example 6
+features/generics.md example 7
   1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (*: *, **: *)](fn: (**P) -> None) -> (**P, context trace: Trace) -> None: ...
 
-features/generics.md example 10
+features/generics.md example 11
   4 warning[unused-return-value]: only_bound(1)  # T is `1`
 
-features/generics.md example 11
+features/generics.md example 12
   1 error[invalid-type-variable-bound]: def f[S: T, T](s: S, t: T): ...  # error
   2 error[invalid-implicit-return-in-function-with-stub-body]: def g[T: list[T]](x: T) -> T: ...  # error
   2 error[invalid-type-variable-bound]: def g[T: list[T]](x: T) -> T: ...  # error

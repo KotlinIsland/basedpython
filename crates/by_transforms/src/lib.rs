@@ -2429,7 +2429,11 @@ pub fn reverse_transpile(source: &str, config: &Config) -> Result<String, String
     let mut empty_decls =
         reverse_transforms::empty_declarations::EmptyDeclarations::new(config.is_stub);
     let mut literal_types = reverse_transforms::literal_types::LiteralReverse::new(src, &model);
-    let mut subscript = reverse_transforms::subscript::SubscriptReverse::new(src, &model);
+    let mut subscript = reverse_transforms::subscript::SubscriptReverse::new(
+        src,
+        &model,
+        reverse_transforms::subscript::python_parameter_lists(src),
+    );
     let mut indent_string =
         reverse_transforms::dedent_string::IndentString::new(src, module.suite());
     let mut type_mapping = reverse_transforms::type_mapping::TypeMappingReverse::new();

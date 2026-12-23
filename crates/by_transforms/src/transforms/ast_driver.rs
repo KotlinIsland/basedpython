@@ -2188,7 +2188,6 @@ pub(crate) fn run_against_source<'a>(
         // `from x export y` → `from x import y as y`: two source edits inside
         // an import statement, independent of every other pass
         &export_import_pass,
-        &top_star_pass,
         &identity_swap_pass,
         &compat_pass,
         // a custom string tag wraps a template literal whose interpolations may
@@ -2373,6 +2372,7 @@ pub(crate) fn run_against_source<'a>(
         // disjoint from the call rewrites above, which target the callee
         &django_lookup_pass,
         &dynamic_keyword_pass,
+        &top_star_pass,
         // import-only companion to the ty-side implicit `Character` resolution;
         // emits no text edits, so ordering among the type passes is free
         &character_type_pass,

@@ -51,8 +51,8 @@ use super::kw_subscript;
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::{WrittenNames, lowered_callable_parameters};
 use super::type_expr_walker::{
-    Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type, narrowing_predicate,
-    walk_value,
+    ListedParameter, Recurse, RootKind, TypeExprVisitor, TypePos, callable_parameter_type,
+    listed_parameter, narrowing_predicate, parameter_list_in, walk_value,
 };
 use super::unpack::ITERABLE_TYPE_ALIASES;
 use crate::config::{Config, FloatLiteralLowering};
@@ -944,6 +944,9 @@ impl<'src> CallableSyntax<'src> {
             // and for a parameter that takes a run of them, and anywhere else it is one
             // argument, the empty tuple
             Expr::Tuple(empty) if empty.elts.is_empty() => {
+                if !self.parameter_lists(subscript).is_empty() {
+                    return Some(self.parameter_spec_list(empty));
+                }
                 return self
                     .types
                     .is_some_and(|types| types.empty_slice_is_the_empty_tuple(&subscript.value))
@@ -951,10 +954,22 @@ impl<'src> CallableSyntax<'src> {
             }
             argument => std::slice::from_ref(argument),
         };
+        if self
+            .types
+            .is_some_and(|types| types.unspecified_parameter_list(subscript).is_some())
+        {
+            return Some("...".to_owned());
+        }
+        let parameter_lists = self.parameter_lists(subscript);
         let lowered: Vec<Option<String>> = arguments
             .iter()
             .enumerate()
-            .map(|(index, argument)| self.type_argument(subscript, index, argument))
+            .map(
+                |(index, argument)| match parameter_list_in(argument, &parameter_lists) {
+                    Some(parameters) => Some(self.parameter_spec_list(parameters)),
+                    None => self.type_argument(subscript, index, argument),
+                },
+            )
             .collect();
         if lowered.iter().all(Option::is_none) {
             return None;
@@ -970,6 +985,30 @@ impl<'src> CallableSyntax<'src> {
             })
             .collect();
         Some(written.join(", "))
+    }
+
+    /// see [`TypeInfo::parameter_list_arguments`]
+    fn parameter_lists<'a>(&self, subscript: &'a ExprSubscript) -> Vec<&'a ExprTuple> {
+        self.types
+            .map(|types| types.parameter_list_arguments(subscript))
+            .unwrap_or_default()
+    }
+
+    /// a parameter list given to a `ParamSpec`, `(int, name: str)`, as the list python gives it,
+    /// `[int, Any]`
+    fn parameter_spec_list(&mut self, parameters: &ExprTuple) -> String {
+        let mut listed = Vec::with_capacity(parameters.elts.len());
+        for parameter in parameters.elts.iter().filter_map(listed_parameter) {
+            listed.push(match parameter {
+                ListedParameter::Type(ty) => self.rewrite_or_leaf(ty),
+                ListedParameter::Any => {
+                    self.extra_imports
+                        .push(self.written.import_from("typing", &["Any"]));
+                    self.written.imported("typing", "Any")
+                }
+            });
+        }
+        format!("[{}]", listed.join(", "))
     }
 
     /// whether the argument at `index` of `subscript` is metadata of an `Annotated`, which is a
@@ -1012,23 +1051,6 @@ impl<'src> CallableSyntax<'src> {
         if self.is_metadata(subscript, index) {
             let metadata = self.value(argument);
             return (metadata != self.renamed_source(argument.range())).then_some(metadata);
-        }
-        // `A[(int, str)]` where `class A[P: Parameters]` is given the parameter list
-        // `[int, str]`, rather than a tuple type
-        if index == 0
-            && let Expr::Tuple(parameters) = argument
-            && parameters.parenthesized
-            && !parameters.has_parameter_shape()
-            && self
-                .types
-                .is_some_and(|types| types.class_first_typevar_is_paramspec(&subscript.value))
-        {
-            let parameters: Vec<String> = parameters
-                .elts
-                .iter()
-                .map(|parameter| self.rewrite_or_leaf(parameter))
-                .collect();
-            return Some(format!("[{}]", parameters.join(", ")));
         }
         self.rewrite(argument)
     }
@@ -1328,11 +1350,25 @@ impl<'src> CallableSyntax<'src> {
                     .types
                     .and_then(|types| kw_subscript::lowered(s, types, self.min_version)) =>
             {
+                let parameter_lists = self.parameter_lists(s);
+                let unspecified = self
+                    .types
+                    .and_then(|types| types.unspecified_parameter_list(s))
+                    .map(Ranged::range);
                 let mut text = self.rewrite_or_leaf(&s.value);
                 for piece in pieces {
                     match piece {
                         kw_subscript::Piece::Text(written) | kw_subscript::Piece::Type(written) => {
                             text.push_str(&written);
+                        }
+                        kw_subscript::Piece::Value(value)
+                            if let Some(parameters) =
+                                parameter_list_in(value, &parameter_lists) =>
+                        {
+                            text.push_str(&self.parameter_spec_list(parameters));
+                        }
+                        kw_subscript::Piece::Value(value) if unspecified == Some(value.range()) => {
+                            text.push_str("...");
                         }
                         kw_subscript::Piece::Value(value) => {
                             text.push_str(&self.rewrite_or_leaf(value));
@@ -1676,19 +1712,6 @@ impl TypeExprVisitor for CallableSyntax<'_> {
         if pos == TypePos::Root
             && !self.telling_variance
             && matches!(expr, Expr::Name(_) | Expr::Attribute(_))
-        {
-            return Recurse::Stop;
-        }
-        // ParamSpec-targeted subscripts (`A[(int, str)]` where `class
-        // A[P: Parameters]`): the tuple slice is a parameter list lowered
-        // by `generics.rs` to `[int, str]`, not a tuple-type. don't fire
-        // here — callable's tuple-literal handling would otherwise emit
-        // `A[tuple[int, str]]` that subsumes generics' polyfill edit
-        if let Expr::Subscript(s) = expr
-            && self
-                .types
-                .as_ref()
-                .is_some_and(|t| t.class_first_typevar_is_paramspec(&s.value))
         {
             return Recurse::Stop;
         }

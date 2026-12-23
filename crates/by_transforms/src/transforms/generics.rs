@@ -18,7 +18,7 @@ use crate::transforms::modifiers::ClassPlace;
 use crate::transforms::qualified_name::{QualifiedNames, class_written_as};
 use crate::transforms::quotes::WrittenQuotes;
 use crate::transforms::repeated_underscore::WrittenNames;
-use crate::transforms::type_expr_walker::RootKind;
+use crate::transforms::type_expr_walker::{ListedParameter, RootKind, listed_parameter};
 use crate::type_info::TypeInfo;
 use ruff_python_ast::PythonVersion;
 
@@ -49,12 +49,7 @@ pub(crate) struct GenericPolyfill<'src> {
     /// how each type-parameter list in the module is lowered, and the name each polyfilled
     /// parameter is declared under
     decided: Rc<PolyfilledTypeParams>,
-    /// names of classes/functions whose first type parameter has a top-parameters
-    /// bound (i.e. `class A[P: (*: *, **: *)]`). subscript sites for these
-    /// targets get tuple slices rewritten to list form so paramspec
-    /// substitution at runtime accepts them
-    parameters_targets: HashSet<String>,
-    /// set when a Parameters spec lowering used `Any` for a named-only field
+    /// set when a `ParamSpec`'s default was written with an `Any`
     needed_imports_any: bool,
     /// how many classes and functions stand around the statement being visited
     depth: usize,
@@ -234,7 +229,6 @@ impl<'src> GenericPolyfill<'src> {
             constructors,
             emitted_typevar_defs: std::collections::HashSet::new(),
             decided,
-            parameters_targets: HashSet::new(),
             needed_imports_any: false,
             depth: 0,
             type_substitutions: ctx.type_substitutions.clone(),
@@ -496,7 +490,7 @@ impl<'src> GenericPolyfill<'src> {
     /// specification
     fn param_spec_default(&mut self, default: &Expr) -> String {
         match default {
-            Expr::Tuple(tuple) if tuple.parenthesized => self.parameter_shape_list(tuple, true),
+            Expr::Tuple(tuple) if tuple.parenthesized => self.parameter_spec_list(tuple),
             Expr::List(list) => {
                 let elements: Vec<String> = list
                     .elts
@@ -776,10 +770,6 @@ impl<'src> GenericPolyfill<'src> {
         let Some(tp) = &class.type_params else {
             return;
         };
-        if has_parameters_bound(&tp.type_params) {
-            self.parameters_targets
-                .insert(class.name.id.as_str().to_owned());
-        }
         // a `protocol P[T]:` with no explicit bases defers its `Protocol` base to
         // this pass, which owns the base list for a type-param class (modifiers
         // skips it to avoid two competing base-parens around the type params)
@@ -867,10 +857,6 @@ impl<'src> GenericPolyfill<'src> {
         // type parameters would leave an orphan `TypeVar` behind
         if ruff_python_ast::helpers::is_type_def(func) {
             return;
-        }
-        if has_parameters_bound(&tp.type_params) {
-            self.parameters_targets
-                .insert(func.name.id.as_str().to_owned());
         }
         let Some((names, anchor)) = self.decided.declared(tp) else {
             self.lower_type_param_bounds(&tp.type_params);
@@ -1071,96 +1057,20 @@ fn at_statement_start(lines: &str, indent: &str) -> String {
 }
 
 impl GenericPolyfill<'_> {
-    /// Rewrites a tuple slice of a parameters-typed subscript to a list.
-    /// `A[(int, str)]` → `A[[int, str]]` so the runtime `ParamSpec` accepts
-    /// the substitution. Parameters spec syntax (`(int, str, /, name: T)`)
-    /// drops the `/` and `*` markers and replaces named-only fields with
-    /// `Any` since runtime `ParamSpec` only carries positional types
-    /// a parameter-shape tuple (`(int, name: str)`) as the list a `ParamSpec` is specialized by
-    /// or defaults to at runtime. each element is written as the source spells it, or, where
-    /// `lowered`, as a default is
-    fn parameter_shape_list(&mut self, t: &ruff_python_ast::ExprTuple, lowered: bool) -> String {
-        // the inner structure (markers, named, variadic, kwargs) doesn't map
-        // 1:1 to runtime ParamSpec list elements, so we lower each
-        // element to a positional Python type. mapping:
-        //   `int`        → `int`
-        //   `name: T`    → `Any` (named-only has no positional slot)
-        //   `*: T`       → `Any` (variadic flattened to one element)
-        //   `*name: T`   → `Any`
-        //   `**: T`      → dropped
-        //   `**name: T`  → dropped
-        let mut parts: Vec<String> = Vec::new();
-        for elt in &t.elts {
-            match elt {
-                Expr::Named(named) => {
-                    if let Expr::Starred(starred) = named.target.as_ref() {
-                        // `**name: T` — Starred(Starred(...)) target → drop
-                        if matches!(starred.value.as_ref(), Expr::Starred(_)) {
-                            continue;
-                        }
-                        // `*name: T`
-                        parts.push(self.written.imported("typing", "Any"));
-                        self.needed_imports_any = true;
-                    } else {
-                        // `name: T`
-                        parts.push(self.written.imported("typing", "Any"));
-                        self.needed_imports_any = true;
-                    }
-                }
-                Expr::Starred(s) => {
-                    if matches!(s.value.as_ref(), Expr::Starred(_)) {
-                        // `**: T` — drop
-                        continue;
-                    }
-                    // `*: T`
-                    parts.push(self.written.imported("typing", "Any"));
+    /// a parameter list a `ParamSpec` defaults to, `(int, name: str)`, as the list python
+    /// defaults it to, `[int, Any]`
+    fn parameter_spec_list(&mut self, parameters: &ruff_python_ast::ExprTuple) -> String {
+        let mut listed = Vec::with_capacity(parameters.elts.len());
+        for parameter in parameters.elts.iter().filter_map(listed_parameter) {
+            listed.push(match parameter {
+                ListedParameter::Type(ty) => self.lowered_type(ty),
+                ListedParameter::Any => {
                     self.needed_imports_any = true;
+                    self.written.imported("typing", "Any")
                 }
-                _ => {
-                    parts.push(if lowered {
-                        self.lowered_type(elt)
-                    } else {
-                        self.src(elt.range()).to_owned()
-                    });
-                }
-            }
+            });
         }
-        format!("[{}]", parts.join(", "))
-    }
-
-    fn rewrite_parameters_subscript(&mut self, sub: &ruff_python_ast::ExprSubscript) {
-        let Expr::Name(name) = sub.value.as_ref() else {
-            return;
-        };
-        if !self.parameters_targets.contains(name.id.as_str()) {
-            return;
-        }
-        let Expr::Tuple(t) = sub.slice.as_ref() else {
-            return;
-        };
-        if !t.parenthesized {
-            return;
-        }
-
-        if t.has_parameter_shape() {
-            let list = self.parameter_shape_list(t, false);
-            self.edits
-                .push(Fix::safe_edit(Edit::range_replacement(list, t.range())));
-            return;
-        }
-
-        // replace just the parens — `(` → `[` and `)` → `]` — so any nested
-        // edits inside the elements still apply without overlap
-        let open = TextRange::new(t.range().start(), t.range().start() + TextSize::from(1));
-        let close = TextRange::new(t.range().end() - TextSize::from(1), t.range().end());
-        self.edits.push(Fix::safe_edit(Edit::range_replacement(
-            "[".to_owned(),
-            open,
-        )));
-        self.edits.push(Fix::safe_edit(Edit::range_replacement(
-            "]".to_owned(),
-            close,
-        )));
+        format!("[{}]", listed.join(", "))
     }
 }
 
@@ -1201,9 +1111,6 @@ impl<'ast> Visitor<'ast> for GenericPolyfill<'_> {
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
-        if let Expr::Subscript(sub) = expr {
-            self.rewrite_parameters_subscript(sub);
-        }
         if let Expr::CallableType(callable) = expr {
             self.process_callable_type(callable);
         }
@@ -1229,17 +1136,6 @@ fn callable_types_in(expr: &Expr) -> Vec<&ruff_python_ast::ExprCallableType> {
     let mut collect = Collect { found: Vec::new() };
     collect.visit_expr(expr);
     collect.found
-}
-
-fn has_parameters_bound(params: &[TypeParam]) -> bool {
-    params.iter().any(|p| {
-        if let TypeParam::TypeVar(tv) = p
-            && let Some(bound) = &tv.bound
-        {
-            return is_parameters_bound(bound);
-        }
-        false
-    })
 }
 
 /// basedpython spells a `ParamSpec` as a type variable bound by the top parameters form
@@ -3892,6 +3788,111 @@ mod tests {
                 A[[int, Any]]
             "},
             PythonVersion::PY312,
+        );
+    }
+
+    #[test]
+    fn a_parameter_list_lowers_wherever_its_param_spec_stands() {
+        let declarations = indoc! {"
+            class A[P: (*: *, **: *)]: ...
+            class C[P: (*: *, **: *), R]: ...
+            class D[T, P: (*: *, **: *)]: ...
+            class V[*Ts, P: (*: *, **: *)]: ...
+            type X[P: (*: *, **: *), R] = (**P) -> R
+        "};
+        let lowered_declarations = indoc! {"
+            from typing import Callable
+            class A[**P]: ...
+            class C[**P, R]: ...
+            class D[T, **P]: ...
+            class V[*Ts, **P]: ...
+            type X[**P, R] = Callable[P, R]
+        "};
+        for (written, lowered) in [
+            ("C[(int, str), str]", "C[[int, str], str]"),
+            ("C[(int,), str]", "C[[int], str]"),
+            ("C[(), str]", "C[[], str]"),
+            ("A[()]", "A[[]]"),
+            // a tuple that is not a `ParamSpec`'s is a tuple type
+            (
+                "C[(int, str), (int, str)]",
+                "C[[int, str], tuple[int, str]]",
+            ),
+            (
+                "D[(int, str), (int, str)]",
+                "D[tuple[int, str], [int, str]]",
+            ),
+            (
+                "V[int, (int, str), (bool, str)]",
+                "V[int, tuple[int, str], [bool, str]]",
+            ),
+            ("X[(int, str), bool]", "X[[int, str], bool]"),
+            ("C[R=str, P=(int, str)]", "C[[int, str], str]"),
+            ("A[...]", "A[...]"),
+            // what the list holds lowers as a type of its own
+            ("A[((int, str), str)]", "A[[tuple[int, str], str]]"),
+            ("A[(int?, str)]", "A[[int | None, str]]"),
+            (
+                "C[((int) -> str, int), str]",
+                "C[[Callable[[int], str], int], str]",
+            ),
+            (
+                "C[(A[(int, str)], int), str]",
+                "C[[A[[int, str]], int], str]",
+            ),
+        ] {
+            check_at(
+                &format!("{declarations}def f(a: {written}): ...\n"),
+                &format!("{lowered_declarations}def f(a: {lowered}): ...\n"),
+                PythonVersion::PY313,
+            );
+        }
+    }
+
+    #[test]
+    fn an_unspecified_parameter_list_is_an_ellipsis() {
+        // python reads `A[Any]` as the list `[Any]`
+        check_at(
+            indoc! {"
+                class A[P: (*: *, **: *)]: ...
+                class C[P: (*: *, **: *), R]: ...
+                def f(a: A[dynamic], b: C[dynamic, int], c: A[dynamic]?): ...
+            "},
+            indoc! {"
+                from typing import Any
+                class A[**P]: ...
+                class C[**P, R]: ...
+                def f(a: A[...], b: C[Any, int], c: A[...] | None): ...
+            "},
+            PythonVersion::PY313,
+        );
+        check_at(
+            indoc! {"
+                class A[P: (*: *, **: *)]: ...
+                def f(a: A[*]): ...
+            "},
+            indoc! {"
+                from ty_extensions import Top
+                class A[**P]: ...
+                def f(a: Top[A[...]]): ...
+            "},
+            PythonVersion::PY313,
+        );
+    }
+
+    #[test]
+    fn a_named_parameter_list_is_no_named_tuple() {
+        check_at(
+            indoc! {"
+                class C[P: (*: *, **: *), R]: ...
+                def f(a: C[(a: int, b: str), str]): ...
+            "},
+            indoc! {"
+                from typing import Any
+                class C[**P, R]: ...
+                def f(a: C[[Any, Any], str]): ...
+            "},
+            PythonVersion::PY313,
         );
     }
 

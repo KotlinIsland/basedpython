@@ -6,7 +6,7 @@ use ruff_db::files::{File, FilePath};
 use ruff_db::parsed::{parsed_module, parsed_string_annotation};
 use ruff_db::source::{line_index, source_text};
 use ruff_python_ast::find_node::CoveringNode;
-use ruff_python_ast::helpers::is_optional_chain_link;
+use ruff_python_ast::helpers::{is_optional_chain_link, is_top_star_marker};
 use ruff_python_ast::{self as ast, ExprStringLiteral, ModExpression, PythonVersion};
 use ruff_python_ast::{Expr, ExprRef, name::Name};
 use ruff_python_parser::Parsed;
@@ -44,7 +44,7 @@ use crate::types::reified_infer::{
 use crate::types::runtime_spelling::RuntimeSite;
 use crate::types::soundness::CastCheck;
 use crate::types::type_arguments::{
-    EmptySlice, TypeArgumentBinding, TypeArgumentParameter, bind_type_arguments,
+    EmptySlice, TypeArgumentBinding, TypeArgumentParameter, TypeArgumentSlot, bind_type_arguments,
     empty_slice_reading, type_argument_nodes,
 };
 use crate::types::{
@@ -403,6 +403,90 @@ impl<'db> SemanticModel<'db> {
     ) -> Option<GenericContext<'db>> {
         self.subscript_generic(subscript)
             .map(|(_, context)| context)
+    }
+
+    /// basedpython: how a `.py` file writes the parameter list `subscript` gives a generic whose
+    /// only type parameter is a `ParamSpec`. `None` for every other subscript
+    pub fn python_parameter_list(
+        &self,
+        subscript: &ast::ExprSubscript,
+    ) -> Option<PythonParameterList> {
+        if self.file().source_type(self.db).is_basedpython()
+            || !self
+                .subscript_generic_context(subscript)?
+                .exactly_one_paramspec(self.db)
+        {
+            return None;
+        }
+        // python reads `A[Q,]` as `A[Q]`, and `A[int,]` as `A[int]`
+        let argument = match subscript.slice.as_ref() {
+            ast::Expr::Tuple(tuple) if !tuple.parenthesized => match tuple.elts.as_slice() {
+                [only] => only,
+                _ => subscript.slice.as_ref(),
+            },
+            argument => argument,
+        };
+        let is_bare = match argument {
+            // `*T` in basedpython's list is any number of `T`, so parentheses around an unpacked
+            // tuple would write another list
+            ast::Expr::Tuple(tuple) => {
+                !tuple.parenthesized
+                    && !tuple.elts.is_empty()
+                    && !tuple.elts.iter().any(ast::Expr::is_starred_expr)
+            }
+            ast::Expr::List(_) | ast::Expr::EllipsisLiteral(_) | ast::Expr::StringLiteral(_) => {
+                false
+            }
+            // `Concatenate[int, P]` is given whole, as a generic nothing is known of may be it
+            ast::Expr::Subscript(argument) => {
+                argument.value.inferred_type(self).is_some_and(|generic| {
+                    !generic.is_unknown()
+                        && generic != Type::SpecialForm(SpecialFormType::Concatenate)
+                })
+            }
+            // and so is another `ParamSpec`
+            argument @ (ast::Expr::Name(_) | ast::Expr::Attribute(_)) => {
+                match argument.inferred_type(self) {
+                    Some(Type::TypeVar(typevar)) => !typevar.is_paramspec(self.db),
+                    Some(Type::KnownInstance(KnownInstanceType::TypeVar(typevar))) => {
+                        !typevar.is_paramspec(self.db)
+                    }
+                    Some(ty) => !ty.is_unknown(),
+                    None => false,
+                }
+            }
+            ast::Expr::Starred(_) => false,
+            _ => true,
+        };
+        Some(if is_bare {
+            PythonParameterList::Bare
+        } else {
+            PythonParameterList::Whole
+        })
+    }
+
+    /// basedpython: the `dynamic` or `*` a `.by` file gives a generic whose only type parameter is
+    /// a `ParamSpec`, where it stands for the whole parameter list. python reads `A[Any]` there as
+    /// the list `[Any]`, and writes any parameter list as `A[...]`
+    pub fn unspecified_parameter_list<'a>(
+        &self,
+        subscript: &'a ast::ExprSubscript,
+    ) -> Option<&'a ast::Expr> {
+        if !self.file().source_type(self.db).is_basedpython() {
+            return None;
+        }
+        let arguments = self.subscript_type_arguments(subscript)?;
+        if !arguments.context.exactly_one_paramspec(self.db) {
+            return None;
+        }
+        let [TypeArgumentSlot::Given(argument)] = arguments.binding.slots.as_slice() else {
+            return None;
+        };
+        (is_top_star_marker(argument)
+            || argument
+                .inferred_type(self)
+                .is_some_and(|ty| ty.resolve_type_alias(self.db) == Type::any()))
+        .then_some(*argument)
     }
 
     /// basedpython: the type arguments of `subscript`, bound to the type parameters it
@@ -2892,6 +2976,19 @@ pub(crate) enum SubscriptedGeneric<'db> {
     Method(BoundMethodType<'db>),
 }
 
+/// basedpython: how a `.py` file writes the parameter list it gives a generic whose only type
+/// parameter is a `ParamSpec`, see [`SemanticModel::python_parameter_list`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PythonParameterList {
+    /// without the brackets python lets it leave out: `A[int, str]` for `A[[int, str]]`, and
+    /// `A[int]` for `A[[int]]`
+    Bare,
+    /// as one type argument, a list, a parenthesized tuple, `...`, `Concatenate[int, P]` or
+    /// another `ParamSpec`, or as arguments that parentheses would not make the same list,
+    /// `A[*tuple[int, str]]`
+    Whole,
+}
+
 /// basedpython: the type arguments of a subscript, bound to the type parameters of the generic it
 /// specializes, see [`SemanticModel::subscript_type_arguments`]
 pub struct SubscriptTypeArguments<'a, 'db> {
@@ -2908,7 +3005,23 @@ pub struct SubscriptTypeArguments<'a, 'db> {
     pub(crate) binding: TypeArgumentBinding<'a>,
 }
 
-impl SubscriptTypeArguments<'_, '_> {
+impl<'a> SubscriptTypeArguments<'a, '_> {
+    /// the parenthesized tuples given to a `ParamSpec`, each of which writes a parameter list
+    pub fn parameter_lists(&self, db: &dyn Db) -> Vec<&'a ast::ExprTuple> {
+        self.context
+            .variables(db)
+            .zip(&self.binding.slots)
+            .filter_map(|(typevar, slot)| match slot {
+                TypeArgumentSlot::Given(ast::Expr::Tuple(tuple))
+                    if tuple.parenthesized && typevar.is_paramspec(db) =>
+                {
+                    Some(tuple)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// the index of the type argument `offset` is in, or of the one written there next: the
     /// first that doesn't end before it. a slice read as one type argument is that argument
     /// wherever `offset` is in it, a trailing comma's place included

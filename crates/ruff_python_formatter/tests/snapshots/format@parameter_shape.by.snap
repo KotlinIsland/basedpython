@@ -53,6 +53,17 @@ class Callback[Params: (*: *, **: *)]:
 # the same bound on a function's own type parameters — the form the vendored
 # typeshed uses for a python `ParamSpec`
 def wrap[Parameters: (*: *, **: *), R](f: (**Parameters) -> R) -> (**Parameters) -> R: ...
+
+
+# a parameter list given as a type argument keeps its parentheses, and its trailing comma where
+# it holds one parameter
+def lists(a: Callback[(int, str)], b: Callback[(int,)], c: Callback[()], d: Callback[(int, name: str)]): ...
+
+
+Callback[(int, str)]()
+Callback[(int,)]()
+Pair[(int, str), bool]()
+Pair[(int,), bool]()
 ```
 
 ## Output
@@ -108,4 +119,20 @@ class Callback[Params: (*: *, **: *)]:
 def wrap[Parameters: (*: *, **: *), R](
     f: (**Parameters) -> R,
 ) -> (**Parameters) -> R: ...
+
+
+# a parameter list given as a type argument keeps its parentheses, and its trailing comma where
+# it holds one parameter
+def lists(
+    a: Callback[(int, str)],
+    b: Callback[(int,)],
+    c: Callback[()],
+    d: Callback[(int, name: str)],
+): ...
+
+
+Callback[(int, str)]()
+Callback[(int,)]()
+Pair[(int, str), bool]()
+Pair[(int,), bool]()
 ```

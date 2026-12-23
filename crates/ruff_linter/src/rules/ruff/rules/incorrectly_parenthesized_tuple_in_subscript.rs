@@ -16,7 +16,8 @@ use crate::{AlwaysFixableViolation, Edit, Fix};
 ///
 /// This rule is not applied inside "typing contexts" (type annotations,
 /// type aliases and subscripted class bases), as these have their own specific
-/// conventions around them.
+/// conventions around them. It is not applied to basedpython files either, where
+/// the parentheses can change which type arguments a subscript gives.
 ///
 /// ## Why is this bad?
 /// It is good to be consistent and, depending on the codebase, one or the other
@@ -65,6 +66,13 @@ impl AlwaysFixableViolation for IncorrectlyParenthesizedTupleInSubscript {
 
 /// RUF031
 pub(crate) fn subscript_with_parenthesized_tuple(checker: &Checker, subscript: &ExprSubscript) {
+    // basedpython: `A[(int, str)]` gives one type argument, a parameter list or a tuple type, and
+    // `A[int, str]` gives two. a call `A[(int, str)]()` is no typing context, and nothing in its
+    // syntax tells it from a lookup by a tuple
+    if checker.source_type.is_basedpython() {
+        return;
+    }
+
     let prefer_parentheses = checker.settings().ruff.parenthesize_tuple_in_subscript;
 
     let Expr::Tuple(tuple_subscript) = &*subscript.slice else {

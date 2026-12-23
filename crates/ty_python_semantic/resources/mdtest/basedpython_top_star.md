@@ -173,14 +173,14 @@ def _[*Ts](a: C[int, *], b: tuple[*Ts, *]):
     reveal_type(b)  # revealed: (*: Ts, object)
 ```
 
-a `*` given to a `ParamSpec` is one positional parameter:
+a `*` given to a `ParamSpec` is the top parameter list:
 
 ```by
-class B[P: (*: *, **: *)]: ...
+class B[P: (*: *, **: *)]:
+    fn: (**P) -> None
 
-def _(a: B[*], b: B[int, *]):
-    reveal_type(a)  # revealed: B[(object, /)]
-    reveal_type(b)  # revealed: B[(int, object, /)]
+def _(a: B[*]):
+    reveal_type(a)  # revealed: Top[B[(...)]]
 ```
 
 ## type

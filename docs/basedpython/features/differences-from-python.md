@@ -162,6 +162,20 @@ class HasKeywords[**Kwargs]
 HasKeywords[foo=int, bar=str]
 ```
 
+python also lets a class whose only type parameter is a parameter specification leave out
+the brackets around the list, so `A[int, str]` there means `A[[int, str]]`. basedpython
+reads two type arguments, which is an error, and the list is written in parentheses:
+
+```by
+class A[P: (*: *, **: *)]
+
+A[(int, str)]
+A[(int,)]
+```
+
+[`by transpile --reverse`](../getting-started.md#converting-python-to-basedpython) adds the
+parentheses for you
+
 see [generics](generics.md)
 
 ### a parameter specification is forwarded with stars

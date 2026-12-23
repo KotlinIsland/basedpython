@@ -33,6 +33,10 @@ mod tests {
     #[test_case(Rule::UnclearBooleanPrecedence, Path::new("RUF021_basedpython.by"))]
     #[test_case(Rule::PossiblyMissingFStringPrefix, Path::new("RUF027_0.py"))]
     #[test_case(Rule::IncorrectlyParenthesizedTupleInSubscript, Path::new("RUF031.py"))]
+    #[test_case(
+        Rule::IncorrectlyParenthesizedTupleInSubscript,
+        Path::new("RUF031_basedpython.by")
+    )]
     #[test_case(Rule::NoneNotAtEndOfUnion, Path::new("RUF036.pyi"))]
     #[test_case(Rule::UnnecessaryNestedLiteral, Path::new("RUF041.pyi"))]
     #[test_case(Rule::UnnecessaryCastToInt, Path::new("RUF046_CR.py"))]

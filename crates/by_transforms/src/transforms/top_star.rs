@@ -1,4 +1,4 @@
-//! AST pass that lowers basedpython `X[..., *, ...]` to
+//! Pass that lowers basedpython `X[..., *, ...]` to
 //! `ty_extensions.Top[X[..., Any, ...]]`.
 //!
 //! The parser produces `ExprSubscript` slices with one or more
@@ -7,6 +7,9 @@
 //! Markers nested inside type-position operators (e.g. `list[int | *]` →
 //! `Top[list[int | Any]]`) are also rewritten — the walk stops at nested
 //! `Subscript` boundaries so the marker binds to its enclosing subscript.
+//!
+//! A marker given to a generic whose only type parameter is a `ParamSpec` is any parameter
+//! list, which python writes `...`: `A[*]` → `Top[A[...]]`.
 //!
 //! the subscript is wrapped and each marker is replaced by an edit of its own, so a lowering of
 //! an operator the marker is written in (`int & *`) writes the marker itself, as the shared
@@ -22,12 +25,13 @@ use std::collections::HashSet;
 
 use ruff_python_ast::helpers::{is_top_star_marker, top_star_marker_ranges_in_slice};
 use ruff_python_ast::visitor::{Visitor, walk_expr};
-use ruff_python_ast::{Expr, ModModule, Stmt};
+use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 
-use super::ast_driver::{AstPass, Fragment, Lowering, PassContext};
+use super::ast_driver::{Fragment, Lowering, PassContext, TypeAwarePass};
 use super::repeated_underscore::WrittenNames;
 use super::type_expr_walker::{Recurse, TypeExprVisitor, TypePos, walk_type_positions};
+use crate::type_info::TypeInfo;
 
 pub(crate) struct TopStar<'src> {
     written: WrittenNames<'src>,
@@ -39,26 +43,27 @@ impl<'src> TopStar<'src> {
     }
 }
 
-impl AstPass for TopStar<'_> {
+impl TypeAwarePass for TopStar<'_> {
     fn lowering(&self) -> Option<Lowering> {
         Some(Lowering::TopStar)
     }
 
-    fn run(&self, module: &mut ModModule, ctx: &mut PassContext) {
+    fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
         let mut state = State {
             top: self.written.imported("ty_extensions", "Top"),
             any: self.written.imported("typing", "Any"),
+            types,
+            needs_any_import: false,
             templates: Vec::new(),
             markers: Vec::new(),
             lowered: HashSet::new(),
         };
-        let body: &[Stmt] = &module.body;
-        walk_type_positions(body, None, &mut state);
+        walk_type_positions(stmts, Some(types), &mut state);
         if !state.templates.is_empty() {
             ctx.required_imports
                 .push(self.written.import_from("ty_extensions", &["Top"]));
         }
-        if !state.markers.is_empty() {
+        if state.needs_any_import {
             ctx.required_imports
                 .push(self.written.import_from("typing", &["Any"]));
         }
@@ -67,10 +72,12 @@ impl AstPass for TopStar<'_> {
     }
 }
 
-struct State {
+struct State<'a> {
     /// the names `ty_extensions.Top` and `typing.Any` are written under
     top: String,
     any: String,
+    types: &'a dyn TypeInfo,
+    needs_any_import: bool,
     templates: Vec<(TextRange, Vec<Fragment>)>,
     markers: Vec<(TextRange, String)>,
     /// what is lowered already: the parser can make several nodes of one annotation, the
@@ -78,12 +85,22 @@ struct State {
     lowered: HashSet<TextRange>,
 }
 
-impl TypeExprVisitor for State {
+impl TypeExprVisitor for State<'_> {
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
         if let Expr::Subscript(subscript) = expr {
+            let unspecified = self
+                .types
+                .unspecified_parameter_list(subscript)
+                .map(Ranged::range);
             for marker in top_star_marker_ranges_in_slice(&subscript.slice) {
                 if self.lowered.insert(marker) {
-                    self.markers.push((marker, self.any.clone()));
+                    let written = if unspecified == Some(marker) {
+                        "...".to_owned()
+                    } else {
+                        self.needs_any_import = true;
+                        self.any.clone()
+                    };
+                    self.markers.push((marker, written));
                 }
             }
         }
@@ -171,6 +188,27 @@ mod tests {
                 from typing import Any
                 a: Top[list[Any]]
             "},
+        );
+    }
+
+    #[test]
+    fn in_a_parameter_list() {
+        let out = transpile(
+            indoc! {"
+                class A[P: (*: *, **: *)]: ...
+                class C[P: (*: *, **: *), R]: ...
+
+                def f(a: A[(list[*], int)], b: C[(A[*],), str]): ...
+            "},
+            &Config {
+                min_version: PythonVersion::PY313,
+                ..Config::test_default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.contains("def f(a: A[[Top[list[Any]], int]], b: C[[Top[A[...]]], str]): ..."),
+            "{out}"
         );
     }
 

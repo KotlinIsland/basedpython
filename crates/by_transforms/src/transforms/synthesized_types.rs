@@ -32,7 +32,8 @@ use super::protocol_type;
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::WrittenNames;
 use super::type_expr_walker::{
-    Recurse, TypeExprVisitor, TypePos, callable_parameter_type, walk_one_type_expr,
+    Recurse, TypeExprVisitor, TypePos, callable_parameter_type, keyword_field_value,
+    listed_parameter_type, parameter_list_in, subscript_arguments, walk_one_type_expr,
     walk_type_positions_skipping,
 };
 use super::typed_dict_literal;
@@ -499,6 +500,24 @@ impl<'ast> Visitor<'ast> for ValuePositions<'_, '_> {
                 self.visit_expr(parameter);
             }
             self.visit_expr(returns);
+            return;
+        }
+        // and so are the ones a `ParamSpec` is given, `C[(int, name: str), R]`
+        if let Expr::Subscript(subscript) = expr
+            && let parameter_lists = self.namer.types.parameter_list_arguments(subscript)
+            && !parameter_lists.is_empty()
+        {
+            self.visit_expr(&subscript.value);
+            for argument in subscript_arguments(&subscript.slice) {
+                match parameter_list_in(keyword_field_value(argument), &parameter_lists) {
+                    Some(parameters) => {
+                        for ty in parameters.elts.iter().filter_map(listed_parameter_type) {
+                            self.visit_expr(ty);
+                        }
+                    }
+                    None => self.visit_expr(argument),
+                }
+            }
             return;
         }
         // a template literal type is written as none of the types in its holes

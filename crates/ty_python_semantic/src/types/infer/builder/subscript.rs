@@ -3,6 +3,7 @@ use std::cell::Cell;
 use itertools::{Either, EitherOrBoth, Itertools};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span};
 use ruff_db::parsed::parsed_module;
+use ruff_db::source::source_text;
 use ruff_python_ast::helpers::{is_dotted_name, is_top_star_marker};
 use ruff_python_ast::{self as ast, ArgOrKeyword, CallableParameterModifiers, ExprContext};
 use ruff_text_size::Ranged;
@@ -1217,6 +1218,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let exactly_one_paramspec =
             generic_context.is_some_and(|context| context.exactly_one_paramspec(db));
+        // python reads `A[int, str]` as `A[[int, str]]` for a class whose one type parameter is a
+        // `ParamSpec`. basedpython writes the list as `A[(int, str)]`, and `A[int, str]` gives two
+        // type arguments, as it does for every other generic
+        let reads_bare_parameters = exactly_one_paramspec && !self.is_basedpython_file();
         // basedpython: a keyword-variadic pack (`class A[**Kwargs]`) is specialized by keyword,
         // and every keyword argument is one of its fields. its presence therefore changes what
         // a keyword argument means: with a pack, `A[foo=int]` names a *field*; without one,
@@ -1229,6 +1234,44 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         });
         let (type_arguments, store_inferred_type_arguments) =
             type_argument_nodes(db, slice_node, generic_context, self.is_basedpython_file());
+        if exactly_one_paramspec
+            && !reads_bare_parameters
+            && let ast::Expr::Tuple(tuple) = slice_node
+            && type_arguments.len() > 1
+            && !type_arguments
+                .iter()
+                .any(|e| matches!(e, ast::Expr::Named(n) if n.label().is_some()))
+        {
+            // specialize to the parameter list the arguments spell, so what reads the result is
+            // checked against what was meant
+            let parameters = self
+                .infer_paramspec_explicit_specialization_value(slice_node, None, true)
+                .unwrap_or_else(|()| Type::paramspec_value_callable(db, Parameters::unknown()));
+            // parentheses make a list of types, which holds neither another list nor a `ParamSpec`
+            let is_list_of_types = !type_arguments.iter().any(|argument| {
+                argument.is_tuple_expr() || self.is_explicit_paramspec_argument(argument)
+            });
+            if let Some(builder) = self.context.report_lint(&INVALID_TYPE_ARGUMENTS, tuple) {
+                let description = CallableDescription::new(db, value_ty);
+                let mut diagnostic = builder.into_diagnostic(format_args!(
+                    "Too many type arguments{}: expected 1, got {}",
+                    description.map_or_default(|description| format!(" to {description}")),
+                    type_arguments.len(),
+                ));
+                if is_list_of_types {
+                    let source = source_text(db, self.file());
+                    diagnostic.help(format_args!(
+                        "Write a parameter list in parentheses: `({})`",
+                        type_arguments
+                            .iter()
+                            .map(|argument| &source[argument.range()])
+                            .format(", ")
+                    ));
+                }
+            }
+            self.store_expression_type(slice_node, parameters);
+            return specialize(&[Some(parameters)]);
+        }
 
         let typevars: Vec<_> =
             generic_context.map_or_default(|context| context.variables(db).collect());
@@ -1372,6 +1415,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let mut missing_typevars: Vec<_> = Vec::new();
             for (typevar, slot) in typevars.iter().zip(slots.iter()) {
                 match slot {
+                    TypeArgumentSlot::Given(expr) if typevar.is_paramspec(db) => {
+                        let parameters = self
+                            .infer_paramspec_explicit_specialization_value(expr, None, false)
+                            .unwrap_or_else(|()| {
+                                Type::paramspec_value_callable(db, Parameters::unknown())
+                            });
+                        specialization_types.push(Some(parameters));
+                    }
                     TypeArgumentSlot::Given(expr) => {
                         let provided_type = self.infer_type_expression(expr);
                         if self
@@ -1508,6 +1559,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .count();
             (fixed_suffix + required.max(explicit)).min(available)
         };
+        // basedpython: a parenthesized tuple is a parameter list where a `ParamSpec` takes it, and
+        // a tuple type where the pack does
+        let basedpython = self.is_basedpython_file();
         let mut expanded_type_arguments = Vec::with_capacity(type_arguments.len());
 
         for (source_index, expr) in type_arguments.iter().enumerate() {
@@ -1516,7 +1570,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // Infer it only after we know how many arguments each unpack contributes.
             let fixed_paramspec = typevars.get(index).is_some_and(|var| var.is_paramspec(db));
             let defer = if pack_before_paramspec.is_some_and(|pack| index >= pack) {
-                self.is_explicit_paramspec_argument(expr)
+                (basedpython && matches!(expr, ast::Expr::Tuple(tuple) if tuple.parenthesized))
+                    || self.is_explicit_paramspec_argument(expr)
             } else if fixed_paramspec && typevartuple_index.is_some() {
                 // Even a leading ParamSpec can shift when its apparent argument is an unpack.
                 match expr {
@@ -1530,7 +1585,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     _ => true,
                 }
             } else {
-                exactly_one_paramspec || fixed_paramspec
+                reads_bare_parameters || fixed_paramspec
             };
             if defer {
                 expanded_type_arguments.push(TypeArgument {
@@ -1792,7 +1847,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                             .infer_paramspec_explicit_specialization_value(
                                 type_argument.node,
                                 type_argument.ty,
-                                exactly_one_paramspec,
+                                reads_bare_parameters,
                             )
                             .unwrap_or_else(|()| {
                                 error = Some(ExplicitSpecializationError::InvalidParamSpec);
@@ -2035,11 +2090,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     /// Infer the type of the expression that represents an explicit specialization of a
     /// `ParamSpec` type variable.
+    ///
+    /// `reads_bare_parameters` is whether `expr` can write a parameter list without brackets, as
+    /// Python's `A[int, str]` does where the `ParamSpec` is the only type variable.
     pub(super) fn infer_paramspec_explicit_specialization_value(
         &mut self,
         expr: &ast::Expr,
         inferred_type: Option<Type<'db>>,
-        exactly_one_paramspec: bool,
+        reads_bare_parameters: bool,
     ) -> Result<Type<'db>, ()> {
         let env = self.program_environment();
         let db = self.db();
@@ -2052,7 +2110,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 ));
             }
 
-            ast::Expr::Tuple(_) if !exactly_one_paramspec => {
+            // basedpython: a parenthesized tuple writes a parameter list for any `ParamSpec`
+            ast::Expr::Tuple(tuple)
+                if !(reads_bare_parameters
+                    || self.is_basedpython_file() && tuple.parenthesized) =>
+            {
                 // Tuple expression is only allowed when the generic context contains only one
                 // `ParamSpec` type variable and no other type variables.
             }
@@ -2112,8 +2174,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     ));
                 }
 
-                // Non-Concatenate subscript: fall back to todo
-                return Ok(Type::paramspec_value_callable(db, Parameters::todo()));
+                // Non-Concatenate subscript: fall back to todo. basedpython has no other subscript
+                // that is a parameter list
+                if !self.is_basedpython_file() {
+                    return Ok(Type::paramspec_value_callable(db, Parameters::todo()));
+                }
             }
 
             ast::Expr::Name(name) if name.is_invalid() => return Err(()),
@@ -2133,6 +2198,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     || self.infer_type_expression(expr),
                     |ty| ty.resolve_type_alias(db),
                 );
+                // basedpython: an alias of `dynamic` is any parameter list, as `dynamic` is
+                let param_type = if self.is_basedpython_file() {
+                    param_type.resolve_type_alias(db)
+                } else {
+                    param_type
+                };
                 self.context.inference_flags.set(
                     InferenceFlags::IN_VALID_CONCATENATE_CONTEXT,
                     previous_concatenate_context,
@@ -2184,7 +2255,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         ));
                     }
 
-                    _ if exactly_one_paramspec => {
+                    _ if reads_bare_parameters => {
                         // Square brackets are optional when `ParamSpec` is the only type variable
                         // being specialized. This means that a single name expression represents a
                         // parameter list with a single parameter. For example,
@@ -2249,10 +2320,22 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         if let Some(builder) = self.context.report_lint(&INVALID_TYPE_ARGUMENTS, expr) {
-            builder.into_diagnostic(
-                "Type argument for `ParamSpec` must be either \
-                    a list of types, `ParamSpec`, `Concatenate`, or `...`",
-            );
+            if self.is_basedpython_file() {
+                let mut diagnostic = builder.into_diagnostic(
+                    "Type argument for `ParamSpec` must be a parameter list, \
+                        such as `(int, str)`, another `ParamSpec`, or `...`",
+                );
+                let source = source_text(db, self.file());
+                diagnostic.help(format_args!(
+                    "Write a list of one parameter as `({},)`",
+                    &source[expr.range()]
+                ));
+            } else {
+                builder.into_diagnostic(
+                    "Type argument for `ParamSpec` must be either \
+                        a list of types, `ParamSpec`, `Concatenate`, or `...`",
+                );
+            }
         }
 
         Err(())

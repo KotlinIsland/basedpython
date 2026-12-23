@@ -7,6 +7,8 @@
 //! `def f() -> dynamic`  → `def f() -> Any`
 //! `x: list[dynamic]`    → `x: list[Any]`
 //!
+//! `x: A[dynamic]`       → `x: A[...]`, where `A`'s only type parameter is a `ParamSpec`
+//!
 //! emits a *minimal* edit per occurrence (just the name range), so it composes
 //! with overlapping rewrites from `literal_types`, `intersection`, etc. only
 //! the unshadowed keyword is rewritten — a local `dynamic = …` binding keeps
@@ -21,6 +23,7 @@
 //! [`type_expr_walker`]: crate::transforms::type_expr_walker
 
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::helpers::is_top_star_marker;
 use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 
@@ -60,6 +63,17 @@ impl<'src> DynamicKeyword<'src> {
 
 impl TypeExprVisitor for DynamicKeyword<'_> {
     fn visit(&mut self, expr: &Expr, _pos: TypePos) -> Recurse {
+        // a `*` there is lowered with the `Top[…]` around its subscript
+        if let Expr::Subscript(subscript) = expr
+            && let Some(argument) = self.types.unspecified_parameter_list(subscript)
+            && !is_top_star_marker(argument)
+        {
+            self.edits.push(Fix::safe_edit(Edit::range_replacement(
+                "...".to_owned(),
+                argument.range(),
+            )));
+            return Recurse::Stop;
+        }
         if let Expr::Name(n) = expr
             && n.id.as_str() == "dynamic"
             && self.types.is_unbound_at("dynamic", expr)
