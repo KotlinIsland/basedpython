@@ -13464,6 +13464,86 @@ class Shelf(models.Model):
         ");
     }
 
+    /// [`crate::goto_definition::test::django_lookup_builder`] with django's `Func`, `Lower`,
+    /// `OuterRef` and `Exists`, and the runtime modules declaring `Func` and `Lower`, which say how
+    /// their constructors hand on the strings they are given
+    fn django_expressions_builder(queries: &str) -> CompletionTestBuilder {
+        let mut builder = crate::goto_definition::test::django_lookup_builder(queries);
+        builder
+            .site_packages(
+                "django/db/models/expressions.pyi",
+                "from typing import Any\n\
+                 \n\
+                 class F:\n\
+                 \x20   def __init__(self, name: str) -> None: ...\n\
+                 \n\
+                 class OuterRef(F): ...\n\
+                 \n\
+                 class Func:\n\
+                 \x20   def __init__(self, *expressions: Any, output_field: Any = None, **extra: Any) -> None: ...\n\
+                 \n\
+                 class Exists:\n\
+                 \x20   def __init__(self, queryset: Any, **kwargs: Any) -> None: ...",
+            )
+            .site_packages(
+                "django/db/models/expressions.py",
+                "class F:\n\
+                 \x20   def __init__(self, name):\n\
+                 \x20       self.name = name\n\
+                 \n\
+                 class Func:\n\
+                 \x20   def __init__(self, *expressions, output_field=None, **extra):\n\
+                 \x20       self.source_expressions = expressions",
+            )
+            .site_packages(
+                "django/db/models/functions/__init__.pyi",
+                "from django.db.models.functions.text import Lower as Lower",
+            )
+            .site_packages(
+                "django/db/models/functions/text.pyi",
+                "from django.db.models.expressions import Func\n\nclass Lower(Func): ...",
+            )
+            .site_packages(
+                "django/db/models/functions/text.py",
+                "from django.db.models.expressions import Func\n\nclass Lower(Func):\n\x20   pass",
+            );
+        builder.completion_test_builder()
+    }
+
+    #[test]
+    fn django_field_string_offers_the_fields_a_database_function_reads() {
+        let builder = django_expressions_builder(
+            r#"
+from django.db.models.functions import Lower
+from blog.models import Book
+
+def q():
+    return Book.objects.order_by(Lower("<CURSOR>"))
+"#,
+        );
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        author
+        published
+        title
+        ");
+    }
+
+    #[test]
+    fn django_field_string_offers_the_fields_of_the_query_an_outer_reference_reads() {
+        let builder = django_expressions_builder(
+            r#"
+from django.db.models.expressions import Exists, OuterRef
+from blog.models import Author, Book
+
+def q():
+    return Author.objects.filter(Exists(Book.objects.filter(title=OuterRef("<CURSOR>"))))
+"#,
+        );
+
+        assert_snapshot!(builder.build().snapshot(), @"name");
+    }
+
     #[test]
     fn django_model_form_fields_leave_out_a_field_that_isnt_editable() {
         // `fields_for_model` refuses a model form naming a field that isn't editable
