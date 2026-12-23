@@ -113,6 +113,8 @@ pub(in crate::types) enum FieldSite {
     QuerysetDates,
     /// the name of an `F()` given to a queryset method
     Expression,
+    /// the name of an `OuterRef()` of a subquery given to a queryset method
+    OuterReference,
 }
 
 impl FieldSite {
@@ -152,6 +154,7 @@ impl FieldSite {
             Self::QuerysetInBulk => "the field the rows are keyed by",
             Self::QuerysetDates => "the field the dates are read from",
             Self::Expression => "a field the expression reads",
+            Self::OuterReference => "a field of the query outside the subquery",
         }
     }
 }
@@ -621,13 +624,17 @@ impl<'db> FieldString<'db> {
                 FieldSite::QuerysetFieldNames => {
                     format!("Model `{named}` has no field `{segment}`")
                 }
-                FieldSite::QuerysetLookup | FieldSite::Expression if **segment == *self.path() => {
+                FieldSite::QuerysetLookup | FieldSite::Expression | FieldSite::OuterReference
+                    if **segment == *self.path() =>
+                {
                     format!("Model `{named}` has no field `{segment}`")
                 }
-                FieldSite::QuerysetLookup | FieldSite::Expression => format!(
-                    "Model `{named}` has no field `{segment}` (in lookup `{}`)",
-                    self.path()
-                ),
+                FieldSite::QuerysetLookup | FieldSite::Expression | FieldSite::OuterReference => {
+                    format!(
+                        "Model `{named}` has no field `{segment}` (in lookup `{}`)",
+                        self.path()
+                    )
+                }
                 FieldSite::QuerysetSelectRelated => format!(
                     "Model `{named}` has no field `{segment}` ({})",
                     self.within_path()
@@ -2021,7 +2028,7 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                     .map(|keyword| (&keyword.value, Some(keyword))),
             );
         let mut own_names: Vec<&str> = Vec::new();
-        let mut sources: Vec<SourceString> = Vec::new();
+        let mut sources: Vec<(SourceString, FieldSite)> = Vec::new();
         'arguments: for (value, keyword) in arguments {
             // each part of the argument, with the name it adds: `None` where it may add any,
             // which a later `F()` may read
@@ -2053,9 +2060,21 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                     env,
                     expression_type,
                     found: Vec::new(),
+                    outer: Vec::new(),
                 };
                 expressions.visit_expr(part);
-                sources.extend(expressions.found.into_iter().filter(|source| {
+                let outer = expressions.outer.into_iter().map(|literal| {
+                    let source = SourceString {
+                        literal,
+                        ordered: false,
+                    };
+                    (source, FieldSite::OuterReference)
+                });
+                let found = expressions
+                    .found
+                    .into_iter()
+                    .map(|source| (source, FieldSite::Expression));
+                sources.extend(found.chain(outer).filter(|(source, _)| {
                     if !is_wanted(only, source.literal) {
                         return false;
                     }
@@ -2080,13 +2099,13 @@ pub(in crate::types) fn queryset_call_field_strings<'db>(
                 }
             }
         }
-        for source in sources {
+        for (source, site) in sources {
             let reading = if source.ordered {
                 FieldReading::ExpressionOrdering
             } else {
                 FieldReading::Lookup
             };
-            found.extend(strings(FieldSite::Expression, reading).of(&[source.literal]));
+            found.extend(strings(site, reading).of(&[source.literal]));
         }
     }
     found
@@ -2150,11 +2169,14 @@ pub(in crate::types) fn queryset_call_field_keywords<'db>(
 /// the names of the `F()` expressions among the arguments of a queryset method call, and the
 /// strings its expressions read as `F()`s, `Lower("title")` and `Window(order_by="-title")` (see
 /// [`expression_string_sources`]), a call of another queryset method among them left to that call
+/// but for the `OuterRef()`s of the subquery it makes, which read the query outside it
 struct Expressions<'a, 'b, 'db> {
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
     expression_type: &'a dyn Fn(&ast::Expr) -> Option<Type<'db>>,
     found: Vec<SourceString<'b>>,
+    /// the names of the `OuterRef()`s of the subqueries among the arguments
+    outer: Vec<&'b ast::ExprStringLiteral>,
 }
 
 impl<'b> Visitor<'b> for Expressions<'_, 'b, '_> {
@@ -2177,10 +2199,19 @@ impl<'b> Visitor<'b> for Expressions<'_, 'b, '_> {
                         }
                         return;
                     }
-                    // a subquery's lookups are its own
+                    // a subquery's lookups are its own, but for the names of its `OuterRef()`s
                     Some(Type::BoundMethod(method))
                         if django_queryset_method(self.db, self.env, method).is_some() =>
                     {
+                        let mut outer = OuterRefs {
+                            db: self.db,
+                            env: self.env,
+                            expression_type: self.expression_type,
+                            depth: 1,
+                            found: Vec::new(),
+                        };
+                        outer.chain(expr);
+                        self.outer.extend(outer.found);
                         return;
                     }
                     Some(Type::ClassLiteral(ClassLiteral::Static(class))) => {
@@ -2204,10 +2235,93 @@ impl<'b> Visitor<'b> for Expressions<'_, 'b, '_> {
     }
 }
 
+/// the names of the `OuterRef()`s a subquery reads off the query `depth` queries outside it: an
+/// `OuterRef()` of the subquery's own reads the query its queryset is given to, and one of a
+/// subquery of it the query outside that one, as does an `OuterRef()` of an `OuterRef()`
+struct OuterRefs<'a, 'b, 'db> {
+    db: &'db dyn Db,
+    env: &'a ProgramEnvironment<'db>,
+    expression_type: &'a dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+    depth: usize,
+    found: Vec<&'b ast::ExprStringLiteral>,
+}
+
+impl<'b> OuterRefs<'_, 'b, '_> {
+    /// read the arguments of each queryset method of django's that the chain ending in `expr`
+    /// calls, `Book.objects.filter(...).values(...)[:1]`
+    fn chain(&mut self, mut expr: &'b ast::Expr) {
+        loop {
+            match expr {
+                ast::Expr::Subscript(subscript) => expr = &subscript.value,
+                ast::Expr::Call(call)
+                    if let ast::Expr::Attribute(attribute) = &*call.func
+                        && let Some(Type::BoundMethod(method)) =
+                            (self.expression_type)(&call.func)
+                        && django_queryset_method(self.db, self.env, method).is_some() =>
+                {
+                    for argument in &call.arguments.args {
+                        self.visit_expr(argument);
+                    }
+                    for keyword in &call.arguments.keywords {
+                        self.visit_expr(&keyword.value);
+                    }
+                    expr = &attribute.value;
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+impl<'b> Visitor<'b> for OuterRefs<'_, 'b, '_> {
+    fn visit_expr(&mut self, expr: &'b ast::Expr) {
+        match expr {
+            ast::Expr::Call(call) => match (self.expression_type)(&call.func) {
+                Some(Type::ClassLiteral(ClassLiteral::Static(class)))
+                    if is_django_expression(self.db, class, "OuterRef") =>
+                {
+                    let mut depth = 1;
+                    let mut name = call.arguments.find_argument_value("name", 0);
+                    // `OuterRef.resolve_expression` resolves an `OuterRef()` of an `OuterRef()`
+                    // to the inner one, which the query outside resolves in turn
+                    while let Some(ast::Expr::Call(inner)) = name
+                        && let Some(Type::ClassLiteral(ClassLiteral::Static(class))) =
+                            (self.expression_type)(&inner.func)
+                        && is_django_expression(self.db, class, "OuterRef")
+                    {
+                        depth += 1;
+                        name = inner.arguments.find_argument_value("name", 0);
+                    }
+                    if depth == self.depth
+                        && let Some(literal) = name.and_then(ast::Expr::as_string_literal_expr)
+                    {
+                        self.found.push(literal);
+                    }
+                }
+                Some(Type::BoundMethod(method))
+                    if django_queryset_method(self.db, self.env, method).is_some() =>
+                {
+                    self.depth += 1;
+                    self.chain(expr);
+                    self.depth -= 1;
+                }
+                _ => walk_expr(self, expr),
+            },
+            ast::Expr::Lambda(_) => {}
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
 /// whether `class` is django's `F` itself. a subclass of it, `OuterRef` among them, may resolve
 /// its name against another query
 fn is_django_f(db: &dyn Db, class: StaticClassLiteral<'_>) -> bool {
-    class.name(db) == "F"
+    is_django_expression(db, class, "F")
+}
+
+/// whether `class` is the class django's `django.db.models.expressions` declares as `name`
+fn is_django_expression(db: &dyn Db, class: StaticClassLiteral<'_>, name: &str) -> bool {
+    class.name(db) == name
         && file_to_module(db, class.program_file(db).resolver_file(db))
             .is_some_and(|module| module.name(db) == "django.db.models.expressions")
 }

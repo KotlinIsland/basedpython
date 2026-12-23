@@ -5071,6 +5071,38 @@ Book.objects.filter(title__in=Subquery(Author.objects.filter(name=OuterRef("titl
 Book.objects.filter(title__in=Subquery(Author.objects.filter(name=F("titel")).values("name")))
 ```
 
+so the name of an `OuterRef()` is read against the query whose method is given the subquery, with
+the names that query adds, and an `OuterRef()` of an `OuterRef()` against the query outside that
+one. a subquery no query is seen to be given to reads a query that can't be told, and is left alone:
+
+`outer.py`:
+
+```py
+from django.db.models import Exists, OuterRef, Subquery
+from django.db.models.functions import Lower
+
+from mdtest_snippet import Author, Book
+
+Author.objects.annotate(wrote=Exists(Book.objects.filter(author=OuterRef("pk"))))  # ok
+Author.objects.annotate(lowered=Lower("name")).filter(Exists(Book.objects.filter(title=OuterRef("lowered"))))  # ok
+Author.objects.filter(
+    Exists(Book.objects.filter(Exists(Author.objects.filter(name=OuterRef("title"), pk=OuterRef(OuterRef("pk"))))))
+)  # ok
+
+def unread():
+    first = Subquery(Book.objects.filter(title=OuterRef("nme")).values("title")[:1])  # ok
+    return Author.objects.annotate(first=first)
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
+Author.objects.annotate(first=Subquery(Book.objects.filter(title=OuterRef("nme")).values("title")[:1]))
+
+# error: [invalid-field-lookup] "Model `Book` has no field `titel`"
+Book.objects.filter(title__in=Subquery(Author.objects.filter(name=OuterRef("titel")).values("name")))
+
+# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
+Author.objects.filter(Exists(Book.objects.filter(Exists(Author.objects.filter(pk=OuterRef(OuterRef("nme")))))))
+```
+
 `annotate()`, `alias()` and `values()` add their keywords one by one, so an `F()` reads only the
 names of the keywords before its own. the keywords of the other methods are lookups and assignments,
 which add no name:
