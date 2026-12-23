@@ -1,7 +1,7 @@
 # build stamps
 
-a `build:` block declares values the build settles when it produces the
-artifact. each one is read as an attribute of `build`, at the type it declares:
+a `build:` block declares values that are filled in when the project is built, such as
+the commit it was built from. each one is read as an attribute of `build`:
 
 ```by
 build:
@@ -10,6 +10,8 @@ build:
 def main():
     print(build.GIT_SHA)
 ```
+
+transpiles to:
 
 ```python
 class build:
@@ -20,13 +22,12 @@ if __name__ == "__main__":
     main()
 ```
 
-the value is fixed for the life of the artifact — every run of that build
-reports the same commit — and `build.GIT_SHA` is a `str` to the checker, so a
-misspelled stamp is an error rather than an attribute that is missing at
-runtime
+the value is written into the built file, so every run of that build reports the same
+commit. `build.GIT_SHA` is a `str` to the type checker, and reading a stamp the block
+does not declare is an error
 
-the feature is [experimental](../configuration.md#experimental-features), so a
-project asks for it by name:
+build stamps are [experimental](../configuration.md#experimental-features), and have to
+be turned on:
 
 ```toml
 # basedpython.toml
@@ -34,28 +35,24 @@ project asks for it by name:
 build-stamps = true
 ```
 
-a block written without opting in is an error rather than a no-op. it still
-lowers, so a program that reads a stamp keeps working — which is why nothing at
-the point of use would tell you the value was never settled
+a `build:` block without this is an error (`invalid-build-stamps`)
 
 ## what the build supplies
 
-| stamp            | type   | is                                                 |
-| ---------------- | ------ | -------------------------------------------------- |
-| `GIT_SHA`        | `str`  | the commit `HEAD` names                            |
-| `GIT_SHA_SHORT`  | `str`  | its first twelve characters                        |
-| `GIT_BRANCH`     | `str`  | the branch checked out                             |
-| `GIT_TAG`        | `str`  | the tag *on this commit*, empty when there is none |
-| `GIT_DIRTY`      | `bool` | whether the tree had uncommitted changes           |
-| `BUILT_AT`       | `str`  | when the build ran, RFC 3339 in UTC                |
-| `PYTHON_VERSION` | `str`  | the python the output was lowered to               |
+| stamp            | type   | is                                               |
+| ---------------- | ------ | ------------------------------------------------ |
+| `GIT_SHA`        | `str`  | the commit `HEAD` names                          |
+| `GIT_SHA_SHORT`  | `str`  | its first twelve characters                      |
+| `GIT_BRANCH`     | `str`  | the branch checked out                           |
+| `GIT_TAG`        | `str`  | the tag on this commit, empty when there is none |
+| `GIT_DIRTY`      | `bool` | whether the tree had uncommitted changes         |
+| `BUILT_AT`       | `str`  | when the build ran, RFC 3339 in UTC              |
+| `PYTHON_VERSION` | `str`  | the python the output was lowered to             |
 
-declare only what the program uses. a stamp the block does not name is not
-computed into anything
+only the stamps that the block declares are written
 
-`GIT_DIRTY` is worth declaring wherever `GIT_SHA` is. a build from a tree with
-uncommitted changes is not the commit it names, and a program that cannot say so
-will eventually be asked to explain a traceback that does not match its source:
+declare `GIT_DIRTY` with `GIT_SHA`, because a build from a tree with uncommitted changes
+does not match the commit it names:
 
 ```by
 build:
@@ -68,30 +65,24 @@ def version() -> str:
 
 ## a stamp the build cannot supply
 
-a stamp with no default is a claim that the build has to produce it. when it
-cannot — no `git` on the machine, or a source tree that is not a checkout, as an
-exported tarball is — the transpile fails and says which stamp:
+transpiling fails when a stamp with no default has no value. the git stamps have none
+when `git` is not installed or the source is not a checkout, such as an unpacked tarball:
 
 ```text
 the build supplied no value for the stamp `GIT_SHA`, and it has no default
 ```
 
-that failure is the point of writing the declaration down: nothing has to
-remember to check, and no artifact goes out claiming a commit it does not have.
-give the stamp a default where the program would rather carry on without it:
+with a default, the default is used instead:
 
 ```by
 build:
     GIT_SHA: str = "unreleased"
 ```
 
-a default only stands in. when the build does supply a value, that value wins
+## supplying a stamp
 
-## stamps a project settles itself
-
-`--stamp NAME=VALUE` supplies one directly, and beats anything the build would
-have worked out for itself — which is what a CI job that knows the commit it was
-dispatched for wants, since the checkout it runs in may be shallow or headless:
+`--stamp NAME=VALUE` supplies a stamp, and overrides the value the build would have used.
+`by build`, `by compile`, `by run`, `by repl` and `by transpile` take it:
 
 ```sh
 by build --stamp GIT_SHA=$GITHUB_SHA --stamp BUILD_NUMBER=$GITHUB_RUN_NUMBER
@@ -103,10 +94,9 @@ build:
     BUILD_NUMBER: int
 ```
 
-a stamp is written to the program as text, so it can be declared `str`, `int` or
-`bool`. a `bool` reads the spellings a shell produces — `true`/`1`/`yes`/`on`
-against `false`/`0`/`no`/`off`, and an empty value is `false`. a value that is
-not the type it was declared with is an error, not a coercion:
+a stamp can be declared `str`, `int` or `bool`. a `bool` is true for `true`, `1`, `yes`
+and `on`, and false for `false`, `0`, `no`, `off` and an empty value. a value that does
+not match the declared type is an error:
 
 ```text
 the stamp `RUN` is declared `int`, but the build supplied `later`, which is not one
@@ -114,10 +104,8 @@ the stamp `RUN` is declared `int`, but the build supplied `later`, which is not 
 
 ## reproducible builds
 
-`BUILT_AT` is the one stamp that differs between two builds of the same source.
-when `SOURCE_DATE_EPOCH` is set — the ecosystem's agreement on what "now" is for
-a build that has to come out the same twice — it is used instead of the clock,
-so a project with a `BUILT_AT` stamp still produces a byte-identical artifact:
+`BUILT_AT` differs between two builds of the same source. when `SOURCE_DATE_EPOCH` is
+set, it is used instead of the clock, so the two builds are identical:
 
 ```sh
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) by build
@@ -125,8 +113,7 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) by build
 
 ## the version is not a stamp
 
-there is deliberately no built-in `VERSION`. a wheel already carries its version
-in its metadata, and the authoritative way to read it is to ask for it:
+there is no `VERSION` stamp. read the version from the installed package's metadata:
 
 ```by
 from importlib.metadata import version
@@ -135,38 +122,15 @@ def about() -> str:
     return version("app")
 ```
 
-a stamped copy is a second answer that can disagree with the first — the wheel
-says `1.4.0` and the program says `1.3.9` — and there is no way to tell from
-inside which one is wrong. a project that wants one anyway can stamp it
-explicitly with `--stamp VERSION=…`
+to stamp a version anyway, use `--stamp VERSION=…`
 
 ## a wheel built from a source distribution
 
-publishing runs the build twice: once to make the source distribution, and again
-to make a wheel out of it — and the second one happens where there is no
-checkout to read a commit from.
-
-that is not a problem here. what a source distribution carries is already
-transpiled python, and the pyproject in it names an ordinary python backend, so
-building a wheel from it never transpiles anything a second time. the stamps the
-first build settled are simply what is in the file. a `pip install` from source
-gets the same commit the sdist was made from
-
-## where the values come from
-
-the build settles the stamps once and hands them to the transpiler; the
-transpiler never goes looking for them. that is what keeps the emitted python a
-function of its source — the same source and the same stamps give the same file,
-every time, which is what lets one file be recomputed into a tree an earlier
-build wrote and still agree with the modules around it about what commit they are
-
-it also means the checker never sees a value. `by check` knows `build.GIT_SHA`
-is a `str`; what that `str` holds is settled by whichever build runs
+a source distribution contains the transpiled python, with the stamps already filled in.
+a wheel built from it, or a `pip install` from source, has the same values
 
 ## stamps are not a place for secrets
 
-a stamp is written into the artifact as a literal, so it is readable by anyone
-who has the wheel — and a build that refuses one reports the value it was given,
-which puts it in the build log too. that is the right behaviour for a commit
-hash and the wrong place for a token. read a secret from the environment at
-startup instead, where it stays out of both
+a stamp is written into the built file as a literal, so anyone who has the wheel can read
+it. a stamp value that is rejected is also printed in the build log. read a secret from
+the environment at startup instead

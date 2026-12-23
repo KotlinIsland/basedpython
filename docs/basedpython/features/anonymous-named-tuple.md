@@ -1,7 +1,6 @@
 # anonymous named tuple types
 
-basedpython supports an inline syntax for `typing.NamedTuple` types directly in
-type-expression positions, so a structural record needs no separate class:
+a named tuple type can be written inline, without declaring a `NamedTuple` class:
 
 ```by
 def swap(p: (name: str, age: int)) -> (name: str, age: int):
@@ -12,13 +11,12 @@ def main():
     print(point.name, point.age)
 ```
 
-the surface syntax avoids the boilerplate of declaring a separate class while
-still producing a real `NamedTuple` subclass at runtime, so field-name access and
-the standard `NamedTuple` API (`._asdict()`, `._replace()`) continue to work
+at runtime the value is an instance of a `NamedTuple` subclass, so field access by
+name and the `NamedTuple` methods (`._asdict()`, `._replace()`) work
 
 ## syntax
 
-two surface forms — type and value:
+there is a type form and a value form:
 
 ```by
 # type form: in annotation positions
@@ -32,33 +30,27 @@ b = (name="asdf", age=20)
 ```
 
 each type-form field is `name: type`; each value-form field is `name=expr`.
-fields are comma-separated; a trailing comma is allowed. the syntax is
-recognized inside `(` `)` whenever any element uses `name :` or `name =` —
-which means a tuple that starts with a positional field can still become an
-anonymous named tuple if a later field is named:
+fields are comma-separated, and a trailing comma is allowed. a parenthesized
+tuple is an anonymous named tuple when any of its elements is named, so
+positional fields can come before a named one:
 
 ```by
 a = (1, name="a")             # value form: positional first, named second
 b: (int, name: str) = (1, "a")  # type form: positional first, named second
 ```
 
-positional fields are valid in both forms. they get auto-generated field
-names `arg0`, `arg1`, … in the synthesized `NamedTuple` class so that
-positional access (`a[0]`) works alongside named access (`a.name`).
-`NamedTuple` disallows leading-underscore field names so we use the
-unprefixed `arg<i>` convention. if a user-named field collides with one of
-those synthetic names (e.g. `(1, arg0=2)`), transpilation **fails** with a
-clear error rather than emitting a malformed `NamedTuple` class — rename the
-colliding field to resolve. the same hard-error behavior applies to any
-duplicate named field (`(name=1, name=2)`)
+positional fields are valid in both forms. they are named `arg0`, `arg1` and so on
+by position, so `a[0]` and `a.arg0` read the same field
 
-within a single tuple, all named fields must use the same separator; you
-cannot mix `:` and `=` in the same anonymous named tuple
+transpiling fails when two fields have the same name, as in `(name=1, name=2)`, or
+when a named field has the name of a positional one, as in `(1, arg0=2)`
+
+a tuple cannot mix `:` and `=`
 
 ## plain tuples where one is expected
 
-a plain tuple literal written where an anonymous named tuple is expected *is* one: it is
-constructed as that class, so its fields are there at runtime
+a plain tuple literal written where an anonymous named tuple is expected is constructed as one, so its
+fields can be read by name at runtime:
 
 ```by
 def take(p: (name: str, age: int)) -> str:
@@ -76,8 +68,7 @@ def take(p: _AnonNamedTuple_xxx) -> str:
 take(_AnonNamedTuple_xxx("ada", 36))
 ```
 
-the expectation can come from anywhere the type checker gives a literal its expected type, so
-every one of these is constructed:
+this applies wherever a literal has an expected type:
 
 ```by
 type P = (name: str, age: int)
@@ -103,14 +94,14 @@ team.lead = ("jo", 9)                     # a write to an attribute, or to a pro
                                           # whose setter takes a `P`
 ```
 
-a `yield` in a generator typed `Iterator[P]` is constructed the same way, and a field that is itself
-an anonymous named tuple constructs its own literal: `((1, 2), "a")` passed as
-`(point: (x: int, y: int), label: str)` builds both classes
+a `yield` in a generator typed `Iterator[P]` is constructed the same way. nested literals are
+constructed too: `((1, 2), "a")` passed as `(point: (x: int, y: int), label: str)` builds both classes
 
-only a literal is constructed. a value that already has a type is checked as it is: a variable
-holding a plain tuple is not an anonymous named tuple, and a named tuple passed where a plain
-`tuple` is expected stays the named tuple it is. a literal whose length doesn't match the expected
-shape is left alone, so the type checker reports the mismatch
+only a literal is constructed:
+
+- a variable holding a plain tuple is not assignable to an anonymous named tuple
+- a named tuple passed where a plain `tuple` is expected is unchanged
+- a literal of the wrong length, or with elements of the wrong type, is an error
 
 ### several expected shapes
 
@@ -122,9 +113,8 @@ a: (age: int) | None = (36,)              # constructed as `(age: int)`
 b: (age: int) | (name: str) = ("ada",)    # constructed as `(name: str)`
 ```
 
-a literal that more than one of them accepts is an error (`ambiguous-conversion`): the class decides
-which field names the value has, and a plain tuple doesn't say which one was meant. name the fields
-with the value form instead
+a literal that more than one of them accepts is an error (`ambiguous-conversion`), because the choice
+decides the names of the fields. use the value form to name them:
 
 ```by
 c: (age: int) | (year: int) = (36,)       # error: [ambiguous-conversion]
@@ -138,23 +128,21 @@ checked against the rest of the expected type as a plain tuple:
 e: (a: list[int]) | tuple[list[object]] = ([1, "s"],)   # a plain tuple
 ```
 
-an anonymous named tuple is a subtype of the plain tuple of its field types, so a union with that
-tuple *is* that tuple, and a literal there stays a plain tuple:
+an anonymous named tuple is a subtype of the plain tuple of its field types, so a union of the two is
+the plain tuple, and a literal there stays one:
 
 ```by
 f: (age: int) | tuple[int] = (36,)        # the expected type is `tuple[int]`: a plain tuple
 ```
 
-for the same reason, writing a literal to an attribute of a union whose members would build
-different anonymous named tuples from it is an error (`invalid-assignment`): no single value is
-both. members that would each build the same one — `P` and `P | None` alike — build it, and a
-value with no plain tuple literal in it is checked against each member's own declaration as usual
+when an object's type is a union, a literal assigned to one of its attributes has to build the same
+anonymous named tuple for every member of the union. otherwise it is an error (`invalid-assignment`)
 
 ### `.py` files
 
-a `.py` file is python, where a plain tuple is never a named tuple. passing one where a `.by`
-module expects an anonymous named tuple is an error there (`invalid-argument-type`). construct the
-value through a name the `.by` module binds the type to:
+in a `.py` file a tuple literal is never converted. passing one where a `.by` module expects an
+anonymous named tuple is an error (`invalid-argument-type`). bind the type to a name in the `.by`
+module and construct the value with it:
 
 ```by
 # shapes.by
@@ -174,7 +162,7 @@ norm(Point(3, 4))    # fine
 
 ## semantics
 
-an anonymous named tuple is a sugar for a `typing.NamedTuple` subclass:
+an anonymous named tuple transpiles to a `typing.NamedTuple` subclass:
 
 ```python
 class _Anon(NamedTuple):
@@ -185,9 +173,8 @@ class _Anon(NamedTuple):
 it is a subclass of the heterogeneous `tuple[str, int]`, so it can be used anywhere that tuple
 type is expected
 
-the class is declared ahead of the module, where a named tuple's field annotations are read as the
-class is made. a field naming something the module binds — a class or an import of the module —
-is written as a string there, which `typing.get_type_hints` resolves once the module has run:
+the class is written at the top of the module. a field whose type is defined or imported by the module
+is annotated with a string, which `typing.get_type_hints` can resolve once the module has run:
 
 ```by
 class Point: ...
@@ -203,21 +190,18 @@ class _Anon(NamedTuple):
 
 ## structural identity
 
-two anonymous named tuples with the same field names *and* the same field
-types in the same order resolve to the same synthesized class. distinct shapes
-get distinct classes:
+two anonymous named tuples with the same field names and types, in the same order,
+are the same class:
 
 ```by
 a: (name: str, age: int)
-b: (name: str, age: int)  # same shape — same synthesized class as `a`
-c: (label: int, count: str)  # different shape — different class
+b: (name: str, age: int)  # the same class as `a`
+c: (label: int, count: str)  # a different class
 ```
 
-field-name comparison is exact: `(name: str, age: int)` and
-`(label: str, age: int)` are different shapes, even though they have the same
-ordered list of types
+`(name: str, age: int)` and `(label: str, age: int)` are different classes, although
+their field types are the same
 
 ## limitations
 
-- field defaults aren't yet supported in the surface syntax. if you need
-    defaults, declare a `NamedTuple` class explicitly
+- fields cannot have defaults. declare a `NamedTuple` class for that

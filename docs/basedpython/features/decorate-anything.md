@@ -1,13 +1,13 @@
 # decorating anything
 
-python allows a decorator on a `def` and a `class`. basedpython allows one above
-a binding too, and in a type position:
+a decorator can be written in a type, and above an annotated variable. it adds metadata to the
+type, as `typing.Annotated` does:
 
 ```by
-@foo
-let a = 1
-
 let b: @meta int = 1
+
+@Field(gt=0)
+age: int = 1
 ```
 
 transpiles to:
@@ -15,72 +15,89 @@ transpiles to:
 ```python
 from typing import Annotated, Final
 
-a: Final = foo(1)
 b: Final[Annotated[int, meta]] = 1
+
+age: Annotated[int, Field(gt=0)] = 1
 ```
 
-## on a binding
+the type itself does not change: `Annotated[int, meta]` and `int` are assignable to each other
 
-a decorator above a binding means what it means on a definition: it is applied
-to what is bound, so the name holds whatever the decorator returned
+a decorator is an ordinary expression, evaluated where it is written
+
+## on a type
+
+a decorator can be used wherever a type can, including inside another type:
+
+| basedpython            | python output                     |
+| ---------------------- | --------------------------------- |
+| `@meta int`            | `Annotated[int, meta]`            |
+| `@field(gt=0) int`     | `Annotated[int, field(gt=0)]`     |
+| `list[@meta int]`      | `list[Annotated[int, meta]]`      |
+| `def f() -> @meta int` | `def f() -> Annotated[int, meta]` |
+
+### precedence
+
+a decorator applies to everything after it, including the whole of a union:
 
 ```by
-@wrap
-x = 1
+a: @meta int | None
 ```
 
 transpiles to:
 
 ```python
-x = wrap(1)
+a: Annotated[int | None, meta]
 ```
 
-it reads on every binding that has a value — a plain assignment, an annotated
-one, and the [`let` / `var` / `class`](modifiers.md) declarations:
+`@meta int?` decorates the optional in the same way. a
+[use-site type modifier](type-modifiers.md) applies only to the operand after it
 
-| basedpython               | python output          |
-| ------------------------- | ---------------------- |
-| `@foo` + `x = 1`          | `x = foo(1)`           |
-| `@foo` + `x: int = 1`     | `x: int = foo(1)`      |
-| `@foo` + `let a = 1`      | `a: Final = foo(1)`    |
-| `@foo` + `var x: int = 1` | `x: int = foo(1)`      |
-| `@foo` + `let a: T = 1`   | `a: Final[T] = foo(1)` |
-
-a declaration with no value binds nothing for a decorator to wrap, and carrying
-one there is an error:
+use parentheses to decorate one member of a union:
 
 ```by
-@foo
-let a: int   # error: a declaration with no value binds nothing for a decorator to wrap
+a: (@meta int) | str
 ```
 
-so is a decorator above anything that is not a definition or a binding:
+transpiles to:
 
-```by
-@foo
-if ready:    # error: Expected a definition or a binding after decorator
-    run()
+```python
+a: Annotated[int, meta] | str
 ```
 
-### the binding keeps its own type
+the decorator can be a name, an attribute, a call or a subscript. parentheses after it are the
+arguments of a call when a type comes after them, and the decorated type otherwise:
 
-`Annotated[T, …]` is `T`, so the decorator does not change what the name holds —
-it records something alongside it
-
-```by
-@Field(gt=0)
-age: int = 1
-
-reveal_type(age)  # int
-```
-
-the decorator is an ordinary expression, evaluated where it is written, so a name
-that does not resolve there is an `unresolved-reference`
+| basedpython           | reads as                        |
+| --------------------- | ------------------------------- |
+| `@meta (int \| None)` | `meta` decorating `int \| None` |
+| `@field (gt=0) int`   | `field(gt=0)` decorating `int`  |
+| `@meta() int`         | `meta()` decorating `int`       |
 
 ### more than one
 
-a chain reads innermost first — the decorator written closest to the binding is
-the one nearest the type, the same order `@a @b int` puts them in
+several decorators make one `Annotated`, with the innermost decorator first:
+
+```by
+a: @x @y int
+```
+
+transpiles to:
+
+```python
+a: Annotated[int, y, x]
+```
+
+## above a variable
+
+a decorator above a variable decorates the variable's whole type:
+
+| basedpython               | transpiled python                 |
+| ------------------------- | --------------------------------- |
+| `@foo` + `x: int = 1`     | `x: Annotated[int, foo] = 1`      |
+| `@foo` + `var x: int = 1` | `x: Annotated[int, foo] = 1`      |
+| `@foo` + `let a: T = 1`   | `a: Final[Annotated[T, foo]] = 1` |
+
+several decorators are ordered as they are in a type:
 
 ```by
 @outer
@@ -94,94 +111,20 @@ transpiles to:
 x: Annotated[int, inner, outer] = 1
 ```
 
-## on a type
-
-a decorator written in a type position attaches metadata to the type it
-precedes. it is what `Annotated` spells
+the variable needs both an annotation and a value. otherwise it is a syntax error:
 
 ```by
-b: @meta int
+@foo
+x = 1        # error: the binding needs a type
+
+@foo
+let a: int   # error: a declaration with no value
 ```
 
-transpiles to:
-
-```python
-from typing import Annotated
-
-b: Annotated[int, meta]
-```
-
-the type is the one decorated — the decorator says nothing about it, so `b`
-above is an `int` and every `Annotated[int, meta]` is assignable to it and it to
-them. the decorator is an ordinary expression, evaluated where it is written, so
-a name that does not resolve there is an `unresolved-reference`
-
-it reads in every type position, including a nested one:
-
-| basedpython            | python output                     |
-| ---------------------- | --------------------------------- |
-| `@meta int`            | `Annotated[int, meta]`            |
-| `@field(gt=0) int`     | `Annotated[int, field(gt=0)]`     |
-| `list[@meta int]`      | `list[Annotated[int, meta]]`      |
-| `def f() -> @meta int` | `def f() -> Annotated[int, meta]` |
-
-### precedence
-
-a decoration runs to the end of the type it is written on, the way a decorator on
-a `def` covers the whole definition rather than its first line. a
-[use-site type modifier](type-modifiers.md) is the other way round — it takes the
-operand it precedes and nothing more
+so is a decorator above any other statement:
 
 ```by
-a: @meta int | None
-```
-
-transpiles to:
-
-```python
-a: Annotated[int | None, meta]
-```
-
-the postfix `?` is read at the same level as `|`, so it is inside the decoration
-too: `@meta int?` is the decorated optional
-
-decorating only part of a union means saying where the decoration ends, which is
-what a group does
-
-```by
-a: (@meta int) | str
-```
-
-transpiles to:
-
-```python
-a: Annotated[int, meta] | str
-```
-
-the decorator itself is read as a primary expression — a name, an attribute
-path, a call, or a subscript — because nothing separates it from the type it
-decorates. a parenthesized group after it is therefore ambiguous, and which one
-it is depends on what follows: it is the decorator's call arguments when a type
-comes after it, and the decorated type when nothing does
-
-| basedpython           | reads as                        |
-| --------------------- | ------------------------------- |
-| `@meta (int \| None)` | `meta` decorating `int \| None` |
-| `@field (gt=0) int`   | `field(gt=0)` decorating `int`  |
-| `@meta() int`         | `meta()` decorating `int`       |
-
-### a chain
-
-each decorator adds metadata and none of them changes the type. a chain
-collapses into one `Annotated`, whose metadata reads in the order the decorators
-apply
-
-```by
-a: @x @y int
-```
-
-transpiles to:
-
-```python
-a: Annotated[int, y, x]
+@foo
+if ready:    # error: Expected a definition or a binding after decorator
+    run()
 ```

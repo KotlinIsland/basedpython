@@ -8,9 +8,7 @@ beta      += 2
 gamma: int = 3
 ```
 
-every kind of assignment takes part — plain assignments, unpacking targets,
-augmented assignments, annotated assignments, chained targets, and the
-basedpython declaration keywords:
+every kind of assignment is aligned:
 
 ```by
 name            = "a"
@@ -23,12 +21,8 @@ matrix[0]       = 5
 let declared    = 6
 ```
 
-what lines up is the `=` that introduces the value — the whole left side of the
-assignment sits to the left of it, and every value in the run sits to the right.
-an augmented assignment is padded in front of its operator, so the `=` of a
-`//=` lands in the same column as the `=` of a plain assignment. a chained
-`a = b = 1` aligns its *last* `=`, the one before the value; the targets before
-it keep their single space:
+an augmented assignment is padded before its operator, so the `=` of `//=` is in the
+same column as a plain `=`. a chained `a = b = 1` aligns its last `=`:
 
 ```by
 chained = also              = 1
@@ -38,17 +32,15 @@ plain                       = 3
 
 ## runs
 
-a *run* is a stretch of assignments that nothing interrupts. a run ends at
+consecutive assignments form a run, and each run is aligned on its own. a run ends at
 
-- an empty line — one that survives formatting. an empty line the formatter drops,
-    such as the one after a statement that ends in a semicolon, doesn't end a run
+- an empty line that is still there after formatting
 - a statement that isn't an assignment, including a bare annotation such as
-    `declared: int`, which has no `=`
-- a statement whose formatting is suppressed with `# fmt: off` or `# fmt: skip`.
-    it's printed exactly as written, so the assignments around it are left to line
-    up among themselves
+    `declared: int`
+- a statement with formatting suppressed by `# fmt: off` or `# fmt: skip`, which is
+    printed as written
 
-a comment on its own line doesn't end a run — put a blank line above it to
+a comment on its own line doesn't end a run. put a blank line above it to
 start a new one:
 
 ```by
@@ -60,39 +52,27 @@ gamma       = 1
 much_longer = 2
 ```
 
-each body is aligned on its own, so a nested function or class never widens the
-assignments around it
+the body of a nested function or class is aligned separately from the code around it
 
 ## which assignments are left out
 
-an assignment that can't be lined up is left out of its run; the ones around it
-still line up with each other. that happens to
+these are left out of their run, and the assignments around them still line up with
+each other:
 
-- an assignment whose left side the formatter splits over several lines, whether
-    because of a magic trailing comma or because it doesn't fit. there's no single
-    column to line up to, and a left side that has been split once tends to stay
-    split, so counting it would make the alignment depend on how many times the
-    file has been formatted
-- an assignment whose left side leaves no room for its value within the line
-    width. padding the others out to it would push their values past the margin
-
-a run of one is left as it is, since a lone assignment is already lined up with
-itself
+- an assignment whose left side is split over several lines
+- an assignment whose left side is so long that aligning the others with it would leave
+    no room for their values
 
 ## configuration
 
-alignment is on by default, in `.py` files as much as in `.by` files — it's a
-deliberate deviation from black. to turn it off:
+alignment is on by default, in both `.py` and `.by` files. black does not do this. to
+turn it off:
 
 ```toml
 [tool.ruff.format]
 assignment-alignment = "disabled"
 ```
 
-it conflicts with `E221` (`multiple-spaces-before-operator`), which lints against
-the very spaces the alignment inserts. enabling that rule while the formatter
-aligns produces a warning; disable one or the other
-
-the padding is what the `multiple-spaces-before-operator` (`E221`) lint rule
-complains about, and its fix would take the alignment straight back out. disable
-that rule where assignments are aligned — `by format` warns when both are on
+the lint rule `E221` (`multiple-spaces-before-operator`) reports the padding, and its fix
+removes it. `buff format` warns when that rule and alignment are both on, so disable one
+of them

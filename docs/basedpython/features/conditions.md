@@ -1,50 +1,53 @@
 # boolean conditions
 
-a condition collapses a value to a single bit. that is fine when the bit answers the question the
-code is asking, and a bug when it does not. the checks below watch the ways it goes wrong
+these rules report a condition that treats two different values alike, or that is always true or
+always false:
+
+| rule                            | default | reports                                                                |
+| ------------------------------- | ------- | ---------------------------------------------------------------------- |
+| `truthiness-test-of-none-union` | warn    | `None` and another falsy value treated alike                           |
+| `overlapping-condition`         | warn    | another sentinel, such as `False`, and an ordinary value treated alike |
+| `redundant-condition`           | warn    | a condition whose result is fixed by its type                          |
+| `redundant-condition-strict`    | off     | the same, in cases that are often intended                             |
+| `redundant-boolean-comparison`  | warn    | a `bool` compared with `True` or `False`                               |
 
 ## `None` and another falsy value
 
-`truthiness-test-of-none-union` fires when a condition tests an optional value whose other members
-can be falsy too: `None` and the empty string share the branch, so the test cannot tell an absent
-value from an empty one
+`truthiness-test-of-none-union` reports a condition on an optional value that can also be falsy
+without being `None`:
 
 ```python
 def f(name: str | None):
     if not name:      # warning: `""` and `None` are both falsy
         ...
-    if name is None:  # ok — the members are told apart
+    if name is None:  # ok
         ...
 ```
 
-an instance of a class with no `__bool__` and no `__len__` is taken to be truthy, so `if not a`
-over an optional instance is not reported
+an instance of a class with no `__bool__` or `__len__` counts as truthy here, so `if not a` on an
+optional instance is not reported
 
 ## overlapping conditions
 
-`overlapping-condition` reports the same mistake for every other sentinel: the branch a condition
-*selects* holds a value that is always there alongside one that is only sometimes there. inside
-that branch the two are indistinguishable, so whatever the condition was meant to ask, the answer
-it got back conflates them
+`overlapping-condition` reports the same thing for other sentinels. it looks at the values that
+satisfy the condition, and reports when one member of the union always does and another only
+sometimes does:
 
 ```python
 from typing import Literal
 
 def f(result: list[int] | Literal[False]):
-    if result:           # ok — only a non-empty list is truthy
+    if result:           # ok
         ...
     if not result:       # warning: does not distinguish between `False` and `[]`
         ...
-    if result is False:  # ok — the members are told apart
+    if result is False:  # ok
         ...
 ```
 
-only the selected branch is analysed. `if a` looks at the truthy members, `if not a` at the falsy
-ones — and a chain of `not`s flips the polarity each time, so `not not a` is a truthy test again
+`if a` looks at the truthy values, and `if not a` at the falsy ones
 
-a boolean operator is not one condition but one per operand: each operand's truthiness is tested on
-its own at runtime, and the operator's *value* — the union of the operands — is not a value anything
-is tested for. `if count > 0 or leftovers:` asks two questions, each with one answer
+each operand of `and` and `or` is a condition of its own:
 
 ```by
 def f(a: list[int] | False, name: str | False):
@@ -52,8 +55,8 @@ def f(a: list[int] | False, name: str | False):
         ...
 ```
 
-a class settles its own case with `__bool__`. an instance that always answers `True` is never a
-falsy member, so both directions of the test are clean
+an instance of a class whose `__bool__` always returns `True` is never falsy, so neither test is
+reported:
 
 ```by
 class A:
@@ -61,53 +64,47 @@ class A:
         return True
 
 def f(a: A | False):
-    if a:      # ok — `A`
+    if a:      # ok
         ...
-    if not a:  # ok — `False`
+    if not a:  # ok
         ...
 ```
 
-without `__bool__` (or `__len__`), a subclass could still be falsy, so `A` joins `False` in the
-falsy branch and `if not a` is reported. the `analysis.overlapping-condition-assume-truthy-instances`
-option takes such a class at face value instead
+without `__bool__` or `__len__`, a subclass of `A` could be falsy, so `if not a` is reported. to treat
+such instances as always truthy, set `analysis.overlapping-condition-assume-truthy-instances`:
 
 ```toml
 [analysis]
 overlapping-condition-assume-truthy-instances = true
 ```
 
-two members that are *each* only partly in the branch are not reported. `if x:` over a `str | bytes`
-puts a non-empty `str` next to a non-empty `bytes`, and neither of them was ever going to be
-somewhere else — the union already conflated them and the condition added nothing. what the check is
-looking for is the asymmetry: one member unconditionally here, another only in the corner of itself
-that answers this way
+two members that each only sometimes satisfy the condition are not reported:
 
 ```by
 def f(a: str | bytes, b: str | False):
-    if a: ...      # ok — both members are only partly here
-    if not b: ...  # warning: `False` is always here, `""` only sometimes
+    if a: ...      # ok
+    if not b: ...  # warning: `False` is always falsy, a `str` only sometimes
 ```
 
-members of one class — or of two classes where one derives the other — are one kind of value, and a
-condition was never going to tell them apart either. `Literal[1] | Literal[2]` is not an overlap,
-and neither is `list[A] | list[B]`: type arguments are not something truthiness can see.
-`analysis.overlapping-condition-exempt-types` extends that to classes of your choosing, so a project
-that does not mind conflating an empty `str` with anything else can say so
+members of the same class are not reported, such as `Literal[1] | Literal[2]` or `list[A] | list[B]`,
+and neither are a class and its subclass
+
+to stop reporting some classes, list them in `analysis.overlapping-condition-exempt-types`:
 
 ```toml
 [analysis]
 overlapping-condition-exempt-types = ["str"]
 ```
 
-entries are qualified class names (`decimal.Decimal`); a class in `builtins` may also be spelled
-bare. an entry that is not spelled like a class name is a
-configuration error; one that is well-formed but resolves to nothing simply never matches
+an entry is a qualified class name, such as `decimal.Decimal`, or the bare name of a builtin. an entry
+that is not a valid class name is a configuration error, and one naming a class that does not exist
+has no effect
 
 ## redundant conditions
 
-a condition whose outcome the tested type already fixes leaves one of its branches dead.
-`redundant-condition` reports it, and `redundant-condition-strict` (off by default) reports the
-cases more likely to be deliberate, such as a value that is `True` or `False` itself
+`redundant-condition` reports a condition whose result is fixed by the type it tests.
+`redundant-condition-strict`, off by default, reports the cases that are often intended, such
+as a value that is itself `True` or `False`:
 
 ```python
 def f(point: tuple[int]):
@@ -115,9 +112,8 @@ def f(point: tuple[int]):
         ...
 ```
 
-constants that only the checker's model of the build fixes — `TYPE_CHECKING`, `sys.version_info`,
-`sys.platform`, `os.name`, and anything defined from them — are not reported: selecting a branch
-with one is the entire point of writing it
+`TYPE_CHECKING`, `sys.version_info`, `sys.platform`, `os.name` and values defined from them are not
+reported:
 
 ```py
 import sys
@@ -132,20 +128,17 @@ if sys.version_info >= (3, 12):      # ok
 
 ## redundant boolean comparisons
 
-`redundant-boolean-comparison` fires on a comparison of a `bool` against `True` or `False`. the
-operand already is the value the comparison produces
+`redundant-boolean-comparison` reports a `bool` compared with `True` or `False`:
 
 ```python
 def f(a: bool):
-    if a == True:   # warning: redundant
+    if a == True:   # warning: write `a`
         ...
-    if a is False:  # warning: redundant — write `not a`
+    if a is False:  # warning: write `not a`
         ...
     if a:           # ok
         ...
 ```
 
-an operand that is not a `bool` is left alone. `x == True` really does tell `True` apart from
-`False` and `None` when `x` is a `bool?`, and it is a value comparison when `x` is an `int`. a
-chained comparison (`a == True == b`) is left alone too — it is two comparisons over one literal,
-and neither the operand nor its negation replaces the chain
+an operand of another type is not reported, such as a `bool?` or an `int`, and neither is a chained
+comparison such as `a == True == b`

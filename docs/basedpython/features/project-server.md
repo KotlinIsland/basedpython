@@ -1,7 +1,7 @@
 # the project server
 
-`by check` asks a running [language server](editor.md) for the project's diagnostics before
-checking for itself, and says so when it does:
+when an editor's [language server](editor.md) has the project open, `by check` can use its results
+instead of checking again. this is faster on a large project
 
 ```console
 $ by check
@@ -9,52 +9,42 @@ using project server information
 All checks passed!
 ```
 
-a server that has the project open has already parsed and inferred it, and has been keeping
-that current ever since. on a project of about twelve thousand files that is the difference
-between four seconds and under one
+the message is written to stderr
 
-## what it needs
+## setting it up
 
-the server has to be checking the whole project, which is not what an editor asks for by
-default — the default is only the files you have open. a server in that mode has never looked
-at the rest of the project, so it has no answer to give and does not pretend to:
+the language server has to check the whole project. by default it only checks open files, so set this
+in the editor:
 
 ```json
 { "ty.diagnosticMode": "workspace" }
 ```
 
-this is the same setting that decides whether errors in files you have not opened appear in
-your editor's problems list, so it is one you want anyway if you want this
+the editor then also lists the errors of files that are not open
 
-## it is the same answer, or it is no answer
+## when it is not used
 
-what comes back is what your own process would have computed. the server refuses whenever
-that might not be true, and a refusal is not a failure — the check simply runs the way it
-always did, and you see no message
+the results are the same as those of a full check. when they could differ, `by check` runs the full
+check and shows no message. that happens when:
 
-it refuses when the two are different builds of `by`, when they resolved different
-configuration, when they resolved different environments, when a file open in the editor has
-unsaved changes, and when the session is being typed into so fast that the check keeps being
-cancelled
+- the server is a different build of `by`
+- the configuration differs. flags such as `--python-version` and `--error-on-warning` are part of the
+    configuration, so a check with one of them always runs in full
+- the python environment differs
+- a file that is open in the editor has unsaved changes, or a notebook is open
+- edits keep interrupting the server's check
+- the server does not respond in time. a server that does not accept the request is given up on after a
+    few seconds, and one that accepts it has two minutes to answer
+- `-v` is used
 
-a server that says nothing at all is given up on rather than waited for. it takes your request
-before it starts on it, so one that is stuck, or busy enough that it has not reached you, costs
-a few seconds and then the check runs the way it always did
+the server is never asked when `--watch`, `--fix`, `--add-ignore` or `--no-server` is used, or when paths
+are given
 
-**any flag that changes the check is a different check.** `--python-version`,
-`--error-on-warning`, `--output-format` and the rest all land in the configuration the two
-compare, so a `by check` carrying one of them is always run in full. so is a `-v` check, whose
-diagnostics carry an explanation of where each rule was turned on that a server's do not. and
-`by check` does not ask at all when the invocation is not a whole-project check: `--watch`,
-`--fix`, `--add-ignore`, or a check pointed at particular paths
+files are read from disk, so changes the editor has not noticed, such as those of a `git checkout`, are
+included
 
-the answer describes the project as it is on disk, not as your editor last noticed it — a
-`git checkout` your editor missed does not go unseen
-
-### finding out which one it was
-
-every refusal is logged. `-v` will not show you, because a verbose check is itself a reason to
-refuse; ask for the log directly instead:
+to see why the server was not used, turn on its log. `-v` does not work for this, because it is itself a
+reason not to use the server:
 
 ```console
 $ TY_LOG=ty=debug by check
@@ -62,25 +52,16 @@ $ TY_LOG=ty=debug by check
 
 ## turning it off
 
-`--no-server` checks from scratch:
+`--no-server` runs the full check:
 
 ```console
 $ by check --no-server
 ```
 
-`BY_NO_PROJECT_SERVER=1` does the same, and does it on both halves: a command line with it set
-checks for itself, and a server started with it set does not open the socket that makes it
-reachable at all
+`BY_NO_PROJECT_SERVER=1` does the same. set for the language server, it stops the server from accepting
+requests from `by check`
 
-```console
-$ BY_NO_PROJECT_SERVER=1 by check
-```
+## security
 
-## what it opens
-
-a server listens on a loopback port and writes a record of itself — the port and a random
-secret — into a per-user directory under ty's cache, readable only by you. a request without
-the secret is not answered, and an answer that does not repeat the secret back is not believed
-
-the record is removed when the server shuts down. one whose server was killed outright stays
-behind until the next `by check` finds nothing listening and clears it away
+the server listens on a loopback port. it writes the port and a random secret to a directory in the
+user's cache that only the user can read, and it does not respond to requests without the secret

@@ -459,7 +459,7 @@ may not be checked
 
 `by run manage.py test` runs `.by` and `.py` tests (see [`by run`](../cli-reference.md#tests)). an
 editor uses it too, or pytest when a plugin such as pytest-django sets django up (see
-[running tests in an IDE](../features/editor.md#running-tests-in-an-ide))
+[which runner is used](../features/editor.md#which-runner-is-used))
 
 ## running management commands
 

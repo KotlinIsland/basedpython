@@ -1,14 +1,12 @@
 # checked cast
 
-the plain [`cast`](cast.md) only widens. for a downcast — taking an `object` as
-an `int` — basedpython has two operators that check the value at runtime and
-differ in what they do when it does not match. `cast!` is **checked**: it
-raises. `cast?` is **safe**: it yields `None`.
+`cast!` and `cast?` narrow a value to a type and check it at runtime. when the
+value does not match, `cast!` raises `TypeError` and `cast?` gives `None`. to widen a
+value, use [`cast`](cast.md)
 
-## `cast!` — checked (raises)
+## `cast!`
 
-`<value> cast! <type>` narrows the value to the target type and verifies it at
-runtime:
+`<value> cast! <type>` has the target type, and raises when the value does not match:
 
 ```by
 def f(a: object):
@@ -34,12 +32,10 @@ def f(a: object):
     print(b)
 ```
 
-its type is the target type (`b` is `int`).
+## `cast?`
 
-## `cast?` — safe (returns `None`)
-
-`<value> cast? <type>` yields the value when it matches and `None` otherwise,
-so its type is `<type> | None`:
+`<value> cast? <type>` is the value when it matches and `None` otherwise, so its type
+is `<type> | None`:
 
 ```by
 def f(a: object):
@@ -57,34 +53,24 @@ def _try_cast(_v, _t):
     return _v if isinstance(_v, _t) else None
 ```
 
-## shared rules
+## generic targets
 
-both forms:
+a user-defined generic is checked with its type arguments, following the variance of each
+type parameter. `x cast! A[int]` rejects a value made with `A[str](…)`. an instance that
+does not record its type arguments is only checked to be an `A`
 
-- check as deeply as the target allows at runtime:
-    - a **user generic** is checked *in full*. its instances carry
-        `__orig_class__` (stamped by `A[int](…)`), so `x cast! A[int]` rejects an
-        `A[str]`, respecting each type parameter's variance. a value carrying no
-        reification passes the argument check — there is nothing to compare —
-        leaving the base class as the guarantee
-    - **anything else** collapses to its runtime origin: `a cast! list[int]`
-        checks `isinstance(a, list)`, because a builtin erases its type
-        arguments and `isinstance(a, list[int])` is itself a `TypeError`. the
-        dropped `[int]` claim is reported by the `erased-cast-argument` warning.
-        a union checks each arm's origin (`a cast? list[int] | None` →
-        `isinstance(a, (list, type(None)))`)
-- skip the check entirely when it is provably redundant. if the value is already
-    the target, the probe would always pass, so the cast is the value alone, as
-    the unsuffixed `cast` is
-- refuse a target naming a class the program does not have where the cast runs
-    (`erased-type-check`), as a [type test](parametric-type-tests.md#the-erased-type-check-error)
-    does: one imported only under `if TYPE_CHECKING:` (or past any other condition
-    that reads the constant), imported only on some paths,
-    or bound in the `else:` of a `TYPE_CHECKING` block, where the name need not be
-    the class the checker resolved. an unchecked `cast` tests nothing, and writes
-    such a type as a string
-- evaluate the value exactly once, even when it has side effects
-    (`g() cast! int` calls `g()` once)
-- are basedpython-only: a `.py` file using either produces a parse error. they
-    never collide with a plain `cast` identifier — the suffix follows the keyword
-    directly, and no expression can begin with `!` or `?`
+a builtin such as `list` does not record its type arguments, so `a cast! list[int]` only
+checks that the value is a `list`, and `erased-cast-argument` warns about the `[int]`. a
+subclass that fixes the arguments, such as `class Names(list[str])`, is rejected
+
+in a union, each member is checked this way
+
+## other rules
+
+- the value is evaluated once: `g() cast! int` calls `g()` once
+- there is no runtime check when the value is already of the target type. `x cast! int` on
+    an `int` transpiles to `x`
+- the target has to exist where the cast runs. a class imported only under
+    `if TYPE_CHECKING:`, or only on some paths, is an error
+    ([`erased-type-check`](parametric-type-tests.md#the-erased-type-check-error))
+- both operators are syntax errors in a `.py` file

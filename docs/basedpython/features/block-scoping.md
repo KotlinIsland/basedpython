@@ -1,7 +1,6 @@
 # block scoping
 
-a variable declared with `let` or `var` inside a block belongs to that block. after the
-block ends, the name is gone:
+a variable declared with `let` or `var` inside a block can only be used in that block:
 
 ```by
 if flag:
@@ -11,10 +10,8 @@ if flag:
 print(a)  # error: `a` is not in scope here
 ```
 
-python has no block scopes — a name bound anywhere in a function is a local of the
-whole function — and the python this lowers to keeps it that way. so this is a rule the
-checker enforces, not a change to what the emitted code does. the transpiled output is
-the same either way:
+block scoping is a rule of the type checker. the transpiled python is the same with or
+without it, and python has no block scopes:
 
 ```python
 if flag:
@@ -24,7 +21,7 @@ if flag:
 print(a)
 ```
 
-## a block is a clause, not a statement
+## each clause is a block
 
 each clause of a compound statement is its own block: an `if` body and its `else`, a
 loop body and its `else`, every `except` and `finally`, every `match` case
@@ -37,8 +34,7 @@ def f(flag: bool):
         print(a)  # error: `a` is not in scope here
 ```
 
-that holds even when every branch declares the name — two declarations of `a` are two
-variables, and neither outlives its own branch:
+two branches that declare the same name declare two variables:
 
 ```by
 def f(flag: bool) -> int:
@@ -57,13 +53,12 @@ def f(flag: bool) -> int:
     return a
 ```
 
-a scope's own body is not a block, so a declaration at the top of a function or a module
-is visible for the rest of it, and a class body declares members as it always did
+the body of a function, a module or a class is not a block. a declaration there is
+visible for the rest of the body
 
-## only the binding keyword scopes a name
+## plain assignments
 
-a plain assignment binds for the whole enclosing function or module, exactly as it does
-in python:
+a plain assignment binds for the whole enclosing function or module, as in python:
 
 ```by
 def f(flag: bool) -> int:
@@ -74,10 +69,10 @@ def f(flag: bool) -> int:
     return a
 ```
 
-## leaving a block early leaves it
+## leaving a block early
 
-a `break`, a `continue` or a raised exception leaves the block from the middle, and
-takes its declarations with it:
+a declaration is also out of scope after a `break`, a `continue` or a raised exception
+leaves the block:
 
 ```by
 def f() -> int:
@@ -88,11 +83,10 @@ def f() -> int:
     return a  # error: `a` is not in scope here
 ```
 
-## a loop body declares again on each iteration
+## loop bodies
 
-the body is a block, so what it declares is gone before the next iteration starts. a
-`let` assigned once in the body is assigned once per declaration, which is what a
-read-only variable allows:
+each iteration of a loop declares the variables in its body again, so a `let` can be
+assigned once per iteration:
 
 ```by
 def f(lines: list[str]):
@@ -102,8 +96,8 @@ def f(lines: list[str]):
         print(width)
 ```
 
-a declaration written outside the loop is a single one, so the same assignment reaches
-itself on the next iteration and is reported as `invalid-assignment`:
+a `let` declared outside the loop can only be assigned once in total, so assigning it in
+the body is an error (`invalid-assignment`):
 
 ```by
 def f(lines: list[str]):
@@ -124,8 +118,8 @@ block-scoped-declarations = false
 
 ## requiring a declaration
 
-the `implicit-declaration` rule asks that every variable a scope binds be declared once —
-`let` for a binding that never changes, `var` for one that does. it is off by default:
+the `implicit-declaration` rule reports a variable that is assigned without being declared
+with `let` or `var`. it is off by default:
 
 ```toml
 [tool.ty.rules]
@@ -137,16 +131,17 @@ count = 0  # error: [implicit-declaration]
 count = count + 1  # error: [implicit-declaration]
 ```
 
-declaring it once answers both:
+one declaration fixes both:
 
 ```by
 var count = 0
 count = count + 1
 ```
 
-a class body is left alone: `x: int` there declares a field, which is how a
-[data class](modifiers.md) or a protocol is written. so is an assignment to anything but
-a plain name — an attribute, a subscript, an item of an unpacking — and so is a `.byi`
-stub, which says what a module has rather than what it does
+these are not reported:
+
+- an assignment in a class body, where `x: int` declares a field
+- an assignment to an attribute, a subscript or the items of an unpacking
+- a `.byi` stub
 
 see [modifiers and visibility](modifiers.md) for what `let` and `var` declare

@@ -1,7 +1,7 @@
 # native compilation
 
-`by compile` builds your modules into native CPython extension modules, which import and answer
-like the python they replace
+`by compile` builds modules into native CPython extension modules, which are imported like the python
+they replace
 
 given `hot.by`:
 
@@ -24,21 +24,21 @@ $ PYTHONPATH=build python -c "import hot; print(hot.__file__, hot.total(10))"
 /app/build/hot.cpython-313-darwin.so 285
 ```
 
-nothing about the source changes, and a function the compiler cannot lower still runs, so
-compiling is a question of speed rather than of what the program does. how much speed depends on
-the code: the [benchmark suite](../development/compilation/benchmarks.md) measures it
+a function that cannot be compiled is left as python, so the module still works. see
+[code it cannot compile](#code-it-cannot-compile)
 
 ## what it writes
 
 `by compile` writes everything [`by build`](../cli-reference.md#by-build) writes, and the extensions
 as well. `build/`, in the project root, holds the whole project as importable python, with an
-extension beside each module that was compiled. in a project that also has a `main.by`,
+extension beside each compiled module. in a project that also has a `main.by`,
 `by compile hot.by` leaves:
 
 ```text
 build/
 ├── .by-manifest
 ├── _by_build.json
+├── _by_launch.py
 ├── _by_sourcemap.py
 ├── by.h
 ├── hot.by
@@ -51,19 +51,15 @@ build/
 └── pyproject.toml
 ```
 
-the tree mirrors the project, with each extension beside the python of its module, so
-`src/pkg/sub/dup.by` lands at `build/src/pkg/sub/dup.cpython-313-darwin.so`, and the program is
-started as `by build`'s is, through `build/_by_launch.py`, which gives it the module roots on
-`sys.path`. python's finder prefers an extension to source, which is what makes `hot` native and
-`main` interpreted here. `-o DIR` writes somewhere else
+the tree has the same layout as the project, so `src/pkg/sub/dup.by` is written to
+`build/src/pkg/sub/dup.cpython-313-darwin.so`. run the program with `build/_by_launch.py`, as for
+`by build`. python imports an extension in preference to a `.py` file, so here `hot` is native and
+`main` is interpreted
 
-`build/` is a mirror of the last run: what that run did not write is taken back, so an extension
-never outlives the module it was built from
+`-o DIR` writes to another directory
 
-beside each extension, `.built-from` records what it was compiled from: its C, the runtime header
-`by.h`, and the compiler and its command. a later run compiles the module again only when one of
-those differs, so a module nothing changed costs no compile, while a new `by`, compiler or flag
-rebuilds every extension it changes
+each run removes files from the previous run that it does not write itself. an extension is compiled
+again when its generated C, `by.h`, the C compiler or its flags have changed, and is otherwise reused
 
 ## choosing what to compile
 
@@ -73,27 +69,28 @@ by compile hot.by          # hot is native, every other module is interpreted
 by compile a.by b.by       # a and b are native
 ```
 
-the arguments are files, not module names, and a hand-written `.py` compiles as a `.by` does. naming
-a file decides what is compiled, not what is written: the whole project is checked and transpiled
-either way
+the arguments are file paths, of `.by` or `.py` files. the whole project is checked and transpiled
+whichever files are named
 
-a module `import` cannot spell, such as a django migration, `shop/migrations/0001_initial.py`, compiles
-like any other, and `importlib.import_module("shop.migrations.0001_initial")` finds its extension. three
-kinds of file are left to their python, and the command names each with the reason:
+`by compile a.by` followed by `by compile b.by` leaves only `b` native. name every file you want
+compiled in one run
 
-- one with a `.` in its name before the extension, such as `a.b.py`, which no import reaches
-- one whose name has a space, or ascii punctuation other than `_` and `-`, such as `a b.py`: python looks
-    for a function named after the module in its extension, and C cannot spell that one
-- one below a directory `import` cannot name, such as `my-app/`, since how the modules there use each
-    other is not known. with a `pyproject.toml` of its own, `my-app/` compiles from inside
+### file names
 
-each run describes itself and nothing before it, so `by compile a.by` followed by
-`by compile b.by` leaves `b` native and `a` interpreted. name everything you want in one run
+a module whose name is not a valid identifier, such as the django migration
+`shop/migrations/0001_initial.py`, compiles like any other.
+`importlib.import_module("shop.migrations.0001_initial")` finds its extension
+
+these files stay interpreted, and the command names each one with the reason:
+
+- a file with a `.` in its name before the extension, such as `a.b.py`
+- a file whose name has a space, or ascii punctuation other than `_` and `-`, such as `a b.py`
+- a file below a directory that `import` cannot name, such as `my-app/`. if `my-app/` has its own
+    `pyproject.toml`, run `by compile` inside it
 
 ## running it
 
-`by run --compiled` compiles what the program imports and runs it, without you managing a tree. with
-this `main.by`:
+`by run --compiled` compiles what the program imports, and runs it. with this `main.by`:
 
 ```by
 from hot import total
@@ -106,15 +103,12 @@ $ by run --compiled main
 285
 ```
 
-the entry module itself stays interpreted, since running something as `__main__` needs a code
-object and an extension module has none. `--compiled` cannot be combined with `--coverage`: a native
-module runs no python lines to measure
+the module being run is always interpreted. `--compiled` cannot be combined with `--coverage`
 
 ## code it cannot compile
 
-a function the compiler cannot lower is left to its interpreted definition rather than failing the
-build. the module's transpiled python is embedded in the extension and runs when it is imported, so
-that function still exists and module-level code still runs. `--verbose` says which ones, and why.
+a function or class that cannot be compiled keeps its interpreted definition, and runs at python's
+speed. module-level code is always interpreted. `--verbose` lists what was left interpreted, and why.
 add this to `hot.by`:
 
 ```by
@@ -138,8 +132,7 @@ compiled 1 module(s)
 1 function(s) left to the interpreted definition
 ```
 
-a decline is invisible unless you look for it, so a module that means to be fully compiled can say
-so and be held to it. `--require-native` fails on any function left interpreted:
+`--require-native` fails when any function is left interpreted:
 
 ```console
 $ by compile hot.by --require-native
@@ -149,8 +142,8 @@ by failed
   run_code: `eval` with no namespace of its own runs in the calling frame's, and a compiled function pushes none
 ```
 
-and `--no-any` fails on a gradual type in a compiled signature, the commonest reason code ends up
-slower than it looks:
+`--no-any` fails when a compiled signature contains `dynamic`, which compiles to slower code. add this
+as `loose.by`:
 
 ```by
 def loose(x: dynamic) -> dynamic:
@@ -168,43 +161,62 @@ by failed
 
 either failure exits 2 and writes no extension for that module
 
-a check *error* is a different matter. as with `by build`, everything that could be written is
-written and the exit status says what was reported, so a project with an error still produces its
-extensions and exits 1
+a type error in the project does not stop the build. the extensions are written, and the command exits
+1, as `by build` does
 
 ## how a compiled module differs
 
-compiled and interpreted code agree, and the differences that remain are the
-[semantic deltas](../development/compilation/plan.md#semantic-deltas). the ones you are most likely
-to meet:
+a compiled module behaves like the python it replaces, except for the differences below. `Point` in
+the examples is a compiled `data class Point` with a field `x: int`
 
-- a `data class` constructor checks its arguments, since a compiled field is unboxed:
-    `Point("a", 1)` raises `TypeError`
-- assigning a method onto a class from outside it raises `TypeError`, since an emitted class is
-    sealed
-- `is` on a fixed-length tuple, a small `int` or an interned `str` is unspecified
-- `f.__code__` of a compiled function belongs to the function that forwards to it, and
-    `f.__wrapped__` is the interpreted definition, which is where `inspect` reads the signature
+classes:
 
-a traceback through a compiled function names its `.by` file and line. a debugger does not stop
-inside one: see [debugging](debugger.md#compiled-modules)
+- a compiled class cannot be subclassed from outside the project. a class made in a python shell or
+    by another package raises `TypeError: type 'Point' is not an acceptable base type`. a class that
+    another module of the project subclasses is compiled so that it can be
+- a compiled class that no class in the project extends, and that has no decorator, cannot be changed
+    after the import. assigning or deleting an attribute of the class raises `TypeError`. attributes
+    of its instances can be added as usual
+- a method is not a `types.FunctionType`
 
-the `__file__` of a module in the tree `by compile` writes is its extension, as it is for any extension
-module. a test runner that looks for test files finds the `.py`, imports it by name, is given the
-extension beside it, and refuses the two as different modules:
+arguments and values:
 
-- `python -m unittest discover`, and django's `manage.py test`, fail with
-    `module incorrectly imported from`. name the module instead: `python -m unittest pkg.test_it`,
+- a compiled function, method or `data class` constructor checks the types of its arguments, so
+    `Point("a")` raises `TypeError`
+- an instance of a `float` subclass becomes a plain `float` where a `float` is declared, and loses its
+    own methods
+- `is` on a tuple of fixed length, a small `int` or an interned `str` can give either result
+
+functions:
+
+- `f.__code__` is not the code of the function's body. `f.__wrapped__` is the interpreted definition,
+    and `inspect.signature` reads it
+- a generator or coroutine has its own type. `inspect.isgenerator` returns `False` for it, and it has
+    no `gi_frame`, `cr_frame` or similar attributes
+- a recursion raises `RecursionError` when it has used most of the thread's stack, even if
+    `sys.setrecursionlimit` allows more
+
+a traceback through a compiled function has its `.by` file and line, without column positions. a
+debugger does not stop inside one, see [debugging](debugger.md#compiled-modules)
+
+### running tests
+
+the `__file__` of a compiled module is its extension. a test runner that finds a test by its `.py`
+file and then imports the extension reports that the two do not match:
+
+- `python -m unittest discover` and django's `manage.py test` fail with
+    `module incorrectly imported from`. name the module instead: `python -m unittest pkg.test_it` or
     `manage.py test shop.tests`
-- `pytest` fails with `ImportPathMismatchError`. `pytest --import-mode=importlib` runs each test file from
-    its `.py`, against the compiled modules it imports
+- `pytest` fails with `ImportPathMismatchError`. `pytest --import-mode=importlib` runs each test file
+    from its `.py`, with the compiled modules that it imports
 
-or leave the tests interpreted, by [naming the files to compile](#choosing-what-to-compile)
+another way is to leave the tests interpreted, by
+[naming the files to compile](#choosing-what-to-compile)
 
 ## configuration
 
-flags are in [the cli reference](../cli-reference.md#by-compile). two project options trade a
-behaviour of python for speed, under `compile`:
+the flags are listed in [the cli reference](../cli-reference.md#by-compile). two project options turn off
+a behaviour of python to make compiled code faster:
 
 ```toml
 [tool.basedpython.compile]
@@ -212,13 +224,10 @@ bind-functions-early = true
 follow-recursion-limit = false
 ```
 
-- `bind-functions-early`, off by default: a compiled call to a function of the same module goes
-    straight to it, where it would otherwise ask whether the name still holds that function. with it
-    on, `mock.patch("hot.helper")` no longer reaches `hot`'s own compiled calls
-- `follow-recursion-limit`, on by default: a compiled recursion counts its calls against python's
-    recursion limit. with it off, `sys.setrecursionlimit` does not reach compiled code, and a
-    recursion runs until the stack is close to running out, where it raises `RecursionError` rather
-    than crashing
+| option                   | default | effect                                                                                                                                              |
+| ------------------------ | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bind-functions-early`   | `false` | when `true`, replacing a function of the module, as `mock.patch("hot.helper")` does, does not affect calls made by compiled code in the same module |
+| `follow-recursion-limit` | `true`  | when `false`, compiled recursion ignores `sys.setrecursionlimit`, and raises `RecursionError` when the stack is nearly used up                      |
 
 ## python versions
 
@@ -236,11 +245,5 @@ the project's environment first, and `PYTHON` only where the project has none. i
 headers have to be available, as does the C compiler it reports it was built with, which is the one
 `by compile` uses
 
-an extension is built for one interpreter. another interpreter does not see it, and imports the
-`.py` beside it instead, which is correct and slower
-
-## further reading
-
-- [how the compiler is designed](../development/compilation/index.md)
-- [what has shipped](../development/compilation/plan.md#what-has-shipped)
-- [the runtime](../development/compilation/runtime.md)
+an extension works on the interpreter version it was built for. another version imports the `.py`
+beside it instead

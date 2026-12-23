@@ -1,8 +1,7 @@
 # context-sensitive resolution
 
-where an expression's expected type is known, a bare name that resolves to
-nothing else is looked up as a member of that type. an enum member can then be
-written unqualified, the way kotlin and swift allow:
+an enum member can be written without the enum's name where the expected type is
+that enum:
 
 ```by
 enum class Color:
@@ -11,13 +10,12 @@ enum class Color:
 a: Color = Red  # Color.Red
 ```
 
-the qualified spelling always works too — this is an additional way to reach a
-member, never a replacement
+the qualified form, `Color.Red`, always works too
 
 ## where it applies
 
-anywhere the checker already knows what type an expression is expected to
-produce:
+wherever an annotation, a parameter or a declared return type gives the expression an
+expected type:
 
 ```by
 enum class Color:
@@ -35,8 +33,7 @@ def favourite() -> Color:
     return Blue                      # return
 ```
 
-the *callee* of a call resolves against the call's own expected type, so a
-[based enum](enums.md) payload variant is constructed the same way:
+a variant of a [based enum](enums.md) that has fields can be constructed the same way:
 
 ```by
 enum class Shape:
@@ -48,10 +45,7 @@ s: Shape = Circle(2.0)
 e: Shape = Empty
 ```
 
-the expected type always comes from a *declaration* — an annotation, a
-parameter, a declared return type. an expression whose type is merely inferred
-from a peer supplies no context, so a comparison operand keeps its ordinary
-meaning:
+a comparison gives no expected type:
 
 ```by
 enum class Color:
@@ -61,18 +55,12 @@ def f(c: Color) -> bool:
     return c == Red  # error: unresolved reference; write `Color.Red`
 ```
 
-## what answers
-
-only **enum members**: a python `enum.Enum` member, a based enum's unit variant,
-and a based enum's payload variant class. an ordinary class's attributes stay
-qualified — `x: C = f` does not find `C.f`
+it works for the members of a python `enum.Enum` and the variants of a based enum. the
+attributes of other classes have to be qualified
 
 ## the rules
 
-- **ordinary resolution wins.** the lookup is the last fallback, reached only
-    when the name resolves to nothing else. a name bound anywhere in the lexical
-    chain, or a builtin, keeps its ordinary meaning, so no existing program
-    changes behaviour:
+- a variable or builtin of the same name takes precedence:
 
     ```by
     enum class Color:
@@ -82,13 +70,10 @@ qualified — `x: C = f` does not find `C.f`
     a: Color = Red  # error: `Red` is the `int`, not `Color.Red`
     ```
 
-    *anywhere* is literal: a scope that binds the name takes it back even where
-    the binding is not yet in flow, so a `Red = 1` **below** the use also wins
-    (and is reported as a use before assignment, as it would be in python). the
-    qualified form has no runtime binding to race, so `Color.Red` always works
+    this includes a variable that is assigned later in the scope, in which case the use
+    is reported as an unresolved reference. write `Color.Red` there
 
-- **ambiguity resolves to nothing.** when two enums in the expected type declare
-    the same name, neither is chosen and the name stays unresolved:
+- when two enums in the expected type have a member of that name, it is not resolved:
 
     ```by
     enum class Color:
@@ -100,9 +85,8 @@ qualified — `x: C = f` does not find `C.f`
     a: Color | Paint = Red  # error: unresolved reference
     ```
 
-- **the enum must be nameable.** the transpiler emits the qualified form, so the
-    enum has to be reachable here under its own name. an enum imported under an
-    alias, or reached through a module (`m.Color`), does not resolve:
+- the enum has to be in scope under its own name. one imported under an alias, or
+    through a module (`m.Color`), does not work:
 
     ```by
     from colours import Color as C
@@ -113,10 +97,8 @@ qualified — `x: C = f` does not find `C.f`
 
 ## match patterns
 
-a `case` pattern's expected type is its subject's, so a bare name there resolves
-the same way. python reads such a name as a capture — and it still is wherever it
-names no member — but a member wins, and the case becomes the value pattern it
-looks like:
+the expected type of a `case` pattern is the type of the subject, so a bare member
+name matches that member. in python the same name would be a capture:
 
 ```by
 enum class Color:
@@ -130,12 +112,10 @@ def describe(c: Color) -> str:
             return "cool"
 ```
 
-the match is exhaustive, each case narrows its subject, and no name is bound:
-`Red` inside the first case is not in scope, exactly as if `Color.Red` had been
-written.
+the match is exhaustive, each case narrows its subject, and `Red` is not bound as a
+variable. a bare name that is not a member is still a capture
 
-a payload variant is matched and unpacked the same way, because the class of a
-`case` pattern is resolved against the subject too:
+a variant with fields is matched the same way:
 
 ```by
 enum class Shape:
@@ -150,9 +130,9 @@ def area(s: Shape) -> float:
             return a * a
 ```
 
-only a name matched against the subject *itself* is offered to the lookup —
-through `|`, `and` and the left-hand side of `as`. inside a class, sequence or
-mapping pattern a bare name captures the part it is aligned with, as in python:
+this applies to a name matched against the subject itself, including in `|`, `and` and
+on the left of `as`. inside a class, sequence or mapping pattern a bare name is a
+capture, as in python:
 
 ```by
 def f(pair: tuple[Color, Color]) -> None:
@@ -160,15 +140,14 @@ def f(pair: tuple[Color, Color]) -> None:
         case [Red, second]: ...  # both are captures
 ```
 
-a binder whose pattern has to succeed — a `for` target, a `with` item, a
-parameter, an `else`-less `let` — never resolves a bare name either: its whole
-purpose is to bind.
+in a `for` target, a `with` item, a parameter or a `let` without an `else`, a bare name
+is always a capture
 
-### a capture where python wanted a test
+### a misspelled member
 
-python rejects a capture that makes later cases unreachable, or that binds names
-its sibling alternatives do not. basedpython cannot tell a capture from a member
-without types, so the checker reports both instead of the parser:
+a name that is not a member captures every value. it is an error
+(`invalid-match-pattern`) when it makes later cases unreachable, or when the alternatives
+of a `|` bind different names:
 
 ```by
 enum class Color:
@@ -184,7 +163,7 @@ def f(c: Color) -> int:
 
 ## transpiler output
 
-the resolved name is emitted qualified — it has no runtime binding of its own:
+the transpiled python has the qualified name:
 
 ```by
 enum class Color:
@@ -199,6 +178,8 @@ def f(c: Color) -> int:
         case Green:
             return 2
 ```
+
+transpiles to:
 
 ```python
 from __future__ import annotations

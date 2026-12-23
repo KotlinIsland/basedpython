@@ -219,8 +219,8 @@ import os  # noqa: F40‸
 
 offers `F401` to `F407`
 
-the type checker's rules are `by`'s, under
-[`by/rules`](editor.md#rules)
+in a `# ty: ignore[...]` comment, `by server` completes the type checker's rules (see
+[quick fixes](editor.md#quick-fixes))
 
 ## what the linter does not check
 

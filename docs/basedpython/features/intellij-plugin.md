@@ -1,100 +1,95 @@
 # the intellij plugin
 
-the basedpython plugin makes `.by` a first-class language in PyCharm and IntelliJ IDEA. install it
-from *Settings | Plugins | Marketplace* by searching for `basedpython`, open a project with a `.by`
-file in it, and the file is checked, completed, navigable, runnable and debuggable
+the basedpython plugin adds support for `.by` files to PyCharm and IntelliJ IDEA: checking, completion,
+navigation, refactoring, running, testing and debugging
 
-the plugin carries its own `by`, `buff` and `bpd`, so there is nothing else to install. the exception
-is debugging on windows, which [needs `debugpy`](debugger.md#in-pycharm-and-intellij)
+to install it, search for `basedpython` in *Settings | Plugins | Marketplace*. the plugin includes `by`,
+`buff` and `bpd`, so nothing else has to be installed
 
-## installing
+## requirements
 
-- **from the IDE**: *Settings | Plugins | Marketplace*, search for `basedpython`. the listing is
-    [on JetBrains Marketplace](https://plugins.jetbrains.com/plugin/33922-basedpython), which hands your IDE the build for its operating system and CPU
-- **from disk**: each [release](https://github.com/KotlinIsland/basedpython-intellij/releases) has one
-    zip per platform, which installs with *Settings | Plugins | ⚙ | Install Plugin from Disk*
+- IntelliJ IDEA, PyCharm or another JetBrains IDE, version 2026.3 (build 263.7307) or later
+- a paid licence. in a free tier the IDE disables the plugin until a subscription is activated
 
-## what it needs
+## installing from disk
 
-the IDE has to be **IntelliJ IDEA Ultimate or PyCharm Professional on the 2026.3 platform**, build
-263.7307 or newer. earlier versions are refused, and so are the Community editions, because the
-language server support the plugin is built on is only in the paid IDEs
+the [marketplace page](https://plugins.jetbrains.com/plugin/33922-basedpython) installs the build for your
+operating system and CPU. to install without the marketplace, download the zip for your platform from the
+[releases](https://github.com/KotlinIsland/basedpython-intellij/releases) and use
+*Settings | Plugins | ⚙ | Install Plugin from Disk*
 
-it runs `by` and `buff` from the first of these it finds:
+## which `by` is used
+
+the plugin uses the first `by` and `buff` it finds in:
 
 1. the path set in *Settings | Languages & Frameworks | basedpython*
-1. a `.venv` found by walking up from the project (`.venv/bin/by`, or `.venv/Scripts/by.exe` on
-    windows)
-1. the virtual environment behind the project's python interpreter
-1. `~/.basedpython/bin`, where the plugin's download action puts them
-1. the ones bundled with the plugin
+1. a `.venv` in the project directory or one above it
+1. the virtual environment of the project's python interpreter
+1. `~/.basedpython/bin`, where *Download Prebuilt by Binaries* puts them
+1. the plugin itself
 1. `PATH`
 
-a project that [installs basedpython](../getting-started.md#installation) therefore gets the version it
-pins. a run configuration can pin one source instead, under *Environment*, and then fails rather than
-falling back to another. when none is found, a banner offers to install it with uv
+a project that [installs basedpython](../getting-started.md#installation) therefore uses the version it
+pins. a run configuration can choose one of these under *Environment*, and then fails when it is not
+there
 
-a project is treated as basedpython's when it has an `api.lock`, a `basedpython.toml`, a top-level
-`.by` or `.byi`, or a `pyproject.toml` that mentions basedpython
+## which files it applies to
 
-in PyCharm a `.py` stays with the Python plugin, even in a basedpython project. *Apply to .py files*,
-on the settings page, changes that
+a project is a basedpython project when its top directory has an `api.lock`, a `basedpython.toml`, a
+`.by` or `.byi` file, or a `pyproject.toml` that mentions basedpython. in another python project, a banner
+offers to use basedpython for its python files
 
-## what it gives you
+in PyCharm, `.py` files are highlighted by the Python plugin, also in a basedpython project. to change
+that, use *Treat .py and .pyi as basedpython* in the settings. `by` checks them either way
 
-### editing
+## editing
 
-- everything the [language server](editor.md) answers: diagnostics, completion, hover, go to
-    definition, find usages, rename, inlay hints, semantic highlighting, the outline, code actions
-- formatting and lint fixes through `buff`, with format on save and import optimizing
-- refactorings with the reason when `by` refuses: *Move*, *Change Signature*, *Pull Members Up*,
-    *Push Members Down*, *Extract Superclass*, *Introduce Parameter* and *Introduce Field*
-- *Override Methods*, *Implement Methods*, *Go to Test*, *Method Hierarchy*, and usage and inheritor
-    counts above each declaration
-- each inlay hint kind is *never*, *always* or **push-to-hint**: drawn only while you hold a key,
-    `Ctrl+Alt` by default
-- a docstring rendered as formatted prose in place of its source, with *Render documentation comments*
-- postfix and live templates, file templates under *New | basedpython File*, surround-with, and a
-    *New Project* wizard
+- everything in [editor support](editor.md): diagnostics, completion, inlay hints, navigation, rename and
+    refactorings
+- formatting, import sorting and lint fixes with [`buff`](linter.md), also on save
+- each kind of inlay hint can be shown always, never, or only while a key is held (`Ctrl+Alt` by default)
+- [language injection](language-injection.md)
+- docstrings shown as formatted text, with *Render documentation comments*
+- live templates, surround with, *New | basedpython File*, and a *New Project* wizard
 
-### running
+## running and testing
 
-- `by run`, `by build` and `by check` run configurations, with gutter icons on a `main` and on
+- run configurations for `by run`, `by build` and `by check`, with gutter icons on `main` and on
     `if __name__ == "__main__":`
-- **arguments for `main`**: running a [`def main(a: int)`](main-function.md) that needs arguments asks
-    for them in a form generated from its signature
-- pytest through `by run pytest`, with results in the test tree at their `.by` lines, gutter icons on
-    each test and *Rerun Failed Tests*
-- *Run with Coverage*, shown in the gutter and the Coverage tool window
-- *Build Project* runs `by build`, with each diagnostic at its `.by` line in the Build tool window
-- **basedpython Console**: [`by repl`](repl.md), an input at a time, and Alt+Shift+E sends a selection
-    to it
-- `by run` configurations run on Docker, SSH and WSL targets
+- a [`main`](main-function.md) with parameters asks for its arguments in a form
+- pytest, with results in the test tree, gutter icons on each test and *Rerun Failed Tests*
+- *Run with Coverage*
+- *Build Project* runs `by build` and lists the diagnostics in the Build tool window
+- *basedpython Console* runs [`by repl`](repl.md). `Alt+Shift+E` sends the selection to it
+- `by run` configurations can run in Docker, over SSH and in WSL
 
-### debugging
+## debugging
 
-[breakpoints in `.by` files](debugger.md#in-pycharm-and-intellij), stepping and variables at `.by`
-lines, log points, exception breakpoints, *Reset Frame*, hot reload, and why a
-[basedpython-ui](../frameworks/basedpython-ui.md) composable ran
+breakpoints, stepping, variables and evaluation work in `.by` files. see
+[debugging](debugger.md#in-pycharm-and-intellij)
 
-### the project
+## project tools
 
-- **basedpython Environment** tool window: whether there is an environment, whether it matches what
-    the project declares, its dependencies as a tree grouped by where they are declared, and adding,
-    removing and syncing them. **Set Up** fixes the one problem it names. it works through uv, which it
-    installs into `~/.basedpython/bin` if it is missing
-- **Modules**, under the settings page: a uv workspace's members, created, changed, renamed and
-    removed there
-- **basedpython Tasks** tool window: the hooks of a `.pre-commit-config.yaml` or `lefthook.yml`, and
-    the aliases of `[tool.pyprojectx.aliases]`, each runnable from the list
-- *Tools | basedpython*: *Transpile to .py*, *Reverse Transpile to .by*, *Generate api.lock*,
-    *Diff api.lock*, *Check Project*, *Explain Rule...*
-- *Go to Related* jumps between a `.by` and the `.py` generated from it
+- the *basedpython Environment* tool window shows the environment and the dependencies the project
+    declares, and adds, removes and syncs them. *Set Up* creates a missing environment. it uses uv, and
+    installs it when it is missing
+- *Modules*, in the settings, lists the members of a uv workspace, and creates, changes, renames and
+    removes them
+- the *basedpython Tasks* tool window lists and runs the hooks of `.pre-commit-config.yaml` and
+    `lefthook.yml`, and the aliases of `[tool.pyprojectx.aliases]`
+- *Tools | basedpython* has *Transpile .by to .py*, *Reverse Transpile .py to .by*, *Generate api.lock*,
+    *Diff api.lock*, *Check Project* and *Explain Rule...*
+- in the IDE's terminal, the commands and options of `by` complete, and so do module and rule names
+- *Go to Related* jumps between a `.by` file and the `.py` generated from it
 
 ## settings
 
-most of it is on *Settings | Languages & Frameworks | basedpython*: binary paths with a **Test**
-button, per-server toggles, extra arguments, format on save, inlay hints and the debugger. the colours
-are under *Settings | Editor | Color Scheme | basedpython*, and each of `by`'s rules is an inspection
-under *Settings | Editor | Inspections | basedpython | by rules*, whose switch and severity are sent
-to `by`
+*Settings | Languages & Frameworks | basedpython* has the paths of `by` and `buff`, extra arguments, the
+features to turn on or off, inlay hints, tests and the debugger
+
+| setting                       | where                                                          |
+| ----------------------------- | -------------------------------------------------------------- |
+| fixes on save                 | *Settings \| Tools \| Actions on Save*                         |
+| imports added while typing    | *Settings \| Editor \| General \| Auto Import*                 |
+| colours                       | *Settings \| Editor \| Color Scheme \| basedpython*            |
+| severity of each rule of `by` | *Settings \| Editor \| Inspections \| basedpython \| by rules* |

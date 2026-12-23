@@ -640,7 +640,7 @@ whole beside the transpile, named as it is with `.json` for `.py`, because the r
 passes it to nothing else: a debugger reading the run directory can learn there of a
 module the program had transpiled again by itself, as it was reloaded, and check the
 answer as it checks an entry of the map. an editor's language server answers
-`by/retranspile` (see [the editor](../basedpython/features/editor.md#reloading-a-module-of-a-program-run-in-place))
+`by/retranspile` (see [the editor](editor-protocol.md#reloading-a-module-of-a-program-run-in-place))
 as `by retranspile` answers, for a client reloading a module into the program
 without starting `by` itself. a `.by` added since the run started is transpiled the same
 way, and its answer names the directories above it the checker reads as packages; a file

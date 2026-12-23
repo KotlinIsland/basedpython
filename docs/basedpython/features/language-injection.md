@@ -1,51 +1,29 @@
 # language injection
 
-a string can say what language is written inside it, and an editor then treats
-it as that language — highlighting it, checking it, completing in it
+a comment can mark the language that is written inside a string. the
+[PyCharm and IntelliJ plugin](intellij-plugin.md) then highlights, checks and completes the text in that
+language:
 
 ```by
 # language=javascript
 script = "const total = items.length"
 ```
 
-the marker is a comment on the statement above, which is how editors have
-spelled this for years. the language is whatever you write after `language=`,
-and nothing in basedpython interprets it: your editor matches it against the
-languages it has, so `sql`, `html`, `json` and `basedpython` all work as well
-as your editor supports them
+the language is the word after `language=`, and it has to be one that the IDE has. a string with a
+language the IDE does not have stays an ordinary string
 
-the marker can trail the statement instead, at the end of its last line:
+the marker applies to the statement below it. it can also be at the end of a statement, and then it
+applies to that statement only:
 
 ```by
 query = "select name from users"  # language=sql
 ```
 
-a comment trailing one statement is that statement's alone — the statement on the
-next line is not marked by it
+above a `def`, it applies to the signature and not to the body
 
-## a regular expression is one already
+## marking a parameter
 
-what python's `re` functions take as their pattern — `re.compile`, `re.match`,
-`re.search`, `re.sub`, `re.split` and the rest — is written in python's regular
-expression syntax, and is reported as `PythonRegExp` with nothing written to say so:
-
-```by
-import re
-
-word = re.compile(r"(?P<word>\w+)")   # PythonRegExp
-```
-
-which function is called is resolved, not read off the spelling, so
-`from re import sub as replace` is found as well, and a `re.compile` of some other
-module is not. a pattern handed in through a parameter that passes it straight on
-travels the way [a declared language does](#the-language-travels-to-the-call).
-`PythonRegExp` is what PyCharm calls python's dialect of regular expressions; an
-editor with only a generic regular expression language reads it as that
-
-## a parameter can say it instead
-
-a function that takes source code says so once, on the parameter, rather than
-at every call:
+a parameter can be marked with `Annotated`, so that every string passed to it has the language:
 
 ```by
 from typing import Annotated
@@ -55,78 +33,60 @@ def evaluate(source: Annotated[str, "language=javascript"]): ...
 evaluate("const total = items.length")
 ```
 
-the metadata is read by tools and ignored by the type checker — `source` is an
-ordinary `str` parameter, and marking one cannot make working code stop
-checking
+the type of the parameter is still `str`
 
-## the language travels to the call
-
-a string handed to a parameter that passes it straight on is the same string,
-one call further out, so the language reaches it there too:
+a function that passes its own parameter straight on to a marked one is covered too, also when the
+functions are in different modules:
 
 ```by
+from typing import Annotated
+
+def evaluate(source: Annotated[str, "language=javascript"]): ...
+
 def evaluate_twice(source: str):
     evaluate(source)
     evaluate(source)
 
-evaluate_twice("const total = items.length")   # javascript, by way of `evaluate`
+evaluate_twice("const total = items.length")   # javascript
 ```
 
-this only follows a parameter that is handed on untouched. a body that assigns
-the name, or that uses it from a nested function, stops it — putting a language
-on a string that is not written in it would report ordinary text as broken
-code, so the doubtful cases report nothing
+this does not work when the function assigns to the parameter, or uses it in a nested function. the
+language is followed through at most 8 calls
 
-## what an editor gets
+## regular expressions
 
-for a language your editor knows, its own support for that language takes over
-inside the string: its parser, its inspections, its completion, its
-refactorings. none of that comes from basedpython
-
-for `basedpython` itself the fragment is checked as what it is — a module —
-so an error inside the string is an error, underlined under the characters that
-caused it:
+the pattern of a `re` function, such as `re.compile` or `re.sub`, is a regular expression without a
+marker:
 
 ```by
-# language=basedpython
-snippet = """
-    x: int = "no"
-    """
+import re
+
+word = re.compile(r"(?P<word>\w+)")   # PythonRegExp
 ```
 
-a fragment is checked on its own, so it sees the standard library but not the
-names around the string it sits in
+- renamed imports work, such as `from re import sub as replace`
+- a pattern passed through another function is found as described [above](#marking-a-parameter)
+- in an IDE without python's own dialect of regular expressions, `PythonRegExp` is highlighted as a
+    general regular expression
 
-a pattern handed to one of python's `re` functions is checked by basedpython
-itself: its `invalid-regex` rule compiles it as `re` would, where the pattern is
-a literal and the call's flags say whether it is verbose, and reports what `re`
-would refuse. `by/injections` marks each such fragment
-`"checked": true`, whatever decided its language, so an editor whose own regular
-expression support reports errors too can leave them to basedpython there, and
-report its own everywhere else. with `invalid-regex` turned off, nothing is
-marked
+a literal that is passed directly to a `re` function is also checked by the type checker, with the rule
+`invalid-regex`. the plugin then hides the IDE's own errors for that pattern, so a mistake is reported
+once
 
-the indentation a triple-quoted string
-[strips](dedent-strings.md) is stripped from the fragment too, which is what
-makes an indented block of basedpython or python a program rather than a syntax
-error
+## what the language applies to
 
-## what is not injected
+- the indentation that a triple-quoted string [removes](dedent-strings.md) is removed from the text too
 
-a string carrying an escape is left alone. the fragment is the characters as
-written, so `"\n"` would reach it as a backslash and an `n` rather than as a
-newline — write the fragment raw or triple-quoted instead
+- in a string with escapes, the language applies to the resulting text. `"\n"` is a newline
 
-an f-string is left alone too. it is a string with holes in it, and the text
-between the holes is not a program in any language
+- adjacent literals are one text. their indentation is kept, because such a string is not
+    [dedented](dedent-strings.md):
 
-a fragment written as several adjacent literals is one fragment:
+    ```by
+    # language=sql
+    query = "select name" " from users"
+    ```
 
-```by
-# language=sql
-query = "select name" " from users"
-```
+- f-strings and bytes are never injected
 
-such a fragment keeps its indentation, because a string written this way is not
-[dedented](dedent-strings.md) either. write it as one triple-quoted string to
-have the indentation stripped
+- a string marked `basedpython` is highlighted, and the type checker does not check it

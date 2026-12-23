@@ -1,7 +1,6 @@
 # declared dependencies
 
-an import only works if the code importing it depends on the thing it names. what you declare in
-`pyproject.toml` says what that is, and that is checked
+imports are checked against the dependencies declared in `pyproject.toml`:
 
 ```toml
 [project]
@@ -16,49 +15,44 @@ dev = ["pytest"]
 import charset_normalizer  # warning: not a declared dependency
 ```
 
-`charset_normalizer` is installed — `requests` needs it — so the import works today. it stops
-working the moment `requests` drops it or moves to a version that doesn't, and it stops working
-for everyone who installs the project fresh, never for the person who wrote it
+`charset_normalizer` is installed here because `requests` depends on it. the import works until
+`requests` stops depending on it
 
 ## what is checked
 
-**`undeclared-dependency`** — the module comes from a distribution no group declares. it is only
-in the environment because something else pulled it in, and the report says which declared
-dependency that was — read from the install metadata, so it names a real requirement rather than a
-guess
-
-**`misplaced-dependency`** — the module comes from a distribution declared only in a dependency
-group, and the import is in code the project ships. nothing installs a dependency group alongside
-the project, so the import fails for every user of it
+- `undeclared-dependency`: the imported module is from a distribution that the project does not
+    declare. the message names the declared dependency that installed it
+- `misplaced-dependency`: the module is from a distribution that is only in a dependency group, and
+    the import is in code the project ships. dependency groups are not installed for users of the
+    project, so the import fails for them:
 
 ```python
 # my_lib/fixtures.py
 import pytest  # warning: `pytest` is in dependency group `dev`
 ```
 
-the same import from `tests/` is fine. tests are not shipped
+the same import in `tests/` is not reported, because tests are not shipped
 
-which distribution a module comes from is decided by the code the import runs. `django-stubs` gives
-`django` its types, but `import django` runs what `django` installed, so `django` is what has to be
-declared, and declaring `django-stubs` in a dependency group says nothing about it. stubs only
-answer for an import when nothing in the environment installs the module itself
+declare the distribution that installs the module, and not the one with its stubs: `import django`
+needs `django`, and `django-stubs` does not count. a stub distribution only counts when the module
+itself is not installed
 
-an import that never runs is not checked: one in a `.pyi` stub, or under `if TYPE_CHECKING:`
+an import in a stub, or under `if TYPE_CHECKING:`, is not checked
 
 ## what ships
 
-the modules the project ships are the ones named after it: a project named `my-lib` ships `my_lib`
-and everything under it. a project that doesn't name itself ships nothing that can be identified,
-and then nothing is reported
+a project ships the module named after it: a project named `my-lib` ships `my_lib` and everything
+under it. when there is no such module, or the project has no name, `misplaced-dependency` is never
+reported
 
-state it outright when that is not right:
+to ship other modules, list them:
 
 ```toml
 [tool.ty.analysis]
 shipped-modules = ["my_lib", "my_lib_plugins"]
 ```
 
-or set a file's groups directly, which overrides the derivation entirely:
+to choose the groups that some files may import from, use an override:
 
 ```toml
 [[tool.ty.overrides]]
@@ -68,15 +62,14 @@ include = ["src/my_lib/_dev_only/**"]
 dependency-groups = ["*"]
 ```
 
-`project` names `[project].dependencies`, an extra or a dependency group is named by its own name,
-and `*` names every group
+`project` is `[project].dependencies`, an extra or a dependency group has its own name, and `*` is
+every group
 
-## what a library hands out
+## dependencies a library exports
 
-part of a library's interface can be made of another distribution: `pandas` hands you numpy
-arrays, and nobody using pandas chose numpy. a library says which of its dependencies are part of
-what it hands out, and then a project that depends on it may import those without declaring them
-itself
+a library can list the dependencies that are part of its interface, as numpy is for a library that
+returns numpy arrays. a project that depends on the library can then import them without declaring
+them:
 
 ```toml
 # the library's pyproject.toml
@@ -88,54 +81,43 @@ dependencies = ["numpy"]
 exported-dependencies = ["numpy"]
 ```
 
-`by build` writes that into the `by.typed` marker inside the built package, because that is what
-the library's users have — a `pyproject.toml` is not installed alongside a package, and the marker
-is
+`by build` writes the list to the `by.typed` marker in the built package, where the library's users
+can read it
 
-two limits keep the claim honest. a distribution can only export what it depends on itself, so
-naming something unrelated says nothing. and the permission travels one link: `fastapi` exporting
-`starlette` does not hand you `starlette`'s dependencies unless `starlette` exports them in turn
+- a distribution can only export its own dependencies
+- exports are not transitive: if `fastapi` exports `starlette`, the dependencies of `starlette` still
+    have to be declared, unless `starlette` exports them
+- what is exported by a distribution in a dependency group cannot be imported by shipped code
 
-an export is also only as available as the dependency that makes it. what a dependency group hands
-out is still a dependency group's, so shipped code cannot reach it
+## extras
 
-## an extra is not a dependency group
-
-an extra is installed for anyone who asks for it, so shipped code may import one. whether the
-import is guarded is the project's business, not this check's
+shipped code can import a dependency from an extra. it is not checked whether the import is guarded
 
 ## completions
 
-the same question decides what an `import` completes to. a distribution the project only has
-because something else needed it is left out of the list, and out of auto-import
-
-it comes back as soon as you name it — `import charset_no` completes — because at that point you
-are asking for it rather than browsing
+a distribution that is only installed because something else depends on it is left out of import
+completions and auto-import, until its name is typed: `import charset_no` completes
 
 ## adding a dependency
 
-an editor offers a quick fix on both checks, and on an import that resolves to nothing at all: one
-action per group the project declares
+an editor offers a quick fix for both rules, and for an import that cannot be resolved. there is one
+action for each dependency group
 
-in a project uv manages — one with a `uv.lock`, its own or its workspace's — the action runs
-`uv add`, and says so:
+in a project with a `uv.lock`, its own or its workspace's, the action runs `uv add`:
 
 ```text
 Run `uv add numpy`
 Run `uv add --group dev numpy`
 ```
 
-that installs it as well as declaring it, which is what an import that resolves to nothing needs:
-a name written into `pyproject.toml` doesn't put anything in the environment. what uv prints goes
-to the editor's log, and the project is re-read when it finishes, so the warning goes away on its
-own
+this also installs the distribution, and the warning goes away when it finishes. the output of uv is
+in the editor's log
 
-anywhere else the action edits `pyproject.toml` directly, adding the requirement to the list.
-formatting and comments elsewhere in the file are left alone
+in other projects the action adds the requirement to `pyproject.toml`, and keeps the file's
+formatting and comments
 
-for a module that isn't installed, the distribution's name can only be guessed from the module's —
-right most of the time, and wrong for the likes of `yaml`, which `PyYAML` installs. for one that
-is installed, the name comes from the install metadata and is exact
+for a module that is not installed, the name of the distribution is guessed from the name of the
+module. the guess can be wrong, as for `yaml`, which `PyYAML` installs
 
 ## where the declaration is read from
 
@@ -143,6 +125,5 @@ is installed, the name comes from the install metadata and is exact
 (including `include-group`), `[tool.uv].dev-dependencies`, and the PEP 723 metadata block of a
 single-file script
 
-nothing is reported when there is nothing to read: a project with no `pyproject.toml`, an
-environment ty cannot attribute to distributions, and a module no distribution installed all mean
-the same thing — nothing is known, so nothing is out of place
+nothing is reported for a project without a `pyproject.toml`, or for a module that was not installed
+by a distribution

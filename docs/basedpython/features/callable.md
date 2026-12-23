@@ -1,7 +1,6 @@
 # callable arrow syntax
 
-basedpython adds an arrow form for callable types so function-typed
-annotations read naturally:
+a callable type is written with an arrow, `(parameters) -> return type`:
 
 ```by
 on_done: (int, str) -> bool
@@ -17,28 +16,19 @@ fetch: Callable[[], bytes]
 curry: Callable[[int], Callable[[str], bool]]
 ```
 
-## syntax
-
-- `->` separates parameters from return type
-- form nests: right side can itself be callable, producing curried
-    `Callable[[A], Callable[[B], C]]`
-- bare positional types (`(int, str)`) get implicit positional-only treatment
-    when followed by named parameters
+the return type can itself be a callable type, as in `curry`
 
 ## parameter forms
 
 ### gradual `(...)`
 
-a single bare ellipsis parameter list is the gradual "any arguments"
-callable:
+`(...)` accepts any arguments:
 
 ```by
 f: (...) -> int
 ```
 
-→ `Callable[..., int]` (not `Callable[[...], int]`). it accepts any
-argument list, and the reverse transpile maps `Callable[..., R]` back to
-`(...) -> R`
+transpiles to `Callable[..., int]`
 
 ### bare positional
 
@@ -46,7 +36,7 @@ argument list, and the reverse transpile maps `Callable[..., R]` back to
 f: (int, str) -> bool
 ```
 
-→ `Callable[[int, str], bool]`
+transpiles to `Callable[[int, str], bool]`
 
 ### named parameter
 
@@ -54,7 +44,17 @@ f: (int, str) -> bool
 f: (a: int, b: str) -> bool
 ```
 
-named parameters are non-denotable in `Callable[...]`; basedpython emits an equivalent shape behind the scenes
+`Callable[...]` cannot express a named, keyword-only or variadic parameter, so a type with
+one transpiles to a generated protocol:
+
+```python
+class _Callable_579c779d(_ByProtocol):
+    def __call__(self, a: "int", b: "str") -> "bool": ...
+
+f: _Callable_579c779d
+```
+
+`_ByProtocol` is the runtime's equivalent of `typing.Protocol`
 
 ### positional-only marker `/`
 
@@ -62,9 +62,8 @@ named parameters are non-denotable in `Callable[...]`; basedpython emits an equi
 f: (int, /, name: str) -> bool
 ```
 
-explicit `/` marks preceding params positional-only. implicit `/` is
-inserted after the last bare positional when followed by a named
-parameter
+parameters before `/` are positional-only. an unnamed parameter is always
+positional-only, so the `/` can be left out: `(int, name: str) -> bool` is the same type
 
 ### keyword-only marker `*`
 
@@ -72,7 +71,7 @@ parameter
 f: (int, *, name: str) -> bool
 ```
 
-bare `*` marks following params keyword-only
+parameters after a bare `*` are keyword-only
 
 ### variadic `*args`
 
@@ -81,8 +80,7 @@ f: (*: int) -> int             # anonymous
 g: (*args: int) -> int         # named
 ```
 
-a variadic's type may itself be an unpack, which types the positional
-parameters as the tuple it names rather than typing each one:
+the type can unpack a tuple type, which gives each positional argument its own type:
 
 ```by
 type Args = (int, str)
@@ -106,9 +104,8 @@ f: (int, /, name: str, *args: bool, **kwargs: int) -> None
 
 ### receiver
 
-a type before the parameter list is an [implicit receiver](implicit-receivers.md)
-— `int.() -> str` is a callable that runs against an `int`, which it takes as its
-leading positional parameter
+a type before the parameter list is an [implicit receiver](implicit-receivers.md).
+`int.() -> str` takes an `int` as its first positional parameter
 
 ### borrowed parameter
 
@@ -117,25 +114,18 @@ f: (local int) -> None
 g: (once cb: (int) -> None) -> None
 ```
 
-a parameter may carry a [`local` / `once`](local-lifetimes.md) modifier, which
-constrains whatever *implements* the callable: the value passed in does not
-outlive the call, so the body filling it may not let it escape. what is checked
-is a [trailing block](trailing-lambdas.md) written where a callee declares its
-callback with the type. the modifier is erased in lowering — both of the above
-are ordinary `Callable`s at runtime
+a [`local` or `once`](local-lifetimes.md) parameter is not allowed to outlive the
+call. this is checked in a [trailing block](trailing-lambdas.md) passed where the
+type is expected. the modifier has no effect at runtime
 
-the modifier is written, and displayed, as part of the type, but it does not
-affect assignability: a `(local int) -> None` and an `(int) -> None` are
-mutually assignable, so a value of the type makes no promise that what fills it
-keeps to the modifier. a call through the value doesn't trust it either: a block
-passed to `g` above is an ordinary block, not a
+the modifier does not affect assignability: `(local int) -> None` and `(int) -> None`
+are assignable to each other. so a call through a value of the type does not rely on
+it, and a block passed to `g` above is not a
 [`once` block](trailing-lambdas.md#once-blocks)
 
-a [parameter specification](generics.md#parameter-specifications) leaves the
-modifier out of the parameters it captures: a decorator typed `(**P) -> R`
-returns a wrapper that takes the same arguments, and promises nothing about what
-it does with them, so a [trailing block](trailing-lambdas.md#once-blocks) passed
-to the function it returns is not a `once` block
+a [parameter specification](generics.md#parameter-specifications) does not keep the
+modifier: when a decorator typed `(**P) -> R` is applied to a function with a `once`
+parameter, the result has an ordinary parameter
 
 ### context parameter
 
@@ -143,15 +133,12 @@ to the function it returns is not a `once` block
 f: (int, context level: str) -> str
 ```
 
-a named parameter may be a [`context` parameter](context-parameters.md), which
-a call through a value of the type fills from the `context` declarations in
-scope, as a call of a function does. it is placed where a `def` may place one,
-and is written ahead of a `local` / `once` modifier. the keyword is erased in
-lowering, and every call site passes the argument by keyword
+a named parameter may be a [`context` parameter](context-parameters.md). a call
+through the type fills it from the `context` declarations in scope, as a call of a
+function does. it follows the placement rules of a `def`, and is written before a
+`local` or `once` modifier
 
-one of type [`CallSite`](call-sites.md) is filled with the site of the call
-through the value, and a function that takes one is not assignable to a callable
-type that leaves it out
+a parameter of type [`CallSite`](call-sites.md) receives the site of the call
 
 ### parameters after a parameter pack
 
@@ -160,14 +147,15 @@ def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -
 ```
 
 parameters written after a [parameter specification](generics.md#parameter-specifications)
-are keyword-only, and are added to whatever the pack holds: `traced` applied to
-`def fetch(url: str) -> bytes` is `(url: str, *, context trace: Trace) -> bytes`.
-so each needs a name, and neither a `/` nor a variadic may follow the pack. a
-function that already takes one of their names is reported where it is passed to
-`traced`, as its call would be passed the argument twice
+are keyword-only, and are added to the ones in the pack. `traced` applied to
+`def fetch(url: str) -> bytes` gives `(url: str, *, context trace: Trace) -> bytes`
+
+each of them needs a name, and neither a `/` nor a variadic may follow the pack.
+passing a function that already has a parameter of the same name is an error
+(`invalid-argument-type`)
 
 a `def` implements such a type by writing the parameters between
-`*args: *P` and `**kwargs: **P`, which a `.py` file may not:
+`*args: *P` and `**kwargs: **P`:
 
 ```by
 def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R:
@@ -176,29 +164,26 @@ def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -
     return inner
 ```
 
-python has no spelling for either: PEP 612 allows no parameter between
-`*args: P.args` and `**kwargs: P.kwargs`. both lower to that spelling all the
-same, which runs, and which a python type checker reports
+the transpiled python has the parameters between `*args: P.args` and
+`**kwargs: P.kwargs`. it runs, but PEP 612 does not allow it, so a python type
+checker reports it
 
 ## generic callable types
 
-a type-parameter list ahead of the parameters makes the callable generic over
-it, as the same list makes a `def` generic. each call of a value of the type
-solves the list afresh:
+a type parameter list before the parameters makes the callable generic. the type
+parameters are solved separately for each call:
 
 ```by
 def identity[T](t: T) -> T:
     return t
 
 f: [T](t: T) -> T = identity
-reveal_type(f(1))       # `Literal[1]`
-reveal_type(f("a"))     # `Literal["a"]`
+reveal_type(f(1))       # 1
+reveal_type(f("a"))     # "a"
 ```
 
-a function may return one, which leaves the list to be solved where the result
-is called. a bound may name a type parameter of the function the callable is
-written in, which a call of the function substitutes along with the rest of its
-return type:
+a function can return a generic callable, whose type parameters are solved when
+the result is called. a bound can use the type parameters of that function:
 
 ```by
 def partial[A, Y, Fn: (A, Y) -> object](fn: Fn, a: A) -> [B: Y](b: B) -> Fn(A, B):
@@ -208,46 +193,36 @@ def concat(a: int, b: str) -> bytes:
     return b""
 
 p = partial(concat, 1)
-reveal_type(p("x"))     # `bytes`
+reveal_type(p("x"))     # bytes
 p(b"x")                 # error: `b"x"` does not satisfy the bound `str`
 ```
 
 the return type `Fn(A, B)` is a [call type](symbolic-type-ops.md#call-types)
 
-the type parameters are read only inside the callable. a generic callable type is
-always written as a protocol whose `__call__` is generic over the list:
+a generic callable type transpiles to a protocol whose `__call__` is generic:
 
 ```python
-class _Callable_3dab6516(Protocol):
+class _Callable_e16c0fa8(_ByProtocol):
     def __call__[T](self, t: "T") -> "T": ...
 
-f: _Callable_3dab6516 = identity
+f: _Callable_e16c0fa8 = identity
 ```
 
-below python 3.12 each type parameter is declared as a `TypeVar` instead, as a
-generic function's are
+below python 3.12 the type parameters are `TypeVar`s, as a generic function's are
 
 ## scope
 
-arrow form recognized only in syntactic type positions: parameter
-annotations, return-type annotations, `AnnAssign` targets, type aliases,
-and subscript slices that are themselves type contexts
-(`list[(int) -> int]`). value-context `(int) -> int` remains a parse
-error
+the arrow form is available wherever a type is, and as a value, where
+`print((int) -> int)` transpiles to `print(Callable[[int], int])`
 
 ## nesting
 
-callable nests inside callable, union, intersection, tuple, subscript:
+a callable type can be used inside any other type. a `|` after the return type is outside
+the callable, and a `&` is part of the return type:
 
 ```by
-a: (int) -> int | None
-b: list[(int) -> int]
-c: (int) -> (str) -> bool
-d: ((int) -> int) & Hashable
+a: (int) -> int | None          # Callable[[int], int] | None
+b: (int) -> (int | None)        # Callable[[int], int | None]
+c: ((int) -> int) & Hashable    # a callable that is `Hashable`
+d: list[(int) -> int]
 ```
-
-## polyfill
-
-- `Callable` imported from `typing` once per module using denotable form
-- `Protocol` imported from `typing` once per module using non-denotable
-    form

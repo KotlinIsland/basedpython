@@ -1,7 +1,6 @@
 # empty declarations
 
-class and function declarations may be written without a body. basedpython
-fills in `: ...` at transpile time so the output is valid python:
+classes and functions can be declared without a body:
 
 ```by
 class Empty
@@ -17,28 +16,28 @@ transpiles to:
 class Empty: ...
 class Stub(Base): ...
 
-class Reader(Protocol):
+class Reader(_ByProtocol):
     def read(self) -> str: ...
 ```
 
-## scope
+`_ByProtocol` is the runtime's equivalent of `typing.Protocol`
 
-the bodyless form is recognized for both `class` and `def`. an empty class
-gets `: ...`. a single empty `def` not in an overload run also gets `: ...`.
-empty defs that *are* part of an overload run instead receive
-`@overload` decorators (see [overloads](overloads.md))
+an `abstract def` without a body gets `: raise NotImplementedError`
 
-an `abstract def` with no body is given `: raise NotImplementedError` rather
-than `: ...`
+## where a function can have no body
 
-a `def` with no body is a declaration, so it is allowed where a declaration is
-what the position asks for: a stub file, a `Protocol` member, an abstract
-method, an overload, or an `if TYPE_CHECKING` block. anywhere else the
-implementation the signature promises was never written — the `: ...` it lowers
-to just returns `None` — and that is reported (`missing-function-body`):
+a `def` without a body is allowed
+
+- in a stub file
+- in a protocol
+- as an abstract method
+- as an [overload](overloads.md)
+- in an `if TYPE_CHECKING` block
+
+anywhere else it is an error (`missing-function-body`):
 
 ```by
-def parse(s: str) -> int      # ok — the run below makes this an overload
+def parse(s: str) -> int      # ok, an overload
 def parse(s: bytes) -> int
 def parse(s):
     return int(s)
@@ -46,21 +45,18 @@ def parse(s):
 def lookup() -> int           # error: no body
 ```
 
-the return type makes no difference: `def lookup()` is reported the same way.
-a function that is meant to do nothing says so with a body of its own,
-`def ignore(event: str): ...`
+to write a function that does nothing, give it a body: `def ignore(event: str): ...`
 
-an empty `class` is reported nowhere: a class with no members is a whole class,
-with nothing left out
+a `class` without a body is allowed everywhere
 
-## interaction with modifiers
-
-modifiers stack as expected:
+## with modifiers
 
 ```by
 final class Sentinel
 data class Empty
 ```
+
+transpiles to:
 
 ```python
 @final
@@ -69,10 +65,3 @@ class Sentinel: ...
 @dataclass(slots=True)
 class Empty: ...
 ```
-
-## why
-
-a great deal of stub and protocol code consists of declaration-only
-signatures. allowing `class Foo` / `def foo()` without a placeholder body
-avoids `: ...` noise, particularly in stub-heavy modules and overload
-clusters

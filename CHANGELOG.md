@@ -80,7 +80,7 @@ and not on pypi. uv and pip pass over it unless a pre-release is asked for, as t
 - renaming a django setting is refused, as django and its apps read it by its name
 - a template is checked only where django's own engine renders it, so a jinja template is no longer
     reported for its tags and filters
-- the [endpoints](https://kotlinisland.github.io/basedpython/features/editor/#endpoints) an editor
+- the [endpoints](https://kotlinisland.github.io/basedpython/features/editor/#endpoints-and-django-structure) an editor
     lists have the routes of rest framework routers, and the http methods each route answers
 - one admin registration that can't be read no longer leaves every `ModelAdmin` of the project
     without its model
@@ -180,7 +180,7 @@ basedpython is now beta
 
 ### django
 
-- a [`ModelAdmin` written without its model](https://kotlinisland.github.io/basedpython/frameworks/django/#generic-views-model-forms-and-model-admins)
+- a [`ModelAdmin` written without its model](https://kotlinisland.github.io/basedpython/frameworks/django/#views-forms-and-admins)
     is read at the models the registrations that run as django is set up name it for, an admin
     registered for two models at their union, where it was `missing-type-argument` with `Unknown`
     members
@@ -202,7 +202,7 @@ basedpython is now beta
 - [`buff/rules`, `buff/linters` and `buff/configOptions`](https://kotlinisland.github.io/basedpython/features/linter/#rules-and-options-in-an-editor)
     answer every rule with its documentation, every linter and every `[tool.ruff]` option, and
     `by/rules` answers each rule's documentation
-- the rules of a [`# ty: ignore[...]` or a `# type: ignore[...]`](https://kotlinisland.github.io/basedpython/features/editor/#suppressing-a-diagnostic)
+- the rules of a [`# ty: ignore[...]` or a `# type: ignore[...]`](https://kotlinisland.github.io/basedpython/features/editor/#quick-fixes)
     complete and show their documentation on hover, and the codes of a `# noqa:` complete in
     `buff server`
 - inside the subscript of a generic,
@@ -356,7 +356,7 @@ uv add --dev "basedpython>=0.0.7"
     field can't take, a relation to an abstract model, and a name a model's `Meta` binds that isn't
     one of its options. calling an abstract model is `abstract-class-instantiation`. a field a
     model inherits from an abstract one is checked on the model that inherits it
-- a [generic view or model form written without its model](https://kotlinisland.github.io/basedpython/frameworks/django/#generic-views-and-model-forms),
+- a [generic view or model form written without its model](https://kotlinisland.github.io/basedpython/frameworks/django/#views-forms-and-admins),
     a bare `DetailView`, `ListView`, `UpdateView`, `CreateView`, `DeleteView` or `ModelForm`, is
     read at the model django reads off the class, rather than with `Unknown` members
 - every string naming a model's fields is read by one resolver, with hover, go to definition and
@@ -408,10 +408,10 @@ uv add --dev "basedpython>=0.0.7"
 
 ### pytest
 
-- [a test or a fixture is typed where it is written](https://kotlinisland.github.io/basedpython/frameworks/pytest/#a-test-is-typed-where-it-is-written):
+- [a test or a fixture is typed where it is written](https://kotlinisland.github.io/basedpython/frameworks/pytest/#tests-that-run-in-several-places):
     its body sees the fixtures, marks and `params` of its module, the classes it is defined in, the
     conftests above it and the plugins, and
-    [what pytest passes it wherever else it runs](https://kotlinisland.github.io/basedpython/frameworks/pytest/#checking-what-pytest-passes)
+    [what pytest passes it wherever else it runs](https://kotlinisland.github.io/basedpython/frameworks/pytest/#tests-that-run-in-several-places)
     is checked as `inconsistent-fixture-type`, or `unverifiable-fixture-type` where the source is
     not read. this covers each parameter, a fixture's `request.param` and
     `request.getfixturevalue("name")`
@@ -436,7 +436,7 @@ uv add --dev "basedpython>=0.0.7"
 
 ### editor
 
-- [`by/optionsSchema`](https://kotlinisland.github.io/basedpython/features/editor/#options)
+- [`by/optionsSchema`](https://kotlinisland.github.io/basedpython/features/editor/#settings)
     answers the json schema of the options, and the `pyproject.toml` tables they are read from, for
     an editor to edit them as a form
 - [`buff/formatSample`](https://kotlinisland.github.io/basedpython/features/linter/#formatting-in-an-editor)
@@ -518,10 +518,10 @@ uv add --dev "basedpython>=0.0.6"
 
 ### editor
 
-- the [tests of a project](https://kotlinisland.github.io/basedpython/features/editor/#the-tests-pytest-collects)
+- the [tests of a project](https://kotlinisland.github.io/basedpython/features/editor/#tests)
     are collected while `by check` reports errors, and a `.by` module that cannot be read, parsed
     or transpiled is collected as pytest collects a `.py` python cannot compile
-- [`by/collectTests`](https://kotlinisland.github.io/basedpython/features/editor/#collecting-again)
+- [`by/collectTests`](https://kotlinisland.github.io/basedpython/features/editor/#tests)
     collects a project's tests again on request, `collecting` is `true` from the moment a
     collection is due until its result is served, and `by/testItemsChanged` is sent as a
     collection becomes due and whenever one ends
@@ -541,7 +541,7 @@ uv add --dev "basedpython>=0.0.5"
 ### pytest
 
 - under `BY_TEST_REPORTER=teamcity`, an
-    [IDE's test runner](https://kotlinisland.github.io/basedpython/features/editor/#running-tests-in-an-ide)
+    [IDE's test runner](https://kotlinisland.github.io/basedpython/features/editor/#tests)
     is sent each finished test and subtest as a `byTestReport`: its outcome, phase, duration and
     parameters, the exception it failed with, every exception chained to it and an exception
     group's members, the frames pytest shows of each, which are a library's and which the test's,
@@ -693,7 +693,7 @@ uv add --dev "basedpython>=0.0.4"
     by, and work from a `usefixtures` or `getfixturevalue` string and from a name a `parametrize`
     mark passes with `indirect`. a fixture's usage count counts the tests and fixtures that ask for
     it, and a test or an autouse fixture has none
-- [renaming a fixture](https://kotlinisland.github.io/basedpython/features/editor/#renaming-a-pytest-fixture)
+- [renaming a fixture](https://kotlinisland.github.io/basedpython/features/editor/#rename)
     renames every request that finds it, parameters with their uses and strings alike, from its
     `def`, a request or its `name=`, and refuses, saying why, a rename that would change what any
     request is given
@@ -705,9 +705,9 @@ uv add --dev "basedpython>=0.0.4"
     a fixture's or a `parametrize` mark's values, and `parametrizeArgumentNames` names each value of
     a mark's parameter sets with the name the mark passes it by
 - a code lens above each test shows the
-    [autouse fixtures](https://kotlinisland.github.io/basedpython/features/editor/#the-autouse-fixtures-of-a-test)
+    [autouse fixtures](https://kotlinisland.github.io/basedpython/features/editor/#tests)
     pytest sets up for it, and goes to them
-- [`by/testItems`](https://kotlinisland.github.io/basedpython/features/editor/#the-tests-pytest-collects)
+- [`by/testItems`](https://kotlinisland.github.io/basedpython/features/editor/#tests)
     answers from pytest's own collection by default: the server runs `by collect-tests` as it
     starts, when a test file, a conftest or the pytest configuration changes and on a save, never
     in an untrusted workspace, and tells the client of a new answer with `by/testItemsChanged`. each
@@ -785,7 +785,7 @@ uv add --dev "basedpython>=0.0.4"
     the project as it writes it. it runs through `by run` whatever the project's sources, where a
     project with no `.by` source ran on python
 - a relation declared in one module gives its
-    [reverse accessor](https://kotlinisland.github.io/basedpython/frameworks/django/#reverse-accessors-and-the-settings-module)
+    [reverse accessor](https://kotlinisland.github.io/basedpython/frameworks/django/#reverse-accessors)
     and lookup name to a model of another, read from the modules the settings module's installed
     apps import as django is set up, and a name a model lacks is reported only where every
     installed app can be read
@@ -811,7 +811,7 @@ uv add --dev "basedpython>=0.0.4"
 - a drf declared field is no longer checked against `Field`'s attributes, a concrete model's
     `Meta` is no longer reported as an attribute override, and only a concrete model's
     `Meta.ordering` is checked
-- [`by/djangoStructure`](https://kotlinisland.github.io/basedpython/features/editor/#django-structure)
+- [`by/djangoStructure`](https://kotlinisland.github.io/basedpython/features/editor/#endpoints-and-django-structure)
     answers a django project's structure as django sees it as it sets the project up, for an
     editor's structure view: its apps, models with their fields and relations, admin, views and
     templates, forms, serializers, signal receivers, management commands and databases
@@ -823,12 +823,12 @@ uv add --dev "basedpython>=0.0.4"
 ### editor
 
 - a completion in a class body offers an
-    [override](https://kotlinisland.github.io/basedpython/features/editor/#overriding) as the
+    [override](https://kotlinisland.github.io/basedpython/features/editor/#overrides-and-special-methods) as the
     whole declaration *override methods* writes, its types imported and its body selected, and
-    the [special methods](https://kotlinisland.github.io/basedpython/features/editor/#special-methods)
+    the [special methods](https://kotlinisland.github.io/basedpython/features/editor/#overrides-and-special-methods)
     the class does not have yet, `__exit__`, `__iter__`, `__add__` and the rest
 - in a `.py` file, `enum`, `dataclass` and `protocol` complete to the
-    [class python writes](https://kotlinisland.github.io/basedpython/features/editor/#python-classes)
+    [class python writes](https://kotlinisland.github.io/basedpython/features/editor/#completions)
     for each, with its imports
 - an auto-import taken on a file's first line no longer loses its import in intellij
 - the language server follows workspace folders the client adds and removes: an open document

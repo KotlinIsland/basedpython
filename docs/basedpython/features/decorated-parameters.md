@@ -1,7 +1,7 @@
 # decorated function parameters
 
-a decoration hands the function to the decorator, so the callable the decorator declares it
-accepts gives the decorated function's unannotated parameters their types
+the unannotated parameters of a decorated function take their types from the callable type that the
+decorator accepts:
 
 ```by
 decorator def route(fn: (int) -> None): ...
@@ -11,13 +11,11 @@ def home(request):
     reveal_type(request)  # int
 ```
 
-it is the same context a lambda written at that argument position is inferred under —
-`route(lambda (request): None)` types `request` the same way
+the parameters of a lambda passed to `route` are typed the same way: `route(lambda (request): None)`
 
-## any decorator declares it
+## which decorators
 
-nothing about this is specific to [`decorator def`](decorator-keyword.md); an ordinary function
-used as a decorator declares the same thing
+any function used as a decorator does this, as well as a [`decorator def`](decorator-keyword.md):
 
 ```by
 def route(fn: (int) -> None): ...
@@ -27,20 +25,17 @@ def home(request):
     reveal_type(request)  # int
 ```
 
-parameters correspond by position, so a function that takes more parameters than the declared
-callable leaves the surplus ones untyped — and the decoration itself is an
-`invalid-argument-type`, since a function of that shape is not what the decorator accepts
+parameters are matched by position. a function with more parameters than the callable type is an
+error (`invalid-argument-type`), and the extra ones are not given a type
 
-a parameter that carries its own annotation keeps it, and is checked against the declared
-callable like any other argument
+a parameter with an annotation keeps it, and has to be compatible with the callable type:
 
 ```by
 @route
 def home(request: str): ...   # error: invalid-argument-type
 ```
 
-a callback protocol is read the same way, and is the only spelling that can declare a keyword-only
-parameter. those correspond by name rather than by position
+a protocol with `__call__` works the same way. keyword-only parameters are matched by name:
 
 ```by
 protocol Handler:
@@ -56,9 +51,8 @@ def home(request, *, verbose):
 
 ## when nothing is declared
 
-a decorator that accepts a function of any shape says nothing about any particular parameter, and
-the parameter falls back to what it would have been undecorated — under
-[sound types](sound-types.md), an anonymous type parameter
+when the decorator accepts any function, the parameters have the type they would have without the
+decorator. under [sound types](sound-types.md) that is an anonymous type parameter:
 
 ```by
 def log[**P, R](fn: (**P) -> R) -> (**P) -> R:
@@ -66,23 +60,18 @@ def log[**P, R](fn: (**P) -> R) -> (**P) -> R:
 
 @log
 def home(request):
-    reveal_type(request)  # request@home
+    reveal_type(request)  # request
 ```
 
-this covers the gradual `(...) -> T`, a parameter pack, and any declared parameter type written in
-terms of the decorator's own type variables — a type variable belongs to the scope that declared
-it, so it cannot stand as a parameter type here
+the same applies when the decorator accepts `(...) -> T`, or a callable whose parameter types use the
+decorator's own type parameters
 
-an overloaded decorator declares what the overload a decoration can call declares. a decoration
-passes the function as one positional argument, so an overload that cannot be called that way is
-never the one it picks — the option-only overload of a [`decorator def`](decorator-keyword.md), say.
-when more than one of them can take the function, which one a decoration picks depends on the shape
-of the function, which is the very thing being inferred, and nothing is declared
+for an overloaded decorator, only the overloads that accept a single positional argument count. when
+more than one of them accepts the function, the parameters are not given a type
 
 ## more than one decorator
 
-decorators apply from the bottom up, so the parameters are typed by the one written closest to the
-`def` — the decorators above it see whatever the one below them returned
+the parameters are typed by the decorator closest to the `def`:
 
 ```by
 def inner(fn: (int) -> None) -> (str) -> None:
@@ -96,6 +85,4 @@ def home(request):
     reveal_type(request)  # int
 ```
 
-a decorator that only marks the function — `@overload`, [`final`, `override`,
-`static`](modifiers.md) — leaves its type as it was, so it is not what decorates it and the
-decorator above it still declares the parameters
+`@overload` and the [`final`, `override` and `static` modifiers](modifiers.md) are skipped

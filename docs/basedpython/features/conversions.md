@@ -1,7 +1,7 @@
 # conversions
 
-three dunders let a type describe how a value becomes one of it, and the
-transpiler inserts the call wherever the checker asked for that type:
+a class can declare how other values convert to it. the conversion is called
+wherever a value of the class is expected:
 
 ```by
 class Celsius:
@@ -19,44 +19,25 @@ def report(temperature: Fahrenheit) -> None: ...
 report(Celsius(100.0))          # `report(Fahrenheit.__from__(Celsius(100.0)))`
 ```
 
-(the `let` is what makes each parameter an attribute — see
-[the init shorthand](init-method.md#let-parameter-modifier).)
+`let` makes the parameter an attribute, see
+[the init shorthand](init-method.md#let-parameter-modifier)
 
-| dunder     | declared on | converts                          | lowers to       |
+there are three conversion methods:
+
+| dunder     | declared on | converts                          | transpiles to   |
 | ---------- | ----------- | --------------------------------- | --------------- |
 | `__from__` | the target  | a value of the parameter type     | `T.__from__(x)` |
 | `__into__` | the source  | itself, into its return type      | `x.__into__()`  |
 | `__of__`   | the target  | a *literal* of the parameter type | `T.__of__(x)`   |
 
-`__from__` and `__into__` are the two directions of the same relation, named
-after rust's `From` and `Into`. `__of__` is the third case rust has no name for:
-constructing a type from a written-out value, so that `1`, `None` and
-`[1, 2, foo()]` can stand for something that is not an `int`, `None` or a `list`.
+two more conversions need no method:
 
-two more routes need no dunder at all: a callable reaching a site that asked for
-one returning `None` is wrapped in an adapter that
-[throws the result away](#discarding-a-return-value), and a value reaching a site
-that asked for a wrapped optional is
-[its present case](#the-present-case-of-a-wrapped-optional).
+- a callable passed where one returning `None` is expected has its
+    [return value discarded](#discarding-a-return-value)
+- a value passed where a wrapped optional is expected becomes
+    [its present case](#the-present-case-of-a-wrapped-optional)
 
-they are ordinary methods. nothing is registered and nothing is monkeypatched —
-`Fahrenheit.__from__(c)` is a plain classmethod call, and the whole feature is
-the checker agreeing to insert it for you.
-
-## why not plain assignability
-
-a conversion is a *call*, not a subtype relation. if `Celsius` were assignable to
-`Fahrenheit`, then `list[Celsius]` would be a `list[Fahrenheit]`, and reading an
-element back would hand out a value no one converted. so the relation stays out
-of the type lattice entirely, and lives only at the positions where the
-transpiler can materialize the call — the same rule
-[conformances](extensions.md#conformance) are built on:
-
-> a conversion site is any expression that the type checker checks against a
-> declared type context
-
-this is one rule over machinery the checker already has, and it is what makes the
-inserted call always visible in the output.
+a value that already has the expected type is never converted
 
 ## `__from__`
 
@@ -71,8 +52,7 @@ class UserId:
         return cls(str(value))
 ```
 
-it may be overloaded — the target dispatches on its argument, and the lowered
-call is `UserId.__from__(x)` either way, so the runtime sees one function:
+it may be overloaded, to convert from several types:
 
 ```by
 class Path:
@@ -90,21 +70,18 @@ an instance method on the source, whose return type is the target:
 
 ```by
 class Celsius:
-    init(degrees: float)
+    init(let degrees: float)
 
     def __into__(self) -> Kelvin:
         return Kelvin(self.degrees + 273.15)
 ```
 
-it may **not** be overloaded, and it may not take parameters. the lowered call is
-`x.__into__()`, which carries no target — a second overload would have nothing to
-dispatch on at runtime. a source that converts into several targets declares
-`__from__` on each of them instead, which is the direction that dispatches.
+it cannot be overloaded or take other parameters. for a source that converts to several
+types, declare `__from__` on each of them
 
 ## `__of__`
 
-a classmethod on the target, like `__from__`, but it only applies when the value
-is written out as a literal at the conversion site:
+a classmethod on the target, which only converts a literal:
 
 ```by
 class Vec3:
@@ -117,9 +94,7 @@ class Vec3:
 v: Vec3 = (1.0, 2.0, 3.0)       # `Vec3.__of__((1.0, 2.0, 3.0))`
 ```
 
-the parameter's annotation is what selects which literals it accepts — it is an
-ordinary assignability check against the literal's inferred type, so anything the
-type system can say is available:
+it accepts the literals that are assignable to its parameter's type:
 
 ```by
 @classmethod
@@ -132,33 +107,30 @@ def __of__(cls, value: list[*]) -> Self: ...       # any list display
 def __of__(cls, value: list[int | str]) -> Self: ...
 ```
 
-a *literal* is an expression whose outermost form is written-out syntax:
+these are literals:
 
 - `None`, `True`, `False`, `...`
 - a number, string, bytes or f-string literal
 - a list, set, dict or tuple display
 
-the elements need not be literals — `[1, 2, foo()]` is a list display, and that
-is the whole point: the brackets are in the source, so wrapping them is honest.
-a comprehension is not a literal (see [open questions](#open-questions)), and
-neither is a name that happens to hold a literal:
+the elements of a display need not be literals, so `[1, 2, foo()]` is one. a
+comprehension is not a literal, and neither is a variable:
 
 ```by
 v: Vec3 = (1.0, 2.0, 3.0)       # converts
 t = (1.0, 2.0, 3.0)
-v2: Vec3 = t                    # error — `t` is not a literal
+v2: Vec3 = t                    # error: `t` is not a literal
 ```
 
-that restriction is what separates `__of__` from `__from__`. a type that wants
-both spellings declares both.
+to convert both literals and other values, declare both `__of__` and `__from__`
 
 ## conversions from an extension
 
-a conversion dunder is looked up the way any other member is, so an
-[extension](extensions.md) can supply one for a type whose definition is out of
-reach:
+an [extension](extensions.md) can add a conversion method to a class defined elsewhere:
 
 ```by
+from pathlib import Path
+
 extension Path:
     class def __of__(cls, value: str) -> Path:
         return Path(value)
@@ -166,21 +138,19 @@ extension Path:
 p: Path = "/tmp/x"
 ```
 
-the dunder is not a runtime attribute, so the site lowers to whatever that
-extension lowers to — its backing function, receiving the class as its `cls`:
+this transpiles to a call of the extension's function, with the class as its first argument:
 
 ```python
-p: Path = _by_ext__Path____of__(Path, "/tmp/x")
+p: Path = _by_ext__Path____of__(..., "/tmp/x")
 ```
 
-a type that declares the dunder itself wins, the same way an extension never
-shadows a declared member. this is how the builtin frozen containers get theirs;
-see [frozen container displays](frozen-displays.md).
+a conversion method that the class declares itself takes precedence over an extension's. the
+builtin frozen containers are converted this way, see
+[frozen container displays](frozen-displays.md)
 
 ## discarding a return value
 
-a callable that returns something reaches a site that asked for one returning
-`None`:
+a callable that returns a value can be passed where one returning `None` is expected:
 
 ```by
 def on_click(cb: () -> None): ...
@@ -191,16 +161,15 @@ def handler() -> int:
 on_click(handler)
 ```
 
-→
+transpiles to:
 
 ```python
 on_click(_by_discard(handler))
 ```
 
-`_by_discard` calls what it wraps and throws the result away, so a callee that
-declared `None` really is handed `None`. it forwards every argument, compares
-equal to the callable it wraps and answers attributes off it, so a callback
-registered through one can still be found again:
+`_by_discard` returns a wrapper that calls `handler` and returns `None`. the wrapper compares
+equal to the callable it wraps, and has its attributes, so a callback can be removed
+from a list it was added to:
 
 ```by
 observers: list[() -> None] = []
@@ -212,62 +181,36 @@ def unsubscribe(cb: () -> None):
     observers.remove(cb)      # finds the callback `subscribe` added
 ```
 
-this is the one route that needs no dunder — nothing has to be declared, and it
-applies wherever a callable meets a callable type returning `None`.
-
-the site has to promise `None` and nothing else. `-> object` already accepts
-every callable and needs no adapter; any other return type still wants the
-value:
+this only applies when the expected return type is `None` itself:
 
 ```by
 def wants_object(cb: () -> object): ...
 def wants_str(cb: () -> str): ...
 
-wants_object(handler)         # fine, and unwrapped — `object` takes the `int`
+wants_object(handler)         # ok, and not wrapped
 wants_str(handler)            # error: `int` is not assignable to `str`
 ```
 
-only the return type is repaired. the adapter forwards its arguments unchanged,
-so a callable that takes the wrong ones is as unassignable as ever:
+the parameters still have to match:
 
 ```by
-def needs_argument(a: int) -> int: ...
+def needs_argument(a: int) -> int:
+    return a
 
 on_click(needs_argument)      # error
 ```
 
-### why it is a conversion and not assignability
-
-kotlin has this feature, and it is worth being precise about what it does. `f(::foo)`
-passes an `Int`-returning function to a `() -> Unit` parameter, but the function
-type itself is not a subtype:
-
-```kotlin
-val g: () -> Int = ::foo
-f(g)                          // error: type mismatch
-```
-
-the same holds here: `() -> int` is not a `() -> None`. the adapter is a
-different object from the callable it wraps, so a relation built on it could not
-survive being carried inside a generic:
-
-```by
-handlers: list[() -> int] = [...]
-callbacks: list[() -> None] = handlers   # error
-```
-
-there is nowhere inside the list to write an adapter, and an element read back
-out would be a callable nobody wrapped. so the rule lives where the other
-conversions live — at sites the transpiler can write the adapter into.
+a `list[() -> int]` is not a `list[() -> None]`, see
+[what is not converted](#what-is-not-converted)
 
 ## the present case of a wrapped optional
 
-a value reaches a site that declared a
-[wrapped optional](wrapped-results.md#over-a-type-variable-is-the-wrapped-form):
+a [wrapped optional](wrapped-results.md#over-a-type-variable-is-the-wrapped-form) is `None`
+or `Some(…)`. a value assigned to one is wrapped in `Some(…)`:
 
 ```by
 class Box[Element]:
-    value: Element? = None
+    var value: Element? = None
 
     def set(self, value: Element):
         self.value = value
@@ -276,16 +219,9 @@ class Box[Element]:
         return self.value
 ```
 
-→
+the assignment transpiles to `self.value = Optional(value)`
 
-```python
-        self.value = Optional(value)
-```
-
-a wrapped optional keeps its absent case apart from a present `None` by wrapping
-every present value in `Some(…)`, so a value stored there is wrapped where it is
-stored, as swift promotes a `T` to an `Optional<T>`. a `Box[int?]` then tells
-`set(None)` apart from never being set:
+so a `Box[int?]` that was set to `None` is different from one that was never set:
 
 ```by
 b = Box[int?]()
@@ -294,46 +230,39 @@ b.set(None)
 print(b.get())                # Some(None)
 ```
 
-a nested optional is a wrapped optional too, so `x: int?? = 5` stores
-`Some(5)`. a generic parameter is solved from the present case: `take(1)` for
-`def take[T](t: T?)` solves `T` from the `1` it wraps, as `take(Some(1))` does.
+a nested optional is also a wrapped optional, so `x: int?? = 5` stores `Some(5)`. for
+`def take[T](t: T?)`, the call `take(1)` solves `T` from `1`, as `take(Some(1))` does
 
-a value whose type admits `None` is not promoted. its `None` could be the
-target's absent case or a present `None`, and its type does not say which:
+a value that may be `None` is not wrapped, because it is unclear which `None` is meant.
+write `Some(…)` or `None`:
 
 ```by
 def first[E](d: dict[str, E]) -> E?:
-    return d.get("k")         # error: absent, or a present `None`?
+    return d.get("k")         # error
 
 def nested(v: int?) -> int??:
     return v                  # error
-    return Some(v)            # fine: `v`, `None` included, is present
+    return Some(v)            # ok
 ```
 
-writing `Some(…)` or `None` says which. a value wrapped as deep as the site, or
-`None` itself, fits the site as it is and is left alone.
-
-two present values are equal when what they wrap is, so `xs.remove(1)` on a
-`list[int??]` removes the `Some(1)` that `xs.append(1)` stored.
+two present values are equal when the values they wrap are equal, so `xs.remove(1)` on a
+`list[int??]` removes the `Some(1)` that `xs.append(1)` added
 
 ## conversion sites
 
-exactly the positions a [conformance](extensions.md#conformance) repairs, for the
-same reason — the transpiler has to be able to wrap the
-expression where it stands:
+a value is converted in these places:
 
 ```by
 f(c)                            # argument to a parameter declared `Fahrenheit`
 x: Fahrenheit = c               # annotated assignment
-x = c                           # assignment to a name declared elsewhere
+x = c                           # assignment to a name with a declared type
 self.field = c                  # a declared attribute
 def g() -> Fahrenheit: return c # return in a function declared `-> Fahrenheit`
 xs: list[Fahrenheit] = [c1, c2] # each element of a literal with a declared target
 d: dict[str, Fahrenheit] = {"k": c}
 ```
 
-the collection cases convert **element-wise**: each element is wrapped where it
-stands. this is where `__of__` earns most of its keep:
+each element of a collection literal is converted:
 
 ```by
 class Meters:
@@ -346,105 +275,84 @@ class Meters:
 lengths: list[Meters] = [1, 2, 3]
 ```
 
-→
+transpiles to:
 
 ```python
 lengths: list[Meters] = [Meters.__of__(1), Meters.__of__(2), Meters.__of__(3)]
 ```
 
-the whole value is tried first, elements only if that fails — so a target with
-its own `__of__` for the collection wins over per-element conversion, and the
-choice never depends on ordering.
+when the target has its own conversion for the whole collection, that is used instead
 
-### what is not a conversion site
+### what is not converted
 
-anything already inside a constructed generic:
+the elements of an existing collection are not converted:
 
 ```by
 cs: list[Celsius] = [...]
 report_all(cs)   # error: `list[Celsius]` is not assignable to `list[Fahrenheit]`
 ```
 
-converting that would mean an O(n) copy with different identity hidden behind a
-call. write it where it happens:
+convert them explicitly:
 
 ```by
 report_all([Fahrenheit.__from__(c) for c in cs])
 ```
 
-likewise not sites: `*args` / `**kwargs` splats, an unpacked element (`[c, *cs]`),
-an unpacking target (`x, y = ...`, which binds an element rather than the value),
-a name in `x = y = c` (one value reaching two places that need not agree about
-it), an argument to an overloaded or union callee (no single parameter type), and
-a typevar solved by inference.
+these are not converted either:
 
-a union works on both sides. a union *target* converts through whichever arm
-offers the conversion, so `x: Fahrenheit? = c` is a site like any other. a union
-*source* converts only when **every** arm declares `__into__`, since the lowered
-`x.__into__()` runs against whichever arm the value actually is.
+- an argument unpacked with `*` or `**`, or an element unpacked into a literal, `[c, *cs]`
+- the targets of an unpacking, `x, y = ...`
+- the value of a chained assignment, `x = y = c`
+- an argument of an overloaded function or a union of functions
+- an argument whose parameter's type is a type variable that is solved from it
 
-the repair is **single-step**: if `A` converts to `B` and `B` converts to `C`,
-an `A` is not accepted where a `C` is asked for.
+a union target is converted through any member, so `x: Fahrenheit? = c` works. a value whose
+type is a union is converted only when every member declares `__into__`
 
-a conversion only ever *adds* an assignment that would otherwise fail. a value
-that already fits is left alone, so no existing code changes meaning.
+only one conversion is applied. if `A` converts to `B` and `B` converts to `C`, an `A` is not
+accepted where a `C` is expected
 
 ## ambiguity
 
-a conversion site resolves to exactly one call. when more than one route applies
-— two dunders, or a dunder and an in-scope
-[conformance](extensions.md#conformance) — that is `ambiguous-conversion`, not a
-precedence rule:
+when more than one conversion applies, or a conversion and a
+[conformance](extensions.md#conformance), it is an error (`ambiguous-conversion`):
 
 ```by
 class B:
-    def __into__(self) -> A: ...
+    def __into__(self) -> A:
+        return A()
 
 class A:
     @classmethod
-    def __from__(cls, value: B) -> Self: ...
+    def __from__(cls, value: B) -> Self:
+        return cls()
 
-takes_a(B())    # error: `A.__from__` and `B.__into__` both convert here
+def takes_a(a: A): ...
+
+takes_a(B())    # error: `A.__from__` and `B.__into__` both apply
 ```
 
-rust does not have this problem because `Into` is derived from `From` rather than
-written; here both are hand-written bodies that can disagree, so picking one
-silently would mean the output depends on a rule nobody reads. delete one, or
-convert explicitly.
-
-two applicable *implementations* of the same pair are the same error, with a
-message that names the interface and the type instead of the two dunders.
+remove one of them, or convert explicitly
 
 ## lowering
 
-each site wraps the expression in place, parenthesized:
+the call is written around the expression:
 
-| route      | source          | python                       |
+| method     | source          | python                       |
 | ---------- | --------------- | ---------------------------- |
 | `__from__` | `f(c)`          | `f(Fahrenheit.__from__(c))`  |
 | `__of__`   | `v: Vec3 = [1]` | `v: Vec3 = Vec3.__of__([1])` |
 | `__into__` | `f(c)`          | `f((c).__into__())`          |
 
-there is no polyfill and no runtime support: the dunders are methods the module
-already defines, and the call is the conversion.
-
-a conversion in the same module as its target spells it by name. one that
-reaches across modules imports it under a mangled alias, always:
+when the target class is defined in another module, the transpiled python imports it under
+another name:
 
 ```python
 from temperatures import Fahrenheit as _by_conv__temperatures__Fahrenheit
 ```
 
-the alias is not decoration. importing the bare name would rebind whatever this
-file already means by it — and a same-named class of this file's own would then
-shadow the import, sending the call to the wrong object at runtime. a name the
-user never writes cannot do either. the module is part of the alias, so two
-classes of one name from two modules are two bindings, and a file that happens
-to spell a name beginning with `_by_conv__` has its aliases start `_by_conv2__`
-instead.
-
-for the same reason, a conversion whose target is shadowed by a binding between
-it and the module is rejected rather than emitted:
+transpiling fails when a local variable shadows the target class between the conversion and
+the class's definition:
 
 ```by
 def use(c: Celsius) -> None:
@@ -452,99 +360,19 @@ def use(c: Celsius) -> None:
     report(c)   # error: `Fahrenheit` is shadowed here
 ```
 
-a conversion that runs at import time must appear after the class it converts
-through, because `class` binds its name when the statement executes. inside a
-function body the name resolves at call time, so order does not constrain it.
-this is only reachable through an
-[automatic forward reference](forward-references.md), and is reported rather than
-emitted.
+it also fails when a conversion runs while the module is being imported and comes before the
+target class, which is possible with a [forward reference](forward-references.md). move the
+class above the conversion
 
-## round-tripping
-
-reverse transpiling leaves conversion calls alone. `Fahrenheit.__from__(c)` and
-`c.__into__()` are valid basedpython that mean exactly what they say, so nothing
-is lost by not re-sugaring them — and unwrapping one would be a guess about
-whether the site would re-insert it.
+reverse transpiling keeps the calls. `Fahrenheit.__from__(c)` and `c.__into__()` are valid
+basedpython
 
 ## diagnostics
 
-| lint                   | default | fires on                                                                                                                                                                                                                                            |
-| ---------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `invalid-conversion`   | error   | `__from__` / `__of__` that is not a `@classmethod`, does not take exactly one value besides `cls`, or does not return the declaring class; `__into__` that is overloaded, takes parameters besides `self`, or is a `@classmethod` / `@staticmethod` |
-| `ambiguous-conversion` | error   | a conversion site where more than one route applies                                                                                                                                                                                                 |
+- `invalid-conversion`: a conversion method is declared incorrectly. `__from__` and `__of__`
+    have to be class methods that take one value and return the class. `__into__` has to be an
+    instance method with no parameters and no overloads
+- `ambiguous-conversion`: more than one conversion applies
 
-an assignment that a *malformed* dunder would have repaired keeps its ordinary
-error — the declaration is reported at its own site, and a conversion built from
-a signature the checker could not read would be worse than the plain failure.
-
-## rejected alternatives
-
-**putting the relation in the lattice.** make `Celsius` assignable to
-`Fahrenheit` outright. rejected for the reason at the top: it silently promises
-`list[Celsius]` is a `list[Fahrenheit]`, and the element read is unconverted. the
-conversion-site rule is the same one implementations already run on, so there is
-one concept to learn rather than two.
-
-**deriving `__into__` from `__from__`, as rust does.** rust can, because `Into`
-is a blanket impl over `From` and dispatch is static. here `x.__into__()` would
-have to find the target at runtime with nothing to find it from. so the two are
-independent declarations, and declaring both for one pair is an error rather than
-a silent preference.
-
-**a single `__convert__` with the literal case folded in.** one dunder, with the
-"is it a literal" question answered by the parameter annotation (`Literal[...]`).
-rejected because a `Literal[1] | Literal[2] | ...` annotation cannot say "any
-list display", and because the two cases want different overload sets: `__of__`
-describes syntax you may write, `__from__` describes types you may hold.
-
-**implicit conversion at every assignment, including plain `x = c` against an
-earlier `x: Fahrenheit`.** rejected on the same ground the implementations
-feature rejects it: the declared type lives in another statement, and the
-transpiler cannot recover the same answer, so the checker would accept code the
-lowering leaves unconverted.
-
-**a `converts` clause on the class header** instead of dunders. it reads better,
-but it needs parser work, a new AST field, formatter support and a round-trip
-story, to express something three method names already express — and a method
-body is where the conversion has to live either way.
-
-## implementation plan
-
-1. **ty: `types/conversions.rs`** — one `Route` enum over the four ways a value
-    can be repaired (witness, `__from__`, `__of__`, `__into__`), with
-    `repair_conversion` as the single entry point every site asks. the dunder
-    routes resolve by `try_call_dunder`, so overloads, generics and
-    descriptor binding all come from the ordinary call machinery
-1. **ty: the literal gate** — a shared `is_literal_expression` used by the
-    checker and the transpiler, so the two cannot disagree about what `__of__`
-    accepts
-1. **ty: validation** — `validate_conversion_dunders`, run from the
-    post-inference static-class checks beside
-    `validate_implementation_declaration`
-1. **ty: rewire the four hooks** — argument (`call/bind.rs`), return
-    (`infer/builder/function.rs`), attribute assignment, annotated assignment
-    (`diagnostic.rs`) — from `repair_with_implementation` to `repair_conversion`
-1. **transpiler bridge** — the existing `implementation_*_conversions` become
-    `*_conversions` returning a prefix/suffix pair instead of a witness name
-1. **transpiler: forward** — `ImplementationConversionPass` becomes
-    `ConversionPass`, emitting the same single template edit per site
-1. **tests** — `basedpython_conversions.md` for the checker (including the
-    cross-module and ambiguity cases), transform unit tests, and a
-    `conversion_runtime.rs` integration test proving the emitted python runs
-
-## open questions
-
-- **comprehensions as literals.** `[f(x) for x in xs]` has the brackets in the
-    source too, and excluding it means `xs: Vec3 = [...]` works while the
-    comprehension spelling does not. included would make `__of__` fire on
-    something whose contents come from another collection, which is the line
-    element-wise conversion is drawn on
-- **conversions declared in `.py` modules.** the registry gate that keeps this
-    off the hot path scans imported modules for the three names; whether a plain
-    python class should be able to offer a conversion to basedpython callers is
-    a policy question, not a technical one
-- **`__from__` on a generic target** (`Wrapper[T].__from__(value: T)`), where the
-    specialization has to be solved from the argument rather than read off the
-    annotation
-- whether a failed assignment should carry a subdiagnostic naming a dunder that
-    *nearly* applied, the way implementations point at an out-of-reach witness
+both are errors by default. a value that needs an incorrectly declared conversion also has its
+usual assignment error

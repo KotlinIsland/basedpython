@@ -1,27 +1,23 @@
 # cast
 
-basedpython adds a `cast` infix soft keyword for inline type casts:
+`<value> cast <type>` treats a value as a wider type:
 
 ```by
 b = a cast object
 ```
 
-`cast` is **static**: it reinterprets the value without looking at it, so it
-transpiles to the value alone, `b = a`. nothing is called and the type isn't
-evaluated, so it costs nothing at runtime.
+nothing is checked at runtime: this transpiles to `b = a`
 
-that only works when the claim is already true, so `cast` is limited to a
-**widening** — the value must already be the type it is being taken as. casting
-the other way, from `object` down to `int`, asserts something nothing verifies:
+the value has to already be of the target type. narrowing, such as from `object` to `int`, is an
+error (`unsound-cast`):
 
 ```by
 def f(a: object):
     b = a cast int  # error: cast from `object` to `int` is not a widening
 ```
 
-a downcast has to say what happens when the value turns out not to match. that
-is what [`cast!` and `cast?`](checked-cast.md) are for — `cast!` raises, `cast?`
-yields `None`:
+to narrow, use [`cast!` or `cast?`](checked-cast.md), which check the value at runtime. `cast!`
+raises when it does not match, and `cast?` gives `None`:
 
 ```by
 def f(a: object):
@@ -29,33 +25,32 @@ def f(a: object):
     c = a cast? int   # int | None
 ```
 
-## syntax
-
-`cast` is an infix soft keyword: `<value> cast <type>`. the left operand is
-the value being cast, the right operand is the target type
+## as part of an expression
 
 ```by
 b = a cast int | str             # cast to int | str
 f(a cast object)                 # f(a cast to object)
 ```
 
-the inferred type is the target type (`b` is `int | str`), so the checker
-narrows exactly as `typing.cast` would.
+the result has the target type, so with an `a: int`, `b` is `int | str`
 
 ## what counts as a widening
 
-the value's type must already be the target: `int cast object` is fine, so is a
-cast to the value's own type, or to a union containing it. anything else — a
-downcast to a subtype, a sidecast between unrelated types, or a cast from a
-gradual `Any` — is rejected by the `unsound-cast` check, whose fix rewrites the
-keyword to `cast!`.
+these are allowed:
 
-`Any` gets no exemption. nothing at all is known about such a value, which is
-exactly when checking it is worth the runtime cost.
+- a cast to a supertype, such as `int` to `object`
+- a cast to a union containing the value's type
+- a cast to the value's own type
+
+these are errors:
+
+- a cast to a subtype, such as `object` to `int`
+- a cast between unrelated types, such as `int` to `str`
+- a cast from `Any`, because nothing is known about the value
+
+the fix for `unsound-cast` replaces `cast` with `cast!`
 
 ## scope
 
-`cast` is a basedpython-only keyword: a `.py` file using it as an infix produces
-a parse error. when the next token cannot start an expression (e.g. `cast = 5`
-or `cast(int, a)`), `cast` is parsed as an ordinary identifier so existing
-python code that uses `cast` as a name or function call continues to parse
+the `cast` operator is a syntax error in a `.py` file. `cast` is still usable as a name in a `.by`
+file, as in `cast = 5` and `cast(int, a)`

@@ -1,9 +1,8 @@
 # api lockfile (`api.lock`)
 
-`by generate-api-file` produces a deterministic, line-oriented summary of
-the public type-level surface of a project. the file is meant to be
-committed alongside the source and reviewed as a diff: any change to the
-public api shows up as a line-level change in the lockfile
+`by generate-api-file` writes the types of a project's public api to a text file,
+one record per line. commit the file, and a change to the public api shows up as
+changed lines in its diff
 
 ```sh
 by generate-api-file               # writes api.lock in the project root
@@ -11,131 +10,10 @@ by generate-api-file --stdout      # writes to stdout
 by generate-api-file -o public.lock
 ```
 
-the project is the one the current directory is in, or the one `--project`
-names, and its lockfile is `api.lock` in its root directory wherever the command
-runs from
+the project is the one containing the current directory, or the one `--project`
+names. the lockfile is written to its root directory
 
-the lockfile is regenerated for the python its `#python:` header names, so
-`by generate-api-file --python-version 3.10` once and `by generate-api-file`
-after that keep it for 3.10. `--python-version` names another, and with no
-lockfile, or one with no header, it is generated for the version the project is
-checked against. the command fails where the lockfile cannot be read, or names a
-python version `by` cannot read, rather than guess what it is for
-
-## workflow
-
-- commit `api.lock` to version control next to `pyproject.toml`
-- in CI, regenerate the lockfile and fail if `git diff --exit-code api.lock`
-    is non-empty
-- during code review, the diff is the api change. a reviewer who
-    approves the diff has approved the api change
-
-## in an editor
-
-the lockfile is generated code: any edit to the source can change it, not only a
-merge. the language server (`by server`) generates it from the project as the
-editor has it, unsaved edits included, and incrementally, so an editor can keep
-it in step without running the command
-
-- `by/apiLock` takes `{"uri"?: "…"}`, a file or directory of the project
-    whose lockfile is asked for, the project the server analyses that file in
-    (the first project's without one), and answers
-    `{"uri", "text", "python", "exists", "staleLine"}`: where the project keeps
-    its lockfile, the lockfile as the server generates it now, the target that
-    lockfile is generated for as its `#python:` header names it, whether the
-    project has an `api.lock`, and the line, 0-based, at which that `api.lock`
-    first says something else, `null` where it is up to date or there is none.
-    it answers `null` without a project, and fails where the project's
-    `api.lock` cannot be read, not being utf-8 among other reasons, or names a
-    python version `by` cannot read
-- an `api.lock` the editor opens in the server, whatever language it calls it,
-    has diagnostics like any other document, which the editor pulls
-    (`textDocument/diagnostic`) or the server publishes
-    (`textDocument/publishDiagnostics`): where it is stale, one warning,
-    `stale-api-lock`, on the first line that differs, which says so where that
-    is the format line of a lockfile in another format, and where it cannot be
-    checked, one warning, `unreadable-api-lock`, on the `#python:` header naming
-    a python version `by` cannot read. an edit to a module changes them, so 200
-    ms after the last of a run of edits to a python or basedpython document, or
-    after one is closed, which reads it from disk again, while another document is
-    open, the server sends a client that supports it
-    `workspace/diagnostic/refresh`, since not every editor acts on the
-    `interFileDependencies` the server declares, and publishes again the
-    diagnostics of every document the client does not pull
-- `textDocument/codeAction` answers that diagnostic with the quick fix
-    *Regenerate api.lock*, an edit rewriting the whole file as the server
-    generates it
-
-in each, the lockfile is generated for the target the project's `api.lock`
-names, `#python:3.10` for one written by
-`by generate-api-file --python-version 3.10`, so a lockfile kept for the lowest
-python a library supports is checked and regenerated for that python; with no
-`api.lock`, or `#python:default`, it is the version the project is checked
-against. it is the same text the command writes for that target, byte for byte
-
-### what makes a lockfile stale
-
-every line counts except `#tool:by=…`, which names the `by` that wrote the
-file. two versions of `by` that write the same records describe the same api: if
-the line counted, every upgrade of `by` would make every lockfile stale, and a
-project worked on with two versions of `by` would never be up to date, with no
-change to its api. the format line, the target and the module count do count.
-line endings do not, since a checkout may have turned them into `\r\n`
-
-## record grammar
-
-the file opens with four `#`-prefixed header lines: the format version
-(`#api-lock:v=1`), the generating `by` version (`#tool:by=0.0.5`), the target
-(`#python:3.13`, or `#python:default` when no `--python-version` was given) and
-the number of modules walked (`#modules:12`), where a module with a stub
-beside its source is one module, read from the stub as an import of it is.
-every line after them is one
-record. fields are colon-separated, and the records are sorted lexicographically
-
-```text
-<qualified>:c[<bases>]                       # class
-<qualified>:c<tv>[<bases>]                   # generic class
-<qualified>:c[<bases>]{<flags>}              # class with flags
-<qualified>:d(<params>)-><ret>               # def / method
-<qualified>:d{<deco>}<tv>(<params>)-><ret>   # def with decorators / typevars
-<qualified>:v=<type>                         # variable / class attribute
-<qualified>:v[<quals>]=<type>                # qualified variable
-<qualified>:i=<type>                         # instance attribute (via self.x)
-<qualified>:t=<type>                         # type alias
-<qualified>:t<tv>=<type>                     # generic type alias
-<qualified>:p=getter|setter|deleter,...      # property accessors
-<qualified>:r=<target>                       # another name for a class/function/alias
-<qualified>:m=<module>                       # module re-export
-```
-
-`<qualified>` is a path: a module's dotted name from the project root, then
-the names within it, `pkg.mod.ClassName.method`. a class, function or type
-alias defined inside a function has a path through it the way python's
-`__qualname__` spells one, `pkg.mod.make.<locals>.Made`
-
-`<target>` names what an `r` record is another name for: the path of a class,
-function or type alias this file describes, or of one outside the project in its
-own module (`builtins.dict`, `dep.Outer.Inner`), followed for a specialized
-class by its type arguments, `[<type>,...]`
-
-`<tv>` is `<variance? name, ...>` — `+T` covariant, `-T` contravariant,
-`*Ts` typevar-tuple, plain `T` invariant
-
-`<flags>` joins on `,`: `dataclass`, `enum`, `final`, `named_tuple`,
-`protocol`, `typed_dict`
-
-`<deco>` joins on `,`: `abstractmethod`, `async`, `classmethod`,
-`deprecated`, `final`, `no_type_check`, `overload`, `override`, `property`,
-`staticmethod`, `type_check_only`
-
-`<quals>` joins on `,`: `classvar`, `final`, `initvar`, `notrequired`,
-`readonly`, `required`
-
-## where a definition is described
-
-a class, function or type alias is described once, by its own record and, for
-a class, the records of its members, at the path of the name its definition
-binds. every other path that reaches it is an `r` record naming that path
+## example
 
 ```python
 # shapes.py
@@ -152,7 +30,11 @@ area = Shape.area
 ```
 
 ```text
-shapes.Box:c<+T>[]
+#api-lock:v=1
+#tool:by=0.0.10
+#python:default
+#modules:1
+shapes.Box:c<*T>[]
 shapes.Corner:r=shapes.Shape.Corner
 shapes.IntBox:r=shapes.Box[builtins.int]
 shapes.Shape.Corner:c[]
@@ -161,65 +43,137 @@ shapes.Shape:c[]
 shapes.area:r=shapes.Shape.area
 ```
 
-this holds whichever module reaches it: an attribute of a class in another
-module that holds `Shape` is `r=shapes.Shape`, and `shapes.Shape` is described
-in `shapes` all the same
+## workflow
 
-a definition the public api reaches only under another name, because its own
-name is private, left out of `__all__` or local to a function, is still
-described at its own path, so `Public = _Impl` writes `Public:r=m._Impl` and
-describes `m._Impl`. a class a call makes, such as `Q = NamedTuple("P", ...)`,
-is described at the name it is bound to, `m.Q`, and one bound to no name is
-described wherever it is reached
+- commit `api.lock` to version control next to `pyproject.toml`
+- in CI, regenerate the lockfile and fail if `git diff --exit-code api.lock`
+    is non-empty
+- in code review, read the diff of `api.lock` to see the api change
 
-a name's value is what a module importing it reads: what the name is declared as
-at the end of its scope, or else what it is bound to. a class statement declares
-its name, so `A = 1` after `class A` leaves `m.A` the class, as the checker reads
-it. two class statements of one name declare both classes, and both are
-described at that path
+## python version
 
-something from outside the project is named wherever the project reaches it,
-in a module or a class: `mapping = dict[str, int]` in a class is
-`r=builtins.dict[builtins.str,builtins.int]`
+many typing constructs, such as `Self`, `Required`, `NotRequired` and
+`LiteralString`, only resolve on newer python versions, so the same source can
+have different lockfiles for 3.10 and 3.13. for a library that supports a range
+of versions, generate the lockfile for the lowest one:
+
+```sh
+by generate-api-file --python-version 3.10
+```
+
+the version is recorded in the lockfile's `#python:` header, and later runs
+without `--python-version` keep using it. with no lockfile, or with
+`#python:default`, the version is the one the project is checked against. the
+command fails when the header names a version `by` cannot read
+
+## in an editor
+
+the language server compares an open `api.lock` with the project, including unsaved
+edits, and updates its warnings as you edit:
+
+- `stale-api-lock`, on the first line that is out of date. the quick fix
+    *Regenerate api.lock* rewrites the file
+- `unreadable-api-lock`, on a `#python:` header naming a python version `by`
+    cannot read
+
+both use the python version in the header, and the regenerated text is the same as
+the command writes
+
+### what makes a lockfile stale
+
+a lockfile is stale when any line differs, except for the `#tool:by=…` line and line
+endings. so upgrading `by` does not make a lockfile stale unless the records or the
+format change
+
+## record grammar
+
+the file starts with four header lines:
+
+- `#api-lock:v=1`: the format version
+- `#tool:by=0.0.10`: the version of `by` that wrote the file
+- `#python:3.13`, or `#python:default` when `--python-version` was never given
+- `#modules:12`: the number of modules described. a module with a stub beside its
+    source counts once, and is read from the stub
+
+every other line is one record. records are sorted, and the members of a union are
+written in a fixed order, so the same source always produces the same bytes
+
+```text
+<qualified>:c[<bases>]                       # class
+<qualified>:c<tv>[<bases>]                   # generic class
+<qualified>:c[<bases>]{<flags>}              # class with flags
+<qualified>:d(<params>)-><ret>               # def / method
+<qualified>:d{<deco>}<tv>(<params>)-><ret>   # def with decorators / typevars
+<qualified>:v=<type>                         # variable / class attribute
+<qualified>:v[<quals>]=<type>                # qualified variable
+<qualified>:i=<type>                         # instance attribute (via self.x)
+<qualified>:i[<quals>]=<type>                # qualified instance attribute
+<qualified>:t=<type>                         # type alias
+<qualified>:t<tv>=<type>                     # generic type alias
+<qualified>:p[<accessors>]=<type>            # property
+<qualified>:r=<target>                       # another name for a class/function/alias
+<qualified>:m=<module>                       # imported module
+```
+
+`<qualified>` is a module's dotted name followed by the names within it,
+`pkg.mod.ClassName.method`. something defined inside a function is spelled as
+python's `__qualname__` spells it, `pkg.mod.make.<locals>.Made`
+
+`<target>` is the path of the class, function or type alias that an `r` record is
+another name for. it can be outside the project (`builtins.dict`,
+`dep.Outer.Inner`). a specialized class has its type arguments after it,
+`[<type>,...]`
+
+`<tv>` lists the type parameters with their variance: `+T` is covariant, `-T`
+contravariant, `*T` bivariant, and plain `T` invariant
+
+`<accessors>` joins on `,`: `getter`, `setter`, `deleter`
+
+`<flags>` joins on `,`: `dataclass`, `enum`, `final`, `named_tuple`,
+`protocol`, `typed_dict`
+
+`<deco>` joins on `,`: `abstractmethod`, `async`, `classmethod`,
+`deprecated`, `final`, `no_type_check`, `overload`, `override`, `staticmethod`, `type_check_only`
+
+`<quals>` joins on `,`: `classvar`, `final`, `initvar`, `notrequired`,
+`readonly`, `required`
+
+## where a definition is described
+
+a class, function or type alias is described once, at the path of its definition. a
+class's members are described there too. every other public name for it is an `r`
+record holding that path, as `Corner`, `IntBox` and `area` are in the
+[example](#example)
+
+- a private definition with a public name is described at its own path.
+    `Public = _Impl` writes `Public:r=m._Impl` and describes `m._Impl`
+- a class made by a call, such as `Q = NamedTuple("P", ...)`, is described at the name
+    it is bound to, `m.Q`
+- something from outside the project is named and not described: `mapping = dict[str, int]`
+    is `r=builtins.dict[builtins.str,builtins.int]`
+
+a name is described with its declared type, or else with the type it is bound to at the
+end of its scope. a class statement declares its name, so `A = 1` after `class A` leaves
+`m.A` the class. when two class statements have the same name, both are described at that
+path
 
 ## what's included
 
-- module-level functions, classes, type aliases, variables, and re-exports
-    whose name does not start with `_`
-- instance attributes assigned via `self.x = ...` inside `__init__`
-- dunders conventionally part of the public surface (`__all__`,
-    `__author__`, `__doc__`, `__version__`)
+- the names in a module's `__all__`
+- in a module with no `__all__`, every module-level name that does not start with
+    `_`, including imported names, and `__author__`, `__doc__` and `__version__`
+- class members that do not start with `_`, and dunder methods
+- instance attributes assigned with `self.x = ...` in a method
 
 ## what's excluded
 
-- any symbol whose simple name starts with `_` (unless it's one of the
-    conventional public dunders above, or a definition the public api reaches
-    under another name)
-- stdlib, site-packages, and other non-first-party modules
-- output from `by build` and `by compile`, which a build marks with a
-    `.by-manifest`: it is not part of the project, whatever the directory is
-    called. a package of the project's own called `build` is described like any
-    other
-
-## determinism and stability
-
-lockfile lines are sorted lexicographically and union members are written
-in a canonical order, so two runs against the same source produce
-byte-identical output. what is written for a path depends only on the project,
-never on the order its modules are read in
+- names that start with `_`, other than the ones above and a private definition with a
+    public name
+- the standard library, installed packages and other code outside the project
+- the output of `by build` and `by compile`, wherever it was written
 
 ## format versions
 
-`#api-lock:v=` names the version of the record grammar and of the rules for
-where records go. a lockfile in another format than the `by` reading it writes
-is regenerated in its own by `by generate-api-file`, which says so, and the
-editor warns on the format line until it is regenerated
-
-## python-version sensitivity
-
-`by generate-api-file --python-version 3.10` and `--python-version 3.13`
-can produce materially different lockfiles for the same source, because
-many typing constructs (`Self`, `Required`, `NotRequired`, `LiteralString`,
-…) are only resolvable on newer targets. for libraries that support a
-range of python versions, pick the lowest supported version as the
-canonical lockfile target
+`#api-lock:v=` is the version of the record grammar. when `by` writes a different format
+from the one a lockfile is in, `by generate-api-file` rewrites the file in its own format
+and prints a message, and the editor warns on the format line

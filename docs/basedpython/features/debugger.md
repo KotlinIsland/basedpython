@@ -1,6 +1,6 @@
 # debugging
 
-a `.by` program debugs at its `.by` lines. `breakpoint()` needs nothing installed:
+a `.by` program is debugged at its `.by` lines. `breakpoint()` needs nothing installed:
 
 ```by
 data class Point:
@@ -27,115 +27,109 @@ Point(x=3, y=4)
 25
 ```
 
-that is python's own `pdb`, and it reports `main.by` because that is what is running: `by run`
-compiles each module under its `.by` path, with each line the `.by` line it came from. so a
-traceback, a warning, `inspect` and a debugger all read the file you wrote. code the transpiler wrote
-on its own has no `.by` line, and is line 0
+this is python's own `pdb`. tracebacks, warnings and `inspect` use the `.by` file and line too. code
+that the transpiler adds has no `.by` line, and is reported at line 0
 
-for breakpoints in the editor, use [pycharm or intellij](#in-pycharm-and-intellij)
+for breakpoints in an editor, use [pycharm or intellij](#in-pycharm-and-intellij)
 
 ## in pycharm and intellij
 
 with [the intellij plugin](intellij-plugin.md), set a breakpoint in the gutter of a `.by` file and
-press Debug on a `by run` or test configuration. it stops on that line, and stepping, frames,
-variables and evaluation all report `.by` sources. a `.py` module in the project takes breakpoints
-too, and a stack through both shows each at its own file
+press Debug on a `by run` or test configuration. stepping, frames, variables and evaluation use the
+`.by` sources. breakpoints work in the project's `.py` files too
 
-the debugger behind that is a choice, under *Settings | Languages & Frameworks | basedpython*:
+a `by build` or `by check` configuration runs no program, so it cannot be debugged
 
-|                | [`bpd`](#bpd)                                 | `debugpy`                |
-| -------------- | --------------------------------------------- | ------------------------ |
-| default        | yes                                           | no                       |
-| installing     | bundled with the plugin                       | `uv add --dev debugpy`   |
-| python         | 3.13 or later                                 | what `debugpy` supports  |
-| windows        | no: `by run` cannot start its launcher script | yes                      |
-| a stale `.by`  | refused, naming the file                      | maps the line regardless |
-| *Reset Frame*  | yes                                           | no                       |
-| hot reload     | yes                                           | no                       |
-| data flow      | yes                                           | no                       |
-| why a rerender | yes                                           | no                       |
+there are two debuggers to choose from, under *Settings | Languages & Frameworks | basedpython*:
 
-when `debugpy` is missing, the session says so, names the interpreter that could not import it and
-offers to install it
+|                                 | [`bpd`](#bpd) (default)             | `debugpy`                       |
+| ------------------------------- | ----------------------------------- | ------------------------------- |
+| installing                      | bundled with the plugin             | `uv add --dev debugpy`          |
+| python                          | 3.13 or later                       | the versions `debugpy` supports |
+| a `.by` changed since the build | refused, naming the file            | the lines can be wrong          |
+| exception breakpoints           | any exception, or one class         | any exception                   |
+| data breakpoints                | yes, a stop when a value is written | no                              |
+| attach to a running process     | python 3.14 or later                | no                              |
+| child processes                 | yes, except on windows              | no                              |
+| *Reset Frame*                   | yes                                 | no                              |
+| hot reload                      | yes                                 | no                              |
+| data flow                       | yes                                 | no                              |
+| recompositions                  | yes                                 | no                              |
 
-- **log points**: a breakpoint that logs an expression instead of stopping. turn on *Breakpoints Over
-    Line Numbers* in the gutter's right-click menu, under *Appearance*, then click between two line
-    numbers or press `Ctrl+Alt+F8`. Alt+Enter on a `print(…)` offers to replace it with one
-- **exception breakpoints**: *On termination* is on and *On raise* is off, under
-    *Breakpoints | basedpython Exceptions*. checked exceptions do not make *On termination* redundant,
-    since the checker does not model every exception: a `KeyError` from a dict lookup still ends a
-    program. under `bpd`, *+* adds one for a single exception class and its subclasses
-- **Reset Frame**: runs a stopped frame again from its first line, any frame on the stack. python
-    cannot pop a frame, so this is not the JVM's: side effects already performed are not undone, and
-    a `with` the frame was inside gets no `__exit__`
-- **hot reload**: edit a file during a session, and the toolbar that appears replaces the code in the
-    running process. it applies when every change is inside the body of a function that keeps its
-    arguments, it applies to all of a file or none of it, and it is refused while any frame is running
-    code it would change. stop in another function, or let that frame return
-- **data flow**: while stopped, the branches below the stop line are answered as the `true` or `false`
-    they will be, and code that will not run is greyed. off by default, beside the debugger choice. see
-    [debugger facts](editor.md#debugger-facts)
-- **why a rerender**: under a [basedpython-ui](../frameworks/basedpython-ui.md) program, the
-    *basedpython Recompositions* tool window lists every composable that ran and why, the state write,
-    argument or parent that made it
+when `debugpy` is missing, the session names the interpreter that could not import it and offers to
+install it
 
-a `by build` or `by check` configuration has no program to debug
+- **log points** log an expression instead of stopping. press `Ctrl+Alt+F8`, or turn on *Breakpoints Over
+    Line Numbers* in the gutter's right-click menu, under *Appearance*, and click between two line
+    numbers. Alt+Enter on a `print(…)` offers to replace it with a log point
+- **exception breakpoints** are under *Breakpoints | basedpython Exceptions*. *On termination* is on and
+    *On raise* is off. under `bpd`, *+* adds one for an exception class and its subclasses
+- **Reset Frame** runs a stopped frame again from its first line. it works on any frame of the stack.
+    side effects are not undone, and a `with` the frame was in does not call `__exit__`
+- **hot reload** replaces the code of the running process after you edit a file, from the toolbar that
+    appears. every change has to be inside the body of a function that keeps its arguments, and none of
+    the changed functions may be running. otherwise nothing in the file is replaced
+- **data flow** shows, while stopped, whether the branches below the current line will be `true` or
+    `false`, and greys out the code that will not run
+- **recompositions** are for [basedpython-ui](../frameworks/basedpython-ui.md) programs. the *basedpython
+    Recompositions* tool window lists each composable that ran and the state write, argument or parent
+    that caused it
 
 ## `bpd`
 
-`bpd` is a debugger for python and basedpython, written in rust on PEP 669, and it knows what a `.by`
-file is. it is a project of its own,
-[basedpython-debugger](https://github.com/KotlinIsland/basedpython-debugger), published on pypi under
-that name, and early. the plugin bundles it. to have one outside the plugin:
+[`bpd`](https://github.com/KotlinIsland/basedpython-debugger) is a debugger for python and basedpython.
+it is an early release, on pypi as `basedpython-debugger`. the plugin bundles it. to use it without the
+plugin:
 
 ```sh
 uv add --dev basedpython-debugger
 ```
 
-it needs cpython 3.13 or later, so a project whose `requires-python` allows anything older cannot add
-it this way. `bpd doctor` answers for any interpreter:
+it needs cpython 3.13 or later, so `uv add` refuses it in a project whose `requires-python` allows an
+older version. `bpd doctor` reports whether an interpreter can be debugged:
 
 ```console
-$ bpd doctor python3.13
-interpreter  python3.13
-executable   /usr/local/bin/python3.13
-version      3.13.16 (cpython), minimum is 3.13.0
+$ bpd doctor python3.14
+interpreter  python3.14
+executable   /usr/local/bin/python3.14
+version      3.14.10 (cpython), minimum is 3.13.0
 build        gil
-extension    .cpython-313-darwin.so
+extension    .cpython-314-darwin.so
 PEP 669      `sys.monitoring` present
-PEP 768      unavailable, needs python 3.14.0 or newer
+PEP 768      available
 
 this interpreter can be debugged
-attaching to a running process is not built yet — see `PEP 768` above
+attaching to an already running process is available: `bpd attach <pid>`
 ```
 
-| command      | what it is                                                              |
-| ------------ | ----------------------------------------------------------------------- |
-| `bpd dap`    | a debug adapter, for an editor: on stdin and stdout, or `--listen PORT` |
-| `bpd mcp`    | the same session as an MCP server, for an ai agent                      |
-| `bpd launch` | runs a program under the debugger, with nothing to drive it             |
-| `bpd doctor` | whether an interpreter can be debugged, and why not                     |
-| `bpd cache`  | what the agent staging cache is holding, and reclaiming it              |
+| command      | what it does                                                               |
+| ------------ | -------------------------------------------------------------------------- |
+| `bpd launch` | runs a program under the debugger, without a user interface                |
+| `bpd attach` | attaches to a running process and shows where its threads are              |
+| `bpd dap`    | runs a debug adapter for an editor, on stdin and stdout or `--listen PORT` |
+| `bpd mcp`    | runs an MCP server, for an ai agent                                        |
+| `bpd doctor` | reports whether an interpreter can be debugged                             |
+| `bpd cache`  | shows the files that `bpd` has cached, and deletes them                    |
 
-before it maps a line, `bpd` checks a digest of both the `.by` and the python made from it, and a build
-out of date with its source is refused rather than mapped to the wrong line:
+`bpd` refuses a build that is older than its source, because the lines would be wrong. run `by build`
+again:
 
 ```console
 $ bpd launch --python python3.13 build/main.py
 error: the basedpython build this program runs out of cannot be mapped
-  caused by: the basedpython build in `build` is stale: `main.by` has changed since it was transpiled. every line the map reports about it would be wrong with total confidence, so bpd will not report one. transpile again and debug the build that comes out
+  caused by: the basedpython build in `build` is stale: `/app/main.by` has changed since it was transpiled. every line the map reports about it would be wrong with total confidence, so bpd will not report one. transpile again and debug the build that comes out
 ```
 
-a vs code extension and `nvim-dap` can drive `bpd dap` too. the extension is `editors/vscode/` in that
-repository, loaded from a checkout rather than a marketplace. the vs code extension for basedpython
-has no debugger of its own
+vs code and `nvim-dap` can use `bpd dap` too. the vs code extension for `bpd` is not in the marketplace:
+load it from `editors/vscode/` of a checkout of the `bpd` repository. the basedpython extension for vs
+code has no debugger
 
 ## from another debugger
 
-`by run --launcher PATH` starts the program through another program, without choosing the interpreter
-for it, which is how a debugger becomes the process the program runs in. the launcher is run as
-`PATH <interpreter> <runner> MODULE [ARGS...]`. with the `breakpoint()` gone from `main.by`, and this
-as `debug.sh`:
+`by run --launcher PATH` starts the program through another program, such as a debugger. the launcher is
+run as `PATH <interpreter> <runner> MODULE [ARGS...]` (see
+[debuggers](../cli-reference.md#debuggers)). with this as `debug.sh`, and the `breakpoint()` removed
+from `main.by`:
 
 ```sh
 #!/bin/sh
@@ -149,27 +143,20 @@ $ by run --launcher ./debug.sh main
 25
 ```
 
-to stop at a breakpoint, a launcher hands the same three things to `bpd dap`, as the `launch` request:
+to stop at breakpoints, a launcher passes the same arguments to `bpd dap` in its `launch` request:
 
 ```json
 { "program": "<runner>", "args": ["main"], "python": "<interpreter>" }
 ```
 
-and a breakpoint names the `.by` file as its source. the stack it reports is the program's, `norm`
-and `<module>` at their `main.by` lines, without the runner beneath them. the plugin debugs a program
-this way
-
-the directory `by run`'s runner is in is chosen as the program starts, so it cannot be named ahead of
-time. a debugger that has to see what the runner's frames are, or which files are `by`'s rather than
-the program's, can read them from the map beside the runner: see
-[code `by` writes for itself](../development/sourcemaps.md#code-by-writes-for-itself) and
-[`--launcher`](../cli-reference.md#by-run)
+breakpoints name the `.by` file as their source, and the stack is that of the program, without the
+runner's frames
 
 ## compiled modules
 
-debug a program without `--compiled`. a [compiled](compilation.md) function has no python frame and
-no python lines, so a debugger cannot stop inside it or read its locals, and `breakpoint()` in one
-stops in the function that forwards to it instead:
+debug a program without `--compiled`. a debugger cannot stop inside a [compiled](compilation.md) function
+or step through it. a `breakpoint()` in one stops in the generated function that calls it, where the
+arguments can be read:
 
 ```by
 def add(a: int, b: int) -> int:
@@ -179,16 +166,17 @@ def add(a: int, b: int) -> int:
 
 ```console
 $ by run --compiled main
-> <by native forwarder>(29)add()
+> <by native forwarder>(30)add()
+(Pdb) p a
+1
 ```
 
-the rest of the stack still reads as usual, and a traceback through a compiled function still names
-its `.by` file and line
+the frames that called it are shown as usual. a traceback through a compiled function has its `.by` file
+and line
 
-## the python it became
+## debugging the generated python
 
-to step through the generated python rather than the source, build it and debug that like any other
-python:
+to step through the generated python, build it and debug that:
 
 ```console
 $ by build
@@ -197,10 +185,4 @@ $ python -m pdb build/main.py
 -> from dataclasses import dataclass
 ```
 
-the plugin's *Debug .by (pdb)* action does the same, from a `.by` file
-
-## for editors
-
-an editor can ask the language server what a stopped program settles about the code below it, and
-which expression the cursor is on: see [debugger facts](editor.md#debugger-facts) and
-[the expression under the cursor](editor.md#the-expression-under-the-cursor)
+the plugin's *Debug .by (pdb)* action does the same
