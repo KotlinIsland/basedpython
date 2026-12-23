@@ -22,6 +22,15 @@ use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use super::{
+    AddedNamesRead, KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure,
+    SourceString, UpdateTarget, added_names, added_names_read, django_queryset_method,
+    expression_string_sources, fields_checked_entries, fieldsets_checked_entries,
+    fieldsets_form_entries, is_method_own_keyword, list_or_tuple_elements,
+    manager_queryset_is_plain, prefetch_lookup, queryset_call_keywords,
+    queryset_or_manager_lookup_models, resolve_create_kwarg, resolve_prefetch_related,
+    resolve_select_related, resolve_update_kwarg, resolves_added_name, walk_prefetch,
+};
+use super::{
     AdminMiss, AdminOption, ClassStrings, FieldResolution, LocalField, LocalFieldsOption,
     LookupField, SegmentNames, Unreadable, WalkedSegment, abstract_meta_readers,
     admin_registered_models, class_strings, drf_view_model, field_ref,
@@ -30,14 +39,6 @@ use super::{
     many_to_many_with_own_through, member_definer_is_djangos, member_definer_module,
     meta_fields_declarer, meta_model, metaclass_has_base_named, model_class, own_binding,
     property_constructor_parameters, queryset_or_manager_model, resolve_local_field, walk_lookup,
-};
-use super::{
-    KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure, SourceString,
-    UpdateTarget, added_names, added_names_read, django_queryset_method, expression_string_sources,
-    fields_checked_entries, fieldsets_checked_entries, fieldsets_form_entries,
-    is_method_own_keyword, list_or_tuple_elements, manager_queryset_is_plain, prefetch_lookup,
-    queryset_call_keywords, queryset_or_manager_lookup_models, resolve_prefetch_related,
-    resolve_select_related, resolve_update_kwarg, resolves_added_name,
 };
 use super::{collect_q_lookup_keywords, is_q_instance, is_relation_lookup};
 use crate::Db;
@@ -256,6 +257,9 @@ pub(in crate::types) enum FieldReading<'db> {
     /// a key `_extract_model_params` reads for a row `get_or_create()` creates: a name
     /// `Options.get_field` knows, or a property with a setter
     ModelParam,
+    /// a keyword of `create()`, read as the check reads it (see [`resolve_create_kwarg`]): a field
+    /// of the model, `pk`, or an attname
+    CreateKeyword,
     /// the field `dates()` or `datetimes()` reads as an `F()` and truncates, which must be a
     /// date field, or for `datetimes()` a datetime field
     DateField { datetime: bool },
@@ -624,14 +628,20 @@ impl<'db> FieldString<'db> {
                 read
             }
             FieldReading::PrefetchRelated => {
-                let mut read = lookup_path(db, env, model, value, 0);
-                read.failure = match resolve_prefetch_related(db, env, model, value) {
+                let spans = segment_spans(value, 0);
+                let failure = match resolve_prefetch_related(db, env, model, value) {
                     Some(RelationPathFailure::Unknown { model, segment }) => {
                         Some(FieldFailure::NoAttribute { model, segment })
                     }
                     Some(RelationPathFailure::NotFollowable { .. }) | None => None,
                 };
-                read
+                FieldPath {
+                    segments: walk_prefetch(db, env, model, value)
+                        .into_iter()
+                        .filter_map(|segment| Some((spans.get(segment.index)?.clone(), segment)))
+                        .collect(),
+                    failure,
+                }
             }
             FieldReading::ConcreteField => {
                 let mut read = lookup_path(db, env, model, value, 0);
@@ -651,6 +661,20 @@ impl<'db> FieldString<'db> {
                 let failure = (names == SegmentNames::Unknown)
                     .then(|| FieldFailure::unknown(db, model, value));
                 FieldPath::single(model, names, 0..value.len(), failure)
+            }
+            FieldReading::CreateKeyword => {
+                let failure = match resolve_create_kwarg(db, env, model, value) {
+                    FieldResolution::Unknown { model, segment } => {
+                        Some(FieldFailure::Unknown { model, segment })
+                    }
+                    FieldResolution::Resolved { .. } => None,
+                };
+                FieldPath::single(
+                    model,
+                    lookup_names(db, env, model, value),
+                    0..value.len(),
+                    failure,
+                )
             }
             FieldReading::ModelParam => {
                 let mut names = lookup_names(db, env, model, value);
@@ -2415,7 +2439,7 @@ pub(in crate::types) fn queryset_call_field_keywords<'db>(
     .map(|keyword| {
         let (site, reading) = match keyword.read {
             KeywordRead::Lookup => (FieldSite::QuerysetLookup, FieldReading::Lookup),
-            KeywordRead::Create => (FieldSite::QuerysetCreate, FieldReading::ModelParam),
+            KeywordRead::Create => (FieldSite::QuerysetCreate, FieldReading::CreateKeyword),
             KeywordRead::Update => (FieldSite::QuerysetUpdate, FieldReading::ConcreteField),
         };
         FieldString {
@@ -2430,6 +2454,35 @@ pub(in crate::types) fn queryset_call_field_keywords<'db>(
         }
     })
     .collect()
+}
+
+/// the names the queryset's chain added that `string`, given to a call of `bound_method`, may name,
+/// spelled out: those the call resolves before the model's fields where the string names them,
+/// which [`queryset_call_field_keywords`] and [`queryset_call_field_strings`] leave out as names of
+/// no field
+pub(in crate::types) fn added_names_given<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    bound_method: BoundMethodType<'db>,
+    string: &FieldString<'db>,
+) -> Vec<Name> {
+    let read = match string.site {
+        // a lookup resolves an expression and a filtered relation the chain added, and so does a
+        // `Q`, an `F()` and an `OuterRef()` of the call
+        FieldSite::QuerysetLookup | FieldSite::Expression | FieldSite::OuterReference => {
+            AddedNamesRead::All
+        }
+        FieldSite::QuerysetFieldNames
+        | FieldSite::QuerysetSelectRelated
+        | FieldSite::QuerysetDates => {
+            let Some((method_name, kind)) = django_queryset_method(db, env, bound_method) else {
+                return Vec::new();
+            };
+            added_names_read(kind, method_name.as_str())
+        }
+        _ => return Vec::new(),
+    };
+    added_names(db, env, bound_method.self_instance(db)).spelled(db, read)
 }
 
 /// the names of the `F()` expressions among the arguments of a queryset method call, and the

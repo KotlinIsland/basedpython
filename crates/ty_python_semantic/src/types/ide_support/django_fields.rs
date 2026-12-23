@@ -12,6 +12,7 @@ use ruff_db::parsed::parsed_module;
 use ruff_python_ast::find_node::covering_node;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::visitor::transformer::{Transformer, walk_arguments};
 use ruff_python_ast::{self as ast, AnyNodeRef};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashSet;
@@ -20,7 +21,7 @@ use ty_python_core::semantic_index;
 use super::definitions_for_attribute_in_class_hierarchy;
 use crate::types::dedicated::django::{self, FieldString};
 use crate::types::infer::original_class_type;
-use crate::types::{ClassLiteral, StaticClassLiteral, Type};
+use crate::types::{BoundMethodType, ClassLiteral, StaticClassLiteral, Type};
 use crate::{HasType, ResolvedDefinition, SemanticModel};
 
 /// a string naming django model fields, at a position in it
@@ -35,6 +36,12 @@ pub struct DjangoFieldStringAt<'db> {
     /// the fields the segment may be completed to, of the model the path before it reaches.
     /// only [`django_field_string_completions_at`] gives them
     pub candidates: Vec<DjangoFieldCandidate<'db>>,
+    /// whether the string is a name written where an argument goes, `na` in `filter(na)`, which
+    /// is the name of a keyword once it is followed by `=`. only
+    /// [`django_field_string_completions_at`] gives one
+    pub is_argument: bool,
+    /// whether the segment is the first of its path
+    pub is_first: bool,
 }
 
 /// a field, or another attribute, a segment of a field string names
@@ -71,7 +78,9 @@ pub fn django_field_string_at<'db>(
     field_string_reading(model, offset, false)
 }
 
-/// [`django_field_string_at`], with the fields the segment at `offset` may be completed to
+/// [`django_field_string_at`], with the fields the segment at `offset` may be completed to. a
+/// name written where an argument of a call goes, or nothing yet, is read too as the name of a
+/// keyword being written: `na` in `filter(na)`
 pub fn django_field_string_completions_at<'db>(
     model: &SemanticModel<'db>,
     offset: TextSize,
@@ -86,8 +95,15 @@ fn field_string_reading<'db>(
 ) -> Option<DjangoFieldStringAt<'db>> {
     let db = model.db();
     let env = model.program_environment();
-    let (string, siblings) = field_string_at(model, offset, with_candidates)?;
-    // the names the other entries of its list give are left out of a first segment
+    let FoundString {
+        string,
+        siblings,
+        method,
+        is_keyword,
+        is_argument,
+    } = field_string_at(model, offset, with_candidates)?;
+    // the names the other entries of its list give are left out of a first segment, and the
+    // names of the other keywords of a call out of a keyword's, which python refuses twice
     let siblings: FxHashSet<&str> = siblings.iter().map(|sibling| &**sibling).collect();
     let no_siblings = FxHashSet::default();
     // a position on the string's prefix or opening quotes is before its value
@@ -97,6 +113,7 @@ fn field_string_reading<'db>(
     }
 
     let mut range = None;
+    let mut is_first = true;
     let mut targets = Vec::new();
     let mut candidates: Vec<DjangoFieldCandidate<'db>> = Vec::new();
     for &read_on in &string.models {
@@ -112,14 +129,22 @@ fn field_string_reading<'db>(
             None if path.segments.is_empty() => (within..within, read_on, true, None),
             None => continue,
         };
-        range = range.or_else(|| string.source_range(&span));
+        if range.is_none() {
+            range = string.source_range(&span);
+            is_first = first;
+        }
         if let Some(names) = names
             && let Some(target) = target(model, names, segment_model)
         {
             targets.push(target);
         }
         if with_candidates && !matches!(names, Some(django::SegmentNames::Lookup)) {
-            let taken = if first { &siblings } else { &no_siblings };
+            let taken = if first && !is_keyword {
+                &siblings
+            } else {
+                &no_siblings
+            };
+            let before = string.value.get(..span.start).unwrap_or_default();
             let found = django::field_candidates(
                 db,
                 &env,
@@ -130,9 +155,26 @@ fn field_string_reading<'db>(
                 taken,
             );
             for (name, ty) in found {
-                if !candidates.iter().any(|candidate| candidate.name == name) {
+                let named = is_keyword && siblings.contains(format!("{before}{name}").as_str());
+                if !named && !candidates.iter().any(|candidate| candidate.name == name) {
                     candidates.push(DjangoFieldCandidate { name, ty });
                 }
+            }
+        }
+    }
+    // a name the queryset's chain added is resolved before the model's fields
+    if with_candidates
+        && let Some(method) = method
+        && string
+            .value
+            .get(..within)
+            .is_some_and(|before| !before.contains("__"))
+    {
+        for name in django::added_names_given(db, &env, method, &string) {
+            if !siblings.contains(name.as_str())
+                && !candidates.iter().any(|candidate| candidate.name == name)
+            {
+                candidates.push(DjangoFieldCandidate { name, ty: None });
             }
         }
     }
@@ -142,6 +184,8 @@ fn field_string_reading<'db>(
         uses: string.site.uses(),
         targets,
         candidates,
+        is_argument,
+        is_first,
     })
 }
 
@@ -215,24 +259,67 @@ fn target<'db>(
 enum Holder<'a> {
     Literal(&'a ast::ExprStringLiteral),
     Keyword(&'a ast::Identifier),
+    /// a name written where an argument of `arguments` goes, or, with no `name`, the place in
+    /// them where nothing is written yet, at `range`, empty. completion reads it as the name of a
+    /// keyword being written
+    Argument {
+        arguments: &'a ast::Arguments,
+        name: Option<&'a ast::ExprName>,
+        range: TextRange,
+    },
+}
+
+impl Holder<'_> {
+    /// the range of the literal, or of the name
+    fn range(self) -> TextRange {
+        match self {
+            Holder::Literal(literal) => literal.range(),
+            Holder::Keyword(name) => name.range(),
+            Holder::Argument { range, .. } => range,
+        }
+    }
+}
+
+/// a field string found at a position, with what else completion asks of it
+struct FoundString<'db> {
+    string: FieldString<'db>,
+    /// the values of the other strings of the list, call or dict a literal is an entry of, and
+    /// the names of the other keywords of the call a keyword's name is written in
+    siblings: Vec<Box<str>>,
+    /// the queryset method the call reading the string calls, where a call reads it
+    method: Option<BoundMethodType<'db>>,
+    /// whether the string is the name of a keyword, or completion reads it as one
+    is_keyword: bool,
+    /// whether completion reads the string as the name of a keyword not yet followed by `=`
+    is_argument: bool,
 }
 
 /// the field string whose literal, or keyword name, holds `offset`, found by asking the code
-/// around it for the strings it reads, and, `with_siblings`, the values of the other strings of
-/// the list, call or dict a literal is an entry of
+/// around it for the strings it reads. `completing`, the siblings of the string are given, and a
+/// name written where an argument goes, or nothing yet, is read as the name of a keyword
 fn field_string_at<'db>(
     model: &SemanticModel<'db>,
     offset: TextSize,
-    with_siblings: bool,
-) -> Option<(FieldString<'db>, Vec<Box<str>>)> {
+    completing: bool,
+) -> Option<FoundString<'db>> {
     let db = model.db();
     let parsed = parsed_module(db, model.program_file().python_file(db)).load(db);
+    let tokens = parsed.tokens(db);
     // a position outside a string or a name has no need of the tree walk. a soft keyword, as
     // `type`, may be a keyword's name
-    if !parsed.tokens(db).at_offset(offset).any(|token| {
+    let in_name = tokens.at_offset(offset).any(|token| {
         matches!(token.kind(), TokenKind::String | TokenKind::Identifier)
             || token.kind().is_soft_keyword()
-    }) {
+    });
+    // where an argument starts, after `(` or `,`, a keyword may be written
+    let at_argument = completing
+        && !in_name
+        && tokens[..tokens.partition_point(|token| token.end() <= offset)]
+            .iter()
+            .rev()
+            .find(|token| !token.kind().is_trivia())
+            .is_some_and(|token| matches!(token.kind(), TokenKind::Lpar | TokenKind::Comma));
+    if !in_name && !at_argument {
         return None;
     }
     let covering = covering_node(parsed.syntax().into(), TextRange::empty(offset));
@@ -245,19 +332,61 @@ fn field_string_at<'db>(
             AnyNodeRef::Keyword(ast::Keyword {
                 arg: Some(name), ..
             }) if name.range().contains_inclusive(offset) => Some((index, Holder::Keyword(name))),
+            AnyNodeRef::ExprName(name) if completing => match ancestors.get(index + 1) {
+                Some(AnyNodeRef::Arguments(arguments))
+                    if arguments.args.iter().any(|arg| arg.range() == name.range()) =>
+                {
+                    Some((
+                        index,
+                        Holder::Argument {
+                            arguments,
+                            name: Some(name),
+                            range: name.range(),
+                        },
+                    ))
+                }
+                _ => None,
+            },
+            AnyNodeRef::Arguments(arguments) if index == 0 && at_argument => Some((
+                index,
+                Holder::Argument {
+                    arguments,
+                    name: None,
+                    range: TextRange::empty(offset),
+                },
+            )),
             _ => None,
         })?;
-    let only = Some(match holder {
-        Holder::Literal(literal) => literal.range(),
-        Holder::Keyword(name) => name.range(),
-    });
-    let siblings = || {
-        let Holder::Literal(literal) = holder else {
-            return Vec::new();
-        };
-        if !with_siblings {
+    let only = Some(holder.range());
+    // what is written so far, which completion reads in place of the probe's name
+    let typed: Option<&str> = match holder {
+        Holder::Literal(_) => None,
+        Holder::Keyword(name) => completing.then_some(name.as_str()),
+        Holder::Argument { name, .. } => Some(name.map_or("", |name| name.id.as_str())),
+    };
+    let siblings = || -> Vec<Box<str>> {
+        if !completing {
             return Vec::new();
         }
+        let keywords_of = |arguments: &ast::Arguments| {
+            arguments
+                .keywords
+                .iter()
+                .filter_map(|keyword| keyword.arg.as_ref())
+                .filter(|name| name.range() != holder.range())
+                .map(|name| Box::from(name.as_str()))
+                .collect()
+        };
+        let literal = match holder {
+            Holder::Literal(literal) => literal,
+            Holder::Keyword(_) => {
+                return match ancestors.get(index + 1) {
+                    Some(AnyNodeRef::Arguments(arguments)) => keywords_of(arguments),
+                    _ => Vec::new(),
+                };
+            }
+            Holder::Argument { arguments, .. } => return keywords_of(arguments),
+        };
         let entries: Vec<&ast::Expr> = match ancestors.get(index + 1) {
             Some(AnyNodeRef::ExprList(list)) => list.elts.iter().collect(),
             Some(AnyNodeRef::ExprTuple(tuple)) => tuple.elts.iter().collect(),
@@ -277,11 +406,21 @@ fn field_string_at<'db>(
             .map(|entry| Box::from(entry.value.to_str()))
             .collect()
     };
-    let find = |strings: Vec<FieldString<'db>>| {
-        let string = strings
+    let found = |strings: Vec<FieldString<'db>>, method: Option<BoundMethodType<'db>>| {
+        let mut string = strings
             .into_iter()
             .find(|string| Some(string.literal) == only)?;
-        Some((string, siblings()))
+        if let Some(typed) = typed {
+            string.value = typed.into();
+            string.text_start = Some(holder.range().start());
+        }
+        Some(FoundString {
+            string,
+            siblings: siblings(),
+            method,
+            is_keyword: !matches!(holder, Holder::Literal(_)),
+            is_argument: matches!(holder, Holder::Argument { .. }),
+        })
     };
     let env = model.program_environment();
     let expression_type = |expression: &ast::Expr| expression.inferred_type(model);
@@ -297,16 +436,37 @@ fn field_string_at<'db>(
                     Type::Union(union) => union.elements(db).to_vec(),
                     callee => vec![callee],
                 };
+                // a keyword being completed is read under a name every model has, so that what
+                // is typed so far, which may name an annotation of the queryset's, doesn't
+                // decide whether a keyword written there names a field
+                let probe = typed
+                    .map(|_| keyword_probe(ast::Expr::Call((*call).clone()), holder))
+                    .and_then(ast::Expr::call_expr);
                 for method in methods {
                     let Type::BoundMethod(method) = method else {
                         continue;
                     };
-                    let read = match holder {
-                        Holder::Literal(_) => django::queryset_call_field_strings,
-                        Holder::Keyword(_) => django::queryset_call_field_keywords,
+                    let strings = match holder {
+                        Holder::Literal(_) => django::queryset_call_field_strings(
+                            db,
+                            &env,
+                            method,
+                            call,
+                            &expression_type,
+                            only,
+                        ),
+                        Holder::Keyword(_) | Holder::Argument { .. } => {
+                            django::queryset_call_field_keywords(
+                                db,
+                                &env,
+                                method,
+                                probe.as_ref().unwrap_or(call),
+                                &expression_type,
+                                only,
+                            )
+                        }
                     };
-                    if let Some(string) = find(read(db, &env, method, call, &expression_type, only))
-                    {
+                    if let Some(string) = found(strings, Some(method)) {
                         return Some(string);
                     }
                 }
@@ -316,14 +476,12 @@ fn field_string_at<'db>(
                     return None;
                 };
                 let class = body_class(model, outwards.as_slice())?;
-                return find(class_attribute_strings(
-                    model,
-                    class,
-                    outwards.as_slice(),
-                    name,
-                    value,
-                    only,
-                ));
+                let probe = typed.map(|_| keyword_probe((**value).clone(), holder));
+                let value = probe.as_ref().unwrap_or(&**value);
+                return found(
+                    class_attribute_strings(model, class, outwards.as_slice(), name, value, only),
+                    None,
+                );
             }
             AnyNodeRef::StmtAnnAssign(ast::StmtAnnAssign {
                 target,
@@ -334,14 +492,12 @@ fn field_string_at<'db>(
                     return None;
                 };
                 let class = body_class(model, outwards.as_slice())?;
-                return find(class_attribute_strings(
-                    model,
-                    class,
-                    outwards.as_slice(),
-                    name,
-                    value,
-                    only,
-                ));
+                let probe = typed.map(|_| keyword_probe((**value).clone(), holder));
+                let value = probe.as_ref().unwrap_or(&**value);
+                return found(
+                    class_attribute_strings(model, class, outwards.as_slice(), name, value, only),
+                    None,
+                );
             }
             // a string reaches no code beyond the statement holding it
             node if node.is_statement() => return None,
@@ -349,6 +505,66 @@ fn field_string_at<'db>(
         }
     }
     None
+}
+
+/// `expr`, with the name or keyword `holder` holds within it read as a keyword named `pk`: a name
+/// written where an argument goes is that keyword's name, its value the name itself, and a place
+/// where nothing is written yet holds the keyword with `None` for its value
+fn keyword_probe(mut expr: ast::Expr, holder: Holder<'_>) -> ast::Expr {
+    struct Probe {
+        holder_range: TextRange,
+        arguments: Option<TextRange>,
+    }
+    impl Transformer for Probe {
+        fn visit_arguments(&self, arguments: &mut ast::Arguments) {
+            walk_arguments(self, arguments);
+            if self.arguments != Some(arguments.range()) {
+                for keyword in &mut arguments.keywords {
+                    if let Some(name) = &mut keyword.arg
+                        && name.range() == self.holder_range
+                    {
+                        name.id = Name::new_static("pk");
+                    }
+                }
+                return;
+            }
+            let value = match arguments
+                .args
+                .iter()
+                .position(|arg| arg.range() == self.holder_range)
+            {
+                Some(position) => arguments.args.remove(position),
+                None => ast::Expr::NoneLiteral(ast::ExprNoneLiteral {
+                    range: self.holder_range,
+                    node_index: ast::AtomicNodeIndex::NONE,
+                }),
+            };
+            let at = arguments
+                .keywords
+                .iter()
+                .position(|keyword| keyword.start() > self.holder_range.start())
+                .unwrap_or(arguments.keywords.len());
+            arguments.keywords.insert(
+                at,
+                ast::Keyword {
+                    range: self.holder_range,
+                    node_index: ast::AtomicNodeIndex::NONE,
+                    arg: Some(ast::Identifier::new("pk", self.holder_range)),
+                    key: ast::KeywordKey::Bare,
+                    value,
+                },
+            );
+        }
+    }
+    let probe = Probe {
+        holder_range: holder.range(),
+        arguments: match holder {
+            Holder::Argument { arguments, .. } => Some(arguments.range()),
+            Holder::Literal(_) | Holder::Keyword(_) => None,
+        },
+    };
+    probe.visit_expr(&mut expr);
+    expr
 }
 
 /// the field strings of the class body binding `name` to `value`, `class` the class whose body

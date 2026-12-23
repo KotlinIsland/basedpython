@@ -33,8 +33,8 @@ use ty_python_semantic::dependencies::{self, ImportStanding};
 use ty_python_semantic::importer::{ImportAction, ImportRequest, Importer, MembersInScope};
 use ty_python_semantic::types::format::{SpecLanguage, spec_language};
 use ty_python_semantic::types::ide_support::{
-    ValueUse, call_result_assignable_to, class_binds_member, context_sensitive_members,
-    declared_assignment_type, django_field_string_completions_at,
+    DjangoFieldStringAt, ValueUse, call_result_assignable_to, class_binds_member,
+    context_sensitive_members, declared_assignment_type, django_field_string_completions_at,
     django_setting_path_completions_at, expected_return_type, extension_members, is_awaitable,
     is_known_assignable_to, overridable_members, takes_no_arguments, value_supports,
 };
@@ -133,15 +133,7 @@ pub fn completion<'db>(
                 CollectionContext::none(),
                 UserQuery::fuzzy(Some(&source[typed]).filter(|typed| !typed.is_empty())),
             );
-            for candidate in field.candidates {
-                let mut builder = Completion::builder(candidate.name.as_str())
-                    .kind(CompletionKind::Field)
-                    .context_specific(true);
-                if let Some(ty) = candidate.ty {
-                    builder = builder.ty(ty);
-                }
-                completions.add(builder);
-            }
+            add_django_field_completions(&field, &mut completions);
             return replacing(completions.into_completions(), field.range);
         }
 
@@ -192,6 +184,22 @@ pub fn completion<'db>(
                 TextRange::new(start, offset)
             });
         return replacing(completions.into_completions(), typed);
+    }
+
+    // the name of a keyword naming a django model's fields offers the fields of the model the
+    // path before the cursor reaches. a name written where an argument goes may be any other
+    // expression too, so where it is the first segment of its path they join the rest
+    let mut field_keyword = django_field_string_completions_at(&model, offset);
+    if let Some(field) = field_keyword.take_if(|field| !field.is_argument || !field.is_first) {
+        let typed = TextRange::new(field.range.start(), offset.max(field.range.start()));
+        let mut completions = Completions::new(
+            db,
+            program_file,
+            CollectionContext::none(),
+            UserQuery::fuzzy(Some(&source[typed]).filter(|typed| !typed.is_empty())),
+        );
+        add_django_field_completions(&field, &mut completions);
+        return replacing(completions.into_completions(), field.range);
     }
 
     let query = UserQuery::fuzzy(context.cursor.typed);
@@ -412,6 +420,9 @@ pub fn completion<'db>(
                     &context.cursor,
                     &mut completions,
                 );
+                if let Some(field) = &field_keyword {
+                    add_django_field_completions(field, &mut completions);
+                }
                 // an import is only ever offered for something the user has begun to name: a
                 // query that matches everything would drag in every symbol of every module
                 if settings.auto_import && !completions.query.will_match_everything() {
@@ -3254,6 +3265,28 @@ enum Sort {
     /// Assign a smaller rank. The suggestion will appear lower
     /// in the completion results.
     Lower,
+}
+
+/// adds the names a segment of a string, or of a keyword, naming a django model's fields may be
+/// completed to, each replacing the whole segment. a name written where an argument goes is
+/// completed to a keyword, `name=`, as a parameter's name is
+fn add_django_field_completions<'db>(
+    field: &DjangoFieldStringAt<'db>,
+    completions: &mut Completions<'db>,
+) {
+    for candidate in &field.candidates {
+        let mut builder = Completion::builder(candidate.name.as_str())
+            .kind(CompletionKind::Field)
+            .context_specific(true)
+            .replace(field.range);
+        if let Some(ty) = candidate.ty {
+            builder = builder.ty(ty);
+        }
+        if field.is_argument {
+            builder = builder.insert(compact_str::format_compact!("{}=", candidate.name));
+        }
+        completions.add(builder);
+    }
 }
 
 /// Detect and add completions for unset arguments.
@@ -13485,6 +13518,290 @@ def q():
         name
         pk
         ");
+    }
+
+    #[test]
+    fn django_field_string_leaves_out_a_hidden_reverse_relation() {
+        // a related name ending in `+` hides the relation: django adds no accessor for it and
+        // `Options.get_fields()` leaves it out
+        let mut builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from shop.models import Place
+
+def q():
+    Place.objects.order_by("<CURSOR>")
+"#,
+        );
+        builder.source(
+            "shop/models.py",
+            r#"
+from django.db import models
+
+class Place(models.Model):
+    name = models.CharField(max_length=100)
+
+class Node(models.Model):
+    place = models.ForeignKey(Place, on_delete=models.CASCADE, related_name="+")
+"#,
+        );
+
+        assert_snapshot!(builder.completion_test_builder().build().snapshot(), @"
+        id
+        name
+        pk
+        ");
+    }
+
+    /// [`crate::goto_definition::test::django_lookup_builder`] with a manager that prefetches,
+    /// and the models `Writer` and `Novel`, whose `author` is a relation to `Writer`
+    fn django_prefetch_builder(queries: &str) -> CompletionTestBuilder {
+        let mut builder = crate::goto_definition::test::django_lookup_builder(queries);
+        builder
+            .source(
+                "shop/models.py",
+                r#"
+from django.db import models
+
+class Writer(models.Model):
+    name = models.CharField(max_length=100)
+
+class Novel(models.Model):
+    author = models.ForeignKey(Writer, on_delete=models.CASCADE)
+"#,
+            )
+            .site_packages(
+                "django/db/models/manager.pyi",
+                "from typing import Any, Generic, TypeVar\n\
+                 from django.db.models.query import QuerySet\n\
+                 \n\
+                 _M = TypeVar(\"_M\")\n\
+                 \n\
+                 class Manager(Generic[_M]):\n\
+                 \x20   def prefetch_related(self, *lookups: Any) -> QuerySet[_M, _M]: ...",
+            );
+        builder.completion_test_builder()
+    }
+
+    #[test]
+    fn django_prefetch_string_offers_a_reverse_relation_by_its_accessor() {
+        // `prefetch_related()` reads the attributes of the rows, so the relation `Novel.author`
+        // declares is the accessor `novel_set`, never the query name `novel`
+        let builder = django_prefetch_builder(
+            r#"
+from shop.models import Writer
+
+def q():
+    Writer.objects.prefetch_related("<CURSOR>")
+"#,
+        );
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        id
+        name
+        novel_set
+        pk
+        ");
+    }
+
+    #[test]
+    fn django_prefetch_string_offers_the_attributes_of_the_model_an_accessor_reaches() {
+        let builder = django_prefetch_builder(
+            r#"
+from shop.models import Writer
+
+def q():
+    Writer.objects.prefetch_related("novel_set__<CURSOR>")
+"#,
+        );
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        author
+        author_id
+        id
+        pk
+        ");
+    }
+
+    /// [`crate::goto_definition::test::django_lookup_builder`] with django's `Q`
+    fn django_q_builder(queries: &str) -> CompletionTestBuilder {
+        let mut builder = crate::goto_definition::test::django_lookup_builder(queries);
+        builder.site_packages(
+            "django/db/models/query_utils.pyi",
+            "from typing import Any\n\
+             \n\
+             class Q:\n\
+             \x20   def __init__(self, *args: Any, **kwargs: Any) -> None: ...",
+        );
+        builder.completion_test_builder()
+    }
+
+    #[test]
+    fn django_field_keyword_offers_the_models_fields_as_keywords() {
+        let builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    Book.objects.filter(<CURSOR>)
+"#,
+        )
+        .completion_test_builder()
+        .filter(|completion| completion.kind == Some(CompletionKind::Field));
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        author=
+        author_id=
+        id=
+        pk=
+        published=
+        title=
+        ");
+    }
+
+    #[test]
+    fn django_field_keyword_ranks_above_the_other_names() {
+        let builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    Book.objects.filter(ti<CURSOR>)
+"#,
+        )
+        .completion_test_builder();
+        let test = builder.build();
+
+        assert_eq!(test.completions()[0].name, "title");
+        assert_snapshot!(test.apply("title"), @r#"
+        from blog.models import Book
+
+        def q():
+            Book.objects.filter(title=)
+        "#);
+    }
+
+    #[test]
+    fn django_field_keyword_offers_the_fields_of_the_model_a_path_reaches() {
+        let builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    Book.objects.exclude(author__n<CURSOR>)
+"#,
+        )
+        .completion_test_builder();
+        let test = builder.build();
+
+        assert_snapshot!(test.snapshot(), @"name=");
+        assert_snapshot!(test.apply("name"), @r#"
+        from blog.models import Book
+
+        def q():
+            Book.objects.exclude(author__name=)
+        "#);
+    }
+
+    #[test]
+    fn django_field_keyword_being_renamed_offers_the_fields_alone() {
+        let builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    Book.objects.filter(ti<CURSOR>tle="a")
+"#,
+        )
+        .completion_test_builder();
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        title
+        author_id
+        ");
+    }
+
+    #[test]
+    fn django_field_keyword_leaves_out_a_keyword_the_call_already_gives() {
+        let builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    Book.objects.filter(title="a", <CURSOR>)
+"#,
+        )
+        .completion_test_builder()
+        .filter(|completion| completion.kind == Some(CompletionKind::Field));
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        author=
+        author_id=
+        id=
+        pk=
+        published=
+        ");
+    }
+
+    #[test]
+    fn django_field_keyword_of_an_update_offers_what_it_can_set() {
+        // django's `update()` knows no `pk`
+        let builder = crate::goto_definition::test::django_lookup_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    Book.objects.update(<CURSOR>)
+"#,
+        )
+        .completion_test_builder()
+        .filter(|completion| completion.kind == Some(CompletionKind::Field));
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        author=
+        author_id=
+        id=
+        published=
+        title=
+        ");
+    }
+
+    #[test]
+    fn django_field_keyword_of_a_q() {
+        let builder = django_q_builder(
+            r#"
+from django.db.models.query_utils import Q
+from blog.models import Book
+
+def q():
+    Book.objects.filter(Q(author__<CURSOR>))
+"#,
+        );
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        book=
+        id=
+        name=
+        pk=
+        ");
+    }
+
+    #[test]
+    fn django_field_keyword_offers_nothing_where_a_keyword_names_no_field() {
+        // a `Q` given to a call that isn't a queryset method's is resolved by nothing
+        let builder = django_q_builder(
+            r#"
+from django.db.models.query_utils import Q
+
+def q():
+    print(Q(ti<CURSOR>))
+"#,
+        )
+        .filter(|completion| completion.kind == Some(CompletionKind::Field));
+
+        assert_snapshot!(
+            builder.build().snapshot(),
+            @"<No completions found after filtering out completions>"
+        );
     }
 
     #[test]

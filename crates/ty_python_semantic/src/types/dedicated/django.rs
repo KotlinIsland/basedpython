@@ -85,8 +85,9 @@ mod setting_paths;
 mod setting_values;
 
 pub(in crate::types) use field_strings::{
-    FieldString, admin_unhashable_field_lists, class_attribute_field_strings, field_candidates,
-    field_declaration, field_is_null, queryset_call_field_keywords, queryset_call_field_strings,
+    FieldString, added_names_given, admin_unhashable_field_lists, class_attribute_field_strings,
+    field_candidates, field_declaration, field_is_null, queryset_call_field_keywords,
+    queryset_call_field_strings,
 };
 pub(in crate::types) use setting_paths::report_unimportable_setting_paths;
 pub(in crate::types) use setting_values::report_invalid_setting_values;
@@ -556,6 +557,11 @@ enum RelatedName {
 }
 
 impl RelatedName {
+    /// whether the related name hides the relation, as one ending in `+` does
+    fn hides(&self) -> bool {
+        matches!(self, Self::Known(name) if name.accessor().is_none())
+    }
+
     /// the query name this gives, where it is the last source django consults:
     /// the declaring model's name. `None` when it can't be read
     fn query_name(self, class_name: &str) -> Option<NamePattern> {
@@ -5648,6 +5654,9 @@ pub(in crate::types) struct DeclaredRelation<'db> {
     /// the name of the reverse accessor django adds to the target, whatever it
     /// reads as. `None` for a hidden relation, or one whose name can't be read
     accessor_name: Option<NamePattern>,
+    /// whether the related name hides the relation: django adds no accessor for it, and
+    /// `Options.get_fields()` leaves it out
+    hidden: bool,
     /// the name a lookup on the target spans the relation by. `None` when it
     /// can't be read
     query_name: Option<NamePattern>,
@@ -6764,6 +6773,7 @@ fn model_relations<'db>(
                 Some((name, accessor))
             });
 
+            let hidden = related_name.hides();
             // django's `related_query_name or related_name or model_name`
             let query_name = match related_query_name.related_name(&class_name, app_label, false) {
                 RelatedName::Absent => related_name.query_name(&class_name),
@@ -6787,6 +6797,7 @@ fn model_relations<'db>(
                 accessor,
                 field: Some(field_name.clone()),
                 accessor_name,
+                hidden,
                 query_name,
                 parent_link,
                 reference,
@@ -6812,6 +6823,7 @@ fn model_relations<'db>(
                 accessor: accessor_name.clone().map(|name| (name, Accessor::Instance)),
                 field: None,
                 accessor_name,
+                hidden: related_name.hides(),
                 query_name: related_name.query_name(&class_name),
                 parent_link: Some(true),
                 reference: None,
@@ -8473,6 +8485,7 @@ fn reverse_query_names<'db>(
     for (ancestor, relations) in reverse_relation_holders(db, env, known_model) {
         for relation in relations.into_iter().flatten() {
             if relation.may_point_at(ancestor)
+                && !relation.hidden
                 && let Some(name) = relation
                     .query_name
                     .as_ref()
@@ -8519,6 +8532,37 @@ fn reverse_relation<'db>(
     model: StaticClassLiteral<'db>,
     name: &str,
 ) -> ReverseRelation<'db> {
+    reverse_relation_named(db, env, model, name, RelationName::Query)
+}
+
+/// the reverse relation whose accessor django adds to `model` as `name`, as [`reverse_relation`]
+/// finds one by its query name
+fn reverse_relation_by_accessor<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+) -> ReverseRelation<'db> {
+    reverse_relation_named(db, env, model, name, RelationName::Accessor)
+}
+
+/// the name a relation another model declares is read by
+#[derive(Clone, Copy)]
+enum RelationName {
+    /// the query name a lookup spans it by
+    Query,
+    /// the name of the accessor django adds to the model, which `prefetch_related()` reads
+    Accessor,
+}
+
+/// [`reverse_relation`], for the relation named `name` by its `by` name
+fn reverse_relation_named<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+    by: RelationName,
+) -> ReverseRelation<'db> {
     let Some(known_model) = known(db, env, model) else {
         return ReverseRelation::Undetermined;
     };
@@ -8531,10 +8575,12 @@ fn reverse_relation<'db>(
             continue;
         };
         for relation in relations {
-            let names_it = relation
-                .query_name
-                .as_ref()
-                .is_none_or(|query_name| query_name.matches(name));
+            let relation_name = match by {
+                RelationName::Query => relation.query_name.as_ref(),
+                RelationName::Accessor if relation.hidden => continue,
+                RelationName::Accessor => relation.accessor_name.as_ref(),
+            };
+            let names_it = relation_name.is_none_or(|relation_name| relation_name.matches(name));
             if !names_it || !relation.may_point_at(ancestor) {
                 continue;
             }
@@ -8555,11 +8601,7 @@ fn reverse_relation<'db>(
             match relation.target {
                 Some(_)
                     if relation.certain
-                        && relation
-                            .query_name
-                            .as_ref()
-                            .and_then(NamePattern::as_literal)
-                            == Some(name) =>
+                        && relation_name.and_then(NamePattern::as_literal) == Some(name) =>
                 {
                     match known_model.class(db, relation.source) {
                         Some(source) => {
@@ -9275,6 +9317,31 @@ impl<'db> AddedNames<'db> {
             }
         }
         all_known.then_some(false)
+    }
+
+    /// the names among those `read` that are spelled out, each once. where a set's names aren't
+    /// all known, only those that are
+    fn spelled(self, db: &'db dyn Db, read: AddedNamesRead) -> Vec<Name> {
+        let sets: &[Type<'db>] = match read {
+            AddedNamesRead::None => &[],
+            AddedNamesRead::Relations => &[self.relations],
+            AddedNamesRead::All => &[self.annotations, self.relations],
+            AddedNamesRead::Selected => &[self.annotations, self.relations, self.selects],
+        };
+        let mut names = FxIndexSet::default();
+        for set in sets {
+            let elements = match set {
+                Type::Union(union) => union.elements(db),
+                set => std::slice::from_ref(set),
+            };
+            names.extend(
+                elements
+                    .iter()
+                    .filter_map(|element| element.as_string_literal())
+                    .map(|literal| Name::new(literal.value(db))),
+            );
+        }
+        names.into_iter().collect()
     }
 
     fn union(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>, other: Self) -> Self {
@@ -11339,6 +11406,43 @@ impl<'db> FieldRef<'db> {
             attname_of: None,
         }
     }
+
+    /// the model a path goes on to through the field, the one the relation points at. `None`
+    /// for a field that is no relation
+    ///
+    /// a many-to-many field, which the model reads as a manager, is a relation to its `_To`
+    fn followed_model(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<RelationTarget<'db>> {
+        let target = if self.is_relation {
+            self.relation_model
+        } else {
+            let ty = self
+                .declared_type
+                .filter(|ty| is_many_to_many_instance(db, env, *ty))?;
+            m2m_target_and_through(db, env, ty).and_then(|(target, _)| as_model(db, env, target))
+        };
+        Some(target.map_or(RelationTarget::Untold, RelationTarget::Model))
+    }
+}
+
+/// the model a relation points at, as a path through the relation reaches it
+#[derive(Clone, Copy)]
+enum RelationTarget<'db> {
+    Model(StaticClassLiteral<'db>),
+    /// a lazy reference, or a target that is no model
+    Untold,
+}
+
+impl<'db> RelationTarget<'db> {
+    fn model(self) -> Option<StaticClassLiteral<'db>> {
+        match self {
+            Self::Model(model) => Some(model),
+            Self::Untold => None,
+        }
+    }
 }
 
 /// resolve `name` (a real field, `pk`, `id`, or an `<fk>_id` attname) on
@@ -11784,24 +11888,12 @@ pub(in crate::types) fn walk_lookup<'db>(
             }
         };
 
-        // a many-to-many field, which the model reads as a manager, is a relation to its `_To`
-        let relation_model = if field.is_relation {
-            Some(field.relation_model)
-        } else {
-            field
-                .declared_type
-                .filter(|ty| is_many_to_many_instance(db, env, *ty))
-                .map(|ty| {
-                    m2m_target_and_through(db, env, ty)
-                        .and_then(|(target, _)| as_model(db, env, target))
-                })
-        };
-        if let Some(relation_model) = relation_model {
+        if let Some(relation_model) = field.followed_model(db, env) {
             if is_last {
                 // `filter(author=…)` accepts an instance or a pk — skip typing
                 return done(FieldResolution::Resolved { operand: None }, walked);
             }
-            let Some(target) = relation_model else {
+            let RelationTarget::Model(target) = relation_model else {
                 // lazy / unresolved relation target — can't validate further
                 return done(FieldResolution::Resolved { operand: None }, walked);
             };
@@ -12931,6 +13023,62 @@ pub(in crate::types) fn resolve_prefetch_related<'db>(
             segment: attribute.into(),
         }
     })
+}
+
+/// read a `prefetch_related()` lookup (`tagging_set__tag`) against `model` attribute by
+/// attribute, as `prefetch_related_objects` follows it: a field by the name the model declares
+/// it under, and a relation another model declares by the name of the accessor django adds for
+/// it. the walk stops at an attribute that leads to no model it can tell, an attname or `pk`
+/// among them, which read as values
+fn walk_prefetch<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    lookup: &str,
+) -> Vec<WalkedSegment<'db>> {
+    let mut walked = Vec::new();
+    let mut model = model;
+    for (index, segment) in lookup.split("__").enumerate() {
+        let (names, next) = if field_ref(db, env, model, segment).is_some() {
+            let (found, names) = LookupField::resolve_segment_named(db, env, model, segment);
+            let next = match &found {
+                LookupField::Field(field) if names == SegmentNames::Field(Name::new(segment)) => {
+                    field
+                        .followed_model(db, env)
+                        .and_then(RelationTarget::model)
+                }
+                _ => None,
+            };
+            (names, next)
+        } else {
+            match reverse_relation_by_accessor(db, env, model, segment) {
+                ReverseRelation::Known { source, field, .. } => {
+                    (SegmentNames::Reverse { source, field }, Some(source))
+                }
+                ReverseRelation::Undetermined => (SegmentNames::Undetermined, None),
+                ReverseRelation::None => {
+                    let instance = Type::instance(db, env, model.default_specialization(db));
+                    let names =
+                        if matches!(instance.member(db, env, segment).place, Place::Undefined) {
+                            SegmentNames::Unknown
+                        } else {
+                            SegmentNames::Attribute(Name::new(segment))
+                        };
+                    (names, None)
+                }
+            }
+        };
+        walked.push(WalkedSegment {
+            index,
+            model,
+            names,
+        });
+        let Some(next) = next else {
+            break;
+        };
+        model = next;
+    }
+    walked
 }
 
 /// a `prefetch_related()` argument whose lookup is a literal: a string, or a `Prefetch(...)` call

@@ -156,6 +156,13 @@ discarding the result of a method that changes the database, such as `create()` 
 not an [unused return value](../features/unused-return-value.md). discarding that of `filter()` or
 `count()` is
 
+in an editor, completion offers the names the check accepts. `Book.objects.filter(ti‸)` offers
+`title=`, and after `author__` it offers the names of `Author`. this works in the keywords of a
+`Q(...)`, `create()` and `update()` too, and in field names written as strings, without the `=`. the
+names include `pk`, `id`, `author_id`, reverse relations and the names an earlier `annotate()` added.
+in `prefetch_related()` a reverse relation is offered by its attribute name, such as `book_set`.
+lookups such as `__startswith` are not offered
+
 ### names added by a query
 
 names that `annotate()`, `alias()`, `values()` and `extra(select=...)` add can be used later in the
