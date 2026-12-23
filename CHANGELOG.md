@@ -41,7 +41,7 @@ and not on pypi. uv and pip pass over it unless a pre-release is asked for, as t
     types take a [`raises` clause](https://kotlinisland.github.io/basedpython/features/exceptions/#callable-types),
     and `python-exception-tracking` tracks python files too
 - a type predicate can say
-    [what each result means](https://kotlinisland.github.io/basedpython/features/type-is/#narrowing-each-outcome-on-its-own),
+    [what each result means](https://kotlinisland.github.io/basedpython/features/type-is/#else),
     `-> value is OSError else value is not FileNotFoundError`
 
 ### type checking
@@ -157,9 +157,9 @@ basedpython is now beta
 ### type checking
 
 - a discarded call whose result is a type variable solved from its arguments is
-    [judged by those arguments](https://kotlinisland.github.io/basedpython/features/unused-return-value/#a-call-that-hands-back-what-it-was-given),
+    [judged by those arguments](https://kotlinisland.github.io/basedpython/features/unused-return-value/#functions-that-return-their-argument),
     so `fixed(x)` is silent and `fixed(f())` is `unused-return-value` where `f()` alone would be
-- the new [`ignorable-return-value` and `must-use-return-value`](https://kotlinisland.github.io/basedpython/features/unused-return-value/#declarations-you-cant-decorate)
+- the new [`ignorable-return-value` and `must-use-return-value`](https://kotlinisland.github.io/basedpython/features/unused-return-value/#functions-from-a-package)
     lists in `[tool.ty.analysis]` mark a function, method, class, module or package of another
     project, and `@ignorable_return_value` and `@must_use_return_value` can be imported at runtime
     from the new `basedpython.markers`
@@ -948,8 +948,8 @@ uv add --dev "basedpython>=0.0.3"
 
 ### narrowing
 
-- a [predicate](https://kotlinisland.github.io/basedpython/features/type-is/#a-predicate-that-was-never-written-down)
-    or [assertion](https://kotlinisland.github.io/basedpython/features/type-is/#an-assertion-that-was-never-written-down)
+- a [predicate](https://kotlinisland.github.io/basedpython/features/type-is/#inferred-predicates)
+    or [assertion](https://kotlinisland.github.io/basedpython/features/type-is/#inferred-predicates)
     recovered from a function's body narrows in `.py` files too, and its hint shows the place it narrows
 - recovery no longer narrows through a `break` out of a `finally`, a non-`def` override, a
     decorator, or a `TypeIs` about another place
@@ -1160,10 +1160,10 @@ with shell and powershell installers
 
 ### since 0.0.1b2
 
-- `raise` can be [written as an expression](https://kotlinisland.github.io/basedpython/features/statement-expressions/#the-diverging-forms)
+- `raise` can be [written as an expression](https://kotlinisland.github.io/basedpython/features/statement-expressions/#raise-return-break-and-continue)
     anywhere a value can, as in `table.get(key) ?? raise KeyError(key)`
 - a `match` over a sealed class's subclasses is exhaustive, closed over the
-    [workspace](https://kotlinisland.github.io/basedpython/features/sealed-classes/#workspace-boundary)
+    [workspace](https://kotlinisland.github.io/basedpython/features/sealed-classes/#where-a-sealed-class-can-be-subclassed)
 - an unannotated parameter of an override takes its type from every method it
     [overrides](https://kotlinisland.github.io/basedpython/features/inherited-parameter-types/)
 - a call to a function that asserts a variable of an enclosing scope narrows that variable

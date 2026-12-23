@@ -1,7 +1,6 @@
 # static resources
 
-a json, toml or yaml file can be imported by path, which binds its document to a
-name with a type:
+a json, toml or yaml file can be imported by its path. its contents become a typed value:
 
 ```yaml
 # data/config.yaml
@@ -17,8 +16,7 @@ import "data/config.yaml" as config
 config.a.b[1]  # 2
 ```
 
-the file is read while the program is built, and the document is written into
-the module that imported it:
+the file is read when the program is built, and its contents are written into the module:
 
 ```python
 from typing import Final
@@ -29,48 +27,32 @@ class config:
         b: Final = (1, 2)
 ```
 
-nothing is opened at run time, and nothing has to be installed to read yaml or
-toml — by the time the program runs, the document is python.
+the program does not read the file when it runs, and does not need a yaml or toml library
 
 ## what a document becomes
 
-a mapping becomes a class, so its keys are attributes. a sequence becomes a
-tuple, so an index reaches one element rather than the union of everything in
-the collection. a scalar keeps the value it was written with:
+- a mapping becomes a class, and its keys become attributes
+- a sequence becomes a tuple
+- any other value keeps its literal type
 
 ```json
-{ "name": "ty", "port": 8080, "ratio": 0.5, "debug": true, "missing": null }
+{ "name": "ty", "port": 8080, "ratio": 0.5, "debug": true, "missing": null, "ports": [80, 443] }
 ```
 
 ```by
 import "settings.json" as settings
 
-reveal_type(settings.name)  # "ty"
-reveal_type(settings.port)  # 8080
-reveal_type(settings.ratio)  # float
-reveal_type(settings.debug)  # True
+reveal_type(settings.name)     # "ty"
+reveal_type(settings.port)     # 8080
+reveal_type(settings.ratio)    # 0.5
+reveal_type(settings.debug)    # True
 reveal_type(settings.missing)  # None
+
+settings.ports[7]     # error: index-out-of-bounds
+settings.port = 9000  # error: invalid-assignment, every value is `Final`
 ```
 
-because a sequence is a tuple, an index that is not there is an error rather
-than a surprise at run time:
-
-```by
-settings.ports[7]  # error: index-out-of-bounds
-```
-
-and because every value is `final`, so is the document:
-
-```by
-settings.port = 9000  # error: invalid-assignment
-```
-
-a mapping at the top of the document is the value itself. anything else — a
-sequence, a scalar — is bound as it is:
-
-```json
-[80, 443]
-```
+the document does not have to be a mapping. for a `ports.json` that contains `[80, 443]`:
 
 ```by
 import "ports.json" as ports
@@ -78,32 +60,26 @@ import "ports.json" as ports
 ports[0]  # 80
 ```
 
-## the path
+## the import
 
-the path is relative to the file that imports it, and it is written with `/`
-whichever platform the build runs on:
+the path is relative to the file that imports it. it is written with `/` on every platform, and
+cannot be absolute:
 
 ```by
 import "data/config.yaml" as config
 import "../shared/defaults.toml" as defaults
 ```
 
-an absolute path is [`invalid-static-resource`](#errors): it names a place on
-one machine, and a program is not built on one machine.
+the `as` clause is required. a resource cannot be imported in the same statement as a module, or
+with a [`lazy import`](lazy-imports.md)
 
-the name to bind has to be written. a path is not a name, so there is nothing
-for `import "data/config.yaml"` to fall back on, and it is an error to leave the
-`as` clause off.
+## keys that cannot be attributes
 
-a resource is imported by a statement of its own — not beside a module import,
-and not [lazily](lazy-imports.md), since there is nothing left to defer.
+these keys are left out of the value, and the import is reported (`unusable-resource-key`):
 
-## keys python cannot name
-
-a document is read through attributes, so a key that is not a valid python
-identifier has no attribute to be read through. such a key is left out of the
-value, and the import reports
-[`unusable-resource-key`](#errors):
+- a key that is not a valid name in python, such as `build-backend` or `class`
+- a key that starts with `__` or `_by_`
+- `Final`
 
 ```json
 { "build-backend": "hatchling.build", "root": "." }
@@ -112,61 +88,32 @@ value, and the import reports
 ```by
 import "pyproject.json" as project  # warning: unusable-resource-key
 
-project.root  # "."
-project.build_backend  # error: unresolved-attribute — the key is `build-backend`
+project.root           # "."
+project.build_backend  # error: missing-attribute
 ```
 
-the same goes for a name with two leading underscores: python mangles `__x`
-inside a class body, so the attribute a reader would write is not the one that
-would exist, and `__x__` would collide with what a class carries of its own. two
-names the rendering needs for itself are left out as well — `Final`, which the
-values are annotated with, and anything beginning with `_by_`.
+## formats
 
-the document still holds those keys. nothing in the program can reach them.
+| extension        | notes                                                      |
+| ---------------- | ---------------------------------------------------------- |
+| `.json`          | an integer that does not fit in 64 bits is read as a float |
+| `.toml`          | a date or time is read as a string                         |
+| `.yaml` / `.yml` | one document per file, and every key has to be a string    |
 
-## the formats
-
-| extension        | notes                                                         |
-| ---------------- | ------------------------------------------------------------- |
-| `.json`          | an integer too large for 64 bits is read as a float           |
-| `.toml`          | a date or time is read as the text it was written with        |
-| `.yaml` / `.yml` | one document per file; an anchor is expanded where it is used |
-
-a key written twice is read as its last value, which is what json and yaml
-themselves do. a yaml mapping key that is not a string is an error: a document
-is read through its keys, and there would be nothing to call that one.
-
-## two importers, two objects
-
-the document is written into each module that imports it, so two modules
-importing one file get two objects. they hold equal values and answer every
-attribute the same way, but they are not the same object:
-
-```by
-# a.by
-import "data/config.yaml" as config
-
-# b.by
-import "data/config.yaml" as config
-
-a.config.a === b.config.a  # False
-```
+a yaml alias is replaced by the value of its anchor. when a key is written twice in json or yaml, the last value is used
 
 ## errors
 
-| diagnostic                | when                                                                                          |
-| ------------------------- | --------------------------------------------------------------------------------------------- |
-| `invalid-static-resource` | the path names nothing, is absolute, is not a resource format, or the document cannot be read |
-| `unusable-resource-key`   | a key in the document has no name python can spell                                            |
+| diagnostic                | when                                                                                       |
+| ------------------------- | ------------------------------------------------------------------------------------------ |
+| `invalid-static-resource` | the file does not exist, is in another format or cannot be parsed, or the path is absolute |
+| `unusable-resource-key`   | a key cannot be used as an attribute                                                       |
 
-reading a document that cannot be parsed also fails the build: there is no value
-to write into the module.
+a program with an `invalid-static-resource` cannot be built
 
-## limits
+## limitations
 
-a static resource is a document, not a module, so python read back as
-basedpython never turns a class tree into one — the classes come back as
-classes.
-
-going to the definition of a value lands on the resource file rather than on the
-line the key is written on.
+- each module that imports a file gets its own copy. the values are equal, but the classes are not
+    the same object
+- converting python back to basedpython does not turn the classes back into an import
+- in an editor, going to the definition of a value opens the file, but not at the line of the key

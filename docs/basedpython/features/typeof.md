@@ -1,36 +1,31 @@
 # typeof
 
-basedpython adds a `typeof` keyword that yields the static type of an expression
-in any annotation position:
+`typeof` followed by an expression is the type of the expression:
 
 ```by
-b: int = 1
+let config = {"port": 1}
 
-a: typeof b = 1                # `a: int`
-def f(x: typeof b) -> typeof b: ...
-cb: typeof b | None            # `int | None`
+def f(x: typeof config) -> typeof config:
+    return x
+
+g: typeof config | None = None
 ```
 
 transpiles to:
 
 ```python
+from typing import Final
 from ty_extensions import TypeOf
 
-b: int = 1
+config: Final = {"port": 1}
 
-a: TypeOf[b] = 1
-def f(x: TypeOf[b]) -> TypeOf[b]: ...
-cb: TypeOf[b] | None
+def f(x: TypeOf[config]) -> TypeOf[config]:
+    return x
+
+g: TypeOf[config] | None = None
 ```
 
-## scope
+it is the narrowed type at that point, so after `b: int = 1` the type `typeof b` is `1`
 
-`typeof` is a basedpython-only keyword: a `.py` file using it produces a parse
-error. when the next token cannot start an expression (e.g. `typeof = 5`),
-`typeof` is parsed as an ordinary identifier so existing python code that uses
-`typeof` as a name continues to parse
-
-## polyfill
-
-`typeof X` lowers to `ty_extensions.TypeOf[X]`. there is no runtime equivalent —
-`TypeOf` is a type-checker-only construct evaluated by ty
+`typeof` is only a keyword when an expression comes after it, so `typeof = 5` still works. it cannot be used in `.py`
+files

@@ -1,7 +1,7 @@
 # statement expressions
 
-a compound statement can stand where a value is expected. the value is whatever
-its branches evaluate last:
+`if`, `match`, `for`, `while` and `try` can be used as expressions. the value is the last
+expression of the branch that runs:
 
 ```by
 direction = match command:
@@ -13,13 +13,13 @@ direction = match command:
         0
 ```
 
-each branch's value is the expression it ends on — no `return`, no assignment
-repeated per arm. the type is the union of the branch values, so `direction`
-above is `Literal[1, -1, 0]`
+the type is the union of the types of the branches, which is `1 | -1 | 0` for `direction`
 
-the forms that carry a suite are `if`, `match`, `for`, `while` and `try`.
-`raise`, `return`, `break` and `continue` are also expressions; they never
-produce a value, so they type as `Never`
+`raise`, `return`, `break` and `continue` are expressions too. they have no value, and their type
+is `Never`
+
+every path has to produce a value. when one does not, it is an error
+(`non-exhaustive-statement-expression`)
 
 ## `if`
 
@@ -32,11 +32,9 @@ else:
     "many"
 ```
 
-an `if` expression needs an `else`: without one the statement can finish having
-evaluated nothing, and there is no value to stand in. that is reported as
-`non-exhaustive-statement-expression`
+an `if` expression needs an `else`
 
-the branches are ordinary suites, so they can do work before their value:
+a branch can contain other statements before its value:
 
 ```by
 scaled = if noisy:
@@ -56,12 +54,11 @@ size = match shape:
         s * s
 ```
 
-the same exhaustiveness rule applies, and it is the type checker's ordinary
-one: the arms have to cover the subject's type. a `case _:` always suffices
+the cases have to cover the type of the subject, or there has to be a `case _`
 
 ## `for` and `while`
 
-a loop yields a value through `break`:
+the value of a loop is given to `break`:
 
 ```by
 first_even = for n in numbers:
@@ -71,21 +68,15 @@ else:
     -1
 ```
 
-`break <value>` leaves the loop with that value. the `else` clause — which runs
-when the loop finishes without breaking — supplies the value for that path, so
-a loop expression without `else` is non-exhaustive
+the `else` clause runs when the loop finishes without a `break`, and gives the value for that
+case. a loop expression without an `else` is an error
 
-a `break` inside a nested loop belongs to *that* loop, exactly as it does in a
-statement
-
-a `break` may only carry a value where something reads it — in a loop that is
-not a statement expression there is nowhere for the value to go, and it is
-rejected
+a `break` in a nested loop belongs to the nested loop, as usual. `break` with a value is a syntax
+error in a loop that is not used as an expression
 
 ## `try`
 
-the `try` block's value is what it evaluates last, and each handler supplies
-the value for the exception it catches:
+the value is the last expression of the `try` block, or of the handler that catches the exception:
 
 ```by
 port = try:
@@ -94,8 +85,7 @@ except ValueError:
     8080
 ```
 
-an `else` clause runs once the `try` block has completed, so it is the value on
-that path and the block's own last expression is not:
+with an `else` clause, the value comes from the `else` clause instead of the `try` block:
 
 ```by
 at = try:
@@ -106,19 +96,13 @@ else:
     found + 1
 ```
 
-a `finally` clause runs on the way out of every path, including the ones that
-carry an exception past the statement, so what it evaluates last is never the
-value
+the last expression of a `finally` clause is never the value
 
-a handler that ends on something other than an expression — or on nothing at
-all — leaves a path that produces no value, which is
-`non-exhaustive-statement-expression`. a handler that raises is fine: it never
-completes, so it owes no value
+a handler has to end with an expression, or leave the statement, for example with `raise`
 
-## the diverging forms
+## `raise`, `return`, `break` and `continue`
 
-`raise`, `return`, `break` and `continue` are all `Never`, so each can stand in
-for a value that will never be produced:
+these can be used where a value is missing:
 
 ```by
 def lookup(table: dict[str, int], key: str) -> int:
@@ -129,11 +113,9 @@ def parse_port(raw: str?) -> int:
     return int(text)
 ```
 
-because they are `Never`, the surrounding expression's type is just the other
-branch's — `table.get(key) ?? raise ...` is `int`, not `int | None`
+the type of `table.get(key) ?? raise ...` is `int`, because `raise` is `Never`
 
-`break` and `continue` bring that to a loop body, where the value that went
-missing is a reason to move on rather than to fail:
+`break` and `continue` can be used in the same way in a loop:
 
 ```by
 def total(rows: list[str]) -> int:
@@ -146,8 +128,7 @@ def total(rows: list[str]) -> int:
 
 ## nesting
 
-a branch that ends on another compound statement takes *its* value, so the
-inner form does not have to be spelled as an expression:
+when a branch ends with another compound statement, the value of that statement is used:
 
 ```by
 kind = if isinstance(x, str):
@@ -162,51 +143,44 @@ else:
 
 ## where they can appear
 
-a statement expression owns the tail of the statement it appears in. a form
-with a suite must be the whole value of its statement, and must be the first
-statement on its line — its suite continues that line, so nothing may precede
-it there:
+a statement expression with a block has to be the whole value of its statement, and that statement
+has to be the first on its line:
 
 ```by
-a = match x:           # ok
+a = match x:  # ok
     case _:
         1
 
-a = 1 + match x:       # error: must be the whole value of its statement
+a = 1 + match x:  # error: must be the whole value of its statement
     case _:
         1
 ```
 
-the diverging forms carry no suite, so they may also appear inside the
-operators that *choose* between operands — `and`, `or`, `??`, the conditional
-expression, and the walrus:
+`return`, `break` and `continue` can also be used as an operand of `and`, `or`, `??`, a conditional
+expression or `:=`, when that is the value of the statement:
 
 ```by
-value = maybe() ?? raise Missing()
-value = cached or raise Missing()
-value = x if x > 0 else raise ValueError(x)
-value = (found := lookup() ?? raise Missing())
+value = maybe() ?? return
 value = maybe() ?? continue
+value = cached or return
+value = (found := lookup() ?? return)
 ```
 
-`raise` can be written anywhere an expression can — a call argument, an element
-of a list, an operand, a condition, a `lambda`'s body. what was evaluated before
-it has been evaluated, and the rest never is:
+anywhere else, such as in a call argument, in a list, as an operand of `+` or in the header of a
+compound statement, they are a syntax error
+
+`raise` can be used anywhere in an expression. the parts before it are evaluated, and the parts
+after it are not:
 
 ```by
 print("before", raise Missing())
+value = x if x > 0 else raise ValueError(x)
 key = lambda item: item.key ?? raise Missing()
 ```
 
-`return`, `break` and `continue` leave more than the expression, so anywhere else
-— as a call argument, inside a list, as an operand of `+`, in a compound
-statement's header — they are rejected. a rejected form with a suite is dropped
-along with what it wrapped, so the rest of the file still checks
+## transpilation
 
-## lowering
-
-a statement expression lowers to the statement it always was, with the
-assignment moved below it:
+a statement expression transpiles to the statement, with the assignment after it:
 
 ```by
 a = match command:
@@ -216,7 +190,9 @@ a = match command:
         0
 ```
 
-```py
+transpiles to:
+
+```python
 match command:
     case "up":
         __by_stmt_expr_0__ = 1
@@ -225,28 +201,31 @@ match command:
 a = __by_stmt_expr_0__
 ```
 
-`break <value>` becomes an assignment followed by a bare `break`. a diverging
-statement expression under a choosing operator becomes the guard it implies:
+`break value` becomes an assignment followed by `break`. a `raise`, `return`, `break` or `continue`
+that is an operand becomes an `if`:
 
 ```by
 v = table.get(k) ?? raise KeyError(k)
 ```
 
-```py
+transpiles to:
+
+```python
 __by_stmt_expr_0__ = table.get(k)
 if __by_stmt_expr_0__ is None:
     raise KeyError(k)
 v = __by_stmt_expr_0__
 ```
 
-a `raise` anywhere else has to raise partway through an expression, which only a
-call can do from inside one, so a traceback through it has one more frame, in
+a `raise` in any other position becomes a call, so its traceback has one more frame, in
 `_by_runtime.py`:
 
 ```by
 print(raise TypeError)
 ```
 
-```py
+transpiles to:
+
+```python
 print(_by_raise(TypeError))
 ```

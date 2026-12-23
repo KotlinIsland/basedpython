@@ -61,5 +61,4 @@ receive a value that is not a `Key` when it is called through the base class
 
 ## see also
 
-- [safe variance](safe-variance.md): `SafeVariance`, which only accepts an argument that is a
-    `T`
+- [safe variance](safe-variance.md)

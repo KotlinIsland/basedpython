@@ -1,20 +1,18 @@
 # unused imports
 
-`by check` reports an import in a `.by` file that nothing uses, as `unused-import`, and
-`by check --fix` removes it
+`by check` reports an import in a `.by` file that is not used, as `unused-import`. `by check --fix` removes it:
 
 ```by
-import json          # warning: `json` imported but unused
+import json  # warning: `json` imported but unused
 from enum import Enum
 
 class Colour(Enum):
     RED = 1
 ```
 
-an import is used when a name it binds is read — and also when the module it names declares an
-[extension](extensions.md) or a conformance that supplies something the file relies on. an
-extension's members are only applicable in the files that import its module, so an import can be
-the reason `colour.lower_name` resolves without the module's name ever being written again
+## extensions
+
+an import is also used when the file needs an [extension](extensions.md) or a conformance from that module:
 
 ```by
 # colours.by
@@ -27,7 +25,7 @@ extension Enum:
 
 ```by
 # main.by
-import colours       # ok: the extension it declares is used below
+import colours  # ok, `lower_name` comes from here
 from enum import Enum
 
 class Colour(Enum):
@@ -37,74 +35,63 @@ def describe(colour: Colour) -> str:
     return colour.lower_name
 ```
 
-each of these counts as a use of the module that declares the extension or conformance:
+the module is needed when the file uses:
 
-- an extension member, read off a value or as a bare name in a
-    [receiver block](implicit-receivers.md)
-- an [operator](extensions.md#operators) or a [conversion](extensions.md#conversions) an extension
-    supplies
-- a conformance that makes a value acceptable where its protocol is asked for, or carries a
-    protocol extension's members to it
-- a [type test](extensions.md#the-type-test) answered from the conformance registry
+- a member of the extension, also by its bare name in a [receiver block](implicit-receivers.md)
+- an [operator](extensions.md#operators) or a [conversion](extensions.md#conversions) of the extension
+- a conformance, to pass a value as a protocol or to use the members of a protocol extension
+- a [type test](extensions.md#the-type-test) that depends on a conformance
 
-a name the emitted python reads although the source never spells it is a use too, of the import
-that binds it: the enum a bare `Red` or `case Red:` is lowered to qualify (`Color.Red`), and the
-classes a type is written out with — the runtime check of a
-[type test](parametric-type-tests.md), a [checked cast](checked-cast.md), a
-[`raises`](exceptions.md) guard or a [soundness check](soundness.md), the specialization a
-[reified](reified-generics.md) call or construction is given, and the bound of the type parameter
-a union parameter is given. `x is AB`, with `type AB = A | B`, checks `A` and `B`. a soundness
-check counts at every position, because which ones run is the build's choice
+every import of the module counts, so `import colours`, `import colours.extra` and `from colours import something` are
+all used in that case. an import inside a function counts for the whole file
 
-any import of the module makes its extensions applicable — `import colours`, `import colours.extra`
-(for `colours` and `colours.extra`), and `from colours import something` — so each of them is used
-when one of the module's extensions is, whether or not anything reads the name it binds. an import
-makes them applicable anywhere in the file, so one written inside a function counts too
+## names in the output
 
-## the rules
+an import is used when the generated python needs the name, although the source does not mention it. examples are:
 
-apart from extensions, the rule is ruff's `F401`, which in turn is pyflakes':
+- the enum of a bare `Red` or `case Red:`
+- the classes in a type that is tested, by a [type test](parametric-type-tests.md), a [checked cast](checked-cast.md),
+    [`raises`](exceptions.md) or a [soundness check](soundness.md)
+- the type arguments of a [reified](reified-generics.md) call
 
-- a read of a binding counts for every binding of that name after it in the scope, and a `del`
-    starts the name afresh. an import nothing reads before the name is rebound is reported when
-    another import rebinds it — what `F811` reports as a redefinition — so one round of fixes
-    removes every one; an import a submodule import follows, or the other way round, is only
-    redefined by an import of the same module. an import rebound by anything else is left to that
-    rebinding
-- an import in a class body is never reported, nor one that binds a `global` or `nonlocal` name
-- `import a as a`, `from a import b as b` and [`from a export b`](export-imports.md) are re-exports,
-    a name listed in `__all__` is exported, and `from __future__ import …` is a directive — none is
-    reported
-- a read inside a `TYPE_CHECKING` block counts, and an annotation may read an import written after
-    it. a string in a type position is a [literal type](literal-types.md), so it reads nothing
-- a file with a syntax error is not checked: the parser's recovery may have dropped a read
+for `type AB = A | B`, the test `x is AB` uses `A` and `B`
 
-two kinds of unused import are reported without a fix:
+## what is not reported
 
-- one in a package's `__init__.by`, which may be how the package exports the name. for one of the
-    project's own modules the report says how to make the re-export explicit
-- one in the body of a `try` that handles `ImportError`, which is usually a test for whether the
-    module is installed. the report suggests `importlib.util.find_spec`
+- an import in the body of a class
+- an import of a `global` or `nonlocal` name
+- a re-export: `import a as a`, `from a import b as b`, [`from a export b`](export-imports.md) or a name in `__all__`
+- `from __future__ import ...`
+- anything in a file with a syntax error
 
-## buff
+a name in an annotation counts as used, also when the import comes later or is in an `if TYPE_CHECKING:` block. a string
+in an annotation does not, because it is a [literal type](literal-types.md)
 
-buff's `F401` does not check `.by` or `.byi` files. a linter reads one file at a time and has no
-types, so it cannot see that an extension supplied something, and its fix would remove the import
-that makes the extension applicable. `unused-import` is the rule there instead
+when a name is imported twice and is not used in between, the first import is reported
 
-that changes how a suppression is written. `# noqa: F401` in a `.by` file no longer suppresses
-anything, and `RUF100`, where it is enabled, reports it as unused and removes it. an import that
-needs to stay although nothing uses it is suppressed for `by check` instead:
+## imports without a fix
+
+these are reported, but `--fix` does not remove them:
+
+- an import in the `__init__.by` of a package, because it could be a re-export
+- an import in a `try` that handles `ImportError`, because it could be a test for whether the module is installed. use
+    `importlib.util.find_spec` for that
+
+## suppressing
+
+to keep an import that is not used, ignore the rule on that line:
 
 ```by
 import side_effects  # ty: ignore[unused-import]
 ```
 
-`by check --add-ignore` writes that comment on every unused import still reported.
-`lint.pyflakes.allowed-unused-imports` is buff's setting and does not apply to `by check`; turn the
-rule off for a set of files with a [per-path override](../configuration.md#per-path-overrides) instead
+`by check --add-ignore` adds the comment to every import that is reported. to turn the rule off for some files, use a
+[per-path override](../configuration.md#per-path-overrides)
 
-## related
+## `F401`
 
-- [extensions](extensions.md) — what an extension is, and how its import makes it applicable
-- [linting](linter.md) — how ruff's other rules read `.by` source
+the `F401` rule of [`buff`](linter.md) does not check `.by` and `.byi` files, because it cannot see which extensions are
+used. in those files:
+
+- `# noqa: F401` has no effect, and `RUF100` reports it when it is enabled
+- the `lint.pyflakes.allowed-unused-imports` option does not apply

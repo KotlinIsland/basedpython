@@ -1,9 +1,9 @@
 # typed lambda
 
-basedpython extends lambda syntax to support inline type annotations:
+the parameters of a lambda can have annotations, in parentheses. the return type can be annotated too:
 
 ```by
-a = lambda (a: int, b: str) -> int: a + b
+a = lambda (a: int, b: int) -> int: a + b
 ```
 
 transpiles to:
@@ -12,17 +12,15 @@ transpiles to:
 a = lambda a, b: a + b
 ```
 
-at runtime this is equivalent to a standard python lambda — annotations are type-only and stripped during transpilation, and the type checker uses the original annotations to infer the lambda's signature
+the annotations are used by the type checker, and removed from the output:
 
-standard python lambdas cannot have type annotations, which makes it impossible for type checkers to understand their signatures without contextual `Callable` type hints
+```by
+f = lambda (x: int) -> str: str(x)
 
-## syntax
-
-```text
-lambda_typed ::= "lambda" "(" [params] ")" ["->" expr] ":" expr
+f("not an int")  # error: expected `int`, found `"not an int"`
 ```
 
-parameters follow the same annotation rules as function definitions - all parameter kinds are supported:
+every kind of parameter is supported:
 
 ```by
 f = lambda (x: int, y: str = "hi") -> bool: x > 0
@@ -30,39 +28,7 @@ g = lambda (*args: int, **kwargs: str) -> None: None
 h = lambda (a: int, /, b: str, *, c: float) -> int: 0
 ```
 
-## type checking
-
-the type checker uses the annotations to infer the full signature of the lambda expression, enabling:
-
-- parameter type errors at call sites
-- return type mismatch errors when `->` annotation is present
-- proper inference when passing typed lambdas to typed callables
-
-example - type error when calling with wrong argument types:
-
-```by
-f = lambda (x: int) -> str: str(x)
-f("not an int")  # error: expected int, got str
-```
-
-## transpilation
-
-the transform strips all annotations, producing a standard python lambda:
-
-```by
-lambda (a: int, b: str) -> int: a + b
-```
-
-becomes:
-
-```python
-lambda a, b: a + b
-```
-
-## inlay hints
-
-a lambda parameter left unannotated gets its inferred type as an inlay hint,
-written where the annotation would go:
+an editor shows the inferred type of a parameter without an annotation as an inlay hint:
 
 ```by
 apply(lambda x⟨: int⟩: str(x))

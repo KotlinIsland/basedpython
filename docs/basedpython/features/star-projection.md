@@ -1,7 +1,6 @@
 # type projections
 
-basedpython adds `X[*]` to represent the top materialization of a generic class.
-useful as a concise way to denote "any value of `X`, with safety guaranteed"
+`X[*]` is the type of any `X`, whatever its type arguments are:
 
 ```by
 def f(data: list[*]):
@@ -9,50 +8,47 @@ def f(data: list[*]):
     data[0] = 1  # error
 ```
 
-this can also be understood as `list[out object]`. the type parameters are taken to their bounds
+it accepts a `list[int]`, a `list[str]` or any other list. reading an element gives an `object`, and
+no element can be written, because the element type is not known
 
-## semantics
+a class with several type parameters takes one `*` for each: `dict[*, *]`
 
-the upper-bound materialization of `T` — every `Any` is replaced by
-the maximal concrete type allowed by its variance position. for an invariant
-generic like `list[Any]`, the materialization stays as `Top[list[Any]]` (no
-single concrete type subsumes every `list[T]`). for covariant positions, `Any`
-collapses to `object`; for contravariant, to `Never`
+## what `*` stands for
 
-`reveal_type` shows the projection in `.py` files too, though only a `.by` file
-can write it:
+| variance of the type parameter | `X[*]` is                                                     |
+| ------------------------------ | ------------------------------------------------------------- |
+| invariant                      | any `X`. it is read as the upper bound, and cannot be written |
+| covariant                      | `X` of the upper bound, `X[object]` when there is none        |
+| contravariant                  | `X[Never]`                                                    |
 
-```by
-def _(a: list[*]):
-    reveal_type(a)               # revealed: list[*]
-```
+a `list[*]` can be used as a [`list[out object]`](variance.md#use-site-variance), but a
+`list[out object]` cannot be used as a `list[*]`
 
 ## narrowing
 
-an `isinstance` check against a generic class, with no type arguments to carry
-over from the narrowed value, narrows to the class's projection:
+`isinstance` with a generic class narrows to its projection, when the narrowed value does not
+determine the type arguments:
 
 ```by
 class Box[T]:
     def __init__(self, item: T):
         self.item = item
 
-def _(x: object):
+def f(x: object):
     if isinstance(x, list):
-        reveal_type(x)           # revealed: list[*]
+        reveal_type(x)  # list[*]
     if isinstance(x, Box):
-        reveal_type(x)           # revealed: Box[*]
+        reveal_type(x)  # Box[*]
 ```
 
-under the `ty-compatible` preset, or with `strict-generic-narrowing = false`, it
-narrows to `list[Unknown]` instead
+under the `ty-compatible` [preset](../configuration.md#the-preset), or with
+`strict-generic-narrowing = false`, it narrows to `list[Unknown]` instead
 
-## scope
+## in python files
 
-`X[*]` is basedpython-only: a `.py` file using `list[*]` produces a parse error
-("bare `*` in subscription is not valid in .py files")
+`X[*]` can only be written in a `.by` file. in a `.py` file it is a syntax error, but `reveal_type`
+and error messages still show it
 
-## polyfill
+## transpilation
 
-`X[*, *, ...]` lowers to `ty_extensions.Top[X[Any, ..., Any]]`.
-`Top` is a type-checker-only construct evaluated by `ty`
+`list[*]` transpiles to `Top[list[Any]]`, where `Top` is `ty_extensions.Top` for the type checker

@@ -112,7 +112,7 @@ above the catch point has to be recorded when the error is caught
 
 ### an error that is never raised has no traceback at all
 
-a [wrapped result](../basedpython/features/wrapped-results.md) carries its error as a value:
+a [wrapped result](result-types-design.md) carries its error as a value:
 
 ```by
 def parse_port(text: str) -> int ? ValueError:
@@ -166,7 +166,7 @@ except KeyError:  # nothing recorded
 ```
 
 **an error made as a value.** returning an error from a function that returns a
-[result](../basedpython/features/wrapped-results.md) records the stack where it was created.
+[result](result-types-design.md) records the stack where it was created.
 an error that already has an origin keeps it, so a result returned through ten
 functions records once
 

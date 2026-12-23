@@ -1,43 +1,6 @@
 # type mappings
 
-a type parameter written with `in` ranges over a *type mapping* — the set of
-types it is allowed to be — instead of sitting beneath an upper bound:
-
-```by
-def f[T in (int, str)](x: T) -> T: ...
-```
-
-transpiles to:
-
-```python
-def f[T: (int, str)](x: T) -> T: ...
-```
-
-python has only the one spelling: after a `:`, a tuple means constraints. that
-leaves no way to write a tuple *type* as a bound, so basedpython gives the
-constraint set its own keyword and lets `:` keep meaning what it says
-
-## syntax
-
-```by
-def f[T in (int, str)](x: T) -> T: ...
-
-class Container[T in (int, str, bytes)]: ...
-
-type Alias[T in (int, str)] = list[T]
-```
-
-`in` follows the parameter's name, so it composes with the modifiers written
-ahead of it — [variance](variance.md), [`reified`](reified-generics.md):
-
-```by
-class Container[in out T in (int, str)]: ...
-```
-
-## semantics
-
-`T in (int, str)` declares a constrained typevar — `T` can only be specialized
-to exactly `int` or `str`, never a subtype and never a union:
+`T in (int, str)` declares a type parameter that is exactly one of the listed types:
 
 ```by
 def f[T in (int, str)](x: T) -> T:
@@ -47,57 +10,54 @@ reveal_type(f(1))    # int
 reveal_type(f("a"))  # str
 ```
 
-`T: (int, str)` is something else entirely: a typevar whose upper bound is the
-type `tuple[int, str]`
+transpiles to:
+
+```python
+def f[T: (int, str)](x: T) -> T:
+    return x
+```
+
+python calls these constraints. `T` is never a subclass of one of the types, or a union of them:
 
 ```by
-# a mapping: T is int or str
+def g(x: int | str):
+    f(x)  # error: [invalid-argument-type]
+```
+
+it can be used on functions, classes and type aliases, together with [variance](variance.md) and
+[`reified`](reified-generics.md):
+
+```by
+class Container[in out T in (int, str, bytes)]: ...
+
+type Alias[T in (int, str)] = list[T]
+```
+
+there have to be at least two types (`invalid-type-variable-constraints`). `in` cannot be combined with a
+[bound range](bound-ranges.md)
+
+## difference from python
+
+in python `T: (int, str)` means constraints. in basedpython it is an upper bound, the
+[tuple type](tuple-types.md) `(int, str)`:
+
+```by
+# `T` is `int` or `str`
 def constrained[T in (int, str)](x: T) -> T: ...
 
-# a bound: T must be a subtype of tuple[int, str]
+# `T` is a tuple of an `int` and a `str`
 def bounded[T: (int, str)](x: T) -> T: ...
 ```
 
-### at least two members
+## older python versions
 
-a mapping of one leaves nothing to choose between, and python rejects it too:
-
-```by
-# error: [invalid-type-variable-constraints] TypeVar must have at least two constrained types
-def f[T in (int,)](): ...
-```
-
-### `in` is not a range
-
-a mapping is an unordered set, so it has no top to hang a
-[bound range](bound-ranges.md) from. the two forms are alternatives, not
-combinable
-
-## polyfill
-
-on targets below python 3.12 the mapping becomes a legacy `TypeVar` with
-positional constraint arguments:
+for a target before python 3.12 the output uses a `TypeVar`:
 
 ```python
-# generated for python < 3.12
 from typing import TypeVar
 _T = TypeVar("_T", int, str)
-def f(x: _T) -> _T: ...
+def f(x: _T) -> _T:
+    return x
 ```
 
-on 3.12+ the mapping keeps pep 695 syntax and becomes python's constraint
-tuple:
-
-```python
-# generated for python 3.12+
-def f[T: (int, str)](x: T) -> T: ...
-```
-
-that rewrite is the [pep 695 polyfill](polyfills.md) at work, not this feature
-
-## see also
-
-- [type parameter bound ranges](bound-ranges.md) — `T: Lower..Upper`, an
-    ordered interval rather than a set
-- [bounds on a variadic pack](pack-bounds.md) — `*Ts: *(int, str)`
-- [generics](generics.md)
+see also [bounds on a variadic pack](pack-bounds.md) and [generics](generics.md)

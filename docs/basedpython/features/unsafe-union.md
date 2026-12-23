@@ -1,23 +1,20 @@
 # unsafe unions
 
-`UnsafeUnion[A, B]` is a gradual type whose materializations are exactly `A` and
-`B`. it fuses a union with an intersection: a union on the way *in*, an
-intersection on the way *out*
+`UnsafeUnion[A, B]` is a type that is either `A` or `B`, where the type checker lets you use it as both:
 
 ```by
 from ty_extensions import UnsafeUnion
 
 def f(a: UnsafeUnion[int, str]):
-    a.imag    # ok — `int` has it
-    a.upper() # ok — `str` has it
+    a.imag     # ok, `int` has it
+    a.upper()  # ok, `str` has it
 
-f(1)   # ok
-f("s") # ok
+f(1)    # ok
+f("s")  # ok
 ```
 
-it is `Any` restricted to a finite menu. because the menu is finite, the type
-still rejects things: `UnsafeUnion[int, str]` is not assignable to `bytes`, and a
-member that neither `int` nor `str` has is still an error
+it is less strict than `A | B`, and stricter than [`dynamic`](dynamic.md). an operation that none of the types support is
+still an error:
 
 ```by
 from ty_extensions import UnsafeUnion
@@ -25,30 +22,22 @@ from ty_extensions import UnsafeUnion
 def takes_bytes(x: bytes): ...
 
 def f(a: UnsafeUnion[int, str]):
-    takes_bytes(a)   # error — neither materialization is a `bytes`
-    a.nonexistent    # error — no materialization has it
+    takes_bytes(a)  # error
+    a.nonexistent   # error
 ```
 
-## the two faces
+## assignability
 
-- **in** (target position) it behaves as `A | B`: every materialization is a
-    valid thing to store, so it accepts whatever the plain union accepts
-- **out** (source position) it behaves as an intersection: the value *is* one of
-    its materializations, so it goes wherever any single materialization can go,
-    and offers the members of all of them
+- a value can be assigned to `UnsafeUnion[A, B]` when it can be assigned to `A | B`
+- an `UnsafeUnion[A, B]` can be assigned to a type when `A` or `B` can be
 
-neither face is a subtype relation. like every gradual type, an unsafe union is a
-subtype only of `object`. its top materialization is `A | B` and its bottom
-materialization is `A & B`
-
-it is disjoint from a type only when *every* materialization is:
-`UnsafeUnion[int, str]` overlaps `int`, and is disjoint from `None`
+a test that cannot be true for any of the types, such as `a is None` above, is reported as
+[`non-overlapping-type-test`](identity-swap.md#a-test-that-can-never-hold)
 
 ## where it comes from
 
-writing `UnsafeUnion[...]` by hand is rare. the type exists mainly because ty
-infers it for an overload call that stays ambiguous because an argument is
-[`dynamic`](dynamic.md)
+the type checker infers it for a call of an overloaded function, when a [`dynamic`](dynamic.md) argument matches more
+than one overload:
 
 ```by
 from typing import overload
@@ -64,28 +53,19 @@ def m(a: dynamic):
     reveal_type(f(a))  # UnsafeUnion[int, str]
 ```
 
-[step 5 of the overload call evaluation algorithm][overloads] says such a call
-evaluates to `Any`, throwing away everything we know. the call can only return an
-`int` or a `str`, and that is exactly what an unsafe union describes — so the
-result stays usable as either, while a `bytes` is still rejected
+in the [typing specification][overloads] the result of this call is `Any`
 
-the same applies to an overloaded constructor whose `__new__` can return
-something other than an instance of the class, and to a metaclass `__call__`
+the same goes for a class with an overloaded `__new__`
 
 ## simplification
 
-a menu of one is not a choice, and nested menus flatten:
+| type                                        | is the same as                 |
+| ------------------------------------------- | ------------------------------ |
+| `UnsafeUnion[int, int]`                     | `int`                          |
+| `UnsafeUnion[int, UnsafeUnion[str, bytes]]` | `UnsafeUnion[int, str, bytes]` |
+| `UnsafeUnion[int, Any]`                     | `Any`                          |
+| `UnsafeUnion[int, Never]`                   | `int`                          |
 
-```by
-UnsafeUnion[int, int]                    # int
-UnsafeUnion[int, UnsafeUnion[str, bytes]] # UnsafeUnion[int, str, bytes]
-```
-
-the order of the menu does not matter: `UnsafeUnion[int, str]` and
-`UnsafeUnion[str, int]` are the same type
-
-a materialization that admits every type swallows the menu, so
-`UnsafeUnion[int, Any]` is just `Any`. `Never` is uninhabited and contributes no
-values to choose from, so `UnsafeUnion[int, Never]` is `int`
+the order does not matter
 
 [overloads]: https://typing.python.org/en/latest/spec/overload.html#overload-call-evaluation

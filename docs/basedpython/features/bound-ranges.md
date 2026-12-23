@@ -140,4 +140,4 @@ or, when the [`Generic[...]` polyfill](generics.md) applies, to
 - [generics](generics.md): the type parameter forms
 - [bounds on a variadic pack](pack-bounds.md): what a bound means on a `*Ts` or `**Kwargs`
 - [type mappings](type-mappings.md): `T in (int, str)`
-- [typevar variance keywords](variance.md)
+- [variance](variance.md)

@@ -1,14 +1,8 @@
 # modules checked against their stubs
 
-a module with a stub beside it (`.pyi` or `.byi`, a `foo-stubs` package, or the
-standard library's own stubs) is typed by the stub wherever it is imported, so the
-stub is what the module promises its users. basedpython holds the module's own
-body to that promise, in `.py` and `.by` files alike
-
-## what the stub declares, the body is checked against
-
-a parameter, a return type, a module variable or a class attribute the module
-leaves unannotated takes the type the stub declares for it:
+when a module has a stub, the module's own code is checked against it. this applies to a `.pyi` or
+`.byi` file beside the module, a `foo-stubs` package, and the standard library's stubs, and to `.py`
+and `.by` modules:
 
 ```python
 # shapes.pyi
@@ -36,42 +30,37 @@ class Square:
         return square
 ```
 
-- a function the stub overloads is the implementation of every overload, as an
-    implementation written beside its overloads is: a parameter takes the union of
-    what the overloads say, and so does the return type
-- of a `sys.version_info` or `sys.platform` branch in the stub, the one that runs
-    is read
-- an annotation the module writes is what its body is checked against. where it
-    disagrees with the stub, that is reported as below
-- the stub's types are read in the module's terms. a class the stub defines is the
-    module's class of the same name (above, `scale` returns the module's `Square`),
-    `Self` in a stub method is the module's method's, a type variable a stub
-    function binds makes the module's function generic over it, and one a stub class
-    binds is the module's class's type parameter in the same place
-- a type naming something only the stub has is not carried over: a class the
-    module doesn't define, a type variable of a class the module doesn't make
-    generic, an enum member or a `NewType` of the stub's own
+code that imports the module uses the types of the stub, as usual
 
-importers see the stub as they always did; nothing here changes what they read
+## unannotated code
 
-the editor's `stubTypes` hints show the stub's annotations where the module leaves
-them out, and say exactly what the checker reads there
+a parameter, return type, module variable or class attribute without an annotation has the type that
+the stub declares:
 
-## where the module and its stub disagree
+- for an overloaded function, a parameter has the union of its types in the overloads, and so does the
+    return type
+- where the stub has a branch on `sys.version_info` or `sys.platform`, the branch that applies is used
+- a class or type parameter of the stub becomes the one with the same name or position in the module. in
+    the example, `scale` returns the `Square` of `shapes.py`
+- a type that refers to something that only exists in the stub is not used
 
-| rule                          | default | reports                                                                                               |
-| ----------------------------- | ------- | ----------------------------------------------------------------------------------------------------- |
-| `missing-runtime-member`      | warn    | a member the stub declares and the module (or class) lacks                                            |
-| `incompatible-stub-signature` | error   | a call the stub accepts that the function can't take, or an annotation that disagrees with the stub's |
-| `incompatible-stub-attribute` | error   | a variable annotated with another type than the stub's                                                |
-| `incompatible-stub-bases`     | error   | a class that doesn't inherit from a base the stub lists                                               |
-| `missing-stub-member`         | off     | a public member of the module the stub leaves out                                                     |
+an annotation in the module takes priority over the stub, and is compared with it
 
-a member the stub declares only for a type checker is not expected of the module:
-private names, anything `@type_check_only`, type variables, type aliases,
-`__all__`, and a `__getattr__` that says the stub lists only some attributes. nor is anything a module- or class-level `__getattr__` could supply, or
-a member a class inherits. `missing-runtime-member` offers to write the member in
-as the stub declares it
+an editor can show the types as [inlay hints](editor.md) (`stubTypes`)
 
-`missing-stub-member` is off because a stub often describes only the supported
-part of a module; turn it on for a module whose stub is meant to be complete
+## differences from the stub
+
+| rule                          | default | reports                                                                                                  |
+| ----------------------------- | ------- | -------------------------------------------------------------------------------------------------------- |
+| `missing-runtime-member`      | warn    | a member of the stub that the module or class does not have                                              |
+| `incompatible-stub-signature` | error   | a call that the stub accepts and the function does not, or an annotation that is different from the stub |
+| `incompatible-stub-attribute` | error   | a variable with a different type than in the stub                                                        |
+| `incompatible-stub-bases`     | error   | a class that does not inherit from a base that it has in the stub                                        |
+| `missing-stub-member`         | off     | a public member of the module that the stub does not have                                                |
+
+`missing-runtime-member` has a fix that adds the member. it does not report:
+
+- private names, type variables, type aliases, `__all__`, and anything marked `@type_check_only`
+- a member that a `__getattr__` could provide, or that a class inherits
+
+turn on `missing-stub-member` for a module whose stub is meant to be complete

@@ -1,276 +1,157 @@
 # sound types
 
-python's [gradual guarantee] requires a type checker to fall back to a gradual type
-(`Any` / `Unknown`) whenever an annotation is missing, even when a precise type could be
-inferred. adding annotations must never introduce new errors, so an unannotated symbol has to
-accept anything
-
-in a fully typed project that trade is all cost and no benefit. it forces an annotation to be
-written for something the checker already knows, and it silently swallows real mistakes
+when an annotation is missing, the type checker infers a precise type instead of falling back to
+`Any` or `Unknown`:
 
 ```python
 def f(a=1):
     ...
-f("nonsense")  # error: `a` is declared `int`
+
+f("nonsense")  # error: `a` is an `int`
 ```
 
-basedpython deliberately breaks the gradual guarantee and uses the precise type instead. this is
-`analysis.sound-types`, which is on under the default [type checking
-preset](../configuration.md#the-preset) and off under `ty-compatible`
+this breaks python's [gradual guarantee], which says that unannotated code should not cause type
+errors
+
+an annotation always takes priority over an inferred type
+
+## options
+
+three options control this. all of them are on by default, and off under the `ty-compatible`
+[type checking preset](../configuration.md#the-preset):
+
+| option                         | infers                                                    |
+| ------------------------------ | --------------------------------------------------------- |
+| `infer-unannotated-signatures` | the types of unannotated parameters                       |
+| `return-type-inference`        | return types. the values are `"always"` and `"never"`     |
+| `sound-types`                  | the element type of an empty collection literal (`Never`) |
+
+`sound-types = true` turns the other two on as well, unless they are set. `sound-types = false` does
+not turn them off:
 
 ```toml
-[analysis]
-# fall back to a gradual type wherever an annotation is missing
-sound-types = false
-```
-
-an explicit annotation always wins over anything inferred by this option
-
-recovering parameter types and return types are options of their own,
-`analysis.infer-unannotated-signatures` and `analysis.return-type-inference`. `sound-types = true`
-turns them on unless they are written out, so either can be kept off with the rest of
-`sound-types` on. `sound-types = false` turns nothing off: under the default preset both stay on
-until they are set themselves
-
-```toml
-[analysis]
+[tool.basedpython.analysis]
 # a function without a return annotation returns `Unknown`
 return-type-inference = "never"
 ```
 
-## per-module configuration
+### per module
 
-the option is resolved per module, so a project migrating from a gradual checker can turn it off
-and adopt it a directory at a time
+the options can be set for a part of a project with an override. this turns them off everywhere
+except in `src/core`:
 
 ```toml
-[analysis]
+[tool.basedpython.analysis]
 sound-types = false
 infer-unannotated-signatures = false
 return-type-inference = "never"
 
-[[overrides]]
+[[tool.basedpython.overrides]]
 include = ["src/core/**"]
 
-[overrides.analysis]
+[tool.basedpython.overrides.analysis]
 sound-types = true
 ```
 
-the override's `sound-types = true` turns both options back on for `src/core`, as an override takes
-precedence over the top-level table
-
-the rule is that **the module declaring a construct governs how that construct's types are
-inferred**, and consumers see the result whatever their own setting is. so a sound module's
-signatures stay precise when a gradual module imports them
+the settings of the module that declares a function are used, wherever it is called from:
 
 ```python
-# src/core/lib.py  — sound
-def f(a=1) -> None: ...
+# src/core/lib.py
+def f(a=1): ...
 
-# src/legacy/main.py  — gradual
-from src.core.lib import f
-f("wrong")  # error: `f` is declared in a sound module, so its signature is precise here too
+# src/legacy/main.py
+from core.lib import f
+f("wrong")  # error: `f` is declared in `src/core`
 ```
 
-and the reverse holds: a sound module importing a gradual one does not retroactively tighten it
-
-```python
-# src/legacy/lib.py  — gradual
-def g(a=1) -> None: ...
-
-# src/core/main.py  — sound
-from src.legacy.lib import g
-g("fine")  # no error: `g` is declared in a gradual module
-```
-
-this applies uniformly. a parameter default, an inherited override signature and a `ClassVar` are
-governed by the module that declares them; a lambda or a collection literal by the module it is
-written in; and a call's type-variable solution by the module declaring the callable, so a sound
-module never re-interprets a gradual module's generics
+a function declared in `src/legacy` is not checked in this way, even when `src/core` calls it
 
 ## unannotated parameters
 
-an unannotated parameter is not "some fixed type the checker failed to learn": it is a hole the call
-site fills. so it opens an anonymous type parameter named after it — the same hole `some` spells by
-hand — bounded by everything the function requires of it
-
-naming the hole is what keeps what goes in connected to what comes back out. an unannotated identity
-function really is one
+an unannotated parameter gets a type parameter of its own, as if it was written with
+[`some`](some-parameters.md). this connects the return type to the argument:
 
 ```python
 def ident(x):
     return x
 
-reveal_type(ident)        # def ident(x) -> x
-reveal_type(ident(1))     # Literal[1]
+reveal_type(ident)     # def ident(x) -> x
+reveal_type(ident(1))  # Literal[1]
 ```
 
-requirements come from three places, and the bound is their intersection. with none of them the
-bound is gradual, which is exactly the `Unknown` an unannotated parameter has always had
+its bound is inferred from the default value, from how the body uses it, and from an `assert`. when
+none of them gives a bound, the parameter accepts anything
+
+in a `.by` file the inferred bound is shown as an [inline protocol](inline-protocol.md). the comments
+below show the signature that `reveal_type` prints there
 
 ### a default value
 
-a default is a sample of what belongs there, so it bounds the hole by its promoted type — and
-becomes the hole's [PEP 696] default, so a call that omits the argument still names a type
-
-`None` is the exception, and it is the common one. it is the sentinel every optional parameter is
-spelled with — it says the argument may be left out, not that `None` is the kind of thing that
-belongs there — so it bounds nothing, and `def f(x=None)` still accepts whatever the body allows
+the parameter has the type of its default value:
 
 ```python
 def f(a=1):
-    reveal_type(a)  # a@f
+    return a
 
-reveal_type(f())    # Literal[1]
-reveal_type(f(2))   # Literal[2]
-f("x")              # error: invalid-argument-type
+reveal_type(f())   # Literal[1]
+reveal_type(f(2))  # Literal[2]
+f("x")             # error: invalid-argument-type
 ```
 
-lambdas take the default's promoted type directly rather than opening a hole. a lambda body is a
-single expression, so there is nothing else for the analysis below to read
+- a default of `None` gives no bound, because it usually means that the argument can be left out
+- a default of `[]`, `{}` or `()` only accepts an empty collection, so annotate the parameter
+- a lambda parameter has the type of its default too: `lambda a=1: a` only accepts an `int`. where
+    a callable type is expected, the type comes from there instead
 
-```python
-g = lambda a=1: a
-g("x")    # error: invalid-argument-type
-```
+### how the body uses it
 
-a `Callable` type context still takes priority over the default
+an attribute that the body reads has to exist on the argument, and a method that it calls has to
+accept the same arguments:
 
-```python
-cb: Callable[[str], str] = lambda a="s": a  # `a` is `str`
-```
-
-### what the body does with it
-
-a member the body reads is a member the argument has to have, and a method it calls has to be
-callable the same way — same arity, same keywords. a member that is only read is read-only, so an
-argument whose own attribute is typed more precisely still fits
-
-```python
+```by
 def f(x):
     x.foo()
     return 1
-# def f(x: some protocol(def foo(self, /) -> object)) -> 1
+# def f(x: some protocol(def foo(self, /) -> Unknown)) -> 1
 ```
 
-a synthesized bound is spelled as the [inline protocol](inline-protocol.md) that would declare it,
-so the recovered signature is something you could have written by hand
+operators, subscripts, iteration and calls of the parameter itself are included:
 
-an operator, a subscript, iteration and calling the parameter itself are members like any other,
-so each of those is a requirement too
-
-```python
+```by
 def f(s):
     a = s.rstrip("\r\n")
     b = s[:5]
-# def f(s: some protocol(def __getitem__(self, slice[None, 5, None], /) -> Unknown; def rstrip(self, str, /) -> object))
-```
+# def f(s: some protocol(def __getitem__(self, slice[None, 5, None], /) -> Unknown; def rstrip(self, str, /) -> Unknown))
 
-iterating asks for two members at once — `__iter__`, and a `__next__` on whatever that hands back —
-so what a loop body does with the loop variable is a requirement on what the argument *yields*
-
-```python
 def total(xs):
     for x in xs:
         x.bit_length()
-# def total(xs: some protocol(def __iter__(self, /) -> protocol(def __next__(self, /) -> protocol(def bit_length(self, /) -> object))))
+# def total(xs: some protocol(def __iter__(self, /) -> protocol(def __next__(self, /) -> protocol(def bit_length(self, /) -> Unknown))))
 ```
 
-only the *left* operand of a binary operation carries the requirement. python reaches the right
-operand's reflected dunder only when the left one returns `NotImplemented`, and which of the two an
-operation takes is decided by the argument, so `2 * x` asks nothing of `x` — see
-[a bound has to type the body it came from](#a-bound-has-to-type-the-body-it-came-from) for what
-that then means for `x`
+so are values that are passed on, assigned to an annotated variable, or returned from a function
+with a return annotation:
 
-a member the body reached this way reads back as `Unknown` rather than `object`, because recording
-a requirement is about what the *call site* has to supply and it should not change what the body
-itself reads. so does a member the body named: the requirement is that it **exist**, and nothing
-about naming it says what it holds. `object` would not describe such a value, it would forbid every
-use of it — and that claim travels, because a member's type becomes the recovered return type of the
-function that read it
-
-a parameter the argument is forwarded into is a requirement too
-
-```python
-def takes_int(a: int) -> None: ...
+```by
+def takes_int(a: int): ...
 
 def f(x):
     takes_int(x)
+# def f(x: some int)
 
-f("a")  # error: invalid-argument-type
-```
-
-and reading a value into somewhere that says what it holds is a requirement on that value. an
-annotated assignment, a call argument and a declared return type are all such places, and each of
-them constrains whichever value was read into it — a member, or the parameter itself
-
-```python
-def f(x):
+def g(x):
     a: int = x.foo()
     return x
-# def f(x: some protocol(def foo(self, /) -> int)) -> x
+# def g(x: some protocol(def foo(self, /) -> int)) -> x
 
-def g(x) -> str:
+def h(x) -> str:
     return x
-# def g(x: some str) -> str
+# def h(x: some str) -> str
 ```
 
-an *inferred* return type is not one of them: it is read off the body, so it cannot also constrain
-it. with nothing to say what a member holds, it only has to exist, and its value is `object`
+### an `assert`
 
-what the body does with a member's value is a requirement on that member too, however deep it goes
-
-```python
-def f(x):
-    a = x.foo()
-    b = a.foo()
-    assert b is int
-# def f(x: some protocol(def foo(self, /) -> protocol(def foo(self, /) -> int)))
-```
-
-uses are recognised by *type*, not by spelling: a name that was reassigned, or narrowed, is no
-longer the parameter, and what happens to it afterwards says nothing about the argument. a local
-that a member's value was given to is read the same way: a name bound more than once cannot stand
-for one value, and a use under a narrowing is about something narrower than the value it was bound
-to
-
-saying nothing is not the same as costing nothing. a narrowed *parameter* still carries the hole, so
-the body goes on being checked against whatever bound the rest of it recovers — through a use no
-requirement was ever built from, which is what
-[a bound has to type the body it came from](#a-bound-has-to-type-the-body-it-came-from) rules out. so
-a use like that takes the recovered bound away, exactly as the unnarrowed form of it would
-
-```python
-def bits(x):
-    x.bit_length()
-    if x:
-        return 2 * x
-    return 0
-# def bits(x)
-```
-
-a narrowing the bound already implies is not one of these, which is what keeps the `assert` below
-working. once `int` is `x`'s bound, `x` narrowed to an `int` *is* the hole, so the uses under such an
-`assert` are recorded like any other — and what they record is then checked against the very bound
-the `assert` put there
-
-a parameter its own body rebinds keeps nothing at all, for the same reason. the reads above the
-rebinding are not enough on their own: walking a linked structure asks only that the argument have
-the member it walks along, so the rebinding lands on that member — whose value nothing described —
-and the walk's next step would fail against the signature the function itself produced
-
-```python
-def deepest(tb):
-    if tb.tb_next:
-        tb = tb.tb_next
-    return tb.tb_frame
-# def deepest(tb)
-```
-
-### an `assert` at the top of the body
-
-an `assert` there holds for every call that returns normally, so it is the author saying what they
-were prepared to accept
+an `assert` at the top level of the body gives a bound. a test in an `if` does not:
 
 ```python
 def f(x):
@@ -280,110 +161,64 @@ def f(x):
 f("a")  # error: invalid-argument-type
 ```
 
-the same test inside an `if` says nothing — the author plainly meant the other branch to be
-reachable
+### uses that give no bound
 
-### a bound has to type the body it came from
+these uses are ignored:
 
-every requirement above is read off the body, so the body is checked against the bound they add up
-to. that makes one thing non-negotiable: a bound that the body's *own* code would fail against is
-worse than no bound at all, because it makes the checker report an error in the very function it
-claims to have understood
+- `in`, `await`, `async for`, `with`, `raise`, `match`, `del x.a`, and assigning to an attribute
+- a call with unpacked arguments, `x.foo(*args)`
+- passing the parameter to a function whose own parameter is unannotated
+- a use where the parameter has been narrowed, for example by an `if`
+- a use where any object is accepted, such as `print(x)`, `f"{x}"` or `if x`
 
-so a use the analysis cannot state does not get passed over — it takes the bound away
+the parameter accepts anything when:
 
-```python
-def area(r):
-    a = r.bit_length()
-    return 2 * r
-# def area(r)
-```
+- it is assigned to in the body
 
-reading `r.bit_length()` on its own asks for a protocol. `2 * r` two lines later is exactly what such
-a protocol cannot answer: python reaches `r`'s reflected dunder only when `int.__mul__` returns
-`NotImplemented`, and which of the two routes an operation takes is decided by the argument, so there
-is nothing here to ask of `r`. keeping the protocol would make `area`'s own body stop compiling
-against `area`'s own signature, so the protocol goes
+- it is the right operand of an operator, as in `2 * r`, even if there are other uses. python calls
+    a method of `r` only when the left operand does not support the operation, so the type of `r` is
+    not known:
 
-the same rule applies one member deep: a use nothing can be said about takes away only the value it
-is about. `x.foo` still has to be there, and still has to be callable the way the body called it
+    ```python
+    def area(r):
+        a = r.bit_length()
+        return 2 * r
+    # def area(r)
+    ```
 
-```python
-def held(x):
-    return 1 + x.foo()
-# def held(x: some protocol(def foo(self, /) -> Unknown))
-```
+- its uses contradict each other, such as assigning it to both an `int` and a `str`
 
-### what is left out
-
-the uses that cannot be stated are the ones where python's own answer is a disjunction, or a shape an
-inline protocol has no way to write:
-
-- an operand on the *right* of an operation whose left operand does not take anything, as above
-- `in`, which runs through `__contains__`, `__iter__` *or* `__getitem__` on the container
-- `await`, `async for`, `with`, `raise`, `del x.a`, `match`, and `**x` in a call
-- writing a member rather than reading one — `x.a = 1`
-- a call whose arguments are splatted, since no fixed parameter list says how many there are
-- an argument whose parameter cannot be worked out, or is one this cannot write down
-- anything at all written on a name a test narrowed, unless the position takes anything: the branch
-    was written because the author meant the other one to be reachable, so holding every argument to
-    what this one does would reject the very calls the test exists for
-
-the other side of that rule is what keeps most code unaffected: wherever a position accepts `object`
-it accepts whatever bound the body recovers, so nothing has to be recorded and nothing is lost.
-printing a value, formatting one, reading one for its truth, looking a key up in a mapping and
-`"%s" % x` are all positions like that
-
-a forwarded type that mentions a type variable is left out too: it is bound to the callee's own
-scope, and the same rule stops two functions that forward into each other from each defining the
-other
-
-a value the body reached *through* a parameter is left out on the same grounds. reading a member
-off one leaves the shape this analysis invented for that member, so requiring a method to accept it
-would be requiring something of the very type being written
-
-```python
-class Inner:
-    def b(self, other: int) -> None: ...
-
-class Outer:
-    a: Inner
-
-def f(x):
-    x.a.b(x.a)
-
-f(Outer())  # ok — nothing was required of `b`'s parameter
-```
-
-requirements that cannot all hold fall back to gradual as well. a bound of `Never` would report the
-contradiction at every call site and never where it lives
+when the body calls a method with a different number of arguments in different places, the method
+only has to exist
 
 ## unannotated return types
 
-a function with no return annotation returns what its body returns: the union of every `return`
-expression that can be reached, plus `None` when control can also fall off the end
+the return type is the union of the types that the body returns, and `None` if the end of the body
+can be reached:
 
 ```python
 def f():
     return 1
 
-reveal_type(f())    # Literal[1]
+reveal_type(f())  # Literal[1]
 ```
 
-a body with nothing in it — a stub, a protocol member, an `abstractmethod` — returns `None`, which
-is what running it would do. a body that always raises returns `Never`
+- an empty body returns `None`. this includes stubs, protocol members and abstract methods
 
-```python
-class X(Protocol):
-    def f(self): ...   # (self) -> None
-```
+- a body that never finishes returns `Never`: it always raises, loops forever, or calls a function
+    that returns `Never`
 
-a statement that calls a function which returns `Never` ends the flow, as a call to a `NoReturn`
-function does, and the code after it is unreachable — wherever in the statement the call is made, as
-long as the statement certainly makes it (see [unreachable code](editor.md#unreachable-code)). a
-function returns `Never` when no path through its body reaches a `return` or its end without
-passing a `raise`, a loop that never exits, or a call that cannot return either. a function that only ever calls itself never returns, since each
-call makes another until `RecursionError`
+- a generator returns a `GeneratorType`. the send type is `Unknown`:
+
+    ```python
+    def gen():
+        yield 1
+        return "done"
+
+    reveal_type(gen())  # GeneratorType[Literal[1], Unknown, Literal["done"]]
+    ```
+
+the code after a call that returns `Never` is [unreachable](editor.md#unreachable-code):
 
 ```python
 import sys
@@ -392,28 +227,11 @@ def die():
     sys.exit(1)
 
 def f() -> int:
-    die()           # no `invalid-return-type`: the end of `f` is unreachable
+    die()  # ok, the end of `f` cannot be reached
 ```
 
-a call that cannot return ends the flow inside a larger expression too, so a `return` whose value
-never finishes evaluating, such as `return sys.exit(1)`, is never reached, and the function returns
-`Never` as one that exits before its `return` does
-
-a generator returns a generator: its `yield` expressions supply the yield type and its `return`
-statements the third type argument. the send type is the one thing the body does not determine, so
-it stays gradual
-
-```python
-def gen():
-    yield 1
-    return "done"
-
-reveal_type(gen())  # GeneratorType[Literal[1], Unknown, Literal["done"]]
-```
-
-a function that calls itself is read from the returns that do not recurse, so `fact` below returns
-`int`. a body that wraps its *own* result has no type it settles on — each reading is a constructor
-deeper than the last — and the part that grows is marked `Divergent` rather than chased
+the return type of a recursive function comes from the calls that do not recurse. when a function
+wraps its own result, the part that repeats is shown as `Divergent`:
 
 ```python
 def fact(n: int):
@@ -421,7 +239,7 @@ def fact(n: int):
         return 1
     return n * fact(n - 1)
 
-reveal_type(fact(5))    # int
+reveal_type(fact(5))  # int
 
 def recur(a):
     return [recur(b) for b in a]
@@ -429,10 +247,8 @@ def recur(a):
 reveal_type(recur([]))  # list[Divergent]
 ```
 
-a class or function the body defines is a new object every time the function runs, so the return
-type does not name that one object. a returned class is a `type[C]`, which keeps its members; a
-returned function is a callable with its signature. an instance of a class the body defines is not
-one object either, so it is returned as itself
+a class declared in the function is returned as `type[C]`, because it is a new class each time the
+function runs:
 
 ```python
 def make():
@@ -445,10 +261,38 @@ reveal_type(make() is make())  # bool
 reveal_type(make()())          # Point
 ```
 
-### what a test established about a value's members
+the return type can refer to a parameter:
 
-a value that isn't what is expected of it counts what the flow settled about its members, so under a
-test it can stand where those members are all that is asked:
+```by
+def f(x="asdf"):
+    return x.startswith("foo")
+
+reveal_type(f)            # def f(x: some str = "asdf") -> x.startswith("foo")
+reveal_type(f("foobar"))  # True
+```
+
+a function that returns a test of its argument is inferred as a [type guard](type-is.md)
+
+### narrowed attributes
+
+when an attribute of the returned value has been narrowed, the return type includes it:
+
+```by
+class Config:
+    debug: object
+
+def checked(c: Config):
+    assert isinstance(c.debug, bool)
+    return c
+# def checked(c: Config) -> Config & protocol(let debug: bool)
+
+reveal_type(checked(Config()).debug)  # bool
+```
+
+the narrowing has to apply where the value is returned. assigning to the attribute first removes it
+as with any narrowing of an attribute, a later change to the attribute is not noticed
+
+a narrowed attribute also counts when the value is used as a protocol:
 
 ```by
 protocol HasCount:
@@ -459,114 +303,49 @@ class Row:
 
 def f(row: Row):
     if row.count is int:
-        counted: HasCount = row
+        counted: HasCount = row  # ok
 ```
 
-the claim is what reading the member gives, so a protocol that can also write the member is still
-refused
+this does not work for a protocol that can write the attribute
 
-### what the body established about what it returns
+### redundant `-> None`
 
-a return type is a summary of the function, so it carries what the body settled about the value it
-hands back — including what narrowing settled about that value's *members*, which is otherwise left
-behind on the places it was established on
-
-```by
-class Config:
-    debug: object
-
-def checked(c: Config):
-    assert isinstance(c.debug, bool)
-    return c
-# def checked(c: Config) -> Config & protocol(debug: bool)
-
-reveal_type(checked(Config()).debug)  # bool
-```
-
-(the `protocol(...)` spelling is basedpython's; in a `.py` file the same type reads back as
-`Config & <Protocol with members 'debug'>`)
-
-the claim is a read-only one: it says what reading the member gives, which is all the narrowing
-established. it is exactly the narrowing that was in force where the value was handed back —
-writing to the member, or narrowing it on only one branch, leaves nothing to carry
-
-```by
-def rewritten(c: Config):
-    assert isinstance(c.debug, bool)
-    c.debug = "on"
-    return c
-# def rewritten(c: Config) -> Config
-```
-
-being the same claim, it rests on the same thing narrowing rests on: that nothing has changed the
-member since. a call that mutates it, a `@property` that returns something new each time, or a
-write through the returned value all leave the claim standing when it no longer holds — the same
-way they do for `assert isinstance(c.debug, bool)` followed by a read
-
-a returned *predicate* is summarised the same way, as a narrowing its callers can use — see
-[type narrowing predicates](type-is.md)
-
-### a written-out `-> None`
-
-because `None` is now what a `def` means when it says nothing, writing it out adds a word without
-adding information, and `redundant-return-annotation` says so
+a `-> None` annotation that does not change the return type is reported
+(`redundant-return-annotation`):
 
 ```python
 def f() -> None:  # warning: redundant `-> None`
     print("hi")
 ```
 
-the question is only ever whether deleting the two words changes anything. where the type would
-come from instead — the body, an overridden base, a sibling overload group — decides nothing, so
-what is left unreported is exactly the `def`s that would return something other than `None`
+it is not reported where the inferred type would be different:
 
 ```python
-def f() -> None:  # ok — the body returns `Never`
+def f() -> None:  # ok, it would be `Never`
     raise ValueError
 
-def g() -> None:  # ok — a generator returns a generator
-    yield 1
-```
-
-an override is the case where this is easiest to get wrong. deleting the annotation makes it
-inherit the base's return type, so whether `-> None` is redundant is decided by the base
-
-```python
 class Base:
     def m(self) -> int | None: ...
 
 class Sub(Base):
-    def m(self) -> None:  # ok — without it, `m` would return `int | None`
+    @override
+    def m(self) -> None:  # ok, it would be `int | None`
         print("hi")
 ```
 
-with neither `sound-types` nor `return-type-inference` on, nothing is reported: there
-`-> None` is load-bearing, since dropping it widens the return type to `Unknown`
-
-## a whole signature, recovered
-
-the two halves compose. because the parameter is named, the return type can refer back to it, and an
-unannotated body gets the signature it would have been given by hand
-
-```python
-def f(x="asdf"):
-    return x.startswith("foo")
-# def f(x: some str = "asdf") -> x.startswith("foo")
-
-reveal_type(f("foobar"))  # True
-```
+nothing is reported when `return-type-inference` is `"never"`
 
 ## unannotated overrides
 
-an unannotated method inherits the parameter and return types of the method it overrides. the
-lookup starts *after* the class itself — the same walk `super()` performs — so it finds what is
-being overridden rather than the method being defined
+a method that overrides another one inherits its parameter types and return type:
 
 ```python
 class Base:
-    def m(self, a: int, b: str = "x") -> bytes: ...
+    def m(self, a: int, b: str = "x") -> bytes:
+        return b""
 
 class Sub(Base):
+    @override
     def m(self, a, b="y"):
         reveal_type(a)  # int
         reveal_type(b)  # str
@@ -575,73 +354,36 @@ class Sub(Base):
 Sub().m("nope")  # error: invalid-argument-type
 ```
 
-`Protocol` members and `abstractmethod` declarations are ordinary base methods for this purpose.
-a pytest fixture method inherits no types, as pytest never calls it through the attribute: what it
-is passed and what it provides are its own (see [pytest support](../frameworks/pytest.md))
+`Protocol` members and abstract methods count as base methods. a [pytest](../frameworks/pytest.md)
+fixture method does not inherit types
 
-a method that overrides nothing falls back to the analysis above. which base parameter each
-parameter corresponds to, and when a base parameter's type is not inherited — one that mentions a
-type variable of the base method, such as `Self`, is bound to that method and copying it across
-would silently rebind it — is set out in [inherited parameter types](inherited-parameter-types.md)
+see [inherited parameter types](inherited-parameter-types.md) for how parameters are matched
 
 ## bare `ClassVar`
 
-a bare `ClassVar` uses its inferred type. without this, adding `ClassVar` — a strengthening of
-intent — would *degrade* the type relative to writing nothing at all
+a `ClassVar` without a type has the type of its value:
 
 ```python
 class C:
-    x: ClassVar = 1   # int   (was `Unknown | Literal[1]`)
-    y = 1             # int
+    x: ClassVar = 1  # int
 ```
 
-## empty collection literals
+## empty collections
 
-an empty collection literal has element type `Never`, so `first([])` solves `T` to `Never`
-instead of leaking `Unknown`. a non-empty literal is unaffected
+an empty collection literal has the element type `Never`, so for a `def first[T](x: list[T]) -> T`,
+the type of `first([])` is `Never`. see also
+[precise unsolved type variables](precise-unsolved-typevars.md)
 
-a type variable a call leaves *unsolved* is a separate matter, and is covered by
-[precise unsolved type variables](precise-unsolved-typevars.md), which is on by default
+## limitations
 
-## not covered
+these types are still gradual:
 
-these are known gradual-guarantee costs that `sound-types` does **not** currently address
-
-- **a use the body analysis cannot read** contributes nothing: `def f(x): return 1 in x` leaves `x`
-    gradual, because `in` runs through `__contains__`, `__iter__` *or* `__getitem__` and asking for
-    any one of the three would demand something the body never needed. an `async for`, a `with` and
-    an operation whose left operand is not the parameter are left out for the same kind of reason
-- **an operation gives way to what the program states**: where a default value, an `assert` or a
-    forwarded parameter type rules the operation out, the statement wins and the operation is
-    reported in the body where it lives rather than at every call site. `def g(x=0): x + "foo"` is
-    an error in `g`
-- **a call recorded twice needs one signature**: two calls of the same member union position by
-    position, so `m.group("a")` and `m.group("b")` ask for a `group` that takes `str`. two calls of
-    different *shape* would need an overload, which cannot be written here, so such a member
-    degrades to asking only that it exist and be callable
-- **a call site whose argument is itself an unsolved hole** is where most of the remaining noise
-    lives: the callee's requirement cannot be propagated onto the caller's own hole, because it is
-    a shape this analysis invented, so the forward is reported instead
-- **`*args` / `**kwargs` do not open a hole**: one type parameter cannot name a run of arguments, so
-    they stay `tuple[Unknown, ...]` / `dict[str, Unknown]`, and a `target(**kwargs)` forward is
-    entirely unchecked
-- **a lambda parameter does not open a hole**, so `lambda x: x` is not inferred as the identity
-    function the way `def` is
-- **unannotated function decorators erase the signature**: under `@deco` where `deco` is
-    unannotated, the decorated function becomes `Unknown` and its call sites go unchecked. ty already
-    preserves the decorated object through an unannotated *class* decorator; the function case should
-    follow
-- **singleton promotion in collection literals**: `[None]` is `list[None | Unknown]`. fluid
-    specializations now cover what this promotion was for
-- **implicit attribute collections across methods**: `self.items = []` in `__init__` plus
-    `self.items.append(v)` elsewhere gives `list[Unknown]`; fluid specializations stop at the scope
-    boundary
-- **`Any` from typeshed and third-party stubs** (`json.loads`) stays gradual
-
-## known rough edges
-
-- a collection default goes through literal promotion rather than the collection-literal path, so
-    `def g(a=[])` is `list[Unknown]` and `def h(a=())` is `tuple[()]`
+- `*args` and `**kwargs` without an annotation are `tuple[Unknown, ...]` and `dict[str, Unknown]`, and
+    a call that passes on `**kwargs` is not checked
+- a lambda parameter without a default
+- a function under an unannotated decorator that returns a `*args, **kwargs` wrapper is
+    `(...) -> Unknown`
+- `[None]` is `list[None | Unknown]`
+- a value that is `Any` in a stub, such as the result of `json.loads`
 
 [gradual guarantee]: https://typing.python.org/en/latest/spec/concepts.html#the-gradual-guarantee
-[pep 696]: https://peps.python.org/pep-0696/
