@@ -29,7 +29,9 @@ use crate::types::class::{
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::context_sensitive::for_each_candidate;
 use crate::types::dedicated::django;
-use crate::types::display::reads_as_negation;
+use crate::types::display::{
+    displays_as_bounded_paramspec, displays_pack_after_prefix, reads_as_negation,
+};
 use crate::types::enums::enum_metadata;
 use crate::types::extensions::{
     applicable_extensions, extension_can_apply, resolve_extension_member,
@@ -64,6 +66,7 @@ use itertools::{Either, Itertools};
 use ruff_db::files::{File, FileRange};
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
+use ruff_python_ast::helpers::TOP_PARAMETERS_FORM;
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, walk_expr};
 use ruff_python_ast::{self as ast, AnyNodeRef, name::Name};
 use ruff_python_stdlib::identifiers::is_mangled_private;
@@ -1631,6 +1634,14 @@ fn type_parameter_label<'db>(
     typevar: BoundTypeVarInstance<'db>,
 ) -> String {
     let instance = typevar.typevar(db);
+    if displays_as_bounded_paramspec(db, instance) {
+        let mut label = format!("{}: {TOP_PARAMETERS_FORM}", typevar.name(db));
+        if let Some(default) = typevar.default_type(db) {
+            // writing to a `String` cannot fail
+            let _ = write!(label, " = {}", default.display(db, env));
+        }
+        return label;
+    }
     let stars = if typevar.is_typevartuple(db) {
         "*"
     } else if typevar.is_paramspec(db) || typevar.is_keyword_variadic(db) {
@@ -1855,13 +1866,13 @@ fn displayed_parameters_for_signature<'db>(
             let mut displayed_parameters = Vec::new();
             let mut parameter_to_displayed_parameter_mapping = vec![None; parameters.len()];
 
-            // basedpython: a keyword-variadic pack after a prefix is displayed as one `**P`, and
-            // so is any pack with keyword-only parameters added after it, so its `*args` and
-            // `**kwargs` both map to that one displayed parameter. the added parameters are
-            // displayed between the two, where they are in the list
+            // basedpython: a pack after a prefix can be displayed as one `**P`, and any pack with
+            // keyword-only parameters added after it is, so its `*args` and `**kwargs` both map
+            // to that one displayed parameter. the added parameters are displayed between the
+            // two, where they are in the list
             let pack_tail = match parameters.kind() {
                 ParametersKind::Concatenate(ConcatenateTail::ParamSpec(typevar))
-                    if typevar.is_keyword_variadic(db) =>
+                    if displays_pack_after_prefix(db, typevar) =>
                 {
                     parameters
                         .as_paramspec_with_prefix()

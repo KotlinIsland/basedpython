@@ -125,6 +125,17 @@ def use(d: A[(int, *rest: str, **opts: bytes)]):
     reveal_type(d.get())  # revealed: (int, *rest: str, **opts: bytes) -> None
 ```
 
+## how a `ParamSpec` is displayed
+
+the bound is part of the declaration, as `[**P]` declares a keyword-variadic pack
+
+```by
+def f[P: (*: *, **: *)](fn: (int, **P) -> None): ...
+
+# revealed: def f[P: (*: *, **: *)](fn: (int, **P) -> None)
+reveal_type(f)
+```
+
 ## `(T1, …, **P) -> R` is `Callable[Concatenate[T1, …, P], R]`
 
 ```by
@@ -133,7 +144,7 @@ from typing import ParamSpec, Callable, Concatenate
 P = ParamSpec("P")
 
 def g(arrow: (str, int, **P) -> bool, callable: Callable[Concatenate[str, int, P], bool]):
-    reveal_type(arrow)  # revealed: (str, int, *args: *P, **kwargs: **P) -> bool
+    reveal_type(arrow)  # revealed: (str, int, **P) -> bool
     arrow = callable
     callable = arrow
 ```
@@ -152,7 +163,7 @@ def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: str) -> 
 def fetch(url: str, retries: int = 0) -> bytes:
     return b""
 
-reveal_type(traced)  # revealed: def traced[**P, R](fn: (**P) -> R) -> ((**P, context trace: str) -> R)
+reveal_type(traced)  # revealed: def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> ((**P, context trace: str) -> R)
 reveal_type(traced(fetch))  # revealed: (url: str, retries: int = 0, *, context trace: str) -> bytes
 
 def call():
@@ -406,7 +417,7 @@ h("x", 1)
 def f[Parameters: (*: *, **: *)](first: int, *args: *Parameters, **kwargs: **Parameters) -> None:
     ...
 
-reveal_type(f)  # revealed: def f[**Parameters](first: int, *args: *Parameters, **kwargs: **Parameters)
+reveal_type(f)  # revealed: def f[Parameters: (*: *, **: *)](first: int, **Parameters)
 ```
 
 ## `P.args` / `P.kwargs` is the python spelling
@@ -445,7 +456,7 @@ the parameters written after the pack of a callable type are
 ```by
 def c[P: (*: *, **: *)](*args: *P, x: int, **kwargs: **P) -> None: ...
 
-reveal_type(c)  # revealed: def c[**P](**P, x: int)
+reveal_type(c)  # revealed: def c[P: (*: *, **: *)](**P, x: int)
 ```
 
 PEP 612 has no such parameter list, so a `.py` file reports one

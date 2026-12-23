@@ -13,6 +13,7 @@ use ruff_db::files::FilePath;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::{line_index, source_text};
 use ruff_python_ast as ast;
+use ruff_python_ast::helpers::TOP_PARAMETERS_FORM;
 use ruff_python_ast::str::{Quote, TripleQuotes};
 use ruff_python_literal::escape::{AsciiEscape, UnicodeEscape};
 use ruff_python_stdlib::identifiers::is_identifier;
@@ -3848,7 +3849,8 @@ impl<'db> DisplayGenericContext<'_, 'db> {
             }
             f.set_invalid_type_annotation();
             let typevar = bound_typevar.typevar(self.db);
-            if typevar.is_parameter_pack(self.db) {
+            let is_bounded_paramspec = displays_as_bounded_paramspec(self.db, typevar);
+            if typevar.is_parameter_pack(self.db) && !is_bounded_paramspec {
                 f.write_str("**")?;
             } else if typevar.is_typevartuple(self.db) {
                 f.write_char('*')?;
@@ -3858,6 +3860,9 @@ impl<'db> DisplayGenericContext<'_, 'db> {
                 "{}",
                 typevar.name(self.db)
             )?;
+            if is_bounded_paramspec {
+                write!(f, ": {TOP_PARAMETERS_FORM}")?;
+            }
         }
         f.write_char(']')?;
 
@@ -4746,10 +4751,10 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
             };
 
         match self.parameters.kind() {
-            // basedpython: a keyword-variadic pack has no `*args`/`**kwargs` pair to stand for it,
-            // so it is spelled after its prefix as the callable arrow `(int, **P) -> R` spells it
+            // basedpython: a parameter pack is spelled after its prefix as the callable arrow
+            // `(int, **P) -> R` spells it
             ParametersKind::Concatenate(ConcatenateTail::ParamSpec(typevar))
-                if typevar.is_keyword_variadic(db)
+                if displays_pack_after_prefix(db, typevar)
                     && let Some((prefix, _)) = self.parameters.as_paramspec_with_prefix() =>
             {
                 display_parameters(self, f, prefix, arg_separator, false)?;
@@ -4833,6 +4838,27 @@ impl<'db> Parameter<'db> {
             settings,
         }
     }
+}
+
+/// basedpython: whether the declaration of `typevar` is displayed as `P: (*: *, **: *)`, the
+/// bound that declares a `ParamSpec`, as `**P` declares a keyword-variadic pack
+pub(crate) fn displays_as_bounded_paramspec<'db>(
+    db: &'db dyn Db,
+    typevar: TypeVarInstance<'db>,
+) -> bool {
+    basedpython_display_enabled() && typevar.is_paramspec(db)
+}
+
+/// basedpython: whether the parameter pack `typevar` is displayed after a prefix as one `**P`,
+/// rather than as the `*args` and `**kwargs` it is stored as.
+///
+/// Python has no spelling for a `ParamSpec` after a prefix but the pair, while a keyword-variadic
+/// pack has no pair to stand for it, so only a `ParamSpec` in python's display is the pair.
+pub(crate) fn displays_pack_after_prefix<'db>(
+    db: &'db dyn Db,
+    typevar: BoundTypeVarInstance<'db>,
+) -> bool {
+    basedpython_display_enabled() || typevar.is_keyword_variadic(db)
 }
 
 /// Whether a type writes its own leading star, as a parameter pack's half does in basedpython.

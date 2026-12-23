@@ -2003,6 +2003,32 @@ def ab(a: int, *, c: int):
         assert_eq!(active_signature.active_parameter, Some(1));
     }
 
+    /// a `ParamSpec` after a prefix is one `**P` parameter, which both of its halves are passed to
+    #[test]
+    fn signature_help_basedpython_prefixed_param_spec() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        def takes[P: (*: *, **: *)](f: (int, **P) -> None, *args: *P, **kwargs: **P) -> None:
+            f(1, *args, **kwargs<CURSOR>)
+        "#,
+            )
+            .build();
+
+        let result = test.signature_help().expect("Should have signature help");
+        let active_signature = &result.signatures[result.active_signature.unwrap_or(0)];
+
+        assert_eq!(active_signature.label, "(int, **P) -> None");
+        let labels: Vec<_> = active_signature
+            .parameters
+            .iter()
+            .map(|parameter| parameter.label.as_str())
+            .collect();
+        assert_eq!(labels, ["int", "**P"]);
+        assert_eq!(active_signature.active_parameter, Some(1));
+    }
+
     /// basedpython: inside the brackets of a generic, signature help shows its type parameters
     #[test]
     fn signature_help_subscript_type_parameters() {
@@ -2297,6 +2323,29 @@ def ab(a: int, *, c: int):
         L: bool..int
         ---------------------------------------------
         ");
+    }
+
+    /// a `ParamSpec` is written with the bound that declares it, as `**P` declares a pack
+    #[test]
+    fn signature_help_subscript_param_spec() {
+        let test = CursorTest::builder()
+            .source(
+                "main.by",
+                r#"
+        class A[P: (*: *, **: *) = (int,), R = int]
+
+        x: A[<CURSOR>]
+        "#,
+            )
+            .build();
+
+        let result = test.signature_help().expect("Should have signature help");
+        let labels: Vec<_> = result
+            .signatures
+            .iter()
+            .map(|signature| signature.label.as_str())
+            .collect();
+        assert_eq!(labels, ["A[P: (*: *, **: *) = (int,), R = int]"]);
     }
 
     /// a bound on each member of a pack, and a pack's default
