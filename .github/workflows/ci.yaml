@@ -75,6 +75,7 @@ jobs:
       # Flag that is raised when any code is changed
       # This is superset of the linter and formatter
       code: ${{ steps.check_code.outputs.changed }}
+      basedpython_docs: ${{ steps.check_basedpython_docs.outputs.changed }}
       # Flag that is set to "true" when a change could affect Hawk's analysis of Rust item visibility.
       hawk: ${{ steps.check_hawk.outputs.changed }}
       # Flag that is raised when any code that affects the fuzzer is changed
@@ -265,6 +266,17 @@ jobs:
             ':!docs/**' \
             ':!assets/**' \
           ; then
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check if the basedpython docs changed
+        id: check_basedpython_docs
+        env:
+          MERGE_BASE: ${{ steps.merge_base.outputs.sha }}
+        run: |
+          if git diff --quiet "${MERGE_BASE}...HEAD" -- ':docs/basedpython/**'; then
               echo "changed=false" >> "$GITHUB_OUTPUT"
           else
               echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -1767,6 +1779,35 @@ jobs:
       - name: "Build docs"
         run: uv run --no-sync zensical build --clean --strict
 
+  basedpython-docs-examples:
+    name: "basedpython docs examples"
+    runs-on: ubuntu-latest
+    needs: determine_changes
+    if: ${{ needs.determine_changes.outputs.code == 'true' || needs.determine_changes.outputs.basedpython_docs == 'true' || github.ref == 'refs/heads/main' }}
+    timeout-minutes: 60
+    env:
+      # the profile `cargo test (linux)` builds with, whose cache this restores
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ruff-linux-debug
+          save-if: false
+      - name: "Install Rust toolchain"
+        run: rustup show
+      - uses: $/.github/actions/setup-ruff-workspace
+        with:
+          enable-cache: "true"
+      - name: "Build by"
+        run: cargo build --bin by
+      - name: "Check the examples"
+        run: uv run --no-project scripts/check_docs_examples.py target/debug/by
+      - name: "Check the polyfills tables"
+        run: uv run --no-project scripts/generate_polyfills_docs.py target/debug/by
+
   check-formatter-instability-and-black-similarity:
     name: "formatter instabilities and black similarity"
     runs-on: ${{ github.repository == 'astral-sh/ruff' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
@@ -2226,6 +2267,7 @@ jobs:
       - prek
       - docs
       - basedpython-docs
+      - basedpython-docs-examples
       - python-package
     runs-on: ${{ github.repository == 'astral-sh/ruff' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     steps:

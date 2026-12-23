@@ -1,0 +1,1429 @@
+features/anonymous-functions.md example 3
+  5 warning[redundant-return-annotation]: handlers["click"] = def (event: Event) -> None:
+
+features/anonymous-named-tuple.md example 4
+  4 warning[unused-return-value]: take(("ada", 36))
+    not in the output: def take(p: _AnonNamedTuple_xxx) -> str:
+    not in the output: take(_AnonNamedTuple_xxx("ada", 36))
+
+features/anonymous-named-tuple.md example 7
+  1 error[ambiguous-conversion]: c: (age: int) | (year: int) = (36,)       # error: [ambiguous-conversion]
+
+features/attribute-types.md example 1
+ 11 Revealed type: `int`: reveal_type(b1.x)   # int
+ 12 Revealed type: `bool`: reveal_type(b2.x)   # bool
+
+features/attribute-types.md example 2
+  4 Revealed type: `Unknown`: reveal_type(get(A1(1)))     # int
+  5 Revealed type: `Unknown`: reveal_type(get(A2(True)))  # bool
+
+features/attribute-types.md example 8
+  2 error[missing-attribute]: x: T.a      # error: `T` has no attribute `a`
+
+features/attribute-types.md example 9
+ 11 Revealed type: `int | str`: reveal_type(t.a)    # int | str
+
+features/attribute-types.md example 10
+  2 Revealed type: `Unknown`: reveal_type(b.x)    # int
+
+features/attribute-types.md example 11
+    not in the output: x: int
+    not in the output: xs: list[int]
+    not in the output: type Alias[T: A1] = int
+
+features/block-scoping.md example 8
+  4 error[invalid-assignment]: width = len(line)  # error: read-only symbol `width` cannot be reassigned
+
+features/bound-ranges.md example 2
+  3 error[invalid-explicit-return]: return "a"   # error: expected `T`, found `"a"`
+
+features/bound-ranges.md example 4
+  6 error[invalid-type-arguments]: C[int]         # error: `int` does not satisfy lower bound `str`
+
+features/bound-ranges.md example 5
+  3 error[invalid-type-arguments]: C[object]   # error: `object` is not assignable to upper bound `str`
+
+features/bound-ranges.md example 6
+  3 error[invalid-argument-type]: return len(x)   # error: `T` is not `Sized`
+
+features/bound-ranges.md example 7
+  1 error[invalid-type-variable-default]: class C[T: str..object = int]: ...   # error: default `int` is not assignable from lower bound `str`
+  2 error[invalid-type-variable-default]: class D[T: str..str = object]: ...   # error: default `object` is not assignable to upper bound `str`
+
+features/bound-ranges.md example 10
+  1 error[invalid-type-variable-bound]: class C[T: int..(*: *, **: *)]: ...   # error: needs a plain upper bound
+
+features/bound-ranges.md example 11
+  1 error[invalid-type-variable-bound]: class C[T: object..str]: ...   # error: lower bound `object` is not assignable to upper bound `str`
+
+features/build-stamps.md example 1
+    does not transpile
+
+features/call-sites.md example 1
+    not in the output: _by_site_0 = CallSite("app.by", 6, 5, 6, 43, None, 0xf368934596d3fe01)
+
+features/call-sites.md example 5
+    not in the output: _by_site_of_pair = site
+    not in the output: return (state(0, site=_by_site_of_pair.at(_by_site_0)), state(1, site=_by_site_of_pair.at(_by_site_1)))
+
+features/callable.md example 13
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R: ...
+
+features/callable.md example 15
+  5 Revealed type: `1`: reveal_type(f(1))       # 1
+  6 Revealed type: `"a"`: reveal_type(f("a"))     # "a"
+
+features/callable.md example 16
+  8 Revealed type: `bytes`: reveal_type(p("x"))     # bytes
+  9 error[invalid-argument-type]: p(b"x")                 # error: `b"x"` does not satisfy the bound `str`
+  9 warning[unused-return-value]: p(b"x")                 # error: `b"x"` does not satisfy the bound `str`
+    not in the output: class _Callable_e16c0fa8(_ByProtocol):
+    not in the output: def __call__[T](self, t: "T") -> "T": ...
+    not in the output: f: _Callable_e16c0fa8 = identity
+
+features/cast.md example 2
+  2 error[unsound-cast]: b = a cast int  # error: cast from `object` to `int` is not a widening
+
+features/cast.md example 4
+  1 error[unsound-cast]: b = a cast int | str             # cast to int | str
+
+features/cast.md example 6
+  3 Revealed type: `int | None`: reveal_type(b)  # revealed: int | None
+
+features/character.md example 2
+  3 warning[unused-return-value]: len(flag)             # 2
+  7 warning[unused-return-value]: len(facepalm)             # 5
+
+features/character.md example 4
+  7 error[invalid-explicit-return]: return s[0]                # error: `s[0]` is a `str`
+
+features/character.md example 5
+  3 error[invalid-assignment]: b: Character = "ab"   # error: two grapheme clusters
+  4 error[invalid-assignment]: c: Character = ""     # error: empty
+
+features/character.md example 7
+  2 warning[iteration-over-character]: for x in c:  # warning: iteration over a `Character`
+
+features/class-pattern-star.md example 2
+  1 error[invalid-syntax]: case Line(*_, b)          # b reads the last position
+  2 error[invalid-syntax]: case Line(a, *_, b, c)    # b and c read the last two
+  3 error[invalid-syntax]: case Line(*_, a, *_, b)   # rejected: only one starred subpattern
+
+features/class-pattern-star.md example 3
+  1 error[invalid-syntax]: case Line(a, *_, mid=m)
+
+features/class-pattern-star.md example 4
+  1 error[invalid-syntax]: case Line(a, *_)
+    does not transpile
+
+features/class-pattern-star.md example 5
+  4 error[invalid-syntax]: case Variadic(a, *_, b)  # error: cannot place `*_`
+  4 error[too-many-positional-arguments]: case Variadic(a, *_, b)  # error: cannot place `*_`
+  4 warning[unused-return-value]: case Variadic(a, *_, b)  # error: cannot place `*_`
+
+features/conditions.md example 1
+  2 warning[overlapping-condition]: if not a or not name:  # two warnings, one per operand
+  2 warning[overlapping-condition]: if not a or not name:  # two warnings, one per operand
+
+features/conditions.md example 3
+  3 warning[overlapping-condition]: if not b: ...  # warning: `False` is always falsy, a `str` only sometimes
+
+features/context-parameters.md example 1
+  3 error[missing-context-argument]: f(1)                # error: no context value found for parameter `b`
+  7 error[ambiguous-context-argument]: f(3)                # error: `s1` and `s2` both match
+
+features/context-parameters.md example 8
+  4 error[invalid-assignment]: lost: (str) -> None = log  # error: nothing could pass `level`
+
+features/context-parameters.md example 11
+  5 error[missing-context-argument]: @deco               # error: `b` cannot be filled at a decoration
+
+features/context-parameters.md example 12
+  1 warning[redundant-return-annotation]: def f(context a: int) -> None: ...
+  2 warning[redundant-return-annotation]: def g(x: str, context a: int) -> None: ...
+  6 error[invalid-syntax]: f(⟨a=b⟩)
+  6 error[invalid-syntax]: f(⟨a=b⟩)
+  7 error[invalid-syntax]: g("y"⟨, a=b⟩)
+  7 error[invalid-syntax]: g("y"⟨, a=b⟩)
+  7 error[invalid-syntax]: g("y"⟨, a=b⟩)
+
+features/context-sensitive-resolution.md example 2
+  8 warning[redundant-return-annotation]: def paint(colour: Color) -> None: ...
+
+features/context-sensitive-resolution.md example 5
+  5 error[invalid-assignment]: a: Color = Red  # error: `Red` is the `int`, not `Color.Red`
+
+features/context-sensitive-resolution.md example 10
+  1 warning[redundant-return-annotation]: def f(pair: tuple[Color, Color]) -> None:
+
+features/context-sensitive-resolution.md example 11
+  6 error[invalid-match-pattern]: case nope:  # error: name capture `nope` makes remaining patterns unreachable
+
+features/context-sensitive-resolution.md example 12
+    not in the output: from enum import Enum, auto
+    not in the output: class Color(Enum):
+    not in the output: Red = auto()
+    not in the output: Green = auto()
+
+features/conversions.md example 1
+ 11 warning[redundant-return-annotation]: def report(temperature: Fahrenheit) -> None: ...
+
+features/conversions.md example 3
+  4 error[invalid-implicit-return-in-function-with-stub-body]: def __from__(cls, value: str) -> Self: ...
+  7 error[invalid-implicit-return-in-function-with-stub-body]: def __from__(cls, value: bytes) -> Self: ...
+
+features/conversions.md example 6
+  2 error[invalid-type-form]: def __of__(cls, value: int) -> Self: ...           # `1`
+  4 error[invalid-type-form]: def __of__(cls, value: None) -> Self: ...          # `None`
+  6 error[invalid-type-form]: def __of__(cls, value: list[*]) -> Self: ...       # any list display
+  8 error[invalid-type-form]: def __of__(cls, value: list[int | str]) -> Self: ...
+
+features/conversions.md example 8
+    not in the output: p: Path = _by_ext__Path____of__(..., "/tmp/x")
+
+features/conversions.md example 15
+  2 error[invalid-explicit-return]: return d.get("k")         # error
+  5 error[invalid-explicit-return]: return v                  # error
+
+features/conversions.md example 20
+ 12 error[ambiguous-conversion]: takes_a(B())    # error: `A.__from__` and `B.__into__` both apply
+
+features/conversions.md example 21
+  1 warning[redundant-return-annotation]: def use(c: Celsius) -> None:
+
+features/decorate-anything.md example 6
+  1 error[invalid-syntax]: @foo
+  4 error[invalid-syntax]: @foo
+  5 error[final-without-value]: let a: int   # error: a declaration with no value
+
+features/decorate-anything.md example 7
+  1 error[invalid-syntax]: @foo
+
+features/decorated-parameters.md example 1
+  5 Revealed type: `int`: reveal_type(request)  # int
+
+features/decorated-parameters.md example 2
+  5 Revealed type: `int`: reveal_type(request)  # int
+
+features/decorated-parameters.md example 4
+  8 Revealed type: `int`: reveal_type(request)  # int
+  9 Revealed type: `str`: reveal_type(verbose)  # str
+
+features/decorated-parameters.md example 5
+  6 Revealed type: `request`: reveal_type(request)  # request
+
+features/decorated-parameters.md example 6
+  9 Revealed type: `int`: reveal_type(request)  # int
+
+features/dedent-strings.md example 2
+  3 error[invalid-syntax]: """  # error: closing `"""` is indented more than the content
+
+features/descriptor-overrides.md example 1
+  5 error[invalid-descriptor-override]: def __get__(self, instance: object, owner: type) -> int:  # error: [invalid-descriptor-override]
+
+features/descriptor-overrides.md example 2
+  5 error[invalid-descriptor-override]: def __get__(self, instance: Model?, owner: type) -> A: return self  # error: [invalid-descriptor-override]
+
+features/descriptor-overrides.md example 3
+  6 error[invalid-descriptor-override]: class Both(Field, A)  # error: [invalid-descriptor-override]
+
+features/descriptor-overrides.md example 4
+  6 error[invalid-descriptor-override]: class B(A, metaclass=Meta)  # error: [invalid-descriptor-override]
+
+features/descriptor-overrides.md example 5
+  7 error[invalid-descriptor-override]: def __get__(self, instance: object, owner: type) -> int: return 1  # error: [invalid-descriptor-override]
+
+features/destructuring.md example 1
+  8 error[invalid-implicit-return]: def load(path: str) -> int:
+
+features/destructuring.md example 3
+  1 error[invalid-syntax]: let Point(x, y) = p  # error: a destructuring `let` binds with `:=`, not `=`
+
+features/destructuring.md example 4
+  2 error[refutable-destructuring]: let int(n) := v  # error: this pattern may not match `int | str`
+
+features/destructuring.md example 11
+    does not transpile
+
+features/destructuring.md example 12
+    not in the output: __by_let_0__ = 0
+    not in the output: __by_let_0__ = 1
+    not in the output: if __by_let_0__ == 0:
+    not in the output: del __by_let_0__
+
+features/differences-from-python.md example 6
+  1 warning[redundant-return-annotation]: def takes(x: float) -> None: ...
+  3 error[invalid-argument-type]: takes(1)   # rejected
+
+features/differences-from-python.md example 7
+  1 error[invalid-implicit-return]: def bounded[T: (int, str)](x: T) -> T:
+  2 Revealed type: `int`: reveal_type(x[0])  # int
+
+features/differences-from-python.md example 8
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def constrained[T in (int, str)](x: T) -> T: ...
+
+features/editor.md example 1
+  2 error[missing-attribute]: xs.print        # becomes `print(xs)`
+
+features/editor.md example 2
+  1 warning[unused-import]: from abc import ABC
+
+features/editor.md example 3
+ 10 error[invalid-implicit-return-in-function-with-stub-body]: override def area(self) -> float:
+
+features/editor.md example 4
+  1 warning[unused-import]: import alpha.util
+  2 warning[unused-import]: import alpha.util as util
+  3 warning[unused-import]: from alpha.util import thing
+  4 warning[unused-import]: from alpha import util
+  5 warning[unused-import]: from .util import thing
+
+features/editor.md example 5
+  1 error[transpile-refused]: from typing import Optional  # error: [transpile-refused]
+  1 warning[unused-import]: from typing import Optional  # error: [transpile-refused]
+
+features/empty-declarations.md example 2
+  6 error[missing-function-body]: def lookup() -> int           # error: no body
+
+features/exceptions.md example 1
+ 14 error[unhandled-exception]: g()  # error: `TypeError` can escape `main`, the entry point
+
+features/exceptions.md example 2
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def parse(text: str) -> int raises ValueError:
+  4 error[invalid-implicit-return-in-function-with-stub-body]: def read(path: str) -> bytes raises OSError | ValueError:
+  7 error[invalid-implicit-return-in-function-with-stub-body]: def pure(x: int) -> int raises Never:
+
+features/exceptions.md example 3
+  2 error[undeclared-raise]: raise ValueError  # error: `f` can raise `ValueError`, which its `raises` clause does not include
+
+features/exceptions.md example 4
+  2 error[undeclared-raise]: raise ValueError  # error: `ValueError` is not provably outside `TypeError`
+
+features/exceptions.md example 7
+  1 error[invalid-raises-clause]: def bad[T](error: T) raises T:  # error: `T` is not always an exception
+
+features/exceptions.md example 10
+  9 error[override-raise]: override def foo(self):
+
+features/exceptions.md example 18
+  1 error[invalid-syntax]: def leaf()⟨ raises TypeError⟩:
+  1 error[invalid-syntax]: def leaf()⟨ raises TypeError⟩:
+  1 error[invalid-syntax]: def leaf()⟨ raises TypeError⟩:
+  1 error[invalid-syntax]: def leaf()⟨ raises TypeError⟩:
+  1 error[invalid-syntax]: def leaf()⟨ raises TypeError⟩:
+  1 error[missing-function-body]: def leaf()⟨ raises TypeError⟩:
+  2 error[invalid-syntax]: raise TypeError
+  4 error[invalid-syntax]: def caller()⟨ raises TypeError⟩:
+  4 error[invalid-syntax]: def caller()⟨ raises TypeError⟩:
+  4 error[invalid-syntax]: def caller()⟨ raises TypeError⟩:
+  4 error[invalid-syntax]: def caller()⟨ raises TypeError⟩:
+  4 error[invalid-syntax]: def caller()⟨ raises TypeError⟩:
+  5 error[invalid-syntax]: leaf()
+
+features/exceptions.md example 19
+    not in the output: @_by_raises(ValueError, "f")
+
+features/exceptions.md example 20
+    not in the output: @_by_raises(OSError, "rethrow")
+
+features/export-imports.md example 1
+  1 warning[unused-import]: import json
+    not in the output: import json
+    not in the output: from .models import Widget as Widget
+
+features/export-imports.md example 3
+    not in the output: from .shapes import *; _by_star_export("__by_star_exports__", "shapes", 1, ("Circle",))
+
+features/export-imports.md example 5
+  1 error[invalid-syntax]: export def api(): ...  # error: `export` is not a declaration modifier
+
+features/export-imports.md example 6
+  1 warning[unused-import]: from collections.abc import Sequence
+    not in the output: from collections.abc import Sequence
+    not in the output: from .models import Widget as Widget
+
+features/export-imports.md example 7
+  2 warning[unused-import]: from typing import Any        # private to the stub
+
+features/export-imports.md example 8
+  2 warning[unused-import]: from lib import Widget        # ok
+  3 warning[unused-import]: from lib import Any           # error: module `lib` has no member `Any`
+
+features/extensions.md example 11
+ 11 warning[unused-return-value]: render("hi")
+
+features/extensions.md example 14
+  1 warning[unused-import]: import texttools  # has an extension of `str` with a `dedented` method
+  4 error[missing-attribute]: print(greeting.dedented())
+
+features/extensions.md example 15
+    not in the output: x = _by_ext__list__second(xs)
+
+features/extensions.md example 16
+  1 warning[unused-import]: import texttools
+  3 error[missing-attribute]: print("  hello".dedented())
+    not in the output: from texttools import _by_ext__str__dedented
+    not in the output: import texttools
+    not in the output: print(_by_ext__str__dedented(" hello"))
+
+features/extensions.md example 17
+    not in the output: _by_conform(Show, str, {"show": _by_ext__str__show})
+
+features/extensions.md example 18
+    not in the output: return _by_witness(value, Show, "show")()
+
+features/flexible-keyword-names.md example 5
+  4 error[invalid-argument-type]: f("a b"="x")  # error: expected `int`, found `"x"`
+
+features/float-literals.md example 2
+  2 Revealed type: `inf`: reveal_type(pos)  # revealed: inf
+  3 Revealed type: `-inf`: reveal_type(neg)  # revealed: -inf
+  4 Revealed type: `nan`: reveal_type(nan)  # revealed: nan
+
+features/float-literals.md example 3
+  3 error[invalid-assignment]: b: float.inf = x  # error: [invalid-assignment]
+
+features/float-literals.md example 4
+  2 error[invalid-assignment]: neg: -float.inf = pos  # error: [invalid-assignment]
+
+features/float-literals.md example 5
+  1 error[missing-attribute]: x: float = float.inf  # error: [missing-attribute]
+
+features/float-literals.md example 6
+  2 Revealed type: `inf`: reveal_type(a)  # revealed: inf
+  8 Revealed type: `0.0`: reveal_type(float())  # revealed: 0.0
+  9 Revealed type: `1.5`: reveal_type(float("1.5"))  # revealed: 1.5
+ 10 Revealed type: `2.0`: reveal_type(float(2))  # revealed: 2.0
+
+features/float-literals.md example 7
+  2 Revealed type: `final float`: reveal_type(float(x))  # revealed: final float
+  3 Revealed type: `final float`: reveal_type(float("1_000.5"))  # revealed: final float
+
+features/forward-references.md example 2
+    not in the output: from typing import TypeVar
+    not in the output: P = TypeVar("P", bound="Plugin")
+
+features/frozen-displays.md example 2
+    not in the output: a: frozendict[str, int] = frozendict({"x": 1})
+
+features/frozen-displays.md example 5
+  2 error[invalid-assignment]: b: frozenset[int] = t  # error: `set[int]` is not assignable to `frozenset[int]`
+
+features/frozen-displays.md example 6
+  9 error[invalid-assignment]: frozen: frozenset[Meters] = {1, 2}  # error: `set[int]` is not assignable to `frozenset[Meters]`
+
+features/generic-calls.md example 1
+  4 warning[unused-return-value]: identity[int](1)
+
+features/generic-calls.md example 3
+  4 warning[unused-return-value]: Box[int](42)  # → Box[int](42)
+
+features/generic-calls.md example 4
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def identity[T](x: T) -> T: ...
+  6 error[invalid-syntax]: identity⟨[int]⟩(1)
+  6 error[invalid-syntax]: identity⟨[int]⟩(1)
+  7 error[invalid-syntax]: Box⟨[int]⟩(1)
+  7 error[invalid-syntax]: Box⟨[int]⟩(1)
+
+features/generic-calls.md example 5
+  3 error[invalid-syntax]: pair⟨[Key=int, Value=str]⟩(1, "x")
+  3 error[invalid-syntax]: pair⟨[Key=int, Value=str]⟩(1, "x")
+  3 error[invalid-syntax]: pair⟨[Key=int, Value=str]⟩(1, "x")
+  3 error[invalid-syntax]: pair⟨[Key=int, Value=str]⟩(1, "x")
+
+features/generics.md example 3
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (*: *, **: *)](fn: (**P) -> None) -> (**P) -> int: ...
+
+features/generics.md example 5
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (*: *, **: *)](fn: (**P) -> None) -> (int, **P) -> None: ...
+
+features/generics.md example 6
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (*: *, **: *)](fn: (**P) -> None) -> (**P, context trace: Trace) -> None: ...
+
+features/generics.md example 10
+  4 warning[unused-return-value]: only_bound(1)  # T is `1`
+
+features/generics.md example 11
+  1 error[invalid-type-variable-bound]: def f[S: T, T](s: S, t: T): ...  # error
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def g[T: list[T]](x: T) -> T: ...  # error
+  2 error[invalid-type-variable-bound]: def g[T: list[T]](x: T) -> T: ...  # error
+
+features/identity-swap.md example 3
+  1 error[erased-type-check]: if v is Any: ...                # error: `Any` admits every value
+  2 error[erased-type-check]: if v is Callable[[], int]: ...  # error: the signature is not recorded on the value
+  4 error[erased-type-check]: if v is list[int]: ...          # error: the type arguments are not recorded on the value
+
+features/identity-swap.md example 4
+  4 warning[non-overlapping-type-test]: if x is int: ...      # warning: `None` and `int` are non-overlapping
+
+features/identity-swap.md example 5
+  2 warning[redundant-type-test]: if x is int: ...  # warning: `int` is a subtype of `int`
+
+features/if-let.md example 4
+  3 Revealed type: `int`: reveal_type(n)  # int
+  4 Revealed type: `int`: reveal_type(v)  # int
+  7 Revealed type: `str`: reveal_type(v)  # str
+
+features/if-let.md example 5
+  3 error[possibly-unresolved-reference]: print(n)  # error: [possibly-unresolved-reference]
+
+features/implicit-receivers.md example 1
+  8 warning[unused-return-value]: apply(render)
+
+features/implicit-receivers.md example 5
+    not in the output: def _trailing_lambda_0(_by_self=None, it=None):
+    not in the output: _by_self.href = "/x"
+    not in the output: print(_by_self.href)
+    not in the output: apply(fn=_trailing_lambda_0)
+
+features/inherited-defaults.md example 3
+  6 error[incompatible-method-override]: override def f(self, a): ...
+
+features/inherited-defaults.md example 4
+  5 error[incompatible-method-override]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[invalid-syntax]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[invalid-syntax]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[invalid-syntax]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[invalid-syntax]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[invalid-syntax]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[invalid-syntax]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[invalid-syntax]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[invalid-syntax]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[invalid-syntax]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[invalid-syntax]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+  5 error[missing-function-body]: override def f(self, a⟨=1⟩, b: str⟨ = "x"⟩): ...
+
+features/inherited-parameter-types.md example 1
+  6 Revealed type: `int`: reveal_type(a)  # int
+  8 error[invalid-argument-type]: B().f("s")  # error: [invalid-argument-type]
+
+features/init-method.md example 3
+  4 error[invalid-assignment]: A(1).a = 2  # error: [invalid-assignment]
+
+features/init-method.md example 6
+  7 warning[unused-return-value]: Fight(last=1)
+
+features/init-method.md example 8
+  8 error[private-constructor]: Id("x")  # error: [private-constructor]
+  8 warning[unused-return-value]: Id("x")  # error: [private-constructor]
+
+features/init-method.md example 9
+  9 error[private-constructor]: Shape(3)  # error: [private-constructor]
+  9 warning[unused-return-value]: Shape(3)  # error: [private-constructor]
+
+features/inline-protocol.md example 5
+ 11 Revealed type: `C`: reveal_type(f(X()))  # C
+
+features/inline-protocol.md example 6
+  7 Revealed type: `int`: reveal_type(a.get().foo)  # int
+
+features/keyword-variadic.md example 2
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> (**Kwargs) -> None: ...
+  3 error[invalid-implicit-return-in-function-with-stub-body]: def with_int(self) -> (int, **Kwargs) -> None: ...
+  6 Revealed type: `(*, foo: int, bar: str) -> None`: reveal_type(a.get())       # (*, foo: int, bar: str) -> None
+  7 Revealed type: `(int, /, *, foo: int, bar: str) -> None`: reveal_type(a.with_int())  # (int, /, *, foo: int, bar: str) -> None
+
+features/keyword-variadic.md example 3
+  4 Revealed type: `final A[x=int, y=str]`: reveal_type(A(x=1, y="s"))  # final A[x=int, y=str]
+  5 Revealed type: `final A[()]`: reveal_type(A())            # final A[()]
+
+features/keyword-variadic.md example 4
+  4 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> {"tag": int, **Kwargs}: ...
+  7 Revealed type: `{"a": int, "b": str, "tag": int}`: reveal_type(a.get())  # {"a": int, "b": str, "tag": int}
+
+features/keyword-variadic.md example 5
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> (T, **Kwargs) -> None: ...
+  5 Revealed type: `(bytes, /, *, foo: int) -> None`: reveal_type(t.get())  # (bytes, /, *, foo: int) -> None
+
+features/keyword-variadic.md example 6
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def second(self) -> (**Q) -> None: ...
+  5 Revealed type: `(*, foo: int) -> None`: reveal_type(a.second())  # (*, foo: int) -> None
+
+features/kw-subscript.md example 3
+  4 warning[unused-return-value]: pair[U=int, T=bytes]()  # T is bytes, U is int
+  5 warning[unused-return-value]: pair[T=bytes]()         # T is bytes, U is str
+
+features/kw-subscript.md example 4
+  3 error[invalid-syntax]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
+  3 error[invalid-syntax]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
+  3 error[invalid-syntax]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
+  3 error[invalid-syntax]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
+  3 error[invalid-syntax]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
+  3 error[invalid-type-arguments]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
+  3 error[invalid-type-form]: def f(c: Cache[⟨Key=⟩str, ⟨Value=⟩int]): ...
+
+features/kw-subscript.md example 5
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+  4 error[invalid-syntax]: a⟨: Pair[Key=int, Value=str]⟩ = Pair⟨[Key=1, Value="x"]⟩(⟨key=⟩1, ⟨value=⟩"x")
+
+features/lazy-imports.md example 1
+    not in the output: lazy import os
+
+features/lazy-imports.md example 4
+  1 warning[unused-import]: lazy import csv
+
+features/literal-types.md example 3
+  1 error[invalid-syntax]: a⟨: 1⟩ = 1
+  1 error[invalid-syntax]: a⟨: 1⟩ = 1
+  1 error[invalid-syntax]: a⟨: 1⟩ = 1
+  1 error[invalid-syntax]: a⟨: 1⟩ = 1
+
+features/local-lifetimes.md example 1
+  5 error[escaping-local]: return fn  # error: [escaping-local]
+
+features/local-lifetimes.md example 2
+    not in the output: def run(fn: Callable[[], None]):
+    not in the output: fn()
+
+features/local-lifetimes.md example 5
+  8 error[escaping-local]: borrow(done)  # error: [escaping-local]
+
+features/local-lifetimes.md example 6
+  6 error[escaping-local]: result = it  # error: [escaping-local]
+
+features/local-lifetimes.md example 8
+  5 error[escaping-loop-variable]: print(i)  # error: [escaping-loop-variable]
+
+features/main-function.md example 2
+    not in the output: import asyncio
+
+features/match-types.md example 1
+ 12 warning[unused-return-value]: Array[int, 2, 3](((1, 2, 3), (4, 5, 6)))  # ok
+ 13 error[invalid-argument-type]: Array[int, 2, 3](((1, 2), (4, 5, 6)))     # error: [invalid-argument-type]
+ 13 warning[unused-return-value]: Array[int, 2, 3](((1, 2), (4, 5, 6)))     # error: [invalid-argument-type]
+
+features/match-types.md example 3
+  2 error[invalid-type-form]: case (A, A):  # error: multiple assignments to name `A`
+  6 error[invalid-type-form]: case (A,) | (B, C):  # error: alternatives must all bind the same names
+
+features/match-types.md example 5
+  6 error[invalid-type-arguments]: x: OnlyPairs[int]  # error: No `case` of match type `OnlyPairs` matches these type arguments
+
+features/modifiers.md example 3
+  1 error[invalid-syntax]: static def helper()  # error: `static` is only a modifier on a method
+  1 error[missing-function-body]: static def helper()  # error: `static` is only a modifier on a method
+
+features/modifiers.md example 4
+ 10 warning[unused-return-value]: E().greet()  # "hi"
+
+features/modifiers.md example 5
+  6 error[abstract-class-instantiation]: Anonymous()  # error: [abstract-class-instantiation]
+  6 warning[unused-return-value]: Anonymous()  # error: [abstract-class-instantiation]
+
+features/modifiers.md example 6
+  3 error[invalid-assignment]: x = 2  # error: [invalid-assignment]
+
+features/modifiers.md example 7
+  5 error[invalid-assignment]: name = 1  # error: [invalid-assignment]
+
+features/modifiers.md example 8
+  2 error[invalid-syntax]: ⟨override ⟩def f(self): ...
+  2 error[invalid-syntax]: ⟨override ⟩def f(self): ...
+
+features/module-api.md example 3
+  6 warning[redundant-return-annotation]: def run(backend: Backend) -> None: ...
+
+features/module-api.md example 4
+  4 error[invalid-module-api]: implements Backend for ".*", "!.api"
+
+features/mutable-defaults.md example 1
+  5 warning[unused-return-value]: append_one()  # [1]
+  6 warning[unused-return-value]: append_one()  # [1]
+
+features/mutable-defaults.md example 2
+  7 warning[unused-return-value]: cap()  # 3
+
+features/no-number-promotions.md example 1
+  1 warning[redundant-return-annotation]: def takes(x: float) -> None: ...
+  4 error[invalid-argument-type]: takes(1)  # error: [invalid-argument-type]
+
+features/no-number-promotions.md example 3
+  5 Revealed type: `float`: reveal_type(math.pi)  # float
+
+features/non-terminating-functions.md example 1
+  1 warning[non-terminating-function]: def f() -> int:  # warning: [non-terminating-function]
+
+features/non-terminating-functions.md example 3
+  6 warning[non-terminating-function]: def f(always: tuple[int]) -> int:  # warning: a `tuple[int]` is never empty
+  7 warning[redundant-condition]: while always:
+
+features/non-terminating-functions.md example 4
+  1 warning[non-terminating-function]: def wait() -> int:  # warning
+
+features/operator-dispatch.md example 1
+  4 error[invalid-implicit-return-in-function-with-stub-body]: def __add__(self, other: Money) -> int: ...
+  7 error[invalid-implicit-return-in-function-with-stub-body]: def __radd__(self, other: object) -> str: ...
+ 12 Revealed type: `int | str`: reveal_type(w + c)  # int | str
+
+features/operator-dispatch.md example 3
+  7 error[erased-type-check]: def __add__(self, other: HasX) -> int:  # error: [erased-type-check]
+
+features/operator-dispatch.md example 4
+  3 error[invalid-explicit-return]: return NotImplemented  # error: [invalid-explicit-return]
+
+features/operator-dispatch.md example 5
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def __add__(self, other: object) -> int: ...
+  5 error[invalid-implicit-return-in-function-with-stub-body]: def __radd__(self, other: object) -> str: ...  # error: [invalid-operator-override]
+  5 error[invalid-operator-override]: def __radd__(self, other: object) -> str: ...  # error: [invalid-operator-override]
+  8 Revealed type: `int`: reveal_type(a1 + a2)  # int
+
+features/operator-dispatch.md example 6
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def __add__(self, x: str) -> str: ...
+  5 error[invalid-implicit-return-in-function-with-stub-body]: def __iadd__(self, x: object) -> int: ...  # error: [invalid-operator-override]
+  5 error[invalid-operator-override]: def __iadd__(self, x: object) -> int: ...  # error: [invalid-operator-override]
+ 10 Revealed type: `str`: reveal_type(foo)  # str
+
+features/operator-dispatch.md example 7
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def __add__(self, other: Vec) -> Vec: ...
+  5 error[invalid-implicit-return-in-function-with-stub-body]: def __iadd__(self, other: MutableVec) -> Self: ...  # ok
+  8 error[invalid-implicit-return-in-function-with-stub-body]: def __add__(self, other: list[int]) -> int: ...
+ 11 error[invalid-implicit-return-in-function-with-stub-body]: def __iadd__(self, other: list[str]) -> int: ...  # error: [invalid-operator-override]
+ 11 error[invalid-operator-override]: def __iadd__(self, other: list[str]) -> int: ...  # error: [invalid-operator-override]
+
+features/operator-dispatch.md example 8
+  3 error[invalid-implicit-return-in-function-with-stub-body]: def __radd__(self, other: object) -> str: ...
+  6 error[invalid-implicit-return-in-function-with-stub-body]: def __add__(self, other: int) -> int: ...
+  9 error[invalid-implicit-return-in-function-with-stub-body]: override def __add__(self, other: object) -> int: ...  # error: [invalid-operator-override]
+  9 error[invalid-operator-override]: override def __add__(self, other: object) -> int: ...  # error: [invalid-operator-override]
+ 12 Revealed type: `int | str`: reveal_type(a + s)  # str
+
+features/optional-chaining.md example 4
+  6 error[not-callable]: user?.cb()           # error: [not-callable]
+  6 warning[unused-return-value]: user?.cb()           # error: [not-callable]
+  7 error[missing-union-attribute]: user?.address.city   # error: [missing-union-attribute]
+
+features/optional-types.md example 2
+  2 warning[redundant-force-unwrap]: m = n!  # warning
+  4 warning[redundant-force-unwrap]: p = o!  # warning
+
+features/optional-types.md example 7
+  2 Revealed type: `int | None`: reveal_type(x!)      # int | None
+  3 Revealed type: `int`: reveal_type(x!!)     # int
+  4 Revealed type: `int | None`: reveal_type(x ?? 0)  # int | None
+  8 Revealed type: `Some[int | None]`: reveal_type(x)       # Some[int | None]
+
+features/optional-types.md example 8
+  5 Revealed type: `int??`: reveal_type(f(x))  # int??
+
+features/optional-types.md example 10
+  2 Revealed type: `int | None`: reveal_type(x?!)               # int | None
+  3 Revealed type: `int | None`: reveal_type(x?!.bit_length())  # int | None
+
+features/optional-types.md example 11
+  4 warning[unused-return-value]: isinstance(x, int?)
+
+features/overlapping.md example 1
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def __contains__(self, key: Overlapping[Key]) -> bool: ...
+  7 error[unsupported-operator]: "a" in m  # error: a `str` is never an `int`
+
+features/overlapping.md example 2
+  2 error[unsupported-operator]: "a" in xs     # error
+  3 error[unsupported-operator]: 1 in b        # error: `1` is not a `bool`
+  4 error[unsupported-operator]: b"x" in keys  # error
+
+features/pack-bounds.md example 2
+  4 error[invalid-type-arguments]: def bad(a: A[int, str]): ...  # error: invalid-type-arguments
+
+features/pack-bounds.md example 3
+  4 error[invalid-type-arguments]: def bad(a: A[x=int, y=str]): ...  # error: invalid-type-arguments
+
+features/pack-bounds.md example 4
+  5 error[invalid-type-arguments]: def too_short(a: A[int]): ...  # error: invalid-type-arguments
+  6 error[invalid-type-arguments]: def wrong_element(a: A[int, bytes]): ...  # error: invalid-type-arguments
+
+features/pack-bounds.md example 6
+  5 error[invalid-type-arguments]: def wrong_type(a: A[a=str]): ...  # error: invalid-type-arguments
+  6 error[invalid-type-arguments]: def missing(a: A[b=str]): ...  # error: invalid-type-arguments
+
+features/pack-bounds.md example 7
+  6 error[invalid-argument-type]: b = A(x=1, y="s")  # error: invalid-argument-type
+
+features/packages.md example 1
+  2 warning[unused-import]: from app.util.text import shout
+
+features/parameter-defaults.md example 3
+  6 error[invalid-argument-type]: name = first(names)  # error: `T` is `str`, and `0` is not a `str`
+
+features/parameter-defaults.md example 4
+  4 warning[unused-return-value]: first_or(2)  # `list[int]`
+  5 error[invalid-argument-type]: first_or("a")  # error: `[1]` is not a `list[str]`
+  5 warning[unused-return-value]: first_or("a")  # error: `[1]` is not a `list[str]`
+
+features/parameter-defaults.md example 10
+  6 error[incompatible-method-override]: override def m[T](self, t: T = "a") -> T:  # error: incompatible-method-override
+
+features/parameter-defaults.md example 12
+  1 error[invalid-parameter-default]: def bounded[T: str](t: T = 1): ...  # error: `1` is never a `str`
+  4 error[invalid-parameter-default]: def inner(t: T = 1): ...  # error: `T` belongs to `outer`
+
+features/parameter-defaults.md example 13
+  9 warning[unused-return-value]: call(wrap)  # accepted, but it returns `[1]`
+
+features/precise-unsolved-typevars.md example 1
+  5 Revealed type: `final Cell[Never]`: reveal_type(Cell())  # final Cell[Never]
+
+features/properties.md example 8
+  6 Revealed type: `int`: reveal_type(self.a)  # int
+  9 Revealed type: `object`: reveal_type(x.a)  # object
+
+features/range-types.md example 1
+  4 error[invalid-assignment]: a: LiteralRange[0, 10] = True  # error
+  5 error[invalid-assignment]: c: LiteralRange[0, 10] = b  # error
+  6 error[invalid-assignment]: d: LiteralRange[None, None] = i  # error
+
+features/range-types.md example 2
+  4 Revealed type: `LiteralRange[1, 11]`: reveal_type(a)  # LiteralRange[1, 11]
+  5 Revealed type: `LiteralRange[-9, 1]`: reveal_type(b)  # LiteralRange[-9, 1]
+
+features/range-types.md example 3
+  4 error[invalid-assignment]: b: f"v{LiteralRange[0, 10]}" = "v50"  # error
+  5 error[invalid-assignment]: c: f"v{LiteralRange[0, 10]}" = "v-1"  # error
+
+features/range-types.md example 4
+ 13 warning[unused-return-value]: is_small_box(Box(small()))  # True
+ 14 warning[unused-return-value]: is_small_box(Box[int](99))  # False
+
+features/repeated-underscore.md example 3
+  1 error[invalid-repeated-underscore]: def pair(a: int, _: int, b: int, _: int): ...  # error
+
+features/repeated-underscore.md example 6
+  2 error[invalid-repeated-underscore]: return _  # error
+
+features/required-init.md example 1
+  7 error[incompatible-constructor-override]: class Flag(Point):  # error: [incompatible-constructor-override]
+
+features/required-init.md example 3
+  7 error[incompatible-constructor-override]: class Flags(Box[int]):  # error: [incompatible-constructor-override]
+
+features/required-init.md example 4
+  5 error[incompatible-constructor-override]: frozen data class Flag(Point):  # error: [incompatible-constructor-override]
+
+features/required-init.md example 5
+    not in the output: from dataclasses import dataclass
+    not in the output: from basedpython.markers import required_init
+    not in the output: @required_init
+    not in the output: @dataclass(frozen=True)
+
+features/required-init.md example 6
+  2 error[invalid-required-init]: class Node:  # error: [invalid-required-init]
+
+features/safe-variance.md example 1
+  5 error[invalid-assignment]: other.t = 1  # error: nothing can be assigned to `other.t`
+
+features/safe-variance.md example 2
+  5 error[invalid-generic-class]: def f(self, other: A[object], t: T):
+  6 Revealed type: `T`: reveal_type(self.t)   # T
+  7 Revealed type: `object`: reveal_type(other.t)  # object
+  9 error[invalid-assignment]: other.t = 1       # error: `other.t` is `Never`
+ 10 error[invalid-assignment]: other.t = t       # error: the `T` of `self` is not the `T` of `other`
+ 11 error[invalid-assignment]: self.t = other.t  # error: `object` is not a `T`
+
+features/safe-variance.md example 3
+  4 error[invalid-generic-class]: def f(self: A[object], t: T):  # `t: T` is reported, as above
+  5 Revealed type: `T`: reveal_type(self.t)  # T
+  7 error[invalid-assignment]: self.t = "asdf"      # error: `str` is not a `T`
+
+features/safe-variance.md example 4
+  5 error[invalid-assignment]: A().t = 1  # error: `A()` is not an `A[T]`
+
+features/safe-variance.md example 5
+  7 error[unsupported-operator]: print(a2.t + 1)  # error: `a2.t` is an `object`, which has no `+`
+
+features/safe-variance.md example 6
+  5 Revealed type: `list[*]`: reveal_type(other.items)  # list[*]
+
+features/safe-variance.md example 7
+ 12 Revealed type: `int`: reveal_type(a1.t)  # int
+
+features/sealed-classes.md example 2
+  7 Revealed type: `Circle`: reveal_type(shape)  # Circle
+  9 Revealed type: `Square & not Circle`: reveal_type(shape)  # Square & not Circle
+ 11 Revealed type: `Never`: reveal_type(shape)  # Never
+
+features/sealed-classes.md example 3
+  3 error[not-callable]: Shape()  # error: [not-callable] cannot instantiate sealed class `Shape`
+  3 warning[unused-return-value]: Shape()  # error: [not-callable] cannot instantiate sealed class `Shape`
+
+features/sealed-classes.md example 6
+  5 Revealed type: `(*: type[Circle | Square])`: reveal_type(Shape.__sealed_members__)  # (*: type[Circle | Square])
+
+features/sealed-classes.md example 7
+    not in the output: from shapes import Shape as S
+    not in the output: class Circle(S): ...
+    not in the output: _by_sealed_member(Circle)
+
+features/sentinel.md example 1
+    not in the output: MISSING = sentinel("MISSING")
+
+features/sentinel.md example 3
+    not in the output: UNSET = sentinel("Config.UNSET")
+
+features/some-parameters.md example 1
+  4 warning[unused-return-value]: echo("hi")  # "hi"
+    not in the output: from typing import TypeVar
+    not in the output: _s = TypeVar("_s", bound=str)
+
+features/some-parameters.md example 2
+  4 warning[unused-return-value]: pair(1, "x")  # (1, "x")
+
+features/some-parameters.md example 3
+  4 Revealed type: `def twice(n: some int = 1) -> n * 2`: reveal_type(twice)  # def twice(n: some int = 1) -> n * 2
+
+features/sound-types.md example 4
+  4 Revealed type: `def f(x: some str = "asdf") -> x.startswith("foo")`: reveal_type(f)            # def f(x: some str = "asdf") -> x.startswith("foo")
+  5 Revealed type: `True`: reveal_type(f("foobar"))  # True
+
+features/sound-types.md example 5
+  9 Revealed type: `bool`: reveal_type(checked(Config()).debug)  # bool
+
+features/soundness.md example 1
+  1 error[invalid-implicit-return-in-function-with-stub-body]: def t[T]() -> T: ...
+
+features/soundness.md example 2
+    not in the output: def f(a: A[int]):
+    not in the output: _soundness_parametric(a, A[int], (0,))
+
+features/star-projection.md example 1
+  2 Revealed type: `object`: reveal_type(data[0])  # object
+  3 error[invalid-assignment]: data[0] = 1  # error
+
+features/star-projection.md example 2
+  7 Revealed type: `list[*]`: reveal_type(x)  # list[*]
+  9 Revealed type: `Box[*]`: reveal_type(x)  # Box[*]
+
+features/statement-expressions.md example 4
+  1 error[non-exhaustive-statement-expression]: size = match shape:
+
+features/statement-expressions.md example 11
+  5 error[invalid-syntax]: a = 1 + match x:  # error: must be the whole value of its statement
+
+features/statement-expressions.md example 12
+  1 error[invalid-syntax]: value = maybe() ?? return
+  2 error[invalid-syntax]: value = maybe() ?? continue
+  3 error[invalid-syntax]: value = cached or return
+  4 error[invalid-syntax]: value = (found := lookup() ?? return)
+
+features/static-resources.md example 1
+  1 error[invalid-static-resource]: import "data/config.yaml" as config
+
+features/static-resources.md example 2
+  1 error[invalid-static-resource]: import "settings.json" as settings
+  3 Revealed type: `Unknown`: reveal_type(settings.name)     # "ty"
+  4 Revealed type: `Unknown`: reveal_type(settings.port)     # 8080
+  5 Revealed type: `Unknown`: reveal_type(settings.ratio)    # 0.5
+  6 Revealed type: `Unknown`: reveal_type(settings.debug)    # True
+  7 Revealed type: `Unknown`: reveal_type(settings.missing)  # None
+
+features/static-resources.md example 3
+  1 error[invalid-static-resource]: import "ports.json" as ports
+
+features/static-resources.md example 4
+  1 error[invalid-static-resource]: import "data/config.yaml" as config
+  1 warning[unused-import]: import "data/config.yaml" as config
+  2 error[invalid-static-resource]: import "../shared/defaults.toml" as defaults
+  2 warning[unused-import]: import "../shared/defaults.toml" as defaults
+
+features/static-resources.md example 5
+  1 error[invalid-static-resource]: import "pyproject.json" as project  # warning: unusable-resource-key
+
+features/string-tags.md example 1
+    not in the output: query = sql(t"select * from {table} where id = {id}")
+
+features/string-tags.md example 2
+  6 warning[unused-return-value]: sql"select {1}"  # "select ?"
+
+features/string-tags.md example 3
+    not in the output: doc.text(t"hello {who}")
+
+features/symbolic-type-ops.md example 3
+  3 error[invalid-implicit-return-in-function-with-stub-body]: def extend[Dim: int](a: Array[Dim]) -> Array[Dim + 1]:
+  7 Revealed type: `Array[6]`: reveal_type(extend(data))          # Array[6]
+  8 Revealed type: `Array[7]`: reveal_type(extend(extend(data)))  # Array[7]
+
+features/symbolic-type-ops.md example 4
+  5 error[invalid-explicit-return]: return i  # error: expected `I + 1`, found `I`
+
+features/symbolic-type-ops.md example 6
+  5 error[invalid-explicit-return]: return True  # error: expected `S.startswith("foo")`, found `True`
+
+features/symbolic-type-ops.md example 8
+  2 Revealed type: `list[int]`: reveal_type([i + 1])  # list[int]
+  3 Revealed type: `list[I + 1]`: reveal_type([x])      # list[I + 1], because `x` is annotated
+
+features/symbolic-type-ops.md example 9
+  7 Revealed type: `int`: reveal_type(apply(length, "abc"))  # int
+  8 Revealed type: `3`: reveal_type(apply(len, "abc"))     # 3
+
+features/symbolic-type-ops.md example 10
+  1 error[too-many-positional-arguments]: def pair[A, Fn: (A) -> object](fn: Fn, a: A) -> Fn(A, A):  # error: too many positional arguments
+  2 error[too-many-positional-arguments]: return fn(a, a)  # error: too many positional arguments
+
+features/symbolic-type-ops.md example 11
+ 10 Revealed type: `bytes`: reveal_type(partial(concat, 1)("x"))   # bytes
+ 11 Revealed type: `2 | None`: reveal_type(partial(choose, None)(2))  # 2 | None
+ 12 error[invalid-argument-type]: partial(concat, 1)(b"x")               # error: `b"x"` is not a `str`
+ 12 warning[unused-return-value]: partial(concat, 1)(b"x")               # error: `b"x"` is not a `str`
+
+features/template-literal-types.md example 1
+  2 error[invalid-assignment]: b: f"asdf{int}fdsa" = "asdfXfdsa"  # error
+
+features/template-literal-types.md example 4
+  3 error[invalid-assignment]: no: f"a{int}b" = y  # error
+
+features/template-literal-types.md example 5
+  3 warning[unused-return-value]: a.upper()  # str
+
+features/template-literal-types.md example 8
+  2 error[invalid-explicit-return]: return f"v{n:>3}"  # error: the value is a `str`
+
+features/template-literal-types.md example 9
+  3 Revealed type: `"x5"`: reveal_type(a)  # "x5"
+  5 Revealed type: `Never`: reveal_type(a)  # Never
+
+features/template-literal-types.md example 10
+  4 Revealed type: `"a1b"`: reveal_type(render(1))    # "a1b"
+  5 Revealed type: `"aqb"`: reveal_type(render("q"))  # "aqb"
+
+features/trailing-lambdas.md example 2
+  4 error[trailing-lambda-parameters]: two:  # error: this callback takes 2 arguments
+  8 error[trailing-lambda-parameters]: print(it)  # error: `it` is never given a value
+
+features/trailing-lambdas.md example 4
+  8 Revealed type: `str`: reveal_type(result)  # str
+
+features/trailing-lambdas.md example 5
+  4 error[missing-argument]: g:  # error: no argument provided for `x`
+  9 error[invalid-argument-type]: br:  # error: expected `dict[str, str] | None`
+
+features/trailing-lambdas.md example 6
+    not in the output: f(a=_trailing_lambda_0)
+
+features/trailing-lambdas.md example 7
+  8 Revealed type: `1 | 2`: reveal_type(a)  # 1 | 2
+
+features/trailing-lambdas.md example 8
+  9 Revealed type: `2`: reveal_type(a)  # 2
+
+features/trailing-lambdas.md example 10
+  8 error[escaping-local]: kept = it   # error: [escaping-local]
+
+features/trailing-lambdas.md example 11
+  1 error[invalid-syntax]: apply:⟨it: int⟩
+  1 error[invalid-syntax]: apply:⟨it: int⟩
+  1 error[invalid-syntax]: apply:⟨it: int⟩
+  2 error[invalid-syntax]: print(it)
+  4 error[invalid-syntax]: against:⟨self: str, it: int⟩
+  4 error[invalid-syntax]: against:⟨self: str, it: int⟩
+  4 error[invalid-syntax]: against:⟨self: str, it: int⟩
+  4 error[invalid-syntax]: against:⟨self: str, it: int⟩
+  5 error[invalid-syntax]: print(upper(), it)
+
+features/tuple-types.md example 4
+    not in the output: def pairs(n: int) -> tuple[int | str, ...]:
+    not in the output: return (1, "a") * n
+
+features/type-constraints.md example 1
+  4 Revealed type: `int`: reveal_type(f(1))    # int
+  5 Revealed type: `str`: reveal_type(f("a"))  # str
+
+features/type-constraints.md example 4
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def constrained[T in (int, str)](x: T) -> T: ...
+  5 error[invalid-implicit-return-in-function-with-stub-body]: def bounded[T: (int, str)](x: T) -> T: ...
+    not in the output: from typing import TypeVar
+    not in the output: _T = TypeVar("_T", int, str)
+    not in the output: def f(x: _T) -> _T:
+    not in the output: return x
+
+features/type-def.md example 1
+  7 Revealed type: `int`: reveal_type(a)  # int
+  8 Revealed type: `str`: reveal_type(b)  # str
+
+features/type-def.md example 2
+ 11 error[invalid-type-form]: def parse(line: str) -> Row["row.schema.json"]:
+ 16 Revealed type: `Any`: reveal_type(row.name)   # str
+ 17 Revealed type: `Any`: reveal_type(row.score)  # float
+
+features/type-def.md example 3
+ 15 Revealed type: `str`: reveal_type(a)  # str
+ 16 Revealed type: `None`: reveal_type(b)  # None
+
+features/type-def.md example 4
+  6 Revealed type: `"userId"`: reveal_type(n)  # "userId"
+
+features/type-def.md example 5
+ 11 Revealed type: `1`: reveal_type(a)  # 1
+ 12 Revealed type: `(str, int | None)`: reveal_type(b)  # (str, int | None)
+ 13 Revealed type: `(int, /) -> None`: reveal_type(c)  # (int, /) -> None
+
+features/type-def.md example 6
+  6 error[invalid-type-form]: def f(a: Hashed[list[int]]): ...  # error: a list is not hashable
+
+features/type-def.md example 7
+  7 Revealed type: `int`: reveal_type(a)  # int
+
+features/type-def.md example 9
+  8 Revealed type: `(bool, str)`: reveal_type(a)  # (bool, str)
+  9 Revealed type: `bytes`: reveal_type(b)  # bytes
+ 11 error[invalid-type-form]: def g(a: Pair[bytes]): ...  # error: `bytes` is not assignable to the bound `int`
+
+features/type-def.md example 10
+  5 Revealed type: `5`: reveal_type(a)  # 5
+  7 error[invalid-type-form]: def g(a: Next[int]): ...  # error: `int` is not assignable to the bound `literal int`
+
+features/type-def.md example 13
+ 10 Revealed type: `int | str`: reveal_type(x)  # int | str
+ 13 Revealed type: `int`: reveal_type(generic(True))  # int
+ 14 Revealed type: `str`: reveal_type(generic(1.5))   # str
+
+features/type-def.md example 14
+  4 warning[unused-return-value]: dedupe([[1], [1]])  # error: a list is not hashable
+
+features/type-is.md example 1
+  6 Revealed type: `str`: reveal_type(a)  # str
+    not in the output: from typing_extensions import TypeIs
+
+features/type-is.md example 2
+  6 Revealed type: `str`: reveal_type(b)  # str
+  7 Revealed type: `object`: reveal_type(a)  # object
+
+features/type-is.md example 4
+ 13 Revealed type: `str`: reveal_type(h.data)  # str
+
+features/type-is.md example 5
+  3 error[invalid-implicit-return-in-function-with-stub-body]: def f() -> a is int: ...
+  7 Revealed type: `int`: reveal_type(a)  # int
+
+features/type-is.md example 6
+  2 warning[truthiness-test-of-none-union]: assert x
+  6 Revealed type: `int & not AlwaysFalsy`: reveal_type(a)  # int, without `0`
+
+features/type-is.md example 7
+  1 error[unestablished-assertion-guard]: def check(x: int | None) -> asserts x:  # error: `x` is `int` where the body ends, and could be `0`
+
+features/type-is.md example 8
+  9 Revealed type: `str`: reveal_type(x)  # str
+ 11 Revealed type: `not str`: reveal_type(x)  # not str
+ 14 Revealed type: `int`: reveal_type(x)  # int
+ 15 Revealed type: `str`: reveal_type(y)  # str
+
+features/type-is.md example 9
+  4 Revealed type: `object`: reveal_type(a)  # str
+
+features/type-is.md example 10
+  2 warning[truthiness-test-of-none-union]: assert x
+  6 Revealed type: `int & not AlwaysFalsy`: reveal_type(a)  # int, without `0`
+
+features/type-is.md example 11
+  3 Revealed type: `int`: reveal_type(b)  # int
+  8 error[invalid-argument-type]: pick(is_int, 1, "b")  # error: narrows `first` instead of `second`
+
+features/type-modifiers.md example 1
+  3 error[invalid-assignment]: c: final int = True      # error: `bool` is a subclass of `int`
+
+features/type-modifiers.md example 2
+  9 error[invalid-assignment]: e: literal str = s()  # error: not a literal
+
+features/type-modifiers.md example 3
+  2 error[invalid-assignment]: b: literal list[*] = [1]  # error
+
+features/type-modifiers.md example 4
+  5 error[invalid-assignment]: b: final A = B()  # error
+
+features/type-modifiers.md example 5
+  5 error[invalid-argument-type]: exactly(cls)       # error
+
+features/type-modifiers.md example 6
+  3 Revealed type: `final A`: reveal_type(A())  # final A
+  6 Revealed type: `A`: reveal_type(make())  # A, because `make` could be a subclass
+
+features/type-modifiers.md example 8
+  6 warning[non-overlapping-type-test]: if a is str: ...  # warning
+  7 warning[non-overlapping-type-test]: if a is B: ...    # warning
+
+features/type-modifiers.md example 10
+  2 warning[unused-return-value]: a.upper()
+
+features/type-operators.md example 5
+  1 warning[redundant-return-annotation]: def f(x: not int) -> None: ...
+  4 error[invalid-argument-type]: f(1)  # error: [invalid-argument-type]
+
+features/type-param-separators.md example 2
+  4 error[invalid-type-arguments]: C[A=int, B=str]  # error: `A` is positional-only
+
+features/type-param-separators.md example 3
+  4 error[invalid-type-arguments]: D[int, str]    # error: `B` is keyword-only
+
+features/type-param-separators.md example 4
+  4 error[invalid-type-arguments]: f[int, str]()    # error: `B` is keyword-only
+
+features/typed-dict-literal.md example 2
+  1 error[unknown-typed-dict-constructor-key]: a: {"key": int} = {"key": 1, "z": "a"}           # error: unknown key "z"
+
+features/typed-dict-literal.md example 4
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> {"a": T}: ...
+  5 Revealed type: `{"a": int}`: reveal_type(b.get())  # {"a": int}
+
+features/typed-dict-literal.md example 5
+  2 Revealed type: `{"age": int, "name": str}`: reveal_type(x)  # {"age": int, "name": str}
+    not in the output: class _TypedDict_cd700e75(TypedDict, closed=True):
+
+features/typed-lambda.md example 2
+  3 error[invalid-argument-type]: f("not an int")  # error: expected `int`, found `"not an int"`
+  3 warning[unused-return-value]: f("not an int")  # error: expected `int`, found `"not an int"`
+
+features/typed-lambda.md example 4
+  1 error[invalid-syntax]: apply(lambda x⟨: int⟩: str(x))
+  1 error[invalid-syntax]: apply(lambda x⟨: int⟩: str(x))
+  1 error[invalid-syntax]: apply(lambda x⟨: int⟩: str(x))
+
+features/typeof.md example 1
+    not in the output: from ty_extensions import TypeOf
+
+features/types-at-runtime.md example 1
+  4 warning[redundant-return-annotation]: def name[T]() -> None:
+
+features/types-at-runtime.md example 6
+  5 error[erased-type-check]: a is list[int]  # error: erased-type-check
+
+features/types-at-runtime.md example 8
+  4 warning[unused-return-value]: f([1])  # True
+  5 warning[unused-return-value]: f(["a"])  # False
+
+features/types-at-runtime.md example 10
+  7 Revealed type: `A[int]`: reveal_type(x)  # A[int]
+  9 Revealed type: `A[int] | A[str]`: reveal_type(x)  # A[int] | A[str]
+
+features/types-at-runtime.md example 13
+  4 error[invalid-implicit-return-in-function-with-stub-body]: def m(self, x: T) -> int: ...
+
+features/types-at-runtime.md example 16
+  7 error[erased-type-check]: return x is Decimal  # error: `Decimal` is not bound when it runs
+
+features/types-at-runtime.md example 18
+  3 error[not-callable]: T()  # error: not-callable
+  4 error[missing-attribute]: T.__name__  # error: missing-attribute
+  5 error[invalid-argument-type]: isinstance(x, T)  # error: invalid-argument-type
+  5 warning[unused-return-value]: isinstance(x, T)  # error: invalid-argument-type
+  6 error[invalid-assignment]: c: type[T] = T  # error: invalid-assignment
+
+features/types-at-runtime.md example 19
+  6 error[missing-argument]: T()  # error: no argument for `x`
+  6 warning[unused-return-value]: T()  # error: no argument for `x`
+
+features/types-at-runtime.md example 22
+  5 error[unspecialized-reified-generic]: f(1)  # error: `T` is not in the parameters
+ 12 error[unspecialized-reified-generic]: g(Hidden())  # error: `Hidden` is local to a function
+ 15 error[unspecialized-reified-generic]: g(*args)  # error: unpacked arguments
+ 21 error[unspecialized-reified-generic]: g(v)  # error: `K` is another variable here
+
+features/types-at-runtime.md example 24
+  4 warning[unused-return-value]: pair[U=int, T=bytes]()  # (bytes, int)
+  5 warning[unused-return-value]: pair[T=bytes]()  # (bytes, str)
+
+features/types-at-runtime.md example 25
+  8 warning[unused-return-value]: check[int](1)  # True
+  9 warning[unused-return-value]: check[Out[Sequence[str]]](Out[str]())  # True
+ 10 warning[unused-return-value]: check[(int, str)]((1, "a"))  # True
+
+features/types-at-runtime.md example 26
+  8 error[erased-type-check]: check[UserId](1)  # error: erased-type-check
+  8 warning[unused-return-value]: check[UserId](1)  # error: erased-type-check
+
+features/types-at-runtime.md example 30
+  4 error[invalid-assignment]: c: () -> None = f  # error: invalid-assignment
+
+features/types-at-runtime.md example 31
+  6 error[incompatible-method-override]: override def f[T, U](self):  # error: incompatible-method-override
+
+features/types-at-runtime.md example 32
+  4 warning[unused-return-value]: f[int](1)
+
+features/types-at-runtime.md example 33
+  5 warning[unused-return-value]: Box[int]().kind()  # int
+  6 warning[unused-return-value]: Box[str]().kind()  # str
+
+features/types-at-runtime.md example 35
+ 13 warning[unused-return-value]: Box[int].kind()  # int
+ 14 warning[unused-return-value]: Ints.kind()  # int
+ 15 warning[unused-return-value]: Defaulted.kind()  # int
+ 16 error[unspecialized-reified-generic]: Box.kind()  # error: unspecialized-reified-generic
+ 16 warning[unused-return-value]: Box.kind()  # error: unspecialized-reified-generic
+
+features/types-at-runtime.md example 36
+  5 warning[unused-return-value]: Box[int]().holds(1)  # True
+  6 warning[unused-return-value]: Box[int]().holds("a")  # False
+
+features/types-at-runtime.md example 37
+  2 error[reified-without-receiver]: kind = T  # error: reified-without-receiver
+  6 error[reified-without-receiver]: return T  # error: reified-without-receiver
+
+features/types-at-runtime.md example 40
+  7 error[invalid-argument-type]: take(Box[int]())  # error: invalid-argument-type
+
+features/types-at-runtime.md example 41
+ 14 warning[unused-return-value]: IntBox().kind()  # int
+ 15 warning[unused-return-value]: Wrapper[str]().kind()  # str
+ 16 warning[unused-return-value]: Listed[int]().kind()  # list[int]
+ 19 warning[unused-return-value]: w.kind()  # int
+
+features/typeshed.md example 2
+  6 error[missing-union-attribute]: m.group(1).upper()  # error: `upper` is not defined on `None`
+  6 warning[unused-return-value]: m.group(1).upper()  # error: `upper` is not defined on `None`
+
+features/typeshed.md example 3
+  4 error[unsupported-operator]: "a" in xs  # error
+
+features/typeshed.md example 4
+  4 Revealed type: `list[int]`: reveal_type(a.copy())  # list[int]
+
+features/typeshed.md example 5
+  7 error[too-many-positional-arguments]: f(1, 2, 3)  # error
+  7 warning[unused-return-value]: f(1, 2, 3)  # error
+
+features/typeshed.md example 6
+  1 error[invalid-type-arguments]: def f(a: dict[list[int], int]): ...  # error
+
+features/unpack-syntax.md example 1
+    not in the output: from typing_extensions import Unpack
+    not in the output: def f(*args: Unpack[tuple[int, ...]]):
+
+features/unsafe-union.md example 1
+  5 warning[unused-return-value]: a.upper()  # ok, `str` has it
+
+features/unsafe-union.md example 2
+  6 error[invalid-argument-type]: takes_bytes(a)  # error
+  7 error[missing-attribute]: a.nonexistent   # error
+
+features/unsafe-union.md example 3
+ 11 Revealed type: `UnsafeUnion[int, str]`: reveal_type(f(a))  # UnsafeUnion[int, str]
+
+features/unused-imports.md example 1
+  1 warning[unused-import]: import json  # warning: `json` imported but unused
+
+features/unused-imports.md example 3
+  2 warning[unused-import]: import colours  # ok, `lower_name` comes from here
+  9 error[missing-attribute]: return colour.lower_name
+
+features/unused-return-value.md example 1
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def prime_cache(key: str) -> bytes: ...
+
+features/unused-return-value.md example 2
+ 12 warning[unused-return-value]: q.rows()           # warning
+
+features/variance.md example 2
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> T: ...
+  5 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> T: ...
+  9 error[invalid-assignment]: d: Pinned[object] = b  # error
+
+features/variance.md example 4
+  2 error[invalid-generic-class]: def set(self, value: T): ...  # error: [invalid-generic-class]
+  4 error[invalid-generic-class]: class B[out T]:  # error: [invalid-generic-class]
+
+features/variance.md example 5
+  1 error[invalid-variance-declaration]: type Alias[out T] = list[T]  # error: [invalid-variance-declaration]
+
+features/variance.md example 6
+  1 error[invalid-variance-declaration]: def f[out T](t: T): ...  # error: [invalid-variance-declaration]
+
+features/variance.md example 7
+  2 Revealed type: `int`: reveal_type(data[0])  # int
+  3 error[invalid-assignment]: data[0] = 1           # error
+  7 Revealed type: `object`: reveal_type(data[0])  # object
+
+features/variance.md example 8
+  2 Revealed type: `int`: reveal_type(m["a"])  # int
+  3 error[invalid-assignment]: m["a"] = 1           # error
+
+features/variance.md example 9
+  1 error[invalid-syntax]: class Source[⟨out ⟩T]:
+  1 error[invalid-syntax]: class Source[⟨out ⟩T]:
+  2 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> T: ...
+  4 error[invalid-syntax]: type Alias[⟨in out ⟩T] = list[T]
+  4 error[invalid-syntax]: type Alias[⟨in out ⟩T] = list[T]
+
+features/visibility.md example 1
+ 15 error[inaccessible-member]: return account.balance  # error: [inaccessible-member]
+
+features/visibility.md example 3
+  9 error[inaccessible-member]: def measure(shape: Shape) -> Shape.Size: ...  # error: [inaccessible-member]
+  9 error[invalid-implicit-return-in-function-with-stub-body]: def measure(shape: Shape) -> Shape.Size: ...  # error: [inaccessible-member]
+
+features/visibility.md example 5
+ 10 error[invalid-override-visibility]: private def f(self) -> int:  # error: `f` is public in `A`
+ 13 error[invalid-override-visibility]: def g(self) -> int:          # error: `g` is protected in `A`
+ 13 error[missing-override-decorator]: def g(self) -> int:          # error: `g` is protected in `A`
+
+features/visibility.md example 7
+  5 error[invalid-visibility]: protected def m(self) -> int:  # error: `_m` is taken
+
+features/visibility.md example 8
+  4 warning[unused-return-value]: _parse("1")  # warning: [used-underscore-name]
+  4 warning[used-underscore-name]: _parse("1")  # warning: [used-underscore-name]
+
+features/visibility.md example 9
+  4 warning[unused-return-value]: parse("1")
+
+frameworks/basedpython-ui.md example 3
+  3 warning[unused-return-value]: Text(str(len(items)))    # error: unobservable-dependency
+
+frameworks/basedpython-ui.md example 7
+  2 error[invalid-syntax]: def Counter(step: int = 1)⟨ reads count, doubled⟩:
+  2 error[invalid-syntax]: def Counter(step: int = 1)⟨ reads count, doubled⟩:
+  2 error[invalid-syntax]: def Counter(step: int = 1)⟨ reads count, doubled⟩:
+  2 error[missing-function-body]: def Counter(step: int = 1)⟨ reads count, doubled⟩:
+  2 error[not-callable]: def Counter(step: int = 1)⟨ reads count, doubled⟩:
+  5 error[invalid-syntax]: let doubled = derived(lambda: count.value * 2)⟨ depends on count⟩
+  5 error[invalid-syntax]: let doubled = derived(lambda: count.value * 2)⟨ depends on count⟩
+  5 error[invalid-syntax]: let doubled = derived(lambda: count.value * 2)⟨ depends on count⟩
+  5 error[invalid-syntax]: let doubled = derived(lambda: count.value * 2)⟨ depends on count⟩
+  5 error[invalid-syntax]: let doubled = derived(lambda: count.value * 2)⟨ depends on count⟩
+  6 warning[unused-return-value]: Text(f"{count.value} {doubled.value}")
+  8 error[invalid-syntax]: count.value += step⟨ invalidates Counter, doubled⟩
+  8 error[invalid-syntax]: count.value += step⟨ invalidates Counter, doubled⟩
+  8 error[invalid-syntax]: count.value += step⟨ invalidates Counter, doubled⟩
+  9 error[invalid-syntax]: Button("reset", on_click=lambda: count.set(0)⟨ invalidates Counter, doubled⟩)
+  9 error[invalid-syntax]: Button("reset", on_click=lambda: count.set(0)⟨ invalidates Counter, doubled⟩)
+  9 error[invalid-syntax]: Button("reset", on_click=lambda: count.set(0)⟨ invalidates Counter, doubled⟩)
+  9 error[invalid-syntax]: Button("reset", on_click=lambda: count.set(0)⟨ invalidates Counter, doubled⟩)
+  9 error[invalid-syntax]: Button("reset", on_click=lambda: count.set(0)⟨ invalidates Counter, doubled⟩)
+ 11 error[invalid-syntax]: unread.set(1)⟨ invalidates nothing⟩
+ 11 error[invalid-syntax]: unread.set(1)⟨ invalidates nothing⟩
+ 11 error[invalid-syntax]: unread.set(1)⟨ invalidates nothing⟩
+ 11 error[invalid-syntax]: unread.set(1)⟨ invalidates nothing⟩
+
+frameworks/django.md example 4
+    not in the output: Book.objects.filter(author__name="Ursula", published__gt=date(1970, 1, 1))
+
+frameworks/django.md example 5
+    not in the output: Doc.objects.filter(data__key=1, data__a__b__gt=2, data__0=3)
+
+frameworks/pytest.md example 2
+  9 warning[redundant-return-annotation]: def test_shared(self, db) -> None:
+
+frameworks/pytest.md example 3
+  9 warning[redundant-return-annotation]: def test_impl(self, impl) -> None:
+
+frameworks/sqlalchemy.md example 1
+ 13 warning[unused-return-value]: User(nam="x")   # error: `name` is not a parameter
+ 14 warning[unused-return-value]: User(name=1)    # error: expected `str`
+
+getting-started.md example 2
+  7 error[missing-override-decorator]: def __eq__(self, other: object) -> bool:
+
+packaging.md example 2
+  1 error[invalid-extension]: extension FlowContent:
+
