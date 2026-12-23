@@ -27,7 +27,9 @@ use ty_ide::{
 };
 use ty_project::parallel::CancellationScope;
 use ty_project::{Db as _, ProjectDatabase};
-use ty_python_semantic::{ANALYSIS_ENVIRONMENT_VARIABLES, type_function_runs};
+use ty_python_semantic::{
+    ANALYSIS_ENVIRONMENT_VARIABLES, type_function_runs, type_functions_unanswered,
+};
 
 use crate::Db;
 use crate::PositionEncoding;
@@ -334,16 +336,15 @@ fn frozen_answer(
     if let Some(scope) = CancellationScope::current() {
         scope.register(&frozen);
     }
-    let type_functions = type_function_runs();
+    let counted = counted_type_functions();
     let started = Instant::now();
     let projects = following_edits(snapshot, &frozen, || worked_out(&frozen, encoding));
     tracing::debug!(
         "Worked out the django structure in a frozen copy in {:?}",
         started.elapsed()
     );
-    // a type function's value is what a `python3` answered, which no file says. the copy is
-    // fresh, so one ran for this answer only if one ran meanwhile
-    if type_function_runs() == type_functions
+    // the copy is fresh, so a type function counts for this answer only if it was counted meanwhile
+    if counted_type_functions() == counted
         && let Some(key) = answer_key(live, encoding)
         && let Some(lookups) = by_stage::lookups::looked_up(&frozen)
         && let Some(store) = answer_store(snapshot, live)
@@ -373,10 +374,16 @@ fn keep(
 }
 
 /// whether the structures the session's own databases work out are kept for a later server: not
-/// where the session keeps no answers, nor once this process has run a type function, whose value
-/// is what a `python3` answered, which no file says, and which the databases hold on to
+/// where the session keeps no answers, nor once this process has wanted the value of a type
+/// function, which the databases hold on to
 fn keeps_live_answers(snapshot: &SessionSnapshot) -> bool {
-    snapshot.answer_directory().is_some() && type_function_runs() == 0
+    snapshot.answer_directory().is_some() && counted_type_functions() == (0, 0)
+}
+
+/// how many times this process has run a type function, and how many times it wanted to and python
+/// gave no answer. its value is what a python answered, or that none did, which no file says
+fn counted_type_functions() -> (u64, u64) {
+    (type_function_runs(), type_functions_unanswered())
 }
 
 /// keeps each structure the session's own databases worked out for a later server, once the

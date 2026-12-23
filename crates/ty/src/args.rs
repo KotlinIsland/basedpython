@@ -187,13 +187,15 @@ pub(crate) enum Command {
         session_file: Option<PathBuf>,
         /// tell an editor what the session reads standard input for, on a connection of its own
         ///
-        /// `by repl` connects to PORT on the loopback interface and writes a line of JSON there
-        /// each time it waits for an input, the program reads standard input, or an input
-        /// finishes: a console that talks to it through pipes cannot tell otherwise whether a
-        /// line it sends is an input or a line for the program. the first line carries the token
-        /// `BY_REPL_EVENTS_TOKEN` holds, for the editor to know the connection is the session's
-        #[arg(long, value_name = "PORT")]
-        events: Option<u16>,
+        /// `by repl` connects to PORT, on the loopback interface unless HOST names another
+        /// machine, and writes a line of JSON there each time it waits for an input, the program
+        /// reads standard input, an input joins the session, or an input finishes: a console that
+        /// talks to it through pipes cannot tell otherwise whether a line it sends is an input or
+        /// a line for the program. the first line carries the token `BY_REPL_EVENTS_TOKEN` holds,
+        /// for the editor to know the connection is the session's. a line `{"interrupt": true}`
+        /// the editor writes there interrupts the session as ctrl-c does, but on windows
+        #[arg(long, value_name = "[HOST:]PORT")]
+        events: Option<EventsAddress>,
         /// start in MODULE, a module of the project named, or the path of a file of it, as `by
         /// run` takes one: it runs first, as `__main__`, and the session goes on from it with
         /// its names, as `python -i -m MODULE` and `python -i path/to/file.py` do
@@ -385,6 +387,44 @@ pub(crate) enum Command {
         /// is how a collection ends with the language server that runs it.
         #[arg(long)]
         until_stdin_closes: bool,
+        #[command(flatten)]
+        source_roots: SourceRootArgs,
+    },
+
+    /// Pack the python environment `by run` would run the project around the working directory
+    /// in, for an editor on another machine to check the project against.
+    ///
+    /// For an editor whose project runs in a container, over ssh or in wsl: the `by` there runs
+    /// this, the editor unpacks what it wrote, and names the directory it unpacked it into as
+    /// `environment.python` to the language server it runs itself.
+    ///
+    /// Writes `environment.json` to `--out`, and `environment.zip` beside it unless the
+    /// environment is the one the editor says it has.
+    #[clap(hide = true)]
+    ExportEnvironment {
+        /// The directory to write to, made where there is none.
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// The directory of the editor's machine the archive will be unpacked into, an absolute
+        /// path as that machine writes one.
+        #[arg(long, value_name = "PATH")]
+        installed_at: String,
+        /// The directory TO of the editor's machine holds the files the directory FROM of this one
+        /// does, as its copy of the project. Repeatable.
+        ///
+        /// An editable install from under FROM, or a directory there that `PYTHONPATH` names, is
+        /// read from under TO. One from anywhere else is packed with the environment, one that
+        /// holds FROM included: what is imported from there, from under FROM too, is as it was
+        /// when it was packed.
+        #[arg(long, value_name = "FROM=TO")]
+        map: Vec<String>,
+        /// The `fingerprint` of the environment the editor has already, which is not packed again.
+        #[arg(long, value_name = "FINGERPRINT")]
+        unless: Option<String>,
+        /// The interpreter to pack the environment of, or the environment holding it, as `by run`
+        /// takes it.
+        #[arg(long, value_name = "PATH")]
+        python: Option<PathBuf>,
         #[command(flatten)]
         source_roots: SourceRootArgs,
     },
@@ -583,6 +623,65 @@ pub(crate) struct SourceRootArgs {
     /// unresolved. a wheel and the project's `api.lock` hold only what its own module roots do
     #[arg(long = "source-root", value_name = "DIR")]
     pub(crate) roots: Vec<SystemPathBuf>,
+}
+
+/// where an editor listens for the events of a `by repl` session: `PORT` on the loopback
+/// interface, or `HOST:PORT`, the host an address or a name, and an ipv6 address in brackets
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EventsAddress {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+}
+
+impl std::str::FromStr for EventsAddress {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+            let (host, port) = rest
+                .split_once("]:")
+                .ok_or("an ipv6 address in brackets has a `:` and a port behind it")?;
+            // a name in brackets would be looked up as one
+            if !host.contains(':') {
+                return Err(format!(
+                    "`{host}` is no ipv6 address, which brackets are for"
+                ));
+            }
+            (host, port)
+        } else {
+            match text.rsplit_once(':') {
+                None => ("127.0.0.1", text),
+                Some((host, _)) if host.contains(':') => {
+                    return Err(
+                        "it is not `PORT` or `HOST:PORT`, where an ipv6 address goes in brackets, \
+                         as in `[::1]:8000`"
+                            .to_owned(),
+                    );
+                }
+                Some((host, port)) => (host, port),
+            }
+        };
+        if host.is_empty() {
+            return Err("there is no host before the `:`".to_owned());
+        }
+        let port = port
+            .parse()
+            .map_err(|_| format!("`{port}` is not a port"))?;
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+        })
+    }
+}
+
+impl std::fmt::Display for EventsAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
+    }
 }
 
 /// How the transpiler lowers a program, shared by `run`, `build` and
@@ -1230,14 +1329,58 @@ fn resolve_bool_arg(yes: bool, no: bool) -> Option<bool> {
 mod tests {
     use clap::CommandFactory;
 
-    use super::Cli;
+    use super::{Cli, EventsAddress};
+
+    #[test]
+    fn an_events_address_is_a_port_with_the_host_it_is_on() {
+        for (text, host, port, shown) in [
+            ("8000", "127.0.0.1", 8000, "127.0.0.1:8000"),
+            (
+                "host.docker.internal:1",
+                "host.docker.internal",
+                1,
+                "host.docker.internal:1",
+            ),
+            ("10.0.0.2:65535", "10.0.0.2", 65535, "10.0.0.2:65535"),
+            ("[::1]:8000", "::1", 8000, "[::1]:8000"),
+        ] {
+            let address: EventsAddress = text.parse().unwrap();
+            assert_eq!((&*address.host, address.port), (host, port), "{text}");
+            assert_eq!(address.to_string(), shown);
+        }
+        for (text, reason) in [
+            ("", "`` is not a port"),
+            (":8000", "no host"),
+            ("[]:8000", "`` is no ipv6 address"),
+            ("[host]:8000", "`host` is no ipv6 address"),
+            ("::1:8000", "`[::1]:8000`"),
+            ("http://host:8000", "`HOST:PORT`"),
+            ("[::1]", "a `:` and a port behind it"),
+            ("[::1]8000", "a `:` and a port behind it"),
+            ("[a:8000", "a `:` and a port behind it"),
+            ("host", "`host` is not a port"),
+            ("host:", "`` is not a port"),
+            ("host:65536", "`65536` is not a port"),
+        ] {
+            let error = text.parse::<EventsAddress>().unwrap_err();
+            assert!(error.contains(reason), "{text:?}: {error}");
+        }
+    }
 
     /// what the language server tells an editor `by` takes on its command line is what it
     /// takes: each flag it names is a flag of the command it names it under
     #[test]
     fn the_language_server_names_only_flags_the_command_line_takes() {
         let cli = Cli::command();
-        for (name, flags) in ty_server::COMMAND_LINE_FLAGS {
+        let of_flags = ty_server::COMMAND_LINE_FLAGS
+            .into_iter()
+            .map(|(name, flags)| (name, flags.to_vec()))
+            .chain(
+                ty_server::FLAG_FEATURES
+                    .iter()
+                    .map(|(name, flag, _)| (*name, vec![*flag])),
+            );
+        for (name, flags) in of_flags {
             let command = cli
                 .find_subcommand(name)
                 .unwrap_or_else(|| panic!("`by` has no command `{name}`"));

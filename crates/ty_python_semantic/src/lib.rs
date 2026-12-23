@@ -10,7 +10,7 @@ use crate::suppression::{
 };
 use crate::types::check_types_with;
 use crate::types::template::{Written, WrittenType};
-pub use db::Db;
+pub use db::{Db, TypeFunctionInterpreter};
 pub(crate) use diagnostic::add_inferred_python_version_hint_to_diagnostic;
 pub use diagnostic::inferred_python_version_source_annotation;
 pub use fixes::{FixAllResult, FixProgress, fix_all_diagnostics, suppress_all_diagnostics};
@@ -54,9 +54,9 @@ use ty_python_core::{
     semantic_index,
 };
 pub use ty_site_packages::{
-    PythonEnvironment, PythonVersionFileSource, PythonVersionSource, PythonVersionWithSource,
-    SitePackagesDiscoveryError, SitePackagesPaths, SysPrefixPathOrigin,
-    VirtualEnvironmentCandidates,
+    NoInterpreter, PythonEnvironment, PythonVersionFileSource, PythonVersionSource,
+    PythonVersionWithSource, SitePackagesDiscoveryError, SitePackagesPaths, SysPrefixPathOrigin,
+    UserPackages, VirtualEnvironmentCandidates,
 };
 pub use types::conformance::declares_conformances;
 pub use types::conformance::{ConformanceRegistration, WitnessDispatch, WitnessKind};
@@ -90,7 +90,9 @@ pub use types::runtime_spelling::{RuntimeSpelling, SpellingHelper};
 pub use types::shadowed_modules::suppressed_reports;
 pub use types::static_resource::{ResourceError, render_as, resolve_static_resource};
 pub use types::template::{finite_string_set, is_symbolic_type_operation};
-pub use types::type_fn::{TypeFunctionLowering, set_type_function_lowering, type_function_runs};
+pub use types::type_fn::{
+    TypeFunctionLowering, set_type_function_lowering, type_function_runs, type_functions_unanswered,
+};
 pub use types::unused_imports::UnreadImport;
 pub use types::visibility::private_symbols;
 pub use types::{

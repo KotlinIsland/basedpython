@@ -57,7 +57,7 @@ use ty_python_semantic::{
     AnalysisSettings, ExperimentalSettings, NarrowUnstable, PythonEnvironment,
     PythonVersionFileSource, PythonVersionSource, PythonVersionWithSource, ReturnTypeInference,
     SitePackagesDiscoveryError, SitePackagesPaths, SoundTypesImplications, SysPrefixPathOrigin,
-    TypeCheckingPreset, inferred_python_version_source_annotation,
+    TypeCheckingPreset, UserPackages, inferred_python_version_source_annotation,
 };
 use ty_static::EnvVars;
 
@@ -325,6 +325,8 @@ impl Options {
     /// `source_roots` are first-party roots named outside the configuration, such as an editor's
     /// source roots. they follow every other first-party root, whether or not `environment.root`
     /// is configured, and one that is already a root, or is no directory, is left out
+    ///
+    /// `user_packages` are searched with the packages of the python environment
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn to_program_settings<Strategy: MisconfigurationStrategy>(
         &self,
@@ -332,6 +334,7 @@ impl Options {
         project_name: &str,
         workspace_members: &[WorkspaceMember],
         source_roots: &[SystemPathBuf],
+        user_packages: Option<&UserPackages>,
         system: &dyn System,
         vendored: &VendoredFileSystem,
         strategy: &Strategy,
@@ -405,6 +408,10 @@ impl Options {
         let site_packages_paths = if let Some(python_environment) = python_environment.as_ref() {
             let site_packages_paths = python_environment
                 .site_packages_paths(system)
+                .map(|paths| match user_packages {
+                    Some(user_packages) => paths.with_user_packages(user_packages, system),
+                    None => paths,
+                })
                 .map_err(ToProgramSettingsError::SitePackagesDiscovery);
             let site_packages_paths = strategy.fallback(site_packages_paths, |_| {
                 tracing::debug!("Default settings failed to discover site-packages directory");
@@ -503,6 +510,10 @@ impl Options {
                 project_name,
                 workspace_members,
                 source_roots,
+                python_environment
+                    .as_ref()
+                    .map(PythonEnvironment::python_path)
+                    .unwrap_or_default(),
                 site_packages_paths,
                 real_stdlib_path,
                 package_roots.clone(),
@@ -603,6 +614,7 @@ impl Options {
         project_name: &str,
         workspace_members: &[WorkspaceMember],
         source_roots: &[SystemPathBuf],
+        environment_python_path: &[SystemPathBuf],
         site_packages_paths: SitePackagesPaths,
         real_stdlib_path: Option<SystemPathBuf>,
         package_roots: Vec<SystemPathBuf>,
@@ -695,6 +707,24 @@ impl Options {
                 python_path.push(abspath);
             }
         }
+        // as the programs of an environment of another machine are given it there
+        for path in environment_python_path {
+            if system.is_directory(path) {
+                python_path.push(path.clone());
+            } else {
+                tracing::debug!(
+                    "Skipping `{path}`, a `python-path` of the python environment, \
+                    because the path doesn't exist or isn't a directory"
+                );
+            }
+        }
+
+        let python_path = python_path_as_spelled(
+            &python_path,
+            environment_roots.iter().chain(&source_roots),
+            context.configuration_root(),
+            system,
+        );
 
         let settings = SearchPathSettings {
             extra_paths,
@@ -1920,11 +1950,7 @@ fn added_source_roots(
     if source_roots.is_empty() {
         return added;
     }
-    let canonical = |path: &SystemPath| {
-        system
-            .canonicalize_path(path)
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
+    let canonical = |path: &SystemPath| canonical_or_given(path, system);
     let canonical_project_root = canonical(project_root);
     let mut directories: Vec<SystemPathBuf> = roots.iter().map(|root| canonical(root)).collect();
     for root in source_roots {
@@ -1938,19 +1964,71 @@ fn added_source_roots(
         if directories.contains(&directory) {
             continue;
         }
-        // the directory's own name below the project, as the disk has it, rather than the one it
-        // was given: a symlink inside the project, or another letter case on a disk that ignores
-        // case, names a directory of the project that `project_root` does not prefix
-        let root = match directory.strip_prefix(&canonical_project_root) {
-            Ok(below) if below.as_str().is_empty() => project_root.to_path_buf(),
-            Ok(below) => project_root.join(below),
-            Err(_) => root.clone(),
-        };
+        let root = spelled_from_project_root(&directory, &canonical_project_root, project_root)
+            .unwrap_or_else(|| root.clone());
         tracing::debug!("Including source root `{root}` in the first-party search paths");
         directories.push(directory);
         added.push(root);
     }
     added
+}
+
+/// the directories `python_path` of `PYTHONPATH`, each as the files in it are named: one of the
+/// project from `project_root`, as [`added_source_roots`] spells it, and one elsewhere that is one
+/// of `roots` as that root is. any other is its canonical path, which the files of an editable
+/// install are named by too
+fn python_path_as_spelled<'a>(
+    python_path: &[SystemPathBuf],
+    roots: impl Iterator<Item = &'a SystemPathBuf>,
+    project_root: &SystemPath,
+    system: &dyn System,
+) -> Vec<SystemPathBuf> {
+    if python_path.is_empty() {
+        return Vec::new();
+    }
+    let canonical_project_root = canonical_or_given(project_root, system);
+    let roots: Vec<_> = roots
+        .map(|root| (canonical_or_given(root, system), root))
+        .collect();
+    python_path
+        .iter()
+        .map(|path| {
+            let directory = canonical_or_given(path, system);
+            spelled_from_project_root(&directory, &canonical_project_root, project_root)
+                .or_else(|| {
+                    roots
+                        .iter()
+                        .find(|(canonical, _)| *canonical == directory)
+                        .map(|(_, root)| (*root).clone())
+                })
+                .unwrap_or(directory)
+        })
+        .collect()
+}
+
+fn canonical_or_given(path: &SystemPath, system: &dyn System) -> SystemPathBuf {
+    system
+        .canonicalize_path(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// the canonical `directory` as the project rooted at `project_root` spells it, `None` for one
+/// outside the project
+///
+/// that is the directory's own name below the project, as the disk has it, rather than one it was
+/// given: a symlink inside the project, or another letter case on a disk that ignores case, names
+/// a directory of the project that `project_root` does not prefix
+fn spelled_from_project_root(
+    directory: &SystemPath,
+    canonical_project_root: &SystemPath,
+    project_root: &SystemPath,
+) -> Option<SystemPathBuf> {
+    let below = directory.strip_prefix(canonical_project_root).ok()?;
+    Some(if below.as_str().is_empty() {
+        project_root.to_path_buf()
+    } else {
+        project_root.join(below)
+    })
 }
 
 /// the module root below which a directory holding a basedpython module is a package, unless

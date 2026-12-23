@@ -47,7 +47,8 @@ use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use ruff_db::PythonFile;
 use ruff_db::files::{
-    File, FilePath, FileRootKind, directory_listing, system_path_to_directory, system_path_to_file,
+    DirectoryListing, File, FilePath, FileRootKind, directory_listing, system_path_to_directory,
+    system_path_to_file,
 };
 use ruff_db::source::source_text;
 use ruff_db::system::{FileType, System, SystemPath, SystemPathBuf};
@@ -554,6 +555,9 @@ impl StubPackagePaths<'_> {
 #[derive(Clone, Debug, Eq, PartialEq, get_size2::GetSize)]
 struct StubPackageIndex {
     paths: Box<[SearchPath]>,
+    /// how many of [`Self::paths`] are searched for a stub that overrides what others have, see
+    /// [`SearchPaths::override_paths`]
+    override_paths: usize,
     stdlib_offset: usize,
 }
 
@@ -563,20 +567,26 @@ impl StubPackageIndex {
     fn from_search_paths<'a>(
         db: &dyn Db,
         search_paths: impl Iterator<Item = &'a SearchPath>,
+        searched_for_overrides: usize,
     ) -> Self {
         let mut paths = Vec::new();
+        let mut override_paths = 0;
         let mut stdlib_offset = None;
 
-        for search_path in search_paths {
+        for (position, search_path) in search_paths.enumerate() {
             if search_path.is_standard_library() {
                 stdlib_offset = Some(paths.len());
             } else if search_path_may_contain_stub_package(db, search_path) {
                 paths.push(search_path.clone());
+                if position < searched_for_overrides {
+                    override_paths = paths.len();
+                }
             }
         }
 
         let stdlib_offset = stdlib_offset.unwrap_or(paths.len());
         Self {
+            override_paths,
             paths: paths.into_boxed_slice(),
             stdlib_offset,
         }
@@ -590,20 +600,18 @@ impl StubPackageIndex {
         }
     }
 
-    /// Splits the indexed stub package paths into extra paths and remaining paths.
+    /// Splits the indexed stub package paths into those searched for overrides and remaining paths.
     ///
-    /// The first-phase stub override search uses the extra paths. The second phase combines
-    /// candidates from the remaining paths with those already discovered in extra paths.
+    /// The first-phase stub override search uses [`SearchPaths::override_paths`]. The second phase
+    /// combines candidates from the remaining paths with those already discovered in these.
     ///
-    /// Extra paths all precede stdlib. The remaining paths retain their positions relative to stdlib.
-    fn split_by_extra_paths(&self) -> (StubPackagePaths<'_>, StubPackagePaths<'_>) {
-        let before_stdlib = self.before_stdlib();
-        let (extra, remaining) =
-            before_stdlib.split_at(before_stdlib.partition_point(SearchPath::is_extra));
+    /// Those paths all precede stdlib. The remaining paths retain their positions relative to stdlib.
+    fn split_by_override_paths(&self) -> (StubPackagePaths<'_>, StubPackagePaths<'_>) {
+        let (overrides, remaining) = self.before_stdlib().split_at(self.override_paths);
 
         (
             StubPackagePaths {
-                before_stdlib: extra,
+                before_stdlib: overrides,
                 after_stdlib: &[],
             },
             StubPackagePaths {
@@ -634,6 +642,7 @@ fn stub_package_index(
     StubPackageIndex::from_search_paths(
         db,
         search_paths(db, resolver_environment, ModuleResolveMode::Typing),
+        resolver_environment.search_paths(db).override_paths,
     )
 }
 
@@ -807,6 +816,11 @@ pub struct SearchPaths {
     /// the directories of `PYTHONPATH`, which are also among the extra search paths
     python_path: Box<[SystemPathBuf]>,
 
+    /// how many of [`Self::static_paths`] are searched for a stub that overrides what others have:
+    /// the extra search paths and `PYTHONPATH`, a first-party root that it names included, whose
+    /// own modules nothing after it overrides
+    override_paths: usize,
+
     /// the extra search paths and then the first-party roots of the configuration, whatever
     /// `PYTHONPATH` repeats of them, which it would otherwise take the place of
     configured: Box<[SearchPath]>,
@@ -829,6 +843,7 @@ impl fmt::Debug for SearchPaths {
             package_roots,
             namespace_packages,
             python_path,
+            override_paths,
             configured: _,
             source_roots,
         } = self;
@@ -841,6 +856,7 @@ impl fmt::Debug for SearchPaths {
             .field("package_roots", package_roots)
             .field("namespace_packages", namespace_packages)
             .field("python_path", python_path)
+            .field("override_paths", override_paths)
             .field("source_roots", source_roots)
             .finish_non_exhaustive()
     }
@@ -896,20 +912,31 @@ impl SearchPaths {
 
         let mut python_path_directories = Vec::with_capacity(python_path.len());
         for path in python_path {
-            let path = canonicalize(path, system);
             tracing::debug!("Adding `PYTHONPATH` search-path `{path}`");
 
-            let path = strategy.fallback_opt(
-                SearchPath::extra(system, path).map_err(SearchPathSettingsError::from),
-                |err| {
+            // one that is a root of the project's stays one, searched where python searches it. a
+            // root that is a link to it is another path, which the files in it are not found by
+            let is_root = src_roots
+                .iter()
+                .chain(source_roots)
+                .any(|root| root == path);
+            let path = path.clone();
+            let path = if is_root {
+                SearchPath::first_party(system, path)
+            } else {
+                SearchPath::extra(system, path)
+            };
+            let path =
+                strategy.fallback_opt(path.map_err(SearchPathSettingsError::from), |err| {
                     tracing::debug!("Skipping invalid `PYTHONPATH` search-path: {err}");
-                },
-            )?;
+                })?;
             if let Some(path) = path {
                 python_path_directories.extend(path.as_system_path().map(SystemPath::to_path_buf));
                 static_paths.push(path);
             }
         }
+
+        let mut override_paths = static_paths.len();
 
         let mut added_source_roots = vec![];
         for (src_root, source_root) in src_roots
@@ -1010,12 +1037,15 @@ impl SearchPaths {
         // [`sys.path` at runtime]: https://docs.python.org/3/library/site.html#module-site
         let mut seen_paths = FxHashSet::with_capacity_and_hasher(static_paths.len(), FxBuildHasher);
 
+        let configured_override_paths = std::mem::take(&mut override_paths);
+        let mut position = 0;
         static_paths.retain(|path| {
-            if let Some(path) = path.as_system_path() {
-                seen_paths.insert(path.to_path_buf())
-            } else {
-                true
-            }
+            let is_kept = path
+                .as_system_path()
+                .is_none_or(|path| seen_paths.insert(path.to_path_buf()));
+            override_paths += usize::from(is_kept && position < configured_override_paths);
+            position += 1;
+            is_kept
         });
 
         // Users probably shouldn't do this but... if they've shadowed their stdlib we should deduplicate it away.
@@ -1052,6 +1082,7 @@ impl SearchPaths {
             package_roots: package_roots.clone().into_boxed_slice(),
             namespace_packages: namespace_packages.clone().into_boxed_slice(),
             python_path: python_path_directories.into_boxed_slice(),
+            override_paths,
             configured: configured.into_boxed_slice(),
             source_roots: added_source_roots.into_boxed_slice(),
         })
@@ -1070,6 +1101,7 @@ impl SearchPaths {
             package_roots: Box::default(),
             namespace_packages: Box::default(),
             python_path: Box::default(),
+            override_paths: 0,
             configured: Box::default(),
             source_roots: Box::default(),
         }
@@ -1081,7 +1113,7 @@ impl SearchPaths {
     /// they were discovered from, which is what lets a caller that has to *run*
     /// something — rather than only resolve it — find the interpreter whose
     /// packages ty is reading.
-    pub(crate) fn site_packages_paths(&self) -> impl Iterator<Item = &SystemPath> {
+    pub fn site_packages_paths(&self) -> impl Iterator<Item = &SystemPath> {
         self.site_packages
             .iter()
             .filter_map(|path| path.as_system_path())
@@ -1168,15 +1200,15 @@ impl SearchPaths {
         &self.namespace_packages
     }
 
-    /// Returns the directories of `PYTHONPATH`, which python searches after the directory of the
-    /// program and before the standard library.
     /// the extra search paths and then the first-party roots of the configuration, whatever
     /// `PYTHONPATH` repeats of them
     pub(crate) fn configured(&self) -> &[SearchPath] {
         &self.configured
     }
 
-    pub(crate) fn python_path(&self) -> &[SystemPathBuf] {
+    /// Returns the directories of `PYTHONPATH`, which python searches after the directory of the
+    /// program and before the standard library.
+    pub fn python_path(&self) -> &[SystemPathBuf] {
         &self.python_path
     }
 }
@@ -1215,6 +1247,52 @@ struct SitePackagesEditables {
     site_packages: SearchPath,
     editables: Box<[SearchPath]>,
     builds: Box<[SystemPathBuf]>,
+}
+
+/// whether python reads the file called `name` in a directory of installed packages as a `.pth`: it
+/// reads no hidden one
+pub fn is_pth_file(name: &str) -> bool {
+    !name.starts_with('.') && SystemPath::new(name).extension() == Some("pth")
+}
+
+fn listed_pth_files(listing: &DirectoryListing) -> impl Iterator<Item = &str> {
+    listing
+        .iter()
+        .filter(|(name, file_type)| !file_type.is_directory() && is_pth_file(name))
+        .map(|(name, _)| name)
+}
+
+/// the `.pth` files in the directories of installed packages, which python reads as it starts
+///
+/// tracked, so that what depends on them is not asked again for another file that comes or goes
+#[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+pub fn pth_files<'db>(
+    db: &'db dyn Db,
+    environment: ResolverEnvironment<'db>,
+) -> Box<[SystemPathBuf]> {
+    environment
+        .search_paths(db)
+        .site_packages_paths()
+        .filter_map(|directory| Some((directory, directory_listing(db, directory).ok()?)))
+        .flat_map(|(directory, listing)| {
+            listed_pth_files(listing).map(move |name| directory.join(name))
+        })
+        .collect()
+}
+
+/// the directory the line `line` of a `.pth` in `site_packages` puts on `sys.path`, whether or not
+/// it is there, `None` for a line that names none: a blank one, a comment, or one python runs
+pub fn pth_line_directory(line: &str, site_packages: &SystemPath) -> Option<SystemPathBuf> {
+    let line = line.trim_end();
+    if line.is_empty()
+        || line.starts_with('#')
+        || line.starts_with("import ")
+        || line.starts_with("import\t")
+    {
+        return None;
+    }
+
+    Some(SystemPath::absolute(line, site_packages))
 }
 
 /// Discover editable roots without discarding entries that overlap static search paths.
@@ -1262,14 +1340,7 @@ fn site_packages_editables<'db>(
         // The Python documentation specifies that `.pth` files in `site-packages`
         // are processed in alphabetical order. `DirectoryListing` is already sorted.
         // https://docs.python.org/3/library/site.html#module-site
-        // python reads no hidden one.
-        let pth_files = listing.iter().filter(|(name, file_type)| {
-            !file_type.is_directory()
-                && !name.starts_with('.')
-                && SystemPath::new(name).extension() == Some("pth")
-        });
-
-        for (name, _) in pth_files {
+        for name in listed_pth_files(listing) {
             let path = site_packages_dir.join(name);
             // Track each `.pth` file independently so content changes invalidate this query.
             let Ok(file) = system_path_to_file(db, &path).inspect_err(|error| {
@@ -1294,18 +1365,9 @@ fn site_packages_editables<'db>(
                 continue;
             }
 
-            let installations = contents.lines().filter_map(|line| {
-                let line = line.trim_end();
-                if line.is_empty()
-                    || line.starts_with('#')
-                    || line.starts_with("import ")
-                    || line.starts_with("import\t")
-                {
-                    return None;
-                }
-
-                Some(SystemPath::absolute(line, site_packages_dir))
-            });
+            let installations = contents
+                .lines()
+                .filter_map(|line| pth_line_directory(line, site_packages_dir));
 
             for installation in installations {
                 let installation = system
@@ -1379,10 +1441,10 @@ pub(crate) fn dynamic_resolution_paths<'db>(
             .site_packages
             .as_system_path()
             .expect("Expected site package path to be a system path");
-        if !existing_paths.insert(site_packages_dir) {
-            continue;
+        // what is installed in one that is searched already is found all the same
+        if existing_paths.insert(site_packages_dir) {
+            dynamic_paths.push(paths.site_packages.clone());
         }
-        dynamic_paths.push(paths.site_packages.clone());
 
         for search_path in &paths.editables {
             let Some(path) = search_path.as_system_path() else {
@@ -2839,6 +2901,43 @@ mod tests {
 
         let module = module_for_mode(&db, "package", Runtime);
         assert!(module.package_directories(&db, Typing).is_none());
+    }
+
+    /// a root of the project's that `PYTHONPATH` names is first-party, where `PYTHONPATH` has it:
+    /// the stubs named beside it override the installed packages, and not the root's own
+    #[test]
+    fn a_first_party_root_on_python_path_is_first_party() {
+        let TestCase { db, .. } = TestCaseBuilder::new()
+            .with_src_files(&[
+                ("both/__init__.py", ""),
+                ("both/child.py", ""),
+                ("ours.py", ""),
+            ])
+            .with_site_packages_files(&[("installed/__init__.py", ""), ("installed/child.py", "")])
+            .with_python_path("/first", &[("ours.py", ""), ("both/child.pyi", "")])
+            .with_python_path("/src", &[])
+            .with_python_path(
+                "/last",
+                &[
+                    ("both/child.pyi", ""),
+                    ("theirs.py", ""),
+                    ("installed/child.pyi", ""),
+                ],
+            )
+            .build();
+
+        for (name, file, is_first_party) in [
+            ("installed.child", "/last/installed/child.pyi", false),
+            ("ours", "/first/ours.py", false),
+            ("both.child", "/src/both/child.py", true),
+            ("theirs", "/last/theirs.py", false),
+        ] {
+            db.assert_module_file(name, Typing, file);
+            let search_path = module_for_mode(&db, name, Typing)
+                .search_path(&db)
+                .expect("a file is in a search path");
+            assert_eq!(search_path.is_first_party(), is_first_party, "{name}");
+        }
     }
 
     #[test]

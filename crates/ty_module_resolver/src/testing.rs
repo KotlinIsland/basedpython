@@ -111,6 +111,7 @@ pub(crate) struct TestCaseBuilder<T> {
     first_party_files: Vec<FileSpec>,
     site_packages_files: Vec<FileSpec>,
     extra_paths: Vec<(SystemPathBuf, Vec<FileSpec>)>,
+    python_path: Vec<(SystemPathBuf, Vec<FileSpec>)>,
     // Additional file roots (beyond site_packages, src and stdlib)
     // that should be registered with the `Db` abstraction.
     roots: Vec<SystemPathBuf>,
@@ -124,6 +125,7 @@ impl<T> TestCaseBuilder<T> {
             first_party_files: self.first_party_files,
             site_packages_files: self.site_packages_files,
             extra_paths: self.extra_paths,
+            python_path: self.python_path,
             roots: self.roots,
         }
     }
@@ -147,6 +149,17 @@ impl<T> TestCaseBuilder<T> {
         files: &[FileSpec],
     ) -> Self {
         self.extra_paths
+            .push((path.as_ref().to_path_buf(), files.to_vec()));
+        self
+    }
+
+    /// adds a directory of `PYTHONPATH`, with files created relative to it
+    pub(crate) fn with_python_path(
+        mut self,
+        path: impl AsRef<SystemPath>,
+        files: &[FileSpec],
+    ) -> Self {
+        self.python_path
             .push((path.as_ref().to_path_buf(), files.to_vec()));
         self
     }
@@ -189,6 +202,7 @@ impl TestCaseBuilder<UnspecifiedTypeshed> {
             first_party_files: vec![],
             site_packages_files: vec![],
             extra_paths: vec![],
+            python_path: vec![],
             roots: vec![],
         }
     }
@@ -233,6 +247,7 @@ impl TestCaseBuilder<MockedTypeshed> {
             first_party_files,
             site_packages_files,
             extra_paths,
+            python_path,
             roots,
         } = self;
 
@@ -247,6 +262,10 @@ impl TestCaseBuilder<MockedTypeshed> {
             .into_iter()
             .map(|(path, files)| Self::write_mock_directory(&mut db, path, files))
             .collect();
+        let python_path = python_path
+            .into_iter()
+            .map(|(path, files)| Self::write_mock_directory(&mut db, path, files))
+            .collect();
 
         let search_paths = SearchPathSettings {
             src_roots: vec![src.clone()],
@@ -254,6 +273,7 @@ impl TestCaseBuilder<MockedTypeshed> {
             custom_typeshed: Some(typeshed),
             site_packages_paths: vec![site_packages.clone()],
             extra_paths,
+            python_path,
             ..SearchPathSettings::empty()
         }
         .to_search_paths(db.system(), db.vendored(), &FallibleStrategy)
@@ -309,6 +329,7 @@ impl TestCaseBuilder<VendoredTypeshed> {
             first_party_files,
             site_packages_files,
             extra_paths,
+            python_path,
             roots,
         } = self;
 
@@ -322,11 +343,16 @@ impl TestCaseBuilder<VendoredTypeshed> {
             .into_iter()
             .map(|(path, files)| Self::write_mock_directory(&mut db, path, files))
             .collect();
+        let python_path = python_path
+            .into_iter()
+            .map(|(path, files)| Self::write_mock_directory(&mut db, path, files))
+            .collect();
         let search_paths = SearchPathSettings {
             src_roots: vec![src.clone()],
             package_roots: vec![src.clone()],
             site_packages_paths: vec![site_packages.clone()],
             extra_paths,
+            python_path,
             ..SearchPathSettings::empty()
         }
         .to_search_paths(db.system(), db.vendored(), &FallibleStrategy)

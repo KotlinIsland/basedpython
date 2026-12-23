@@ -18,6 +18,8 @@
 //! checker knows nothing of. an unreadable record, or a build that is gone, answers for nothing, as
 //! the hook then does
 
+use std::fmt::Write as _;
+
 use ruff_db::files::system_path_to_file;
 use ruff_db::source::source_text;
 use ruff_db::system::{SystemPath, SystemPathBuf};
@@ -33,28 +35,59 @@ pub(crate) const HOOK_MODULE_PREFIX: &str = "_by_editable_";
 /// the record `by build` writes at the top of its tree, as `RECORD_NAME` of `_editable.py` has it
 pub const BUILD_RECORD: &str = "_by_build.json";
 
-/// the hook module and the build directory of a `.pth` of the text `text`, in the form an editable
-/// install of a basedpython project writes, `None` for one of any other form
-///
-/// the install's line is all its `.pth` holds: python runs nothing of a `.pth` past a line that
-/// fails, so what another line ahead of it does decides whether it runs at all
-fn hook_line(text: &str) -> Option<(&str, SystemPathBuf)> {
-    let line = text.strip_suffix('\n').unwrap_or(text);
-    let rest = line.strip_prefix("import ")?;
-    let (module, rest) = rest.split_once("; ")?;
-    if !module.starts_with(HOOK_MODULE_PREFIX)
-        || module.len() == HOOK_MODULE_PREFIX.len()
-        || !is_identifier(module)
-    {
-        return None;
+/// the import hook of an editable install of a basedpython project, as the `.pth` that runs it
+/// names it
+#[derive(Debug, PartialEq, Eq)]
+pub struct EditableHook<'a> {
+    /// the module of the hook, `_by_editable_<distribution>`, a file beside the `.pth`
+    pub module: &'a str,
+    /// the build the hook imports the project from
+    pub build: SystemPathBuf,
+}
+
+impl<'a> EditableHook<'a> {
+    /// the hook a `.pth` of the text `text` runs, in the form an editable install of a basedpython
+    /// project writes, `None` for one of any other form
+    ///
+    /// the install's line is all its `.pth` holds: python runs nothing of a `.pth` past a line that
+    /// fails, so what another line ahead of it does decides whether it runs at all
+    pub fn of_pth(text: &'a str) -> Option<Self> {
+        let line = text.strip_suffix('\n').unwrap_or(text);
+        let rest = line.strip_prefix("import ")?;
+        let (module, rest) = rest.split_once("; ")?;
+        if !module.starts_with(HOOK_MODULE_PREFIX)
+            || module.len() == HOOK_MODULE_PREFIX.len()
+            || !is_identifier(module)
+        {
+            return None;
+        }
+        let literal = rest
+            .strip_prefix(module)?
+            .strip_prefix(".install(\"")?
+            .strip_suffix("\")")?;
+        let build = SystemPathBuf::from(literal_text(literal)?);
+        // the hook reads a relative build directory against whatever directory python starts in
+        build
+            .as_std_path()
+            .has_root()
+            .then_some(Self { module, build })
     }
-    let literal = rest
-        .strip_prefix(module)?
-        .strip_prefix(".install(\"")?
-        .strip_suffix("\")")?;
-    let tree = SystemPathBuf::from(literal_text(literal)?);
-    // the hook reads a relative build directory against whatever directory python starts in
-    tree.as_std_path().has_root().then_some((module, tree))
+
+    /// the `.pth` that runs the hook `module` for the build at `build`, a path that need not be of
+    /// this machine, which [`Self::of_pth`] reads where it is one
+    pub fn pth(module: &str, build: &str) -> String {
+        let mut literal = String::with_capacity(build.len());
+        for character in build.chars() {
+            match character {
+                '"' | '\\' => literal.extend(['\\', character]),
+                ' '..='~' => literal.push(character),
+                _ => {
+                    let _ = write!(literal, "\\U{:08x}", u32::from(character));
+                }
+            }
+        }
+        format!("import {module}; {module}.install(\"{literal}\")\n")
+    }
 }
 
 /// the text of the inside of a python string literal, spelled as `_literal` of `_editable.py`
@@ -106,7 +139,10 @@ pub(crate) fn hooked_editable(
     holds: impl Fn(&str) -> bool,
     text: &str,
 ) -> Option<HookedEditable> {
-    let (module, tree) = hook_line(text)?;
+    let EditableHook {
+        module,
+        build: tree,
+    } = EditableHook::of_pth(text)?;
     if !holds(&format!("{module}.py")) {
         return None;
     }
@@ -186,7 +222,7 @@ fn installs(db: &dyn Db, tree: &SystemPath) -> Vec<(String, Vec<String>)> {
 mod tests {
     use ruff_db::system::SystemPathBuf;
 
-    use super::{BUILD_RECORD, HOOK_MODULE_PREFIX, hook_line, literal_text};
+    use super::{BUILD_RECORD, EditableHook, HOOK_MODULE_PREFIX, literal_text};
 
     /// the writer of the line is python, so its definitions are read out of it
     const HOOK: &str = include_str!("../../../python/basedpython/_editable.py");
@@ -217,12 +253,19 @@ mod tests {
         ] {
             for end in ["", "\n"] {
                 assert_eq!(
-                    hook_line(&format!(
+                    EditableHook::of_pth(&format!(
                         "import _by_editable_app; _by_editable_app.install(\"{text}\"){end}"
                     )),
-                    Some(("_by_editable_app", SystemPathBuf::from(tree)))
+                    Some(EditableHook {
+                        module: "_by_editable_app",
+                        build: SystemPathBuf::from(tree),
+                    })
                 );
             }
+            assert_eq!(
+                EditableHook::pth("_by_editable_app", tree),
+                format!("import _by_editable_app; _by_editable_app.install(\"{text}\")\n")
+            );
         }
     }
 
@@ -265,7 +308,7 @@ mod tests {
             "\u{feff}import _by_editable_app; _by_editable_app.install(\"/p/build\")\n",
             "/p/build",
         ] {
-            assert_eq!(hook_line(text), None, "{text}");
+            assert_eq!(EditableHook::of_pth(text), None, "{text}");
         }
     }
 }

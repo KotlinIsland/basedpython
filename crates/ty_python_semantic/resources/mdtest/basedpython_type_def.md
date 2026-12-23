@@ -2034,6 +2034,256 @@ def f(anything: Any):
     make(anything)
 ```
 
+## a call with an application that could not be evaluated keeps its overload
+
+a body that fails says nothing about the arguments, so the overload they fit is still the one that
+is called, with a result that is not known. one that turns them away leaves the call to the next.
+
+```by
+from functools import partial
+from typing import overload
+
+type def Checked[X] -> object:
+    if X <= str:
+        return TypeError("no strings")
+    if X <= int:
+        raise ValueError("author bug")
+    return X
+
+@overload
+def pick[T](x: list[T]) -> Checked[T]: ...
+@overload
+def pick(x: object) -> bytes: ...
+def pick(x: object) -> object:
+    raise NotImplementedError
+
+# error: [invalid-argument-type] "`Checked` could not be evaluated: "
+reveal_type(pick([1]))  # revealed: Unknown
+reveal_type(pick(["a"]))  # revealed: bytes
+reveal_type(pick([1.5]))  # revealed: float
+
+# error: [invalid-argument-type] "`Checked` could not be evaluated: "
+reveal_type(partial(pick, [1])())  # revealed: Unknown
+```
+
+a bound turns arguments away as the body does.
+
+```by
+from typing import overload
+
+type def Next[X: literal int] -> object:
+    return X.literal + 1
+
+@overload
+def after[T: literal int](x: T) -> Next[T]: ...
+@overload
+def after(x: object) -> bytes: ...
+def after(x: object) -> object:
+    raise NotImplementedError
+
+type def Twice[X] -> object:
+    return Next[Next[X]]
+
+type def Wrong[X] -> object:
+    return Next[X, X]
+
+@overload
+def later[T](x: T) -> Twice[T]: ...
+@overload
+def later(x: object) -> bytes: ...
+def later(x: object) -> object:
+    return b""
+
+@overload
+def wrong[T](x: T) -> Wrong[T]: ...
+@overload
+def wrong(x: object) -> bytes: ...
+def wrong(x: object) -> object:
+    return b""
+
+def f(x: 1 | 2):
+    reveal_type(after(1))  # revealed: 2
+    reveal_type(after(x))  # revealed: bytes
+    # and as deep as it is applied, where how many arguments a body gives is its own mistake
+    reveal_type(later(1))  # revealed: 3
+    reveal_type(later("a"))  # revealed: bytes
+    # error: [invalid-argument-type] "`Next` takes 1 type argument, but 2 were given"
+    reveal_type(wrong(1))  # revealed: Unknown
+
+# error: [invalid-type-form] "argument 1 to `Next` is `"a"`, which is not assignable to its bound `literal int`"
+bad: Twice["a"]
+```
+
+a body that fails is an error only where its overload is the one that is called.
+
+```by
+from functools import partial
+from typing import overload
+
+type def Failing[X] -> object:
+    raise ValueError("author bug")
+
+@overload
+def number(x: int) -> bytes: ...
+@overload
+def number[T](x: T) -> Failing[T]: ...
+def number(x: object) -> object:
+    return b""
+
+reveal_type(number(1))  # revealed: bytes
+reveal_type(partial(number, 1)())  # revealed: bytes
+
+@overload
+def longer[T](x: list[T], y: int) -> Failing[T]: ...
+@overload
+def longer(x: object) -> bytes: ...
+def longer(x: object, y: int = 0) -> object:
+    return b""
+
+reveal_type(partial(longer, [1])())  # revealed: bytes
+```
+
+which overload a call of a `partial` selects is not known as the `partial` is made, unless one is
+left or a call can add no argument.
+
+```by
+from functools import partial
+from typing import overload
+
+type def Fails[X] -> object:
+    raise ValueError("author bug")
+
+@overload
+def second[T](x: list[T], y: int = 0) -> Fails[T]: ...
+@overload
+def second(x: object, y: str) -> bytes: ...
+def second(x: object, y: object = 0) -> object:
+    return b""
+
+@overload
+def rest[T](x: list[T], *y: int) -> Fails[T]: ...
+@overload
+def rest(x: object, *y: str) -> bytes: ...
+def rest(x: object, *y: object) -> object:
+    return b""
+
+reveal_type(partial(second, [1])("a"))  # revealed: bytes
+reveal_type(partial(rest, [1])("a"))  # revealed: bytes
+```
+
+```by
+from functools import partial
+from typing import overload
+
+type def Broken[X] -> object:
+    raise ValueError("author bug")
+
+@overload
+def one[T](x: list[T], y: int = 0) -> Broken[T]: ...
+@overload
+def one(x: str, y: int = 0) -> bytes: ...
+def one(x: object, y: int = 0) -> object:
+    return b""
+
+# error: [invalid-argument-type] "`Broken` could not be evaluated: "
+reveal_type(partial(one, [1])(1))  # revealed: Unknown
+```
+
+each member of a union is an argument of its own.
+
+```by
+@overload
+def either(x: str) -> str: ...
+@overload
+def either[T](x: list[T]) -> Checked[T]: ...
+def either(x: object) -> object:
+    raise NotImplementedError
+
+def f(x: str | list[int], y: list[int] | str):
+    # error: [invalid-argument-type] "`Checked` could not be evaluated: "
+    reveal_type(either(x))  # revealed: str | Unknown
+    # error: [invalid-argument-type] "`Checked` could not be evaluated: "
+    reveal_type(either(y))  # revealed: Unknown | str
+```
+
+a member of a union can bring back an overload that the union as a whole rules out.
+
+```by
+from typing import TypedDict, overload
+
+type def Failed[X] -> object:
+    raise ValueError("author bug")
+
+class Short(TypedDict):
+    item: list[int]
+
+class Long(TypedDict):
+    item: list[int]
+    extra: int
+
+@overload
+def named[T](*, item: list[T]) -> Failed[T]: ...
+@overload
+def named(*, item: object, extra: int) -> bytes: ...
+@overload
+def named(*, item: object, extra: int, more: int = 1) -> str: ...
+def named(**arguments: object) -> object:
+    return b""
+
+def f(x: Short | Long, y: Long | Short):
+    # error: [invalid-argument-type] "`Failed` could not be evaluated: "
+    reveal_type(named(**x))  # revealed: Unknown | bytes
+    # error: [invalid-argument-type] "`Failed` could not be evaluated: "
+    reveal_type(named(**y))  # revealed: bytes | Unknown
+```
+
+what is in the brackets of a subscript is an argument as well, and is not what is wrong.
+
+```by
+from typing import overload
+
+type def Unknowable[X] -> object:
+    raise ValueError("author bug")
+
+class Single:
+    def __getitem__[T](self, key: list[T]) -> Unknowable[T]:
+        raise NotImplementedError
+
+class Table:
+    @overload
+    def __getitem__[T](self, key: list[T]) -> Unknowable[T]: ...
+    @overload
+    def __getitem__(self, key: object) -> str: ...
+    def __getitem__(self, key: object) -> object:
+        return ""
+
+    @overload
+    def __setitem__[T](self, key: list[T], value: Unknowable[T]) -> None: ...
+    @overload
+    def __setitem__(self, key: object, value: object) -> None: ...
+    def __setitem__(self, key: object, value: object) -> None: ...
+
+    @overload
+    def __delitem__[T](self, key: list[T]) -> Unknowable[T]: ...
+    @overload
+    def __delitem__(self, key: object) -> None: ...
+    def __delitem__(self, key: object) -> object: ...
+
+def f(single: Single, table: Table):
+    # error: [invalid-argument-type] "`Unknowable` could not be evaluated: "
+    reveal_type(single[[1]])  # revealed: Unknown
+    # error: [invalid-argument-type] "`Unknowable` could not be evaluated: "
+    reveal_type(table[[1]])  # revealed: Unknown
+    # error: [invalid-argument-type] "`Unknowable` could not be evaluated: "
+    table[[1]] = 1
+    # error: [invalid-argument-type] "`Unknowable` could not be evaluated: "
+    del table[[1]]
+
+    reveal_type(table[1])  # revealed: str
+    table[1] = 1
+    del table[1]
+```
+
 ## a type parameter can have a default
 
 ```by

@@ -732,11 +732,15 @@ impl ResolvedClientCapabilities {
 ///
 /// `by command-line-flags` prints the same table, for an editor that starts a `by` other than the
 /// one whose server it talks to, such as one on a remote machine or in a container
-pub const COMMAND_LINE_FLAGS: [(&str, &[&str]); 8] = [
+pub const COMMAND_LINE_FLAGS: [(&str, &[&str]); 9] = [
     ("build", &["sourceRoot"]),
     ("check", &["sourceRoot"]),
     ("collect-tests", &["sourceRoot"]),
     ("compile", &["sourceRoot"]),
+    (
+        "export-environment",
+        &["installedAt", "map", "python", "sourceRoot", "unless"],
+    ),
     (
         "repl",
         &["events", "inPlace", "module", "sessionFile", "sourceRoot"],
@@ -756,15 +760,43 @@ pub const COMMAND_LINE_FLAGS: [(&str, &[&str]); 8] = [
     ("transpile", &["sourceRoot"]),
 ];
 
-/// [`COMMAND_LINE_FLAGS`], as `initialize` answers with them under `experimental` and
-/// `by command-line-flags` prints them
+/// what a flag of [`COMMAND_LINE_FLAGS`] has come to do since a `by` first took it, which its name
+/// alone does not say: the command, the flag, and each thing it does, answered with after the
+/// flag's name, so `host` of `events` is `eventsHost`
+///
+/// `by repl --events` takes a host before its port, sends the session's source, and is asked to
+/// interrupt the session, which on windows it cannot be: a console's ctrl-c goes to every process
+/// of the console, an editor's own among them, and to no one of them alone
+pub const FLAG_FEATURES: &[(&str, &str, &[&str])] = &[(
+    "repl",
+    "events",
+    if cfg!(windows) {
+        &["host", "session"]
+    } else {
+        &["host", "interrupt", "session"]
+    },
+)];
+
+/// [`COMMAND_LINE_FLAGS`] and [`FLAG_FEATURES`], as `initialize` answers with them under
+/// `experimental` and `by command-line-flags` prints them
 pub fn command_line_capabilities() -> serde_json::Value {
     COMMAND_LINE_FLAGS
         .iter()
         .map(|(command, flags)| {
+            let features = FLAG_FEATURES
+                .iter()
+                .filter(|(of, _, _)| of == command)
+                .flat_map(|(_, flag, features)| {
+                    features.iter().map(move |feature| {
+                        let (first, rest) = feature.split_at(1);
+                        format!("{flag}{}{rest}", first.to_ascii_uppercase())
+                    })
+                });
             let flags = flags
                 .iter()
-                .map(|flag| ((*flag).to_owned(), serde_json::Value::Bool(true)))
+                .map(|flag| (*flag).to_owned())
+                .chain(features)
+                .map(|name| (name, serde_json::Value::Bool(true)))
                 .collect();
             ((*command).to_owned(), serde_json::Value::Object(flags))
         })

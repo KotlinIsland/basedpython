@@ -32,6 +32,7 @@ use ty_project::metadata::options::{EnvironmentOptions, Options, Rules};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::value::RelativePathBuf;
 use ty_project::{Db, ProjectDatabase, ProjectMetadata, UseUv, UvWorkspace};
+use ty_python_semantic::UserPackages;
 use ty_python_semantic::lint::Level;
 
 /// Everything needed to build a project db a second time.
@@ -246,6 +247,15 @@ fn without_shadowed_modules() -> Rules {
         RangedValue::cli("shadowed-first-party-module".to_owned()),
         RangedValue::cli(Level::Ignore),
     )])
+}
+
+/// the packages a program is checked against, those of the python it runs on
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedAgainst {
+    /// the interpreter, or the environment holding it, as `by check --python` takes one
+    pub environment: SystemPathBuf,
+    /// those of its user's own, where the interpreter searches them for its user
+    pub user_packages: Option<UserPackages>,
 }
 
 /// a project discovered once, for every database a command builds of it and every option it
@@ -531,9 +541,8 @@ pub fn build_project_db(
     build_project_db_for(project, extensions, output, None, None, None)
 }
 
-/// [`build_project_db`], checking the project against the python environment `python` — an
-/// interpreter or the environment holding it, as `by check --python` takes — rather than the
-/// one the project's configuration and discovery would find, and analysing it at
+/// [`build_project_db`], checking the project against the packages `python` names rather than
+/// those the project's configuration and discovery would find, and analysing it at
 /// `python_version` rather than at the version the project declares
 ///
 /// what runs a program decides which packages it imports, so a command that runs the program on
@@ -554,12 +563,11 @@ pub fn build_project_db_for(
     project: &DiscoveredProject,
     extensions: &[&str],
     output: Option<&Path>,
-    python: Option<&SystemPath>,
+    python: Option<&CheckedAgainst>,
     python_version: Option<PythonVersion>,
     only: Option<&[PathBuf]>,
 ) -> anyhow::Result<ProjectBuild> {
     let system = project.system.clone();
-    let mut project_metadata = project.metadata.clone();
     let python_version = python_version
         .map(|version| {
             SupportedPythonVersion::try_from(version).map_err(|version| {
@@ -567,16 +575,7 @@ pub fn build_project_db_for(
             })
         })
         .transpose()?;
-    if python.is_some() || python_version.is_some() {
-        project_metadata.apply_override_options(Options {
-            environment: Some(EnvironmentOptions {
-                python: python.map(RelativePathBuf::cli),
-                python_version: python_version.map(RangedValue::cli),
-                ..EnvironmentOptions::default()
-            }),
-            ..Options::default()
-        });
-    }
+    let project_metadata = metadata_checked_against(project, python, python_version);
 
     // the project is the project wherever the command was run from. rooting this
     // at the working directory instead means `by run` inside `tests/` transpiles
@@ -679,25 +678,59 @@ pub(crate) fn project_sources(
         .collect()
 }
 
-/// the project `by run` runs, with the `.by` sources it stages, checked against the python
-/// environment `python` as `build_project_db_for` takes one
+/// the project `by run` runs, with the `.by` sources it stages, checked against the packages
+/// `python` names as `build_project_db_for` takes one
 ///
 /// a project with no `.by` source runs as python runs it: nothing of it is transpiled, and a `.by`
 /// added while it runs is transpiled as one added to any other project is
 pub fn build_run_project_db(
     project: &DiscoveredProject,
-    python: Option<&SystemPath>,
+    python: Option<&CheckedAgainst>,
 ) -> anyhow::Result<ProjectBuild> {
     build_project_db_for(project, BY_SOURCES, None, python, None, None)
 }
 
+/// the project checked as [`build_run_project_db`] has it checked, against the packages `python`
+/// names, without reading which files are its sources
+pub fn run_project_database(
+    project: &DiscoveredProject,
+    python: Option<&CheckedAgainst>,
+) -> anyhow::Result<ProjectDatabase> {
+    project_database(
+        metadata_checked_against(project, python, None),
+        project.system.clone(),
+    )
+}
+
+/// the configuration of `project`, checked against the packages `python` names at the version
+/// `python_version`, each `None` for the project's own
+fn metadata_checked_against(
+    project: &DiscoveredProject,
+    python: Option<&CheckedAgainst>,
+    python_version: Option<SupportedPythonVersion>,
+) -> ProjectMetadata {
+    let mut metadata = project.metadata.clone();
+    metadata.set_user_packages(python.and_then(|python| python.user_packages.clone()));
+    if python.is_some() || python_version.is_some() {
+        metadata.apply_override_options(Options {
+            environment: Some(EnvironmentOptions {
+                python: python.map(|python| RelativePathBuf::cli(&python.environment)),
+                python_version: python_version.map(RangedValue::cli),
+                ..EnvironmentOptions::default()
+            }),
+            ..Options::default()
+        });
+    }
+    metadata
+}
+
 /// [`build_run_project_db`] as a run recorded it: the project `by run` started in `cwd` ran,
-/// checked against the python environment `python`, with the environment variables `pinned`, the
+/// checked against the packages `python` names, with the environment variables `pinned`, the
 /// user's configuration directory `user_config_directory`, `None` for none, and the source roots
 /// `source_roots`, as the run had them rather than as this process has them
 pub(crate) fn build_recorded_run_project_db(
     cwd: &Path,
-    python: Option<&SystemPath>,
+    python: Option<&CheckedAgainst>,
     pinned: PinnedVariables,
     user_config_directory: Option<SystemPathBuf>,
     source_roots: &[SystemPathBuf],

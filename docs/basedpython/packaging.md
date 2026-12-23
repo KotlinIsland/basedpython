@@ -397,7 +397,7 @@ is refused: move the module to `app/__init__.by`
 1. the project's `environment.python` setting. it is an error if that is not an
     environment
 1. an activated virtual environment, a conda environment, or a `.venv` beside the
-    project's `pyproject.toml`
+    project's `pyproject.toml`. it is an error if that has no interpreter in it
 1. `$PYTHON`
 1. `python3` on `PATH`
 

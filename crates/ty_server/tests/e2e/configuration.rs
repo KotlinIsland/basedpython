@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use insta::assert_json_snapshot;
-use lsp_types::RegistrationRequest;
+use lsp_types::{Position, RegistrationRequest};
 use ruff_db::system::SystemPath;
 use ruff_python_trivia::textwrap::dedent;
 use serde_json::{Map, json};
@@ -714,5 +714,81 @@ unresolved-reference="warn"
 
     assert_json_snapshot!(diagnostics);
 
+    Ok(())
+}
+
+/// the environment a project runs in on another machine, as `by export-environment` lays it out on
+/// the editor's: its `home` has a standard library and no interpreter, and it says itself what
+/// `PYTHONPATH` names where the project runs. the editor selects it by its directory
+#[test]
+fn an_environment_without_an_interpreter_is_read_for_the_sources_it_holds() -> Result<()> {
+    let main = SystemPath::new("src/main.py");
+    let main_content = "\
+import installed
+import on_python_path
+import os
+
+installed.greet()
+on_python_path.wave()
+os.makedirs(\"a\")
+";
+    let (packages, home, standard_library) = if cfg!(windows) {
+        (
+            "packed/Lib/site-packages",
+            "packed/python",
+            "packed/python/Lib",
+        )
+    } else {
+        (
+            "packed/lib/python3.13/site-packages",
+            "packed/python/bin",
+            "packed/python/lib/python3.13",
+        )
+    };
+    let installed = SystemPath::new(packages).join("installed.py");
+    let on_python_path = SystemPath::new("packed/editable/0/on_python_path.py");
+    let os = SystemPath::new(standard_library).join("os.py");
+
+    let builder = TestServerBuilder::new()?;
+    std::fs::create_dir_all(builder.file_path(home))?;
+    let configuration = format!(
+        "home = {}\ninclude-system-site-packages = false\nversion = 3.13\npython-path = {}\n",
+        builder.file_path(home),
+        builder.file_path("packed/editable/0"),
+    );
+    let options: ClientOptions = serde_json::from_value(json!({
+        "configuration": { "environment": { "python": builder.file_path("packed") } }
+    }))?;
+    let mut server = builder
+        .with_workspace(SystemPath::new("src"), Some(options))?
+        .with_file(main, main_content)?
+        .with_file("packed/pyvenv.cfg", configuration)?
+        .with_file(&installed, "def greet() -> str:\n    return \"\"\n")?
+        .with_file(on_python_path, "def wave() -> bytes:\n    return b\"\"\n")?
+        .with_file(&os, "def makedirs(name):\n    pass\n")?
+        .build()
+        .wait_until_workspaces_are_initialized();
+    server.open_text_document(main, main_content, 1);
+
+    for (position, source) in [
+        (Position::new(4, 12), installed.as_path()),
+        (Position::new(5, 17), on_python_path),
+        (Position::new(6, 5), os.as_path()),
+    ] {
+        let definition = serde_json::to_value(server.goto_definition_request(main, position))?;
+        assert_eq!(
+            definition.pointer("/0/uri"),
+            Some(&json!(server.file_uri(source))),
+            "{definition}"
+        );
+    }
+    let hover = serde_json::to_string(&server.hover_request(main, Position::new(5, 17)))?;
+    assert!(hover.contains("def wave() -> bytes"), "{hover}");
+    let main_uri = server.file_uri(main);
+    let offered = server.completion_request(&main_uri, Position::new(4, 10));
+    assert!(
+        offered.iter().any(|item| item.label == "greet"),
+        "{offered:?}"
+    );
     Ok(())
 }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use ty_combine::Combine;
 use ty_python_core::program::{FallibleStrategy, MisconfigurationStrategy, ProgramSettings};
-use ty_python_semantic::PythonEnvironment;
+use ty_python_semantic::{PythonEnvironment, UserPackages};
 
 use crate::Db;
 use crate::metadata::options::{
@@ -74,6 +74,10 @@ pub struct ProjectMetadata {
     #[cfg_attr(test, serde(skip_serializing_if = "Vec::is_empty"))]
     source_roots: Vec<SystemPathBuf>,
 
+    /// see [`Self::set_user_packages`]
+    #[cfg_attr(test, serde(skip))]
+    user_packages: Option<UserPackages>,
+
     #[cfg_attr(test, serde(skip))]
     uv_workspace: UvWorkspace,
 
@@ -95,6 +99,7 @@ impl ProjectMetadata {
             user_configuration: None,
             fallback_options: None,
             source_roots: Vec::new(),
+            user_packages: None,
             uv_workspace: UvWorkspace::default(),
             build_backend: None,
         }
@@ -127,6 +132,7 @@ impl ProjectMetadata {
             user_configuration: None,
             fallback_options: None,
             source_roots: Vec::new(),
+            user_packages: None,
             uv_workspace: UvWorkspace::default(),
             build_backend: None,
         })
@@ -186,6 +192,7 @@ impl ProjectMetadata {
             user_configuration: None,
             fallback_options: None,
             source_roots: Vec::new(),
+            user_packages: None,
             uv_workspace: UvWorkspace::default(),
             build_backend: None,
         })
@@ -417,6 +424,7 @@ impl ProjectMetadata {
         self.override_options.clone_from(&previous.override_options);
         self.fallback_options.clone_from(&previous.fallback_options);
         self.source_roots.clone_from(&previous.source_roots);
+        self.user_packages.clone_from(&previous.user_packages);
         self.user_configuration
             .clone_from(&previous.user_configuration);
         self
@@ -602,6 +610,20 @@ impl ProjectMetadata {
         &self.source_roots
     }
 
+    /// sets the packages of its user that the python the project runs on searches besides those of
+    /// the environment the options name, `None` for none
+    ///
+    /// only that python says whether it searches them, so they are named by whoever asked it,
+    /// rather than by an option: a project that is not run is checked without them
+    pub fn set_user_packages(&mut self, packages: Option<UserPackages>) {
+        self.user_packages = packages;
+    }
+
+    /// the packages [`Self::set_user_packages`] set
+    pub fn user_packages(&self) -> Option<&UserPackages> {
+        self.user_packages.as_ref()
+    }
+
     /// Returns project or script option layers from highest to lowest precedence.
     ///
     /// `options` is the raw project or script configuration, and `uv_options` is its corresponding
@@ -737,6 +759,7 @@ impl MergedOptions<'_> {
             self.metadata.name(),
             self.metadata.uv_workspace_members(),
             &self.metadata.source_roots,
+            self.metadata.user_packages(),
             system,
             vendored,
             strategy,
@@ -836,8 +859,8 @@ mod tests {
     use ruff_db::testing::assert_function_query_was_not_run_by_name;
     use ruff_python_ast::PythonVersion;
     use ruff_ranged_value::ValueSource;
-    use ty_python_core::program::UseDefaultStrategy;
-    use ty_python_semantic::PythonVersionSource;
+    use ty_python_core::program::{FallibleStrategy, UseDefaultStrategy};
+    use ty_python_semantic::{PythonVersionSource, UserPackages};
 
     use crate::db::{ProjectDatabase, testing::TestDb};
     use crate::metadata::{
@@ -2826,6 +2849,50 @@ unclosed table, expected `]`
             [root.join("src"), root.join("lib")]
         );
 
+        Ok(())
+    }
+
+    /// a project rediscovered after its configuration changes keeps the packages of a python's user
+    /// it was given
+    #[cfg(unix)]
+    #[test]
+    fn rediscovery_keeps_the_user_packages() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/app");
+        let [own, user] = [
+            "/usr/lib/python3.12/site-packages",
+            "/home/lib/python3.12/site-packages",
+        ]
+        .map(SystemPathBuf::from);
+        system.memory_file_system().write_files_all([
+            (root.join("pyproject.toml"), "[project]\nname = \"app\"\n"),
+            (own.join("extra.py"), ""),
+            (user.join("mine.py"), ""),
+        ])?;
+
+        let mut project = ProjectMetadata::discover(&root, &system)?;
+        project.apply_override_options(Options::from_toml_str(
+            "[environment]\npython = '/usr'",
+            ValueSource::Cli,
+        )?);
+        project.set_user_packages(Some(UserPackages {
+            directory: user.clone(),
+            after: Vec::new(),
+        }));
+
+        let project = project.rediscover(&system, &root, UvWorkspace::default())?;
+        let (settings, _) = project.to_merged_options().to_program_settings(
+            &system,
+            ty_vendored::file_system(),
+            &FallibleStrategy,
+        )?;
+        assert_eq!(
+            settings
+                .search_paths
+                .site_packages_paths()
+                .collect::<Vec<_>>(),
+            [&*user, &*own]
+        );
         Ok(())
     }
 

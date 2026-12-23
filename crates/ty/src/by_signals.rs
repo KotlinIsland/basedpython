@@ -44,7 +44,7 @@
 //! exits as it does, rather than ending first and leaving it running. before the program has
 //! started `by` exits, as it does on unix
 
-pub(crate) use platform::Forwarding;
+pub(crate) use platform::{Forwarding, Interrupter};
 
 #[cfg(unix)]
 mod platform {
@@ -100,10 +100,7 @@ mod platform {
                             Program::Running(pid)
                                 if !reached_the_program_without_us(signal, terminal.as_ref()) =>
                             {
-                                // SAFETY: `kill` reads nothing of ours. `pid` is the program's,
-                                // which `run` has not reaped while it reads `Running`
-                                #[expect(unsafe_code)]
-                                let _ = unsafe { libc::kill(pid, signal) };
+                                let _ = send(pid, signal);
                             }
                             Program::Running(_) | Program::Ended => {}
                         }
@@ -153,6 +150,55 @@ mod platform {
             ended_without_reaping(child, true)?;
             *lock(&self.program) = Program::Ended;
             child.wait()
+        }
+    }
+
+    /// interrupts the program a [`Forwarding`] started, for one that cannot send `by` a signal
+    pub(crate) struct Interrupter {
+        program: Arc<Mutex<Program>>,
+        ignored: bool,
+    }
+
+    impl Forwarding {
+        pub(crate) fn interrupter(&self) -> Interrupter {
+            Interrupter {
+                program: Arc::clone(&self.program),
+                ignored: !not_ignored().contains(&SIGINT),
+            }
+        }
+    }
+
+    impl Interrupter {
+        /// do what a `SIGINT` sent to `by` alone does. a terminal has sent the program nothing, so
+        /// it is always passed on
+        ///
+        /// a program that inherits the ignoring of one is not interrupted by it, which whoever
+        /// asked is told
+        pub(crate) fn interrupt(&self) -> io::Result<()> {
+            if self.ignored {
+                return Err(io::Error::other(
+                    "`by` was started ignoring `SIGINT`, as a shell's `&` starts a command",
+                ));
+            }
+            let program = lock(&self.program);
+            match *program {
+                Program::NotStarted => std::process::exit(128 + SIGINT),
+                Program::Running(pid) => send(pid, SIGINT),
+                Program::Ended => Ok(()),
+            }
+        }
+    }
+
+    /// send `signal` to the program `pid`, which the caller keeps from being reaped by holding the
+    /// lock of the [`Program`] it read it from
+    fn send(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+        // SAFETY: `kill` reads nothing of ours, and `pid` is the program's while it is unreaped
+        #[expect(unsafe_code)]
+        let sent = unsafe { libc::kill(pid, signal) };
+        if sent == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
     }
 
@@ -313,6 +359,33 @@ mod platform {
         )]
         pub(crate) fn wait(&self, child: &mut Child) -> io::Result<ExitStatus> {
             child.wait()
+        }
+    }
+
+    /// interrupts the program a [`Forwarding`] started, which is not done here: the event of a
+    /// ctrl-c is sent to a whole console, whatever runs `by` among it
+    pub(crate) struct Interrupter;
+
+    impl Forwarding {
+        #[expect(
+            clippy::unused_self,
+            reason = "the same methods as on unix, where they read what the program is"
+        )]
+        pub(crate) fn interrupter(&self) -> Interrupter {
+            Interrupter
+        }
+    }
+
+    impl Interrupter {
+        #[expect(
+            clippy::unused_self,
+            reason = "the same methods as on unix, where they read what the program is"
+        )]
+        pub(crate) fn interrupt(&self) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a session on windows is interrupted with ctrl-c alone",
+            ))
         }
     }
 }

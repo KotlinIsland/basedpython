@@ -1964,6 +1964,11 @@ fn default_root_src_layout_module_both_roots_provide() -> anyhow::Result<()> {
         ("main.by", "from x import fx\n\nprint(fx().upper())\n"),
     ])?;
 
+    // whether or not `PYTHONPATH` names the root as well
+    let mut named = case.command();
+    named.env("PYTHONPATH", case.root().join("src"));
+    assert_eq!(named.output()?.stdout, case.command().output()?.stdout);
+
     assert_cmd_snapshot!(case.command(), @"
     success: false
     exit_code: 1
@@ -2377,6 +2382,310 @@ fn pythonpath_multiple_dirs_is_respected() -> anyhow::Result<()> {
 
     ----- stderr -----
     ");
+
+    Ok(())
+}
+
+/// a `PYTHONPATH` that names a root of the project's, as many a container image sets it, leaves the
+/// project its own: its sealed classes are subclassed across it, and its type functions run
+#[test]
+fn pythonpath_naming_a_root_leaves_it_first_party() -> anyhow::Result<()> {
+    for root in ["", "src"] {
+        let at = |path: &str| format!("{root}/{path}").trim_start_matches('/').to_owned();
+        let files = [
+            (
+                "pyproject.toml".to_owned(),
+                r#"
+                [project]
+                name = "app"
+                version = "0"
+                requires-python = ">=3.13"
+                "#,
+            ),
+            (at("shapes/__init__.by"), "sealed class Shape:\n    pass\n"),
+            (
+                at("circles/__init__.by"),
+                "from shapes import Shape\n\n\nclass Circle(Shape):\n    pass\n",
+            ),
+            (
+                at("squares.by"),
+                r#"
+                from circles import Circle
+                from shapes import Shape
+
+
+                class Square(Shape):
+                    pass
+
+
+                def name(shape: Shape) -> str:
+                    match shape:
+                        case Circle():
+                            return "circle"
+                        case Square():
+                            return "square"
+                "#,
+            ),
+            (
+                at("same.by"),
+                r#"
+                type def Same[T]:
+                    return T
+
+
+                def same(value: Same[int]) -> int:
+                    return value
+                "#,
+            ),
+        ];
+        let case = CliTest::with_files(files.iter().map(|(path, text)| (path.as_str(), *text)))?;
+        let check = |python_path: Option<std::ffi::OsString>| {
+            let mut command = case.command();
+            command
+                .arg("--output-format=concise")
+                // a body runs in the `python3` of `PATH`
+                .envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
+            if let Some(python_path) = python_path {
+                command.env("PYTHONPATH", python_path);
+            }
+            let output = command.output()?;
+            anyhow::Ok(String::from_utf8(output.stdout)?)
+        };
+        std::fs::create_dir(case.root().join("lib"))?;
+        let named = case.root().join(root);
+        for python_path in [
+            None,
+            Some(std::env::join_paths([&named])?),
+            Some(std::env::join_paths([&named, &case.root().join("lib")])?),
+            Some(std::env::join_paths([&case.root().join("lib"), &named])?),
+        ] {
+            assert_eq!(
+                check(python_path.clone())?,
+                "All checks passed!\n",
+                "{root}: {python_path:?}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// a root that is a link to the directory `PYTHONPATH` names does not take its place: the files are
+/// found by their own path, and it is that path they are modules by
+#[cfg(unix)]
+#[test]
+fn pythonpath_naming_what_a_root_links_to_is_searched() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "pyproject.toml",
+            r#"
+            [tool.ty.environment]
+            root = ["link"]
+            "#,
+        ),
+        ("src/shapes/sides.py", "count = 4\n"),
+        ("src/shapes/square.py", "from .sides import count\n"),
+    ])?;
+    std::os::unix::fs::symlink(case.root().join("src"), case.root().join("link"))?;
+
+    assert_cmd_snapshot!(case.command().env("PYTHONPATH", "src"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    All checks passed!
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
+/// what is installed as editable in a `site-packages` that `PYTHONPATH` names is found, as it is
+/// where `PYTHONPATH` names none, by whatever path it is named
+#[test]
+#[cfg(unix)]
+fn pythonpath_naming_site_packages_keeps_its_editables() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        ("app/.venv/pyvenv.cfg", "home = ./\nversion = 3.13\n"),
+        ("app/.venv/bin/python3", ""),
+        (
+            "app/.venv/lib/python3.13/site-packages/installed.py",
+            "count = 1\n",
+        ),
+        ("packages/editable.py", "count = 2\n"),
+        (
+            "app/main.py",
+            "from editable import count\nfrom installed import count as other\n",
+        ),
+    ])?;
+    case.write_file(
+        "app/.venv/lib/python3.13/site-packages/editable.pth",
+        &format!("{}\n", case.root().join("packages").display()),
+    )?;
+    std::os::unix::fs::symlink(case.root().join("app"), case.root().join("link"))?;
+
+    for project in ["app", "link"] {
+        for named in [None, Some("app"), Some("link")] {
+            let mut command = case.command();
+            command.args(["--output-format=concise", "--project", project]);
+            if let Some(named) = named {
+                command.env(
+                    "PYTHONPATH",
+                    case.root()
+                        .join(named)
+                        .join(".venv/lib/python3.13/site-packages"),
+                );
+            }
+            assert_eq!(
+                String::from_utf8(command.output()?.stdout)?,
+                "All checks passed!\n",
+                "{project}: {named:?}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// the files of a project that is opened by a link are named by it, and are found in the roots of the
+/// project whatever name `PYTHONPATH` has for these, one outside the project included
+#[test]
+#[cfg(unix)]
+fn pythonpath_naming_a_root_of_a_project_opened_by_a_link() -> anyhow::Result<()> {
+    let same = r#"
+        type def Same[T]:
+            return T
+
+
+        def same(value: Same[int]) -> int:
+            return value
+    "#;
+    let case = CliTest::with_files([
+        (
+            "real/pyproject.toml",
+            r#"
+            [tool.ty.environment]
+            root = ["src", ".", "../linked"]
+            "#,
+        ),
+        ("real/src/inner.by", same),
+        ("real/outer.by", same),
+        ("elsewhere/shared.by", same),
+        (
+            "real/main.by",
+            r#"
+            from inner import same
+            from outer import same as outer
+            # a build has no root that is outside the project
+            from shared import same as shared  # ty: ignore[shadowed-first-party-module]
+
+            total: int = same(1) + outer(2) + shared(3)
+            "#,
+        ),
+    ])?;
+    std::os::unix::fs::symlink(case.root().join("real"), case.root().join("link"))?;
+    std::os::unix::fs::symlink(case.root().join("elsewhere"), case.root().join("linked"))?;
+
+    for project in ["real", "link"] {
+        for root in [
+            "real",
+            "link",
+            "real/src",
+            "link/src",
+            "elsewhere",
+            "linked",
+        ] {
+            let output = case
+                .command()
+                .args(["--output-format=concise", "--project", project])
+                // a body runs in the `python3` of `PATH`
+                .envs(std::env::var_os("PATH").map(|path| ("PATH", path)))
+                .env("PYTHONPATH", case.root().join(root))
+                .output()?;
+            assert_eq!(
+                String::from_utf8(output.stdout)?,
+                "All checks passed!\n",
+                "{project}: {root}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// an application of a type function in an annotation, or whose arguments a call solves, is an error
+/// where the environment has no interpreter to run it on
+#[test]
+fn a_type_function_without_an_interpreter() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        ("base/bin/python", ""),
+        ("base/python.exe", ""),
+        (
+            if cfg!(windows) {
+                "app/.venv/Lib/site-packages/py.typed"
+            } else {
+                "app/.venv/lib/python3.13/site-packages/py.typed"
+            },
+            "",
+        ),
+        (
+            "app/main.by",
+            r#"
+            from typing import overload
+
+
+            type def Same[T]:
+                return T
+
+
+            def same[T](value: list[T]) -> set[Same[T]]:
+                raise NotImplementedError
+
+
+            solved = same([1])
+
+
+            def written(value: Same[int]): ...
+
+
+            @overload
+            def picked[T](value: list[T]) -> Same[T]: ...
+            @overload
+            def picked(value: object) -> str: ...
+            def picked(value: object) -> object:
+                raise NotImplementedError
+
+
+            # the first overload is still the one that fits, with a result that is not known
+            number: int = picked([1])
+            text: str = picked(1)
+            "#,
+        ),
+    ])?;
+    let home = case
+        .root()
+        .join(if cfg!(windows) { "base" } else { "base/bin" });
+    case.write_file(
+        "app/.venv/pyvenv.cfg",
+        &format!("home = {}\nversion = 3.13\n", home.display()),
+    )?;
+
+    assert_cmd_snapshot!(
+        case.command()
+            .current_dir(case.root().join("app"))
+            .arg("--output-format=concise"),
+        @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    main.by:13:10: error[invalid-argument-type] `Same` could not be evaluated: the project's python environment, `<temp_dir>/app/.venv`, holds no python interpreter
+    main.by:16:20: error[invalid-type-form] `Same` could not be evaluated: the project's python environment, `<temp_dir>/app/.venv`, holds no python interpreter
+    main.by:28:15: error[invalid-argument-type] `Same` could not be evaluated: the project's python environment, `<temp_dir>/app/.venv`, holds no python interpreter
+    Found 3 diagnostics
+
+    ----- stderr -----
+    "
+    );
 
     Ok(())
 }

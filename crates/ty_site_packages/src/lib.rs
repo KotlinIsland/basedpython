@@ -21,7 +21,7 @@ use std::{fmt, sync::Arc};
 use annotate_snippets::{AnnotationKind, Level, Renderer, Snippet};
 use camino::Utf8Component;
 use indexmap::IndexSet;
-use ruff_db::system::{System, SystemPath, SystemPathBuf};
+use ruff_db::system::{DirectoryEntry, System, SystemPath, SystemPathBuf};
 use ruff_python_ast::PythonVersion;
 use ruff_python_trivia::Cursor;
 use ruff_source_file::{LineIndex, OneIndexed, SourceCode};
@@ -59,6 +59,19 @@ struct SitePackagesPath {
     path: SystemPathBuf,
     /// A file to use when anchoring diagnostics for settings inferred from this path.
     settings_diagnostic_path: Option<SystemPathBuf>,
+    /// whether it holds the packages of [`UserPackages`], which are no part of the environment
+    is_of_user: bool,
+}
+
+/// the packages a python's user installed for themselves, which it searches with those of the
+/// environment it runs in
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub struct UserPackages {
+    /// where they are, `site.USER_SITE`
+    pub directory: SystemPathBuf,
+    /// the environment's own directories of packages that python searches before it: a virtual
+    /// environment's, where the ones of the python it was made of follow
+    pub after: Vec<SystemPathBuf>,
 }
 
 impl SitePackagesPath {
@@ -66,6 +79,7 @@ impl SitePackagesPath {
         Self {
             path,
             settings_diagnostic_path,
+            is_of_user: false,
         }
     }
 
@@ -116,6 +130,41 @@ impl SitePackagesPaths {
         self
     }
 
+    /// these and the packages of `user`, where python searches them. a directory that is one of
+    /// these already keeps its place, and one that is not there is left out
+    #[must_use]
+    pub fn with_user_packages(mut self, user: &UserPackages, system: &dyn System) -> Self {
+        let canonical = |path: &SystemPath| {
+            system
+                .canonicalize_path(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let position = |directory: &SystemPath| {
+            let directory = canonical(directory);
+            self.0
+                .iter()
+                .position(|path| canonical(&path.path) == directory)
+        };
+        if !system.is_directory(&user.directory) || position(&user.directory).is_some() {
+            return self;
+        }
+        let at = user
+            .after
+            .iter()
+            .filter_map(|directory| position(directory))
+            .max()
+            .map_or(0, |last| last + 1);
+        self.0.shift_insert(
+            at,
+            SitePackagesPath {
+                path: user.directory.clone(),
+                settings_diagnostic_path: None,
+                is_of_user: true,
+            },
+        );
+        self
+    }
+
     /// Tries to detect the version from the layout of the `site-packages` directory.
     pub fn python_version_from_layout(&self) -> Option<PythonVersionWithSource> {
         if cfg!(windows) {
@@ -125,7 +174,8 @@ impl SitePackagesPaths {
             return None;
         }
 
-        let primary_site_packages = self.0.first()?;
+        // the packages of a user are elsewhere, and can be laid out in another way
+        let primary_site_packages = self.0.iter().find(|path| !path.is_of_user)?;
 
         let mut site_packages_ancestor_components = primary_site_packages
             .path
@@ -394,7 +444,7 @@ impl PythonEnvironment {
         let path = PythonEnvironmentPath::new(path.as_ref(), origin, system)?;
 
         // Attempt to inspect as a virtual environment first
-        match VirtualEnvironment::new(path.sys_prefix(), system) {
+        match VirtualEnvironment::new(&path, system) {
             Ok(venv) => Ok(Self::Virtual(venv)),
             // If there's not a `pyvenv.cfg` marker, attempt to inspect as a system environment
             Err(SitePackagesDiscoveryError::NoPyvenvCfgFile(_, _, _))
@@ -457,31 +507,145 @@ impl PythonEnvironment {
         matches!(self, Self::Virtual(_))
     }
 
+    /// the directories programs of this environment are given on `PYTHONPATH` where they run,
+    /// whether or not they are there: those of an environment `by export-environment` packed,
+    /// which is read on another machine than the one that sets the variable
+    pub fn python_path(&self) -> &[SystemPathBuf] {
+        match self {
+            Self::Virtual(env) => &env.python_path,
+            Self::System(_) => &[],
+        }
+    }
+
+    /// the path that selects this environment again, as `environment.python` takes one: its
+    /// `sys.prefix`, or the interpreter it was selected by, whose name alone says which of the
+    /// pythons that share a prefix is meant
+    pub fn selected_by(&self) -> &SystemPath {
+        self.selected_interpreter()
+            .unwrap_or_else(|| self.sys_prefix())
+    }
+
+    /// the interpreter this environment was selected by
+    fn selected_interpreter(&self) -> Option<&SystemPath> {
+        match self {
+            Self::Virtual(env) => env.selected_interpreter.as_deref(),
+            Self::System(env) => env.path.interpreter(),
+        }
+    }
+
+    /// the directories [`Self::interpreter`] looks for an interpreter in, whether or not they are
+    /// there
+    pub fn interpreter_directories(&self) -> Vec<SystemPathBuf> {
+        let sys_prefix = self.sys_prefix();
+        // a virtual environment on windows keeps its executable in `Scripts`,
+        // while a system install has it directly at the prefix
+        if cfg!(windows) {
+            vec![sys_prefix.join("Scripts"), sys_prefix.to_path_buf()]
+        } else {
+            vec![sys_prefix.join("bin")]
+        }
+    }
+
     /// The interpreter this environment runs, if it has one.
     ///
     /// Type checking only ever needs the search paths, but `by run` needs the
     /// executable: a program transpiled for the project's python has to execute
     /// on that python, or the checker's verdict and what actually runs are
     /// answers about two different interpreters.
-    pub fn interpreter(&self, system: &dyn System) -> Option<SystemPathBuf> {
-        let sys_prefix = self.sys_prefix();
-        // a virtual environment on windows keeps its executable in `Scripts`,
-        // while a system install has it directly at the prefix
-        let directories = if cfg!(windows) {
-            vec![sys_prefix.join("Scripts"), sys_prefix.to_path_buf()]
-        } else {
-            vec![sys_prefix.join("bin")]
-        };
-        let names: &[&str] = if cfg!(windows) {
-            &["python.exe", "python3.exe"]
-        } else {
-            &["python3", "python"]
-        };
+    pub fn interpreter(&self, system: &dyn System) -> Result<SystemPathBuf, NoInterpreter> {
+        if let Some(selected) = self.selected_interpreter()
+            && system.is_file(selected)
+        {
+            return Ok(selected.to_path_buf());
+        }
 
-        directories
+        let directories = self.interpreter_directories();
+        let names: &[&str] = if cfg!(windows) {
+            &[
+                "python.exe",
+                "python3.exe",
+                "pypy3.exe",
+                "pypy.exe",
+                "graalpy.exe",
+            ]
+        } else {
+            &["python3", "python", "pypy3", "pypy", "graalpy"]
+        };
+        if let Some(interpreter) = directories
             .iter()
             .flat_map(|directory| names.iter().map(|name| directory.join(name)))
             .find(|candidate| system.is_file(candidate))
+        {
+            return Ok(interpreter);
+        }
+
+        // `make altinstall` leaves a prefix with a `python3.14` alone. of several, whose packages
+        // are each their own, nothing says which one is meant
+        let mut versioned = versioned_interpreters(&directories, system);
+        match versioned.pop() {
+            None => Err(NoInterpreter::Missing),
+            Some(interpreter) if versioned.is_empty() => Ok(interpreter),
+            Some(last) => {
+                versioned.push(last);
+                Err(NoInterpreter::Several(versioned))
+            }
+        }
+    }
+}
+
+/// the interpreters in `directories` whose names include a minor version, in the order of their
+/// paths, one that is there under several names counted once
+fn versioned_interpreters(
+    directories: &[SystemPathBuf],
+    system: &dyn System,
+) -> Vec<SystemPathBuf> {
+    let mut interpreters: Vec<SystemPathBuf> = directories
+        .iter()
+        .filter_map(|directory| system.read_directory(directory).ok())
+        .flat_map(|entries| entries.flatten().map(DirectoryEntry::into_path))
+        .filter(|path| {
+            path.file_name().is_some_and(is_versioned_interpreter_path) && system.is_file(path)
+        })
+        .collect();
+    interpreters.sort();
+    // cpython installs one under two names as a hard link, of which the paths say nothing, and what
+    // a link leads to is known of a file that can be run but not read
+    let is_one = |first: &SystemPath, second: &SystemPath| {
+        matches!(
+            (system.canonicalize_path(first), system.canonicalize_path(second)),
+            (Ok(first), Ok(second)) if first == second
+        ) || system.is_same_file(first, second).unwrap_or(false)
+    };
+    let mut found: Vec<SystemPathBuf> = Vec::new();
+    for path in interpreters {
+        if !found.iter().any(|other| is_one(other, &path)) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// why a [`PythonEnvironment`] has no interpreter to run on, said of the environment
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoInterpreter {
+    Missing,
+    /// one for each of several versions, and none that is the environment's
+    Several(Vec<SystemPathBuf>),
+}
+
+impl fmt::Display for NoInterpreter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("holds no python interpreter"),
+            Self::Several(interpreters) => {
+                f.write_str("holds several python interpreters, one of which has to be named:")?;
+                for (index, interpreter) in interpreters.iter().enumerate() {
+                    let separator = if index == 0 { "" } else { "," };
+                    write!(f, "{separator} `{interpreter}`")?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -778,10 +942,20 @@ pub struct VirtualEnvironment {
     /// we'll want to add the `site-packages` directories of the parent environment
     /// as search paths as well as the `site-packages` directories of this virtual environment.
     parent_environment: Option<Box<PythonEnvironment>>,
+
+    /// see [`PythonEnvironment::python_path`]
+    python_path: Vec<SystemPathBuf>,
+
+    /// see [`PythonEnvironment::selected_interpreter`]
+    selected_interpreter: Option<SystemPathBuf>,
 }
 
 impl VirtualEnvironment {
-    fn new(path: &SysPrefixPath, system: &dyn System) -> SitePackagesDiscoveryResult<Self> {
+    fn new(
+        selected: &PythonEnvironmentPath,
+        system: &dyn System,
+    ) -> SitePackagesDiscoveryResult<Self> {
+        let path = selected.sys_prefix();
         let pyvenv_cfg_path = path.join("pyvenv.cfg");
         tracing::debug!("Attempting to parse virtual environment metadata at '{pyvenv_cfg_path}'");
 
@@ -813,6 +987,7 @@ impl VirtualEnvironment {
             implementation,
             created_with_uv,
             parent_environment,
+            python_path,
         } = parsed_pyvenv_cfg;
 
         // The `home` key is read by the standard library's `site.py` module, so a missing
@@ -896,6 +1071,11 @@ impl VirtualEnvironment {
             version,
             implementation,
             parent_environment,
+            python_path: python_path
+                .into_iter()
+                .map(|directory| SystemPath::absolute(directory, &**path))
+                .collect(),
+            selected_interpreter: selected.interpreter().map(SystemPath::to_path_buf),
         };
 
         tracing::trace!("Resolved metadata for virtual environment: {metadata:?}");
@@ -916,6 +1096,9 @@ impl VirtualEnvironment {
             implementation,
             version,
             parent_environment,
+            // searched where `PYTHONPATH` is, which is nowhere near `site-packages`
+            python_path: _,
+            selected_interpreter: _,
         } = self;
 
         let version = version.as_ref().map(|v| v.version);
@@ -990,6 +1173,8 @@ impl VirtualEnvironment {
             include_system_site_packages: _,
             // We don't need to inherit any info from the parent environment
             parent_environment: _,
+            python_path: _,
+            selected_interpreter: _,
         } = self;
 
         // Unconditionally follow the same logic that `site_packages_directories` uses when
@@ -1202,6 +1387,8 @@ impl<'s> PyvenvCfgParser<'s> {
             }
             "uv" => data.created_with_uv = true,
             "extends-environment" => data.parent_environment = Some(value),
+            // written by `by export-environment` alone, once for each directory
+            "python-path" => data.python_path.push(value),
             "" => {
                 return Err(PyvenvCfgParseErrorKind::MalformedKeyValuePair { line_number });
             }
@@ -1223,6 +1410,7 @@ struct RawPyvenvCfg<'s> {
     implementation: PythonImplementation,
     created_with_uv: bool,
     parent_environment: Option<&'s str>,
+    python_path: Vec<&'s str>,
 }
 
 /// A Python environment that is _not_ a virtual environment.
@@ -2089,6 +2277,16 @@ impl PythonEnvironmentPath {
             Self::Executable { layout, .. } => *layout,
             Self::Prefix(_) => None,
         }
+    }
+
+    /// the interpreter that was selected. the checker's own executable selects an environment too, and
+    /// is none
+    fn interpreter(&self) -> Option<&SystemPath> {
+        let Self::Executable { path, .. } = self else {
+            return None;
+        };
+        PythonImplementation::split_executable_name(path.file_name()?)?;
+        Some(path)
     }
 
     fn selected_path(&self) -> &SystemPath {
@@ -3241,6 +3439,158 @@ mod tests {
         assert_eq!(version.0, "3.13");
         assert_eq!(&pyvenv_cfg[version.1], version.0);
         assert_eq!(parsed.implementation, PythonImplementation::PyPy);
+    }
+
+    /// an environment `by export-environment` packed names what its programs are given on
+    /// `PYTHONPATH`, a directory to a line, whether or not there is one
+    #[test]
+    fn pyvenv_cfg_with_python_path_parses() {
+        let system = TestSystem::default();
+        let memory_fs = system.memory_file_system();
+        memory_fs.create_directory_all("/home/bin").unwrap();
+        memory_fs
+            .write_file_all(
+                "/env/pyvenv.cfg",
+                "home = /home/bin\npython-path = /project/tools\npython-path = vendored = 1\n",
+            )
+            .unwrap();
+        let environment =
+            PythonEnvironment::new("/env", SysPrefixPathOrigin::PythonCliFlag, &system).unwrap();
+        assert_eq!(
+            environment.python_path(),
+            ["/project/tools", "/env/vendored = 1"].map(SystemPathBuf::from)
+        );
+    }
+
+    /// a virtual environment with a python for each of several versions runs the one it was selected
+    /// by, which selects it again
+    #[cfg(unix)]
+    #[test]
+    fn the_interpreter_a_virtual_environment_was_selected_by() {
+        let system = TestSystem::default();
+        let memory_fs = system.memory_file_system();
+        memory_fs.create_directory_all("/home/bin").unwrap();
+        memory_fs
+            .write_file_all("/env/pyvenv.cfg", "home = /home/bin\n")
+            .unwrap();
+        let interpreters = ["/env/bin/python3.13", "/env/bin/python3.14"].map(SystemPathBuf::from);
+        for interpreter in &interpreters {
+            memory_fs.write_file_all(interpreter, "").unwrap();
+        }
+        let select = |selected: &str| {
+            PythonEnvironment::new(selected, SysPrefixPathOrigin::PythonCliFlag, &system).unwrap()
+        };
+
+        let environment = select("/env");
+        assert_eq!(
+            environment.interpreter(&system),
+            Err(NoInterpreter::Several(interpreters.to_vec()))
+        );
+        assert_eq!(environment.selected_by(), SystemPath::new("/env"));
+        for interpreter in &interpreters {
+            let environment = select(interpreter.as_str());
+            assert!(environment.is_virtual());
+            assert_eq!(environment.interpreter(&system).as_ref(), Ok(interpreter));
+            assert_eq!(environment.selected_by(), &**interpreter);
+        }
+    }
+
+    /// the packages of a user are searched where python searches them, once, and say nothing of the
+    /// version, which another layout of theirs does not name
+    #[cfg(unix)]
+    #[test]
+    fn a_user_s_packages_among_those_of_an_environment() {
+        let system = TestSystem::default();
+        let [venv, own, user, framework] = [
+            "/venv/lib/python3.13/site-packages",
+            "/usr/lib/python3.13/site-packages",
+            "/home/.local/lib/python3.13/site-packages",
+            "/home/Library/Python/3.13/lib/python/site-packages",
+        ]
+        .map(SystemPathBuf::from);
+        for directory in [&venv, &own, &user, &framework] {
+            system
+                .memory_file_system()
+                .create_directory_all(directory)
+                .unwrap();
+        }
+        let with =
+            |paths: SitePackagesPaths, directory: &SystemPathBuf, after: &[&SystemPathBuf]| {
+                let packages = UserPackages {
+                    directory: directory.clone(),
+                    after: after.iter().copied().cloned().collect(),
+                };
+                let paths = paths.with_user_packages(&packages, &system);
+                let version = paths
+                    .python_version_from_layout()
+                    .map(|version| version.version);
+                (paths.into_vec(), version)
+            };
+        let environment = || SitePackagesPaths::from([venv.clone(), own.clone()]);
+        let version = Some(PythonVersion::PY313);
+
+        assert_eq!(
+            with(environment(), &framework, &[]),
+            (vec![framework.clone(), venv.clone(), own.clone()], version)
+        );
+        assert_eq!(
+            with(environment(), &user, &[&venv]),
+            (vec![venv.clone(), user.clone(), own.clone()], version)
+        );
+        assert_eq!(
+            with(environment(), &own, &[]),
+            (vec![venv.clone(), own.clone()], version)
+        );
+        assert_eq!(
+            with(environment(), &SystemPathBuf::from("/gone"), &[]),
+            (vec![venv.clone(), own.clone()], version)
+        );
+    }
+
+    /// a prefix runs the interpreter it was selected by, else its `python3`, else one it has under
+    /// a versioned name alone, as `make altinstall` leaves it. what selects it again is the
+    /// interpreter, which says more than the prefix does
+    #[cfg(unix)]
+    #[test]
+    fn the_interpreter_of_a_system_environment() {
+        let system = TestSystem::default();
+        let memory_fs = system.memory_file_system();
+        let interpreter = |selected: &str| {
+            let environment =
+                PythonEnvironment::new(selected, SysPrefixPathOrigin::PythonCliFlag, &system)
+                    .unwrap();
+            assert_eq!(&**environment.sys_prefix(), SystemPath::new("/opt"));
+            (
+                environment.interpreter(&system),
+                environment.selected_by().to_path_buf(),
+            )
+        };
+        let versioned = SystemPathBuf::from("/opt/bin/python3.14");
+        let unversioned = SystemPathBuf::from("/opt/bin/python3");
+        let prefix = SystemPathBuf::from("/opt");
+
+        memory_fs.create_directory_all("/opt/bin").unwrap();
+        assert_eq!(
+            interpreter("/opt"),
+            (Err(NoInterpreter::Missing), prefix.clone())
+        );
+        memory_fs.write_file_all(&versioned, "").unwrap();
+        assert_eq!(interpreter("/opt"), (Ok(versioned.clone()), prefix.clone()));
+        let other = SystemPathBuf::from("/opt/bin/python3.13");
+        memory_fs.write_file_all(&other, "").unwrap();
+        assert_eq!(
+            interpreter("/opt"),
+            (
+                Err(NoInterpreter::Several(vec![other, versioned.clone()])),
+                prefix.clone()
+            )
+        );
+        memory_fs.write_file_all(&unversioned, "").unwrap();
+        assert_eq!(interpreter("/opt"), (Ok(unversioned), prefix));
+        assert_eq!(
+            interpreter("/opt/bin/python3.14"),
+            (Ok(versioned.clone()), versioned)
+        );
     }
 
     #[test]

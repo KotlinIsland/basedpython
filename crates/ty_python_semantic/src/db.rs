@@ -3,9 +3,38 @@ use crate::dependency::DependencyMetadata;
 use crate::lint::{LintRegistry, RuleSelection};
 use crate::{AnalysisSettings, ExperimentalSettings, PythonVersionWithSource};
 use ruff_db::diagnostic::Diagnostic;
+use ruff_db::file_revision::FileRevision;
 use ruff_db::files::File;
-use ruff_db::system::SystemPath;
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use ty_python_core::{Db as PythonCoreDb, ProgramFile};
+
+/// basedpython: the python that runs the bodies of type functions, see
+/// [`Db::type_function_interpreter`]
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+pub struct TypeFunctionInterpreter {
+    pub path: SystemPathBuf,
+    /// where the links at `path` lead
+    pub canonical: Option<SystemPathBuf>,
+    /// what tells the file at `path` from another that was there before it
+    pub revision: Option<FileRevision>,
+    pub permissions: Option<u32>,
+    /// what python reads before it runs anything, its `pyvenv.cfg` and `.pth` files, each with what
+    /// tells it from another that was there before it
+    pub read_at_start: Box<[(SystemPathBuf, Option<FileRevision>)]>,
+}
+
+impl TypeFunctionInterpreter {
+    /// the `python3` that is found on `PATH`
+    pub fn on_path() -> Self {
+        Self {
+            path: SystemPathBuf::from("python3"),
+            canonical: None,
+            revision: None,
+            permissions: None,
+            read_at_start: Box::default(),
+        }
+    }
+}
 
 /// Database giving access to semantic information about a Python program.
 #[salsa::db]
@@ -103,12 +132,13 @@ pub trait Db: PythonCoreDb {
     ///
     /// It is the one of the project's environment where there is one, so that a body can import
     /// what the project is installed with. Finding the environment belongs to a crate above this
-    /// one, so it is handed down.
+    /// one, so it is handed down. `Err` says why there is none to run them: another python would
+    /// answer for what is installed in it.
     ///
     /// The implementation is expected to read the project's settings through Salsa, so that a
     /// change to them is seen by everything that read this.
-    fn type_function_interpreter(&self) -> String {
-        "python3".to_string()
+    fn type_function_interpreter(&self) -> Result<TypeFunctionInterpreter, String> {
+        Ok(TypeFunctionInterpreter::on_path())
     }
 
     /// What the project `file` belongs to declares it depends on.

@@ -55,7 +55,7 @@ pub(crate) use named::{
     type_of_type_info, with_open_elements, with_open_parameters,
 };
 use named::{named_types, type_info};
-pub use process::type_function_runs;
+pub use process::{type_function_runs, type_functions_unanswered};
 pub use program::{TypeFunctionLowering, set_type_function_lowering};
 pub(crate) use reach::{applies_elsewhere, member_applies, relation_applies, value_applies};
 
@@ -64,9 +64,11 @@ pub(crate) use reach::{applies_elsewhere, member_applies, relation_applies, valu
 pub(crate) enum TypeFnOutcome<'db> {
     /// The body returned a type.
     Type(Type<'db>),
-    /// The body returned `TypeError(...)`, with this message.
+    /// The type arguments are turned away, with this message: the body returned `TypeError(...)`,
+    /// or was not run because they are not what the bounds of the type parameters take.
     TypeError(String),
-    /// The application could not be evaluated, for this reason.
+    /// The application could not be evaluated, for this reason. That says nothing about the
+    /// arguments.
     Failed(String),
     /// The body may not be run, for this reason. That says nothing about the arguments.
     Refused(String),
@@ -111,14 +113,16 @@ pub(crate) fn evaluate_type_fn<'db>(
     if let Some(context) = generic_context(db, function) {
         let name = function.name(db);
         let arguments = arguments.arguments(db);
-        if let Err(error) = check_bounds(db, env, name, context, arguments)
-            .and_then(|()| check_single_values(db, env, name, context, arguments))
-        {
-            return TypeFnOutcome::Failed(error);
+        if let Err(error) = check_bounds(db, env, name, context, arguments) {
+            return TypeFnOutcome::TypeError(error);
         }
     }
 
-    let mut worker = match process::Worker::acquire(&db.type_function_interpreter()) {
+    let worker = db
+        .type_function_interpreter()
+        .inspect_err(process::count_unanswered)
+        .and_then(|interpreter| process::Worker::acquire(&interpreter));
+    let mut worker = match worker {
         Ok(worker) => worker,
         Err(error) => return TypeFnOutcome::Failed(error),
     };
@@ -501,39 +505,50 @@ fn applications<'db>(
     found.into_inner()
 }
 
-/// Why an application in `signature` has no result under `specialization`, if one has none.
+/// Why an application that a call makes has no result.
+pub(crate) enum NoResult {
+    /// The type function takes no such arguments as those of the call, with this message.
+    Rejected(String),
+    /// The application could not be evaluated, with this message, which says nothing about them.
+    NotEvaluated(String),
+}
+
+/// Why an application in `signature` has no result under `specialization`, if one has none: one
+/// that is turned away, before one that could not be evaluated.
 ///
 /// Nothing is said about an argument that is not fully known: the body may turn away `Any` where
 /// it takes what the `Any` stands for.
-pub(crate) fn rejected_application<'db>(
+pub(crate) fn application_without_result<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     signature: &Signature<'db>,
     specialization: Specialization<'db>,
-) -> Option<String> {
-    type_fn_applications(db, env, signature)
-        .into_iter()
-        .find_map(|application| {
-            let [Type::FunctionLiteral(function), arguments @ ..] = application.operands(db) else {
-                return None;
-            };
-            let arguments: Box<[Type<'db>]> = arguments
+) -> Option<NoResult> {
+    let mut not_evaluated_reason = None;
+    for application in type_fn_applications(db, env, signature) {
+        let [Type::FunctionLiteral(function), arguments @ ..] = application.operands(db) else {
+            continue;
+        };
+        let arguments: Box<[Type<'db>]> = arguments
+            .iter()
+            .map(|argument| argument.apply_specialization(db, specialization))
+            .collect();
+        if DeferredType::is_deferred(db, env, &arguments)
+            || arguments
                 .iter()
-                .map(|argument| argument.apply_specialization(db, specialization))
-                .collect();
-            if DeferredType::is_deferred(db, env, &arguments)
-                || arguments
-                    .iter()
-                    .any(|argument| any_over_type(db, env, *argument, false, |ty| ty.is_dynamic()))
-            {
-                return None;
+                .any(|argument| any_over_type(db, env, *argument, false, |ty| ty.is_dynamic()))
+        {
+            continue;
+        }
+        match evaluate_type_fn(db, *function, TypeFnArguments::new(db, arguments)) {
+            TypeFnOutcome::Type(_) | TypeFnOutcome::Refused(_) => {}
+            TypeFnOutcome::TypeError(message) => return Some(NoResult::Rejected(message.clone())),
+            TypeFnOutcome::Failed(message) => {
+                not_evaluated_reason.get_or_insert_with(|| not_evaluated(db, *function, message));
             }
-            match evaluate_type_fn(db, *function, TypeFnArguments::new(db, arguments)) {
-                TypeFnOutcome::Type(_) | TypeFnOutcome::Refused(_) => None,
-                TypeFnOutcome::TypeError(message) => Some(message.clone()),
-                TypeFnOutcome::Failed(message) => Some(not_evaluated(db, *function, message)),
-            }
-        })
+        }
+    }
+    not_evaluated_reason.map(NoResult::NotEvaluated)
 }
 
 /// The report of an application that could not be evaluated.
@@ -545,6 +560,14 @@ pub(crate) fn not_evaluated<'db>(
     format!("`{}` could not be evaluated: {reason}", function.name(db))
 }
 
+/// Why an application cannot have the type arguments it was given, with a message.
+pub(crate) enum TypeArgumentsError {
+    /// They cannot be shared out among the type parameters, whatever types they are.
+    DoNotFit(String),
+    /// One is not what the bound of its type parameter takes.
+    OutOfBounds(String),
+}
+
 /// Gives each type parameter of `function` its argument out of the ones an application was
 /// `given`, or explains why they do not fit.
 pub(crate) fn bind_type_arguments<'db>(
@@ -552,20 +575,21 @@ pub(crate) fn bind_type_arguments<'db>(
     env: &ProgramEnvironment<'db>,
     function: FunctionType<'db>,
     given: &TupleSpec<'db>,
-) -> Result<Box<[Type<'db>]>, String> {
+) -> Result<Box<[Type<'db>]>, TypeArgumentsError> {
     let name = function.name(db);
-    match generic_context(db, function) {
-        Some(context) => {
-            let arguments = fit_arguments(db, env, name, context, given)?;
-            check_single_values(db, env, name, context, &arguments)?;
-            Ok(arguments)
-        }
-        None => Err(format!("`{name}` takes no type arguments")),
-    }
+    let Some(context) = generic_context(db, function) else {
+        return Err(TypeArgumentsError::DoNotFit(format!(
+            "`{name}` takes no type arguments"
+        )));
+    };
+    let arguments =
+        fit_arguments(db, env, name, context, given).map_err(TypeArgumentsError::DoNotFit)?;
+    check_bounds(db, env, name, context, &arguments).map_err(TypeArgumentsError::OutOfBounds)?;
+    Ok(arguments)
 }
 
 /// Fits `given` to the type parameters of `context`: checks how many there are, gathers the ones a
-/// `*Xs` takes into a tuple type, fills in defaults, and checks bounds.
+/// `*Xs` takes into a tuple type, and fills in defaults.
 fn fit_arguments<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -678,9 +702,7 @@ fn fit_arguments<'db>(
             ));
         }
     };
-    let bound = context.specialize_partial(db, bound).types(db).to_vec();
-    check_bounds(db, env, name, context, &bound)?;
-    Ok(bound.into_boxed_slice())
+    Ok(context.specialize_partial(db, bound).types(db).into())
 }
 
 /// Checks each argument against the bound of its type parameter.
@@ -742,7 +764,7 @@ fn check_bounds<'db>(
             }
         }
     }
-    Ok(())
+    check_single_values(db, env, name, context, arguments)
 }
 
 /// The bound of `parameter`, and the arguments it is the bound of: each type in a pack.

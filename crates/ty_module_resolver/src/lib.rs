@@ -13,10 +13,11 @@ pub use path::{SearchPath, SearchPathError};
 pub use resolve::{
     BUILD_MANIFEST, PACKAGE_INITIALIZERS, SearchPaths, SysPathAdditions, UNBUILT_DIRECTORIES,
     editable_builds, editable_search_paths, file_to_module, is_directory_package_at,
-    is_package_without_initializer_at, is_regular_package_at, resolve_module,
-    resolve_module_confident, resolve_module_for_import_from, resolve_real_module,
-    resolve_real_module_confident, resolve_real_module_with_sys_path_additions,
-    resolve_real_shadowable_module, runtime_file_to_module, stub_file_to_real_module,
+    is_package_without_initializer_at, is_pth_file, is_regular_package_at, pth_files,
+    pth_line_directory, resolve_module, resolve_module_confident, resolve_module_for_import_from,
+    resolve_real_module, resolve_real_module_confident,
+    resolve_real_module_with_sys_path_additions, resolve_real_shadowable_module,
+    runtime_file_to_module, stub_file_to_real_module,
 };
 pub use settings::{SearchPathSettings, SearchPathSettingsError};
 pub use strategy::{FallibleStrategy, MisconfigurationStrategy, UseDefaultStrategy};
@@ -28,10 +29,11 @@ pub use distributions::{
     distribution_index, entry_point_index, installed_distribution_version,
     installing_distribution_name, requirement_index,
 };
-pub use editable_hook::BUILD_RECORD;
+pub use editable_hook::{BUILD_RECORD, EditableHook};
 pub use list::{all_modules, list_modules, modules_where};
 pub use module_glob::{ModuleGlobError, ModuleGlobSet, ModuleGlobSetBuilder, ModuleNameMatch};
 pub use resolve::{ModuleResolveMode, SearchPathIterator, search_paths};
+pub use searched::SearchedDirectory;
 pub use shadowing::{
     BuildInput, Import, LaidOutTree, MIRROR_IMPORT_RULE, MirrorSearchPath, Origin, PredictedTree,
     PythonSearch, Resolution, SCRIPT_IMPORT_RULE, ShadowedModule, ShippedDirectory, Started, Tree,
@@ -51,6 +53,7 @@ mod module_glob;
 mod module_name;
 mod path;
 mod resolve;
+mod searched;
 mod settings;
 mod shadowing;
 mod strategy;

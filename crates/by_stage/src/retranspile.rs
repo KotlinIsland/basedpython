@@ -25,12 +25,15 @@ use by_transforms::config::Config;
 use ruff_db::Db as _;
 use ruff_db::system::{OsSystem, System, SystemPath, SystemPathBuf};
 use ty_project::{Db as _, ProjectDatabase};
+use ty_python_semantic::{UserPackages, type_functions_unanswered};
 use ty_static::EnvVars;
 
 use crate::emit::check_running;
 use crate::lookups;
 use crate::packages::{directory_packages, is_directory_package};
-use crate::project::{PinnedVariables, build_recorded_run_project_db, resolved_directory};
+use crate::project::{
+    CheckedAgainst, PinnedVariables, build_recorded_run_project_db, resolved_directory,
+};
 use crate::record::{BuildRecord, build_identity};
 use crate::restage::{render_diagnostics, transpile_for_running};
 use crate::run_cache::RunDirectory;
@@ -53,7 +56,12 @@ pub struct RunRecord {
     /// the python environment the project was checked against, whether the run was told it or
     /// found it: a module transpiled again is checked against it, not against the one whatever
     /// asks finds
-    environment: Option<PathBuf>,
+    environment: Option<RecordedEnvironment>,
+    /// the packages of its user the program's python searches, as it was asked before the program
+    /// started, where the project was checked with them: a module transpiled again is checked with
+    /// them, and without any where there were none then, as the program's `sys.path` has none that
+    /// were made since
+    user_packages: Option<RecordedUserPackages>,
     /// the directories of the `PYTHONPATH` the project was checked with, absolute, or `None` when
     /// it was checked with none: a module transpiled again is checked with them, not with the
     /// `PYTHONPATH` of whatever asks
@@ -77,6 +85,68 @@ pub struct RunRecord {
     start: RunStart,
 }
 
+/// a python environment, as a run recorded it
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecordedEnvironment {
+    /// what selected it, which is the interpreter where one did: see
+    /// [`PythonEnvironment::selected_by`](ty_python_semantic::PythonEnvironment::selected_by)
+    selected_by: PathBuf,
+    /// its `sys.prefix`, which is still there once an interpreter that selected it is not, as after
+    /// the environment got another python while the program runs
+    prefix: PathBuf,
+}
+
+impl RecordedEnvironment {
+    /// the path that selects the environment now, as `environment.python` takes one
+    fn select(&self) -> &Path {
+        if self.selected_by.exists() {
+            &self.selected_by
+        } else {
+            &self.prefix
+        }
+    }
+}
+
+/// a [`UserPackages`], as a run recorded it
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecordedUserPackages {
+    directory: PathBuf,
+    after: Vec<PathBuf>,
+}
+
+impl RecordedUserPackages {
+    fn new(packages: &UserPackages) -> Self {
+        Self {
+            directory: packages.directory.as_std_path().to_path_buf(),
+            after: packages
+                .after
+                .iter()
+                .map(|directory| directory.as_std_path().to_path_buf())
+                .collect(),
+        }
+    }
+
+    fn read(&self) -> anyhow::Result<UserPackages> {
+        Ok(UserPackages {
+            directory: system_path(&self.directory)?,
+            after: self
+                .after
+                .iter()
+                .map(|directory| system_path(directory))
+                .collect::<anyhow::Result<_>>()?,
+        })
+    }
+}
+
+/// `path` as the checker takes one
+fn system_path(path: &Path) -> anyhow::Result<SystemPathBuf> {
+    SystemPath::from_std_path(path)
+        .map(SystemPath::to_path_buf)
+        .with_context(|| format!("non-utf8 path: {}", path.display()))
+}
+
 impl RunRecord {
     /// the record of a run of the project rooted at `root`, with the module roots `roots`, its
     /// runtime laid out as `runtime`, transpiled with `config`, and checked in `checked`, the db
@@ -96,7 +166,10 @@ impl RunRecord {
             .as_ref()
             .ok()
             .and_then(Option::as_ref)
-            .map(|environment| environment.sys_prefix().as_std_path().to_path_buf());
+            .map(|environment| RecordedEnvironment {
+                selected_by: environment.selected_by().as_std_path().to_path_buf(),
+                prefix: environment.sys_prefix().as_std_path().to_path_buf(),
+            });
         // read as the checker reads it, which leaves out a `PYTHONPATH` that is not utf-8 and
         // each entry that is not, and takes a relative one from its working directory
         let system = checked.system();
@@ -124,6 +197,11 @@ impl RunRecord {
         Ok(Self {
             build: BuildRecord::new(root, roots, false, runtime, config)?,
             environment,
+            user_packages: checked
+                .project()
+                .metadata(checked)
+                .user_packages()
+                .map(RecordedUserPackages::new),
             python_path,
             environment_variables: read
                 .into_iter()
@@ -473,12 +551,18 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
         &record.build.project_root,
         Some(&target),
     );
-    let environment = record
+    let checked_against = record
         .environment
-        .as_deref()
+        .as_ref()
         .map(|environment| {
-            SystemPath::from_std_path(environment)
-                .with_context(|| format!("non-utf8 path: {}", environment.display()))
+            Ok::<_, anyhow::Error>(CheckedAgainst {
+                environment: system_path(environment.select())?,
+                user_packages: record
+                    .user_packages
+                    .as_ref()
+                    .map(RecordedUserPackages::read)
+                    .transpose()?,
+            })
         })
         .transpose()?;
     let user_config_directory = record
@@ -493,9 +577,7 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
     // beside them is kept only where uv turns out to manage the project
     let discovered_from = dunce::canonicalize(&record.build.project_root)
         .unwrap_or_else(|_| record.build.project_root.clone());
-    let discovered_from = SystemPath::from_std_path(&discovered_from)
-        .with_context(|| format!("non-utf8 path: {}", discovered_from.display()))?
-        .to_path_buf();
+    let discovered_from = system_path(&discovered_from)?;
     let around = OsSystem::new(&discovered_from)
         .pinning_user_config_directory(user_config_directory.clone());
     let configuration: Option<Vec<(PathBuf, String)>> =
@@ -506,24 +588,29 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 &discovered_from,
                 true,
             ))
-            .map(|candidate| {
-                let path = candidate.into_std_path_buf();
+            .map(SystemPathBuf::into_std_path_buf)
+            // a directory that is not there is on no search path, and so is never looked up
+            .chain(
+                record
+                    .user_packages
+                    .iter()
+                    .map(|packages| packages.directory.clone()),
+            )
+            .map(|path| {
                 let found = lookups::found_in(&around, &path)?;
                 Some((path, found))
             })
             .collect();
+    let unanswered = type_functions_unanswered();
     let (db, sources, rebuilder, _) = build_recorded_run_project_db(
         &record.build.project_root,
-        environment,
+        checked_against.as_ref(),
         record.pinned()?,
         user_config_directory,
         &record
             .source_roots
             .iter()
-            .map(|root| {
-                SystemPathBuf::from_path_buf(root.clone())
-                    .map_err(|root| anyhow::anyhow!("non-utf8 path: {}", root.display()))
-            })
+            .map(|root| system_path(root))
             .collect::<anyhow::Result<Vec<_>>>()?,
     )?;
     let placement = record.build.placement(&db);
@@ -729,6 +816,11 @@ pub fn retranspile(run: &Path, files: &[PathBuf]) -> anyhow::Result<Vec<Retransp
                 render_diagnostics(&*db, &diagnostics),
             )),
         }
+    }
+    // a python that said nothing of a type function may answer for it the next time, whether the
+    // check ran it or the transpile of a module that an earlier check has no answer for
+    if type_functions_unanswered() != unanswered {
+        return Ok(outcomes);
     }
     if fresh {
         // everything the check and the transpiles looked up, which the db holds by now

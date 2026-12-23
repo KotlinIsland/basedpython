@@ -69,7 +69,7 @@ pub(crate) use view_methods::{class_view_methods, function_view_methods};
 use ruff_db::diagnostic::Diagnostic;
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::source::source_text;
-use ruff_db::system::SystemPath;
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use ruff_text_size::{TextRange, TextSize};
 use ty_project::Db;
 use ty_project::glob::IncludeResult;
@@ -461,6 +461,25 @@ pub fn django_template_inlay_hints(
 /// apply to.
 pub fn django_manage_script(db: &dyn Db) -> Option<File> {
     *project::manage_file(db, db.project())
+}
+
+/// the directories of the installed apps django's checks look the name of a template or a static
+/// file up in
+///
+/// what copies the project's environment for a checker on another machine copies what these hold, or
+/// that checker would report a name that is fine here. a directory the settings name themselves is not
+/// one of them: the checker there looks for it where the settings say, and not where an app is
+pub fn django_app_resource_directories(db: &dyn Db) -> Vec<SystemPathBuf> {
+    let project = db.project();
+    if !project::has_django(db, project) {
+        return Vec::new();
+    }
+    let mut directories = project::app_resource_directories(db, project);
+    directories
+        .extend_from_slice(templates::app_template_directories(db, project).unwrap_or_default());
+    directories.sort_unstable();
+    directories.dedup();
+    directories
 }
 
 /// whether `manage.py test` looks for tests in `file` when no label names it, by its name

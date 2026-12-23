@@ -25,7 +25,9 @@ use crate::types::signatures::{Parameter, Parameters, Signature};
 use crate::types::tuple::{Tuple, TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::type_fn::process::Worker;
 use crate::types::type_fn::program::{Named, TypeFnProgram, type_fn_program};
-use crate::types::type_fn::{TypeFnOutcome, bind_type_arguments, execution_is_permitted};
+use crate::types::type_fn::{
+    TypeArgumentsError, TypeFnOutcome, bind_type_arguments, execution_is_permitted,
+};
 use crate::types::visitor::any_over_type_including_alias_arguments;
 use crate::types::{
     ClassBase, ClassLiteral, IntersectionType, KnownClass, KnownInstanceType, ProgramEnvironment,
@@ -378,9 +380,11 @@ impl<'db, 'a> Conversation<'db, 'a> {
         };
         let arguments = self
             .read_elements(question["arguments"].as_array().into_iter().flatten())
+            .map_err(TypeArgumentsError::DoNotFit)
             .and_then(|given| bind_type_arguments(self.db, self.env, function, &given));
         Ok(match arguments {
-            Err(error) => TypeFnOutcome::Failed(error),
+            Err(TypeArgumentsError::DoNotFit(error)) => TypeFnOutcome::Failed(error),
+            Err(TypeArgumentsError::OutOfBounds(error)) => TypeFnOutcome::TypeError(error),
             Ok(arguments) => match self.apply(function, &arguments)? {
                 TypeFnOutcome::Failed(error) | TypeFnOutcome::Refused(error) => {
                     TypeFnOutcome::Failed(super::not_evaluated(self.db, function, &error))

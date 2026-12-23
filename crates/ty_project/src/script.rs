@@ -9,8 +9,8 @@ use ruff_text_size::{Ranged, TextRange};
 use serde::Deserialize;
 use ty_combine::Combine;
 use ty_python_core::program::{FallibleStrategy, Program, ProgramSettings, UseDefaultStrategy};
-use ty_python_semantic::PythonVersionWithSource;
 use ty_python_semantic::dependency::DependencyMetadata;
+use ty_python_semantic::{PythonVersionWithSource, UserPackages};
 
 use crate::metadata::options::{AnalysisOptionsContext, Options, OptionsContext, SettingsDefaults};
 use crate::metadata::pyproject::{OptionsTable, Tool};
@@ -190,7 +190,9 @@ pub(crate) fn script(db: &dyn Db, file: File) -> Option<Script<'_>> {
         diagnostics.report_invalid(diagnostic);
     }
 
+    let mut user_packages = project_metadata.user_packages();
     if options.script_uses_uv() == Some(true) {
+        user_packages = None;
         // Isolate the script from the project's Python environment, even before uv provides
         // the script's own environment.
         options.environment.get_or_insert_default().python = environment
@@ -203,6 +205,7 @@ pub(crate) fn script(db: &dyn Db, file: File) -> Option<Script<'_>> {
         &options,
         OptionsContext::Script(root),
         project_metadata.name(),
+        user_packages,
         file,
         &mut diagnostics,
     );
@@ -317,6 +320,7 @@ fn resolve_script_program_settings(
     options: &Options,
     context: OptionsContext<'_>,
     project_name: &str,
+    user_packages: Option<&UserPackages>,
     file: File,
     diagnostics: &mut ScriptConfigurationDiagnostics,
 ) -> ProgramSettings {
@@ -327,6 +331,7 @@ fn resolve_script_program_settings(
         project_name,
         &[],
         &[],
+        user_packages,
         db.system(),
         db.vendored(),
         &FallibleStrategy,
@@ -350,6 +355,7 @@ fn resolve_script_program_settings(
                 project_name,
                 &[],
                 &[],
+                user_packages,
                 db.system(),
                 db.vendored(),
                 &UseDefaultStrategy,

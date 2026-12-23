@@ -105,11 +105,11 @@ pub use django_template::{
     DisplayTemplateHover, DjangoChecker, DjangoCodeLens, DjangoLensAction, DjangoLensTarget,
     PreparedTemplateRename, TemplateCompletion, TemplateEdit, TemplateHover, TemplateInlayHint,
     TemplateInlayHintKind, TemplateRename, TemplateRenameOutcome, TemplateSignature,
-    TemplateSymbol, django_manage_script, django_prepare_rename, django_python_code_lenses,
-    django_references, django_rename, django_template_code_lenses, django_template_completions,
-    django_template_diagnostics, django_template_document_symbols, django_template_folding_ranges,
-    django_template_goto_definition, django_template_hover, django_template_inlay_hints,
-    django_template_semantic_tokens, django_template_signature_help,
+    TemplateSymbol, django_app_resource_directories, django_manage_script, django_prepare_rename,
+    django_python_code_lenses, django_references, django_rename, django_template_code_lenses,
+    django_template_completions, django_template_diagnostics, django_template_document_symbols,
+    django_template_folding_ranges, django_template_goto_definition, django_template_hover,
+    django_template_inlay_hints, django_template_semantic_tokens, django_template_signature_help,
     enclosing_django_manage_script, is_django_template_path,
 };
 pub use doc_highlights::document_highlights;

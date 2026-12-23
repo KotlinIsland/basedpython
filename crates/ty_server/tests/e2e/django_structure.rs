@@ -32,6 +32,13 @@ const SITE_PACKAGES: &str = if cfg!(windows) {
     "project/.venv/lib/python3.13/site-packages"
 };
 
+/// the interpreter of the project's virtual environment, which holds nothing, and can't be run
+const PYTHON: &str = if cfg!(windows) {
+    "project/.venv/Scripts/python.exe"
+} else {
+    "project/.venv/bin/python"
+};
+
 /// enough of django, as its source is with no stubs beside it, for the checker to know what the
 /// project's code means
 const DJANGO: &[(&str, &str)] = &[
@@ -135,11 +142,6 @@ fn later(server: TestServer, options: Option<ClientOptions>, mark: bool) -> Resu
 fn polls_files(admin: &str) -> Result<TestServerBuilder> {
     let builder = TestServerBuilder::new()?;
     let home = builder.file_path("base/bin");
-    let python = if cfg!(windows) {
-        "project/.venv/Scripts/python.exe"
-    } else {
-        "project/.venv/bin/python"
-    };
     let mut builder = builder
         .with_workspace(SystemPath::new("project"), None)?
         .with_file(
@@ -150,7 +152,7 @@ fn polls_files(admin: &str) -> Result<TestServerBuilder> {
             },
             "",
         )?
-        .with_file(python, "")?
+        .with_file(PYTHON, "")?
         .with_file("project/.venv/pyvenv.cfg", format!("home = {home}\n"))?
         .with_file(
             "project/manage.py",
@@ -683,5 +685,43 @@ fn a_structure_the_session_s_own_database_works_out_is_kept() -> Result<()> {
     let mut server = later(server, None, true)?;
     let kept = server.send_request_await::<DjangoStructure>(json!({}));
     assert_eq!(kept["projects"][0]["apps"][1]["label"], "kept");
+    Ok(())
+}
+
+/// a structure worked out where python gave no answer to a type function is not kept, as it can give
+/// one to a later server with no file changed: neither the first, worked out in a copy of the
+/// server's database, nor one the database itself works out after it
+#[cfg_attr(windows, ignore = "site-packages layout inference is Unix-only")]
+#[test]
+fn a_structure_a_python_gave_no_answer_for_is_not_kept() -> Result<()> {
+    for has_interpreter in [true, false] {
+        let builder = polls_files(POLLS_ADMIN)?
+            .with_file(
+                "project/polls/fields.by",
+                "from django.db import models\n\ntype def Same[T] -> object:\n    return T\n\nclass NumberField(models.Field):\n    def __get__(self, instance, owner) -> Same[int]:\n        raise NotImplementedError\n",
+            )?
+            .with_file(
+                "project/polls/models.py",
+                "from django.db import models\n\nfrom .fields import NumberField\n\nclass Question(models.Model):\n    number = NumberField()\n",
+            )?;
+        if !has_interpreter {
+            std::fs::remove_file(builder.file_path(PYTHON))?;
+        }
+        let mut server = builder
+            .with_answer_directory(SystemPath::new(ANSWERS))
+            .build()
+            .wait_until_workspaces_are_initialized();
+        for _ in 0..2 {
+            let answer = server.send_request_await::<DjangoStructure>(json!({}));
+            let field = &answer["projects"][0]["apps"][1]["models"][0]["fields"][0];
+            assert_eq!(field["type"], "object", "{answer}");
+        }
+
+        // everything a server keeps is written once it has stopped
+        let builder = server.later_server();
+        drop(server);
+        let kept = kept_answers(&builder.file_path(ANSWERS));
+        assert!(kept.is_empty(), "{has_interpreter}: {kept:?}");
+    }
     Ok(())
 }

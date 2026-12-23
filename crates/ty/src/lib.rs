@@ -2,6 +2,7 @@ mod args;
 mod by_collect;
 mod by_commands;
 mod by_coverage;
+mod by_export_environment;
 mod by_init;
 mod by_lowering;
 mod by_merge_driver;
@@ -188,7 +189,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             &by_repl::ReplFlags {
                 python: python.as_deref(),
                 session_file: session_file.as_deref(),
-                events,
+                events: events.as_ref(),
                 module: module.as_deref(),
                 source_roots: &source_roots.roots,
             },
@@ -236,6 +237,21 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
         } => by_commands::cmd_restage(&build_directory, &files, &source_roots.roots),
         Command::Retranspile { run, files } => by_commands::cmd_retranspile(&run, &files),
         Command::Flags => by_commands::cmd_command_line_flags(),
+        Command::ExportEnvironment {
+            out,
+            installed_at,
+            map,
+            unless,
+            python,
+            source_roots,
+        } => by_export_environment::cmd_export_environment(&by_export_environment::ExportFlags {
+            out: &out,
+            installed_at: &installed_at,
+            maps: &map,
+            unless: unless.as_deref(),
+            python: python.as_deref(),
+            source_roots: &source_roots.roots,
+        }),
         Command::CollectTests {
             out,
             python,

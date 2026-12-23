@@ -61,16 +61,20 @@ dunce = { workspace = true }
 indicatif = { workspace = true }
 jiff = { workspace = true }
 rayon = { workspace = true }
+rustc-hash = { workspace = true }
 salsa = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true, features = ["release_max_level_debug"] }
 tracing-flame = { workspace = true }
 tracing-subscriber = { workspace = true }
+unicode-normalization = { workspace = true }
 walkdir = { workspace = true }
 wild = { workspace = true }
+zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -91,7 +95,6 @@ regex = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 toml = { workspace = true }
-zip = { workspace = true }
 
 [features]
 default = []

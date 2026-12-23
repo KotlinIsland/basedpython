@@ -656,7 +656,12 @@ digest, a directory's names or nothing, and the project's `.by` sources and stam
 those read off the clock, beside the errors that kept the program from running and each
 module transpiled. while every one of those is as it was, a check again would find what
 this one found, so `by retranspile` answers from it and checks nothing: each python of a
-program a reloader restarts after a save asks of the same modules. `_by_run.json`
+program a reloader restarts after a save asks of the same modules. a type function answers
+for what python finds as it runs. the python itself is among those paths, and so is a module
+the checker resolved itself, as one that its body imports. what else python reads is not, a
+module that such a module imports in turn among it, so a check after that alone has changed
+finds what the last one found until a source is saved. nothing is kept of a check or a
+transpile in which a python gave no answer, as when it takes too long. `_by_run.json`
 records the stamps the run was given and not those it worked out for itself, which
 `BUILT_AT` makes different for every run: `by retranspile` works those out again, for a
 module transpiled out of the project as it is then

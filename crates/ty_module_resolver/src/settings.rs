@@ -16,9 +16,13 @@ pub struct SearchPathSettings {
     /// or pyright's stubPath configuration setting.
     pub extra_paths: Vec<SystemPathBuf>,
 
-    /// The directories of the `PYTHONPATH` environment variable, searched after
+    /// The directories of the `PYTHONPATH` environment variable, then those the python
+    /// environment itself says its programs are given on it, searched after
     /// [`Self::extra_paths`] and before the first-party roots, as python searches them after the
     /// directory of the program and before the standard library.
+    ///
+    /// each is spelled as the files in it are: a directory of the project below the project's root
+    /// as that is spelled, a root elsewhere as the root is, and any other by its canonical path
     pub python_path: Vec<SystemPathBuf>,
 
     /// The root of the project, used for finding first-party modules.

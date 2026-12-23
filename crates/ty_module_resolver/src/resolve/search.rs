@@ -758,16 +758,20 @@ impl<'db> TypingModeResolver<'db> {
     ) -> Option<Self> {
         let resolver = match paths {
             RootSearchPaths::Configured => {
-                let (extra_stub_package_paths, _) =
+                let override_paths = context
+                    .resolver_environment
+                    .search_paths(context.db)
+                    .override_paths;
+                let (override_stub_package_paths, _) =
                     stub_package_index(context.db, context.resolver_environment)
-                        .split_by_extra_paths();
+                        .split_by_override_paths();
                 let root_candidates = discover_roots(
                     context,
                     prefix.as_str(),
                     false,
                     search_paths(context.db, context.resolver_environment, context.mode)
-                        .take_while(|path| path.is_extra()),
-                    extra_stub_package_paths,
+                        .take(override_paths),
+                    override_stub_package_paths,
                 );
                 let stub_override_candidates = normalize_candidates(
                     context,
@@ -930,8 +934,13 @@ impl<'db> TypingModeResolver<'db> {
     /// on first access if needed.
     fn full_search_candidates(&self, context: &ResolverContext<'db>) -> &ResolvedNames<'db> {
         self.full_search_candidates.get_or_init(|| {
+            let override_paths = context
+                .resolver_environment
+                .search_paths(context.db)
+                .override_paths;
             let (_, remaining_stub_package_paths) =
-                stub_package_index(context.db, context.resolver_environment).split_by_extra_paths();
+                stub_package_index(context.db, context.resolver_environment)
+                    .split_by_override_paths();
 
             // Combine candidates across all search paths before traversing the
             // module name prefix, so that an ordinary package in one search path
@@ -946,7 +955,7 @@ impl<'db> TypingModeResolver<'db> {
                 self.prefix.first_component(),
                 false,
                 search_paths(context.db, context.resolver_environment, context.mode)
-                    .skip_while(|path| path.is_extra()),
+                    .skip(override_paths),
                 remaining_stub_package_paths,
             ));
             candidates = normalize_candidates(context, candidates, ComponentPosition::Prefix);
@@ -1069,9 +1078,8 @@ impl<'db> RootSearchPaths<'db> {
         if !matches!(self, Self::Configured) || !context.mode.is_typing() {
             return false;
         }
-        // Extra paths precede all other static paths.
         let paths = context.resolver_environment.search_paths(context.db);
-        paths.static_paths.first().is_some_and(SearchPath::is_extra)
+        paths.override_paths > 0
     }
 
     fn resolve_root(
@@ -1099,6 +1107,7 @@ impl<'db> RootSearchPaths<'db> {
             Self::Supplied(paths) => Cow::Owned(StubPackageIndex::from_search_paths(
                 context.db,
                 paths.iter(),
+                0,
             )),
         });
 

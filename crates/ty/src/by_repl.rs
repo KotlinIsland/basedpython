@@ -24,7 +24,7 @@
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,13 +58,21 @@ use ty_project::{Db as _, ProjectDatabase};
 use ty_static::EnvVars;
 
 use crate::ExitStatus;
-use crate::args::LoweringArgs;
+use crate::args::{EventsAddress, LoweringArgs};
 use crate::by_commands::{BY_REPL_FILENAME, InPlaceRun, RunTarget, stage_in_place};
-use crate::by_signals::Forwarding;
+use crate::by_signals::{Forwarding, Interrupter};
 
 /// how long the interpreter has to connect and send its token once it has started: it does both
 /// before it runs anything of the session's
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// how long an address an editor listens on has to answer, which one behind a firewall that drops
+/// what is sent to it never does
+const EDITOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// how long an editor has to take an event, once it has left so many unread that no more fit on
+/// the connection: the session answers the interpreter nothing meanwhile
+const EDITOR_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// what `by repl` is given beyond what it checks the project with
 pub(crate) struct ReplFlags<'a> {
@@ -72,9 +80,8 @@ pub(crate) struct ReplFlags<'a> {
     pub(crate) python: Option<&'a Path>,
     /// `--session-file`: where an editor reads the session's source
     pub(crate) session_file: Option<&'a Path>,
-    /// `--events`: the port on the loopback interface an editor listens for the session's
-    /// events on
-    pub(crate) events: Option<u16>,
+    /// `--events`: where an editor listens for the session's events
+    pub(crate) events: Option<&'a EventsAddress>,
     /// `--module`: the module of the project the session starts in, or the file it starts in as
     /// a script
     pub(crate) module: Option<&'a str>,
@@ -119,6 +126,17 @@ pub(crate) fn cmd_repl(
         fs::write(path, "").with_context(|| format!("could not write {}", path.display()))?;
     }
     let events = flags.events.map(connect_events).transpose()?;
+    if let Some(events) = &events {
+        let requests = events
+            .try_clone()
+            .context("could not read the editor's requests")?;
+        let interrupter = signals.interrupter();
+        // it ends with the process: nothing waits for an editor to ask for something
+        std::thread::Builder::new()
+            .name("by repl requests".to_owned())
+            .spawn(move || serve_requests(BufReader::new(requests), &interrupter))
+            .context("could not read the editor's requests")?;
+    }
     let mut repl = Repl::new(rebuilder, config, entry, session_file, events)?;
     // a session that cannot start in the module it was asked to has said why, and does not start
     if !repl.prepare_start()? {
@@ -176,15 +194,67 @@ pub(crate) fn cmd_repl(
     std::process::exit(code);
 }
 
-/// the editor's connection for the session's events, to `port` on the loopback interface, with
-/// the token it set in `BY_REPL_EVENTS_TOKEN` sent on it
-fn connect_events(port: u16) -> anyhow::Result<TcpStream> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
-        .with_context(|| format!("could not connect to the editor's events port, {port}"))?;
+/// the editor's connection for the session's events, to `address`, with the token it set in
+/// `BY_REPL_EVENTS_TOKEN` sent on it
+fn connect_events(address: &EventsAddress) -> anyhow::Result<TcpStream> {
+    let mut stream = connect(address).with_context(|| {
+        format!("could not connect to `{address}`, where the editor listens for events")
+    })?;
+    // nothing follows an event soon that it could be sent together with
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(EDITOR_READ_TIMEOUT))?;
     let token = std::env::var(EnvVars::BY_REPL_EVENTS_TOKEN).ok();
-    writeln!(stream, "{}", json!({ "token": token }))?;
-    stream.flush()?;
+    send_event(&mut stream, &json!({ "token": token }))?;
     Ok(stream)
+}
+
+/// a connection to the first of the addresses `address` names that takes one
+fn connect(address: &EventsAddress) -> std::io::Result<TcpStream> {
+    let mut failure = None;
+    for address in (&*address.host, address.port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, EDITOR_CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(failure.unwrap_or_else(|| std::io::Error::other("the host has no address")))
+}
+
+/// write `event` to the editor's connection whole: each piece of one written a piece at a time
+/// would be a packet of its own
+fn send_event(events: &mut TcpStream, event: &Value) -> std::io::Result<()> {
+    events.write_all(format!("{event}\n").as_bytes())
+}
+
+/// do what the editor asks for on the connection of the session's events, a line of json at a
+/// time, until it asks for nothing more, which closing its end of the connection says too
+///
+/// a request is an object, whose keys this `by` does not know are for a later one
+fn serve_requests(requests: impl BufRead, interrupter: &Interrupter) {
+    // to whoever watches the session, who may have closed standard error, and is served all the same
+    let refuse = |why: &dyn std::fmt::Display| {
+        let _ = writeln!(std::io::stderr(), "error: {why}");
+    };
+    for line in requests.split(b'\n') {
+        let Ok(line) = line else { return };
+        match serde_json::from_slice::<Value>(&line) {
+            Ok(Value::Object(request)) => match request.get("interrupt") {
+                Some(Value::Bool(true)) => {
+                    if let Err(error) = interrupter.interrupt() {
+                        refuse(&format_args!(
+                            "the session could not be interrupted: {error}"
+                        ));
+                    }
+                }
+                Some(Value::Bool(false)) | None => {}
+                Some(other) => refuse(&format_args!(
+                    "the editor asked for an `interrupt` of `{other}`, which is neither `true` \
+                     nor `false`"
+                )),
+            },
+            Ok(_) | Err(_) => refuse(&"the editor asked for something that is no json object"),
+        }
+    }
 }
 
 /// a token nothing else can guess, from the process's own random hasher keys
@@ -303,6 +373,9 @@ struct Repl {
     /// `--events`: the editor's connection, which each event the interpreter reports is
     /// passed on to
     events: Option<TcpStream>,
+    /// why the editor could not be sent an event of an input that runs, which the first event
+    /// after the input says
+    unsent: Option<std::io::Error>,
 }
 
 /// the module of the project a session starts in
@@ -403,6 +476,7 @@ impl Repl {
             next: 1,
             session_file,
             events,
+            unsent: None,
         })
     }
 
@@ -421,7 +495,11 @@ impl Repl {
             } else if message.get("start").is_some() {
                 Some(self.start.take().unwrap_or_else(|| json!({})))
             } else if let Some(text) = message["run"].as_str() {
-                Some(self.run(text)?)
+                let number = self.number(text, message["framed"] == true);
+                Some(self.run(number, text)?)
+            } else if let Some(text) = message["dropped"].as_str() {
+                // one that is not run, having been interrupted or being no text
+                Some(json!({ "input": self.number(text, message["framed"] == true) }))
             } else if let Some(number) = message["ran"].as_u64() {
                 self.ran(number)?;
                 None
@@ -467,10 +545,23 @@ impl Repl {
         Ok(true)
     }
 
-    /// what `text` runs as, or what is in the way of it running, said on standard error
-    fn run(&mut self, text: &str) -> anyhow::Result<Value> {
+    /// the number of `text`, the next input, which came `framed` or not, and which the editor is
+    /// told before anything is said about the input
+    fn number(&mut self, text: &str, framed: bool) -> u32 {
         let number = self.next;
         self.next += 1;
+        // a framed input is all that is in the frame, where a line ends with what ends it
+        let source = match text.strip_suffix('\n') {
+            Some(lines) if !framed => lines.strip_suffix('\r').unwrap_or(lines),
+            _ => text,
+        };
+        self.event_of_running(&json!({ "input": number, "framed": framed, "source": source }));
+        number
+    }
+
+    /// what `text`, input `number`, runs as, or what is in the way of it running, said on standard
+    /// error
+    fn run(&mut self, number: u32, text: &str) -> anyhow::Result<Value> {
         let input_file = SourceFileBuilder::new(format!("<by-input-{number}>"), text).finish();
         Ok(self
             .prepare(number, text, &input_file)?
@@ -594,14 +685,33 @@ impl Repl {
             fs::write(path, self.session.source())
                 .with_context(|| format!("could not write {}", path.display()))?;
         }
+        // the interpreter reports that the input finished only after this, so the editor has the
+        // source by then
+        self.event_of_running(&json!({ "session": self.session.source() }));
         Ok(())
     }
 
-    /// pass `event`, which the interpreter reported, on to the editor listening for it, if one is
+    /// pass `event`, sent while an input runs, on to the editor listening for it, if one is. an
+    /// editor that has gone ends the session, but with the first event after the input, and not
+    /// under the program's work
+    fn event_of_running(&mut self, event: &Value) {
+        if let Some(events) = &mut self.events
+            && self.unsent.is_none()
+        {
+            self.unsent = send_event(events, event).err();
+        }
+    }
+
+    /// pass `event` on to the editor listening for it, if one is
     fn event(&mut self, event: &Value) -> anyhow::Result<()> {
+        if event["reading"] == "program" {
+            self.event_of_running(event);
+            return Ok(());
+        }
         if let Some(events) = &mut self.events {
-            writeln!(events, "{event}")
-                .and_then(|()| events.flush())
+            self.unsent
+                .take()
+                .map_or_else(|| send_event(events, event), Err)
                 .context("the editor stopped listening for the session's events")?;
         }
         Ok(())

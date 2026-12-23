@@ -202,9 +202,19 @@ expression: initialization_result
       "compile": {
         "sourceRoot": true
       },
+      "export-environment": {
+        "installedAt": true,
+        "map": true,
+        "python": true,
+        "sourceRoot": true,
+        "unless": true
+      },
       "playwrightEndpoint": true,
       "repl": {
         "events": true,
+        "eventsHost": true,
+        "eventsInterrupt": true,
+        "eventsSession": true,
         "inPlace": true,
         "module": true,
         "sessionFile": true,

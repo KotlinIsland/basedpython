@@ -1,5 +1,6 @@
 use by_ir::mangle::mangle;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -3611,25 +3612,253 @@ fn run_checks_against_the_environment_a_launcher_runs_in() {
     )
     .unwrap();
 
-    let output = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .env_remove("VIRTUAL_ENV")
-        .env_remove("CONDA_PREFIX")
-        .env_remove("PYTHON")
-        .arg("run")
-        .arg("--python")
-        .arg(&launcher)
-        .arg("main")
-        .current_dir(&project)
-        .output()
-        .expect("failed to spawn by");
+    let named = [OsStr::new("--python"), launcher.as_os_str()];
+    // or it is the `python3` on `PATH`, which nothing else says the environment of, and which
+    // can be one that has no packages
+    for (named, has_packages) in [(&named[..], true), (&[], true), (&[], false)] {
+        if !has_packages {
+            fs::remove_dir_all(&site_packages).unwrap();
+            fs::write(project.join("main.by"), "print(42)\n").unwrap();
+        }
+        let mut command = by_command();
+        if named.is_empty() {
+            command.env("PATH", launcher.parent().unwrap());
+        }
+        let output = command
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("CONDA_PREFIX")
+            .env_remove("PYTHON")
+            .arg("run")
+            .args(named)
+            .arg("main")
+            .current_dir(&project)
+            .output()
+            .expect("failed to spawn by");
 
-    assert!(
-        output.status.success(),
-        "by run failed:\n{}",
-        output_text(&output.stderr)
-    );
-    assert_eq!(output_text(&output.stdout).trim(), "42");
+        assert!(
+            output.status.success(),
+            "by run {named:?} failed:\n{}",
+            output_text(&output.stderr)
+        );
+        assert_eq!(output_text(&output.stdout).trim(), "42");
+    }
+}
+
+/// a python that is run from beside packages its user installed for themselves, as every one uv
+/// links from `~/.local/bin` is
+#[cfg(unix)]
+struct PythonOfAUser {
+    home: PathBuf,
+    /// `~/.local/bin/python3`, which has `extra` installed
+    python: PathBuf,
+    /// where its user's packages are, which has `mine`
+    packages: PathBuf,
+}
+
+#[cfg(unix)]
+impl PythonOfAUser {
+    /// one in `dir`, by a link to it, whose place it says it is run from, or by a script that runs it
+    fn new(dir: &Path, is_link: bool) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let venv = environment_with_extra(dir);
+        let home = dir.join("home");
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let python = bin.join("python3");
+        // no test can add to the packages of a python that a link leads to but a virtual
+        // environment's, which by a link is none: a script stands in for it
+        let script = if is_link {
+            let script = venv.join("bin/linked");
+            std::os::unix::fs::symlink(&script, &python).unwrap();
+            let library = fs::read_dir(venv.join("lib")).unwrap().next().unwrap();
+            fs::write(
+                library.unwrap().path().join("site-packages/linked.pth"),
+                format!("import sys; sys.executable = '{}'\n", python.display()),
+            )
+            .unwrap();
+            script
+        } else {
+            python.clone()
+        };
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nexec '{}' \"$@\"\n",
+                venv.join("bin/python").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // a virtual environment searches the user's packages only where it is told to
+        let configuration = venv.join("pyvenv.cfg");
+        let configured = fs::read_to_string(&configuration).unwrap().replace(
+            "include-system-site-packages = false",
+            "include-system-site-packages = true",
+        );
+        fs::write(&configuration, configured).unwrap();
+
+        let said = Command::new(&python)
+            .args(["-c", "import site; print(site.USER_SITE)"])
+            .env("HOME", &home)
+            .env_remove("PYTHONUSERBASE")
+            .output()
+            .expect("failed to spawn python");
+        assert!(said.status.success(), "{}", output_text(&said.stderr));
+        let packages = PathBuf::from(output_text(&said.stdout).trim());
+        assert!(packages.starts_with(&home), "{}", packages.display());
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(packages.join("mine.py"), "base = 2\n").unwrap();
+        Self {
+            home,
+            python,
+            packages,
+        }
+    }
+
+    fn environment<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        command
+            .env("HOME", &self.home)
+            .env_remove("PYTHONUSERBASE")
+            .env_remove("PYTHONNOUSERSITE")
+            .env_remove("PYTHON")
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("CONDA_PREFIX")
+    }
+}
+
+/// a program is checked against the packages that a python named for the run or on `PATH` searches, its own and
+/// its user's, and not against its user's where it does not search them. a `PYTHONPATH` that names
+/// them where it has them off makes a directory of modules of theirs, whose `.pth` files say nothing
+#[cfg(unix)]
+#[test_case(true ; "by a link")]
+#[test_case(false ; "by a script")]
+fn run_checks_against_the_packages_of_a_python_and_of_its_user(is_link: bool) {
+    let dir = tempdir().expect("tempdir");
+    let user = PythonOfAUser::new(dir.path(), is_link);
+    let project = dir.path().join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(
+        project.join("main.by"),
+        "from extra import base\nfrom mine import base as more\nfrom far import rest\n\n\
+         print(base + more + rest)\n",
+    )
+    .unwrap();
+    let far = dir.path().join("far");
+    fs::create_dir(&far).unwrap();
+    fs::write(far.join("far.py"), "rest = 0\n").unwrap();
+    fs::write(user.packages.join("far.pth"), far.display().to_string()).unwrap();
+    // a script that says what it needs is a program of its own, which runs on the same python
+    fs::write(
+        project.join("script.by"),
+        "# /// script\n# dependencies = []\n# ///\n\
+         from extra import base\nfrom mine import base as more\n\nprint(base + more)\n",
+    )
+    .unwrap();
+    let run = |is_named: bool, variables: &[(&str, &Path)], program: &str| {
+        let mut command = by_command();
+        user.environment(&mut command)
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .current_dir(&project)
+            .arg("run");
+        if is_named {
+            command.arg("--python").arg(&user.python);
+        } else {
+            command.env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", user.python.parent().unwrap().display()),
+            );
+        }
+        command.envs(variables.iter().copied());
+        let output = command.arg(program).output().expect("failed to spawn by");
+        (output_text(&output.stdout), output_text(&output.stderr))
+    };
+
+    for is_named in [true, false] {
+        for program in ["main", "script.by"] {
+            let (stdout, stderr) = run(is_named, &[], program);
+            assert_eq!(stdout, "42\n", "{program}: {stderr}");
+        }
+        let without_users = ("PYTHONNOUSERSITE", Path::new("1"));
+        let named = (EnvVars::PYTHONPATH, &*user.packages);
+        for (variables, refused) in [
+            (&[without_users][..], &["mine", "far"][..]),
+            (&[without_users, named], &["far"]),
+        ] {
+            let (stdout, stderr) = run(is_named, variables, "main");
+            assert_eq!(stdout, "", "{stderr}");
+            for module in ["extra", "mine", "far"] {
+                assert_eq!(
+                    stderr.contains(&format!("Cannot resolve imported module `{module}`")),
+                    refused.contains(&module),
+                    "{module}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
+/// a module saved while a program runs is checked with the packages of the user that its python
+/// searches, which the program's `sys.path` has whether or not they are there now
+#[cfg(unix)]
+#[test]
+fn retranspile_checks_a_module_with_the_packages_of_the_python_s_user() {
+    let dir = tempdir().expect("tempdir");
+    let user = PythonOfAUser::new(dir.path(), true);
+    let changed = "from extra import base\nfrom mine import base as more\n\n\
+                   def value() -> int:\n    return base + more\n";
+    let start = |name: &str| {
+        let project = dir.path().join(name);
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("helper.by"), retranspiled_helper(1)).unwrap();
+        fs::write(
+            project.join("main.py"),
+            "import os, sys\nimport helper\n\n\
+             print(os.path.dirname(sys.modules['_by_project'].__file__))\n",
+        )
+        .unwrap();
+        let output = user
+            .environment(&mut in_place(&project, &dir.path().join("cache")))
+            .arg("--python")
+            .arg(&user.python)
+            .arg("main.py")
+            .output()
+            .expect("failed to spawn by");
+        assert!(output.status.success(), "{}", output_text(&output.stderr));
+        fs::write(project.join("helper.by"), changed).unwrap();
+        let run = PathBuf::from(output_text(&output.stdout).trim_end());
+        (project, run)
+    };
+    let is_transpiled = |(project, run): &(PathBuf, PathBuf)| {
+        let answers = retranspile_answers(&retranspile(project, run, &["helper.by"]));
+        assert!(
+            answers[0]["key"].is_string()
+                || answers[0]["diagnostics"].to_string().contains("`mine`"),
+            "{answers:?}"
+        );
+        answers[0]["key"].is_string()
+    };
+
+    let run = start("with");
+    assert!(is_transpiled(&run));
+    let elsewhere = dir.path().join("elsewhere");
+    fs::rename(&user.packages, &elsewhere).unwrap();
+    assert!(!is_transpiled(&run));
+    let without = start("without");
+    assert!(!is_transpiled(&without));
+    fs::rename(&elsewhere, &user.packages).unwrap();
+    assert!(is_transpiled(&run));
+    // python does not search a directory that was not there as it started
+    assert!(!is_transpiled(&without));
+
+    // nothing is kept of a check without the environment's own
+    let library = fs::read_dir(dir.path().join("venv/lib")).unwrap().next();
+    let own = library.unwrap().unwrap().path().join("site-packages");
+    fs::rename(&own, &elsewhere).unwrap();
+    retranspile(&run.0, &run.1, &["helper.by"]);
+    fs::rename(&elsewhere, &own).unwrap();
+    assert!(is_transpiled(&run));
 }
 
 /// a program a signal ends makes `by run` exit as a shell reports that, with 128 and the
@@ -17352,6 +17581,15 @@ fn run_in_place_a_reload_of_an_edit_that_breaks_an_importer_runs_the_last_transp
 /// `helper.value()` and then the directory the program runs out of. `dir` holds the project in
 /// `proj` and the run cache in `cache`. what was run, and where: the project and the run directory
 fn run_in_place_reading_extra(dir: &Path, env: &[(&str, &Path)]) -> (PathBuf, PathBuf) {
+    run_in_place_reading_extra_with(dir, env, &[])
+}
+
+/// [`run_in_place_reading_extra`] with the further arguments `args` for `by run`
+fn run_in_place_reading_extra_with(
+    dir: &Path,
+    env: &[(&str, &Path)],
+    args: &[&OsStr],
+) -> (PathBuf, PathBuf) {
     let project = dir.join("proj");
     fs::create_dir_all(&project).unwrap();
     fs::write(project.join("helper.by"), retranspiled_helper(1)).unwrap();
@@ -17370,7 +17608,11 @@ fn run_in_place_reading_extra(dir: &Path, env: &[(&str, &Path)]) -> (PathBuf, Pa
     for (name, value) in env {
         command.env(name, value);
     }
-    let output = command.arg("main.py").output().expect("failed to spawn by");
+    let output = command
+        .args(args)
+        .arg("main.py")
+        .output()
+        .expect("failed to spawn by");
     let stdout = output_text(&output.stdout);
     let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
@@ -17818,6 +18060,246 @@ fn retranspile_answers_from_an_earlier_check_while_nothing_it_read_has_changed()
     fs::write(project.join("other.by"), "x: int = 1\n").unwrap();
     let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
     assert!(answers[0]["key"].is_string(), "{answers:?}");
+}
+
+/// a virtual environment in `dir` that has `extra` installed
+#[cfg(unix)]
+fn environment_with_extra(dir: &Path) -> PathBuf {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let venv = dir.join("venv");
+    let created = Command::new(&python)
+        .args(["-m", "venv", "--without-pip"])
+        .arg(&venv)
+        .output()
+        .expect("failed to spawn python");
+    assert!(created.status.success(), "{}", output_text(&created.stderr));
+    let packages = fs::read_dir(venv.join("lib"))
+        .and_then(|mut versions| versions.next().expect("a version"))
+        .unwrap()
+        .path()
+        .join("site-packages");
+    fs::write(packages.join("extra.py"), "base = 40\n").unwrap();
+    venv
+}
+
+/// the interpreter of the virtual environment `venv` that has its version in its name
+#[cfg(unix)]
+fn versioned_interpreter(venv: &Path) -> PathBuf {
+    fs::read_dir(venv.join("bin"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("python3."))
+        })
+        .expect("a `python3.X`")
+}
+
+/// [`run_in_place_reading_extra`] with `extra` installed in a virtual environment, and `helper.by`
+/// then changed to use a type function. the environment, the project and the run directory
+#[cfg(unix)]
+fn run_in_place_with_a_type_function(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let venv = environment_with_extra(dir);
+    let (project, run) = run_in_place_reading_extra(dir, &[("VIRTUAL_ENV", &venv)]);
+    fs::write(
+        project.join("helper.by"),
+        "from extra import base\n\ntype def Same[T]:\n    return T\n\n\
+         def value() -> Same[int]:\n    return base + 2\n",
+    )
+    .unwrap();
+    (venv, project, run)
+}
+
+/// the python of the environment that a type function ran on is one of what the check read, and no
+/// text: the check answers until another python is there
+#[cfg(unix)]
+#[test]
+fn retranspile_answers_from_an_earlier_check_until_the_python_of_a_type_function_is_replaced() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempdir().expect("tempdir");
+    let (venv, project, run) = run_in_place_with_a_type_function(dir.path());
+
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+    keep_marked(&run);
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(read_from_kept(&answers), "{answers:?}");
+
+    // a link as well, so that the names beside it are what they were
+    let interpreter = venv.join("bin/python3");
+    let another = dir.path().join("another");
+    fs::write(&another, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&another, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(&interpreter).unwrap();
+    std::os::unix::fs::symlink(&another, &interpreter).unwrap();
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(!read_from_kept(&answers), "{answers:?}");
+}
+
+/// a python that gave no answer to a type function, as one that took too long, can give one the next
+/// time, so a check that made do without it answers nothing after it
+#[test]
+fn retranspile_checks_again_after_the_python_of_a_type_function_gave_no_answer() {
+    let dir = tempdir().expect("tempdir");
+    let (project, run) = run_in_place_with_python_path(dir.path());
+    let ends = dir.path().join("ends");
+    fs::write(&ends, "").unwrap();
+    fs::write(
+        project.join("helper.by"),
+        format!(
+            "from extra import base\nimport os\n\ntype def Same[T]:\n    \
+                 if os.path.exists({ends:?}):\n        os._exit(1)\n    return T\n\n\
+             def value() -> Same[int]:\n    return base + 2\n",
+        ),
+    )
+    .unwrap();
+
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    let refused = answers[0].to_string();
+    assert!(refused.contains("could not be evaluated"), "{refused}");
+    fs::remove_file(&ends).unwrap();
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+}
+
+/// an environment whose interpreter is a link that leads nowhere gave no answer either: a check made
+/// then answers nothing once the link leads to a python again, with nothing in the environment changed
+#[cfg(unix)]
+#[test]
+fn retranspile_checks_again_after_the_link_to_the_python_of_a_type_function_led_nowhere() {
+    let dir = tempdir().expect("tempdir");
+    let (venv, project, run) = run_in_place_with_a_type_function(dir.path());
+    let python = fs::canonicalize(venv.join("bin/python3")).unwrap();
+    for entry in fs::read_dir(venv.join("bin")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with("python") {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let base = dir.path().join("base");
+    std::os::unix::fs::symlink(&base, venv.join("bin/python3")).unwrap();
+
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    let refused = answers[0].to_string();
+    assert!(refused.contains("holds no python interpreter"), "{refused}");
+    std::os::unix::fs::symlink(&python, &base).unwrap();
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+}
+
+/// the environment of a run that named one of its pythons is still there once that python is not,
+/// as after a tool installed another in its place
+#[cfg(unix)]
+#[test]
+fn retranspile_after_the_python_that_was_named_is_gone() {
+    let dir = tempdir().expect("tempdir");
+    let venv = environment_with_extra(dir.path());
+    let named = versioned_interpreter(&venv);
+    let (project, run) =
+        run_in_place_reading_extra_with(dir.path(), &[], &["--python".as_ref(), named.as_os_str()]);
+    fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
+
+    let python = fs::canonicalize(&named).unwrap();
+    for name in ["python", "python3"] {
+        let link = venv.join("bin").join(name);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&python, &link).unwrap();
+    }
+    fs::remove_file(&named).unwrap();
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+}
+
+/// a type function runs on the python that `--python` names, as the program does, where that python
+/// has no packages in the environment that it shares with others: `pyvenv.cfg` names one version
+#[cfg(unix)]
+#[test]
+fn a_type_function_runs_on_the_named_python_of_several() {
+    let dir = tempdir().expect("tempdir");
+    let venv = environment_with_extra(dir.path());
+    let named = versioned_interpreter(&venv);
+    let configuration = venv.join("pyvenv.cfg");
+    let configured: String = fs::read_to_string(&configuration)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            if line.starts_with("version") {
+                "version = 3.10.0\n".to_owned()
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    fs::write(&configuration, configured).unwrap();
+    fs::create_dir_all(venv.join("lib/python3.10/site-packages")).unwrap();
+    let project = dir.path().join("proj");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("main.by"),
+        format!(
+            "import sys\n\ntype def Ran[T]:\n    import sys\n    \
+                 return int if sys.executable == {named:?} else str\n\n\
+             def ran(value: Ran[bool]) -> int:\n    return value\n\n\
+             print(ran(1), sys.executable)\n",
+        ),
+    )
+    .unwrap();
+
+    let named = named.to_str().unwrap();
+    let output = run_in_place(
+        &project,
+        &dir.path().join("cache"),
+        &["--python", named, "main.by"],
+    );
+    assert_eq!(
+        output_text(&output.stdout),
+        format!("1 {named}\n"),
+        "{}",
+        output_text(&output.stderr)
+    );
+}
+
+/// a module that an earlier check has no answer for is transpiled as it is asked for, for the types
+/// there are then: that is not kept where a python gave no answer to a type function of another
+/// module's, which is where that is an error
+#[test]
+fn retranspile_transpiles_again_what_a_python_gave_no_answer_for_after_an_earlier_check() {
+    let dir = tempdir().expect("tempdir");
+    let (project, run) = run_in_place_with_python_path(dir.path());
+    let ends = dir.path().join("ends");
+    fs::write(project.join("helper.by"), retranspiled_helper(2)).unwrap();
+    fs::write(
+        project.join("shared.by"),
+        format!(
+            "import os\n\ntype def Whole[T]:\n    \
+                 if os.path.exists({ends:?}):\n        os._exit(1)\n    return eval('int')\n\n\
+             def made() -> Whole[str]:\n    return eval('1')\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        project.join("other.by"),
+        "from shared import made\n\nextension int:\n    def twice(self) -> int:\n        \
+             return self * 2\n\ndef value() -> int:\n    return made().twice()\n",
+    )
+    .unwrap();
+    // whether it calls the extension, which it does for the type that python answers
+    let is_transpiled_for_its_type = || {
+        let answers = retranspile_answers(&retranspile(&project, &run, &["other.by"]));
+        let key = answers[0]["key"]
+            .as_str()
+            .unwrap_or_else(|| panic!("refused: {answers:?}"));
+        !fs::read_to_string(key).unwrap().contains(".twice()")
+    };
+
+    let answers = retranspile_answers(&retranspile(&project, &run, &["helper.by"]));
+    assert!(answers[0]["key"].is_string(), "{answers:?}");
+    fs::write(&ends, "").unwrap();
+    assert!(!is_transpiled_for_its_type());
+    fs::remove_file(&ends).unwrap();
+    assert!(is_transpiled_for_its_type());
 }
 
 /// what is made in a directory above the project leaves an earlier check answering, where pytest,
@@ -19457,6 +19939,30 @@ fn repl_takes_a_framed_input_whole_and_hands_input_lines_to_the_program() {
     assert_eq!(stdout, "2\n'basedpython'\n", "{stderr}");
 }
 
+/// lines sent for the program with the input that reads them are there to be read as bytes, which
+/// the session's own reads leave them to be, whether a ctrl-c is raised or ignored
+#[cfg(unix)]
+#[test]
+fn repl_leaves_the_program_the_bytes_sent_with_an_input() {
+    for first in ["", "_ = signal.signal(signal.SIGINT, signal.SIG_IGN)\n"] {
+        let dir = tempdir().expect("tempdir");
+        let (status, stdout, stderr) = repl_session(
+            dir.path(),
+            &format!(
+                "import signal\n{first}\x1b[200~import sys\n\
+                 (sys.stdin.buffer.readline(), sys.stdin.buffer.readline())\x1b[201~\n\
+                 for the program\nand this\n'next'\n"
+            ),
+            &[],
+        );
+        assert_eq!(status, Some(0), "{stderr}");
+        assert_eq!(
+            stdout, "(b'for the program\\n', b'and this\\n')\n'next'\n",
+            "{first}: {stderr}"
+        );
+    }
+}
+
 /// as in python's repl, each expression statement of an input prints its value, not only the
 /// last: those on one line, and those in a block, but not those in a function's body
 #[test]
@@ -19805,12 +20311,19 @@ struct EditorSession {
     child: Child,
     stdin: ChildStdin,
     events: BufReader<TcpStream>,
+    /// how many inputs have been given a number
+    inputs: u32,
 }
 
 impl EditorSession {
     /// the session started in `dir` with `extra` arguments, its connection taken once it has
     /// sent the token the editor gave it
     fn start(dir: &Path, extra: &[&str]) -> Self {
+        Self::start_with(dir, extra, &[])
+    }
+
+    /// [`Self::start`], with `variables` in the session's environment
+    fn start_with(dir: &Path, extra: &[&str], variables: &[(&str, &str)]) -> Self {
         let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port to listen on");
         let port = listener.local_addr().expect("the port").port().to_string();
@@ -19818,6 +20331,7 @@ impl EditorSession {
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .env(EnvVars::BY_REPL_EVENTS_TOKEN, "the editor's token")
             .env("NO_COLOR", "1")
+            .envs(variables.iter().copied())
             .args(["repl", "--python", &python, "--events", &port])
             .args(extra)
             .current_dir(dir)
@@ -19859,6 +20373,7 @@ impl EditorSession {
             child,
             stdin,
             events: BufReader::new(stream),
+            inputs: 0,
         };
         assert_eq!(
             session.next_event(),
@@ -19877,10 +20392,25 @@ impl EditorSession {
         serde_json::from_str(&line).expect("an event is a line of json")
     }
 
-    /// wait for `expected`, the next event
+    /// wait for `expected`, the next event that is not the session's source
     #[track_caller]
     fn expect(&mut self, expected: &serde_json::Value) {
-        assert_eq!(&self.next_event(), expected);
+        let event = loop {
+            let event = self.next_event();
+            if event.get("session").is_none() {
+                break event;
+            }
+        };
+        assert_eq!(&event, expected);
+    }
+
+    /// ask for `request`, a line, on the connection the session's events come on
+    #[cfg(unix)]
+    fn request(&mut self, request: &[u8]) {
+        let connection = self.events.get_mut();
+        connection
+            .write_all(&[request, b"\n"].concat())
+            .expect("the session reads");
     }
 
     /// send `text` to the session's standard input as it is
@@ -19891,9 +20421,23 @@ impl EditorSession {
         self.stdin.flush().expect("the session reads");
     }
 
-    /// send `text` as an editor sends an input, framed as a paste
+    /// send `text` as an editor sends an input, framed as a paste, and hear which number it got
+    #[track_caller]
     fn send_input(&mut self, text: &str) {
         self.send(&format!("\x1b[200~{text}\x1b[201~\n"));
+        self.expect_input(true, text);
+    }
+
+    /// wait for the next input, which is `source`, to be given the next number, having come
+    /// `framed` or not
+    #[track_caller]
+    fn expect_input(&mut self, framed: bool, source: &str) {
+        self.inputs += 1;
+        self.expect(&serde_json::json!({
+            "input": self.inputs,
+            "framed": framed,
+            "source": source,
+        }));
     }
 
     /// end the session's input, and what it printed and how it ended
@@ -19902,6 +20446,7 @@ impl EditorSession {
             child,
             stdin,
             mut events,
+            inputs: _,
         } = self;
         drop(stdin);
         let output = child.wait_with_output().expect("the session ends");
@@ -19948,6 +20493,7 @@ fn repl_tells_an_editor_what_standard_input_is_read_for() {
     session.send("    print(repr(name))\n");
     session.expect(&serde_json::json!({ "reading": "continuation" }));
     session.send("\n");
+    session.expect_input(false, "if name:\n    print(repr(name))\n");
     session.expect(&serde_json::json!({ "finished": 3, "ran": true }));
     session.expect(&serde_json::json!({ "reading": "input" }));
 
@@ -19973,6 +20519,1049 @@ fn repl_tells_an_editor_what_standard_input_is_read_for() {
     assert!(stderr.contains("IndexError"), "{stderr}");
     // the connection closes with the session
     assert_eq!(rest, Vec::<serde_json::Value>::new());
+}
+
+/// the program is said to read each time it waits for more than has arrived, however many lines its
+/// read needs, and not where it needs none: an editor sends a line for each
+#[test]
+fn repl_tells_an_editor_each_time_the_program_waits_for_more() {
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    let input = serde_json::json!({ "reading": "input" });
+    let program = serde_json::json!({ "reading": "program" });
+    session.expect(&input);
+
+    session.send_input("import sys\nsys.stdin.read(6)");
+    session.expect(&program);
+    session.send("ab\n");
+    session.expect(&program);
+    session.send("cde\n");
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    session.expect(&input);
+
+    session.send_input("(sys.stdin.readlines(4), sys.stdin.buffer.read(4))");
+    for line in ["ab\n", "cd\n", "ef\n", "\n"] {
+        session.expect(&program);
+        session.send(line);
+    }
+    session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+    session.expect(&input);
+
+    session.send_input("[input(), input(), next(sys.stdin)]");
+    session.expect(&program);
+    session.send("one\ntwo\n");
+    session.expect(&program);
+    session.send("three\n");
+    session.expect(&serde_json::json!({ "finished": 3, "ran": true }));
+    session.expect(&input);
+
+    // what the program closes the session goes on reading
+    session.send_input(
+        "import io\nwith sys.stdin: _ = sys.stdin.readline()\n_ = io.TextIOWrapper(sys.stdin.buffer)\ndel _",
+    );
+    session.expect(&program);
+    session.send("four\n");
+    session.expect(&serde_json::json!({ "finished": 4, "ran": true }));
+    session.expect(&input);
+    session.send_input("input()");
+    session.expect(&program);
+    session.send("five\n");
+    session.expect(&serde_json::json!({ "finished": 5, "ran": true }));
+
+    let (status, stdout, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "'ab\\ncde'\n(['ab\\n', 'cd\\n'], b'ef\\n\\n')\n['one', 'two', 'three\\n']\n'five'\n",
+        "{stderr}"
+    );
+}
+
+/// an editor hears which number each input got, and whether it is one that it framed: what the
+/// program leaves unread runs as inputs the editor never sent, and each framed one is still the
+/// framed input of its turn
+#[test]
+fn repl_tells_an_editor_which_number_each_input_got() {
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    let input = serde_json::json!({ "reading": "input" });
+    let program = serde_json::json!({ "reading": "program" });
+    session.expect(&input);
+
+    // the rest of a line
+    session.send_input("import sys\ny = sys.stdin.read(2)");
+    session.expect(&program);
+    session.send("hello\n");
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    session.expect_input(false, "llo");
+    session.expect(&serde_json::json!({ "finished": 2, "ran": false }));
+    session.expect(&input);
+
+    // a line more than was read
+    session.send_input("z = input()");
+    session.expect(&program);
+    session.send("a\ny\n");
+    session.expect(&serde_json::json!({ "finished": 3, "ran": true }));
+    session.expect_input(false, "y");
+    session.expect(&serde_json::json!({ "finished": 4, "ran": true }));
+    session.expect(&input);
+
+    // the start of an input, which a framed one is no more of
+    session.send_input("z = input()");
+    session.expect(&program);
+    session.send("b\ndef unfinished():\n");
+    session.expect(&serde_json::json!({ "finished": 5, "ran": true }));
+    session.expect(&serde_json::json!({ "reading": "continuation" }));
+    session.send("\x1b[200~z\x1b[201~\n");
+    session.expect_input(false, "def unfinished():");
+    session.expect(&serde_json::json!({ "finished": 6, "ran": false }));
+    session.expect_input(true, "z");
+    session.expect(&serde_json::json!({ "finished": 7, "ran": true }));
+    session.expect(&input);
+
+    // a blank one is none, and two on a line are two
+    session.send("\x1b[200~\n \x1b[201~\n");
+    session.expect(&input);
+    session.send("\x1b[200~'one'\x1b[201~\x1b[200~'two'\x1b[201~\n");
+    for (number, source) in [(8, "'one'"), (9, "'two'")] {
+        session.expect_input(true, source);
+        session.expect(&serde_json::json!({ "finished": number, "ran": true }));
+    }
+    session.expect(&input);
+
+    let (status, stdout, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "'he'\n'b'\n'one'\n'two'\n", "{stderr}");
+    assert!(stderr.contains("<by-input-2>"), "{stderr}");
+}
+
+/// an editor that sends one thing each time something is waited for never has two on their way, so
+/// that no framed input is handed to the program, whatever its last read left behind
+#[test]
+fn repl_is_sent_one_thing_for_each_wait() {
+    for (reads, answers, left, printed) in [
+        // the newline, which is blank and no input
+        ("sys.stdin.read(5)", &["hello"][..], 0, "'hello'"),
+        ("sys.stdin.read(6)", &["ab", "cde"], 0, "'ab\\ncde'"),
+        ("sys.stdin.read(2)", &["hello"], 1, "'he'"),
+        ("sys.stdin.buffer.read(2)", &["hello"], 1, "b'he'"),
+        // half a character, which is no text
+        ("sys.stdin.buffer.read(1)", &["é"], 1, r"b'\xc3'"),
+        // which waits for its next line, for which the next framed input is sent
+        ("sys.stdin.read(2)", &["xxif True:"], 1, "'xx'"),
+        ("input()", &["hello"], 0, "'hello'"),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        let mut session = EditorSession::start(dir.path(), &[]);
+        let inputs = [
+            &format!("import sys\ny = {reads}"),
+            "n = input()",
+            "print(repr(y))\nprint(repr(n))",
+        ];
+        let mut unsent = inputs.iter();
+        let mut answers = answers.iter().chain(&["bob"]);
+        let mut framed = Vec::new();
+        let mut unframed = 0;
+        let mut finished = 0;
+        while finished < inputs.len() + left {
+            let event = session.next_event();
+            match event["reading"].as_str() {
+                Some("program") => {
+                    let answer = answers.next().expect("an answer");
+                    session.send(&format!("{answer}\n"));
+                }
+                Some(_) => {
+                    let input = unsent.next().expect("an input");
+                    session.send(&format!("\x1b[200~{input}\x1b[201~\n"));
+                }
+                None if event["framed"] == true => framed.push(event["input"].clone()),
+                None if event["framed"] == false => unframed += 1,
+                None if event.get("finished").is_some() => finished += 1,
+                None => assert!(event.get("session").is_some(), "{reads}: {event}"),
+            }
+        }
+        let (status, stdout, stderr, _) = session.finish();
+        assert_eq!(status, Some(0), "{reads}: {stderr}");
+        assert_eq!(
+            (framed.len(), unframed),
+            (inputs.len(), left),
+            "{reads}: {stderr}"
+        );
+        assert_eq!(stdout, format!("{printed}\n'bob'\n"), "{reads}: {stderr}");
+    }
+}
+
+/// an editor that cannot read the file `--session-file` keeps, on another machine, is sent what it
+/// holds whenever that changes: the module the session starts in, then with each input that joins
+/// it, ahead of the event that the input finished
+#[test]
+fn repl_sends_an_editor_the_session_s_source() {
+    let dir = tempdir().expect("tempdir");
+    fs::write(dir.path().join("start.by"), "let first = 1\n").expect("a module");
+    let file = dir.path().join("session.by");
+    let mut session = EditorSession::start(
+        dir.path(),
+        &[
+            "--module",
+            "start",
+            "--session-file",
+            &file.display().to_string(),
+        ],
+    );
+    let started = serde_json::json!({ "session": "let first = 1\n" });
+    assert_eq!(session.next_event(), started);
+    assert_eq!(
+        session.next_event(),
+        serde_json::json!({ "reading": "input" })
+    );
+
+    session.send_input("é = first");
+    let joined = session.next_event();
+    assert_eq!(
+        joined,
+        serde_json::json!({ "session": "let first = 1\né = first\n" })
+    );
+    assert_eq!(
+        session.next_event(),
+        serde_json::json!({ "finished": 1, "ran": true })
+    );
+    assert_eq!(
+        joined["session"].as_str().expect("a source"),
+        fs::read_to_string(&file).expect("the session's file")
+    );
+    assert_eq!(
+        session.next_event(),
+        serde_json::json!({ "reading": "input" })
+    );
+
+    // refused, so the session is what it was
+    session.send_input("absent");
+    assert_eq!(
+        session.next_event(),
+        serde_json::json!({ "finished": 2, "ran": false })
+    );
+    let (status, _, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+}
+
+/// an editor with no process of the session's to signal, which runs on another machine, interrupts
+/// it over the connection its events come on: the running input raises one `KeyboardInterrupt` and
+/// the session goes on. what the editor asks for that this `by` does not know is passed over, what
+/// is no request is said to be none, and an editor that closes its end has nothing more to ask, and
+/// still hears of the session
+#[cfg(unix)]
+#[test]
+fn repl_is_interrupted_over_the_connection_of_its_events() {
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&serde_json::json!({ "reading": "input" }));
+
+    session.request(br#"{"later": true}"#);
+    session.request(b"\xff");
+    session.request(b"[true]");
+    session.request(br#"{"interrupt": "true"}"#);
+    session.request(br#"{"interrupt": false}"#);
+    session.send_input(&asleep("asleep"));
+    wait_for(&dir.path().join("asleep"));
+    let asked = Instant::now();
+    session.request(br#"{"interrupt": true, "later": 1}"#);
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    assert!(asked.elapsed() < Duration::from_secs(30));
+    session.expect(&serde_json::json!({ "reading": "input" }));
+
+    session
+        .events
+        .get_ref()
+        .shutdown(std::net::Shutdown::Write)
+        .expect("the editor closes its end");
+    session.send_input("print('went on')");
+    session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+    session.expect(&serde_json::json!({ "reading": "input" }));
+
+    let (status, stdout, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "went on\n", "{stderr}");
+    assert_eq!(stderr.matches("KeyboardInterrupt").count(), 1, "{stderr}");
+    assert_eq!(stderr.matches("no json object").count(), 2, "{stderr}");
+    assert_eq!(stderr.matches("neither `true`").count(), 1, "{stderr}");
+}
+
+/// an input that makes `file` where the session runs and then sleeps for longer than a test waits
+#[cfg(unix)]
+fn asleep(file: &str) -> String {
+    format!("import pathlib\nimport time\npathlib.Path({file:?}).touch()\ntime.sleep(600)")
+}
+
+/// wait for the file at `path`, which an input makes
+#[cfg(unix)]
+#[track_caller]
+fn wait_for(path: &Path) {
+    let started = Instant::now();
+    while !path.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "no `{}`",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// an editor whose user asks twice hears of the input's end all the same, once, wherever the second
+/// interrupt catches what the first one left to do, and the session goes on
+#[cfg(unix)]
+#[test]
+fn repl_interrupted_twice_says_once_that_the_input_finished() {
+    std::thread::scope(|scope| {
+        for apart in [0, 1, 2, 4, 8, 16] {
+            scope.spawn(move || {
+                let dir = tempdir().expect("tempdir");
+                let mut session = EditorSession::start(dir.path(), &[]);
+                session.expect(&serde_json::json!({ "reading": "input" }));
+                session.send_input(&asleep("asleep"));
+                wait_for(&dir.path().join("asleep"));
+                session.request(br#"{"interrupt": true}"#);
+                std::thread::sleep(Duration::from_millis(apart));
+                session.request(br#"{"interrupt": true}"#);
+                session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+                // what is refused after it says that the second one has been sent on, and does not
+                // arrive as the session ends
+                session.request(br#"{"interrupt": 2}"#);
+                let mut said = BufReader::new(session.child.stderr.take().expect("a pipe"));
+                let mut stderr = String::new();
+                while !stderr.contains("an `interrupt` of `2`") {
+                    let read = said.read_line(&mut stderr).expect("standard error");
+                    assert_ne!(read, 0, "{apart}: {stderr}");
+                }
+                let (status, _, _, rest) = session.finish();
+                said.read_to_string(&mut stderr).expect("standard error");
+                assert_eq!(status, Some(0), "{apart}: {stderr}");
+                assert!(
+                    rest.iter().all(|event| event.get("finished").is_none()),
+                    "{apart}: {rest:?} {stderr}"
+                );
+            });
+        }
+    });
+}
+
+/// an editor that interrupts a session again and again while its output is not read, so that the
+/// session is held up saying so, ends no session, nor loses the end of the input
+#[cfg(unix)]
+#[test]
+fn repl_interrupted_while_its_output_is_not_read_goes_on() {
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.send_input(
+        "import pathlib\nimport sys\npathlib.Path('writing').touch()\nwhile True: sys.stderr.write('x' * 1000)",
+    );
+    wait_for(&dir.path().join("writing"));
+    for _ in 0..20 {
+        session.request(br#"{"interrupt": true}"#);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (status, _, stderr, rest) = session.finish();
+    let said = stderr.trim_start_matches('x');
+    assert_eq!(status, Some(0), "{said}");
+    assert_eq!(
+        rest.iter()
+            .filter(|event| event.get("finished").is_some())
+            .collect::<Vec<_>>(),
+        [&serde_json::json!({ "finished": 1, "ran": true })],
+        "{said}"
+    );
+}
+
+/// an interrupt that catches an input on its way, whether between two of its lines or inside its
+/// first, drops all of it. what had yet to arrive is not taken for an input of its own
+#[cfg(unix)]
+#[test]
+fn repl_interrupted_while_an_input_arrives_drops_it_whole() {
+    for (arrived, rest) in [
+        ("print('dropped')\n", "print('dropped too')"),
+        ("print('dro", "pped')\nprint('dropped too')"),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        let mut session = EditorSession::start(dir.path(), &[]);
+        session.expect(&serde_json::json!({ "reading": "input" }));
+        session.send(&format!("\x1b[200~{arrived}"));
+        std::thread::sleep(Duration::from_secs(1));
+        session.request(br#"{"interrupt": true}"#);
+        std::thread::sleep(Duration::from_secs(1));
+        session.send(&format!("{rest}\x1b[201~\n"));
+        // an input all the same, which an editor that counts what it sent hears of
+        session.expect_input(true, "print('dropped')\n");
+        session.expect(&serde_json::json!({ "finished": 1, "ran": false }));
+        session.expect(&serde_json::json!({ "reading": "input" }));
+        session.send_input("print('went on')");
+        session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+
+        let (status, stdout, stderr, _) = session.finish();
+        assert_eq!(status, Some(0), "{stderr}");
+        assert_eq!(stdout, "went on\n", "{stderr}");
+        assert_eq!(stderr, "\nKeyboardInterrupt\n");
+    }
+}
+
+/// an editor that stops an input it has yet to send the end of can send another in its place,
+/// wherever in the first it stopped
+#[cfg(unix)]
+#[test]
+fn repl_interrupted_inside_an_input_takes_the_next_in_its_place() {
+    for arrived in ["print('dropped')\n", "print('dro"] {
+        let dir = tempdir().expect("tempdir");
+        let mut session = EditorSession::start(dir.path(), &[]);
+        session.expect(&serde_json::json!({ "reading": "input" }));
+        session.send(&format!("\x1b[200~{arrived}"));
+        std::thread::sleep(Duration::from_secs(1));
+        session.request(br#"{"interrupt": true}"#);
+        std::thread::sleep(Duration::from_secs(1));
+        session.send("\x1b[200~print('went on')\x1b[201~\n");
+        session.expect_input(true, arrived);
+        session.expect(&serde_json::json!({ "finished": 1, "ran": false }));
+        session.expect_input(true, "print('went on')");
+        session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+        let (status, stdout, stderr, _) = session.finish();
+        assert_eq!(status, Some(0), "{stderr}");
+        assert_eq!(stdout, "went on\n", "{stderr}");
+        assert_eq!(stderr, "\nKeyboardInterrupt\n");
+    }
+}
+
+/// a line the program has read a part of is no input that has begun to arrive, so an interrupt at
+/// the prompt is raised there and then, and the next input runs. the rest of the line is what the
+/// session waits for, which nothing has to be sent for
+#[cfg(unix)]
+#[test]
+fn repl_waiting_behind_a_part_of_a_line_is_interrupted() {
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.send_input("import sys\n(sys.stdin.mode, len(sys.stdin.buffer.read(5)))");
+    session.expect(&serde_json::json!({ "reading": "program" }));
+    session.send("hello");
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    std::thread::sleep(Duration::from_millis(500));
+    session.request(br#"{"interrupt": true}"#);
+    std::thread::sleep(Duration::from_secs(1));
+    session.send("\n");
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.send_input("print('went on')");
+    session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+    let (status, stdout, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "('r', 5)\nwent on\n", "{stderr}");
+    assert_eq!(stderr, "\nKeyboardInterrupt\n");
+}
+
+/// a line sent for a read that an interrupt ends as the line is on its way is run as an input, and is
+/// not what the session then said that it waits for: that is not said twice, so two framed inputs are
+/// never on their way
+#[cfg(unix)]
+#[test]
+fn repl_takes_a_line_that_crosses_an_interrupt_for_no_framed_input() {
+    for (line, ran) in [("late", false), ("if True:", false), ("import sys", true)] {
+        let dir = tempdir().expect("tempdir");
+        let mut session = EditorSession::start(dir.path(), &[]);
+        session.expect(&serde_json::json!({ "reading": "input" }));
+        session.send_input("input()");
+        session.expect(&serde_json::json!({ "reading": "program" }));
+        session.request(br#"{"interrupt": true}"#);
+        session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+        session.expect(&serde_json::json!({ "reading": "input" }));
+
+        session.send(&format!("{line}\n"));
+        std::thread::sleep(Duration::from_secs(1));
+        session.send("\x1b[200~n = input()\x1b[201~\n");
+        session.expect_input(false, line);
+        session.expect(&serde_json::json!({ "finished": 2, "ran": ran }));
+        session.expect_input(true, "n = input()");
+        session.expect(&serde_json::json!({ "reading": "program" }));
+        session.send("bob\n");
+        session.expect(&serde_json::json!({ "finished": 3, "ran": true }));
+        session.expect(&serde_json::json!({ "reading": "input" }));
+        let (status, _, stderr, _) = session.finish();
+        assert_eq!(status, Some(0), "{line}: {stderr}");
+    }
+}
+
+/// so it is where standard input is a terminal, which drops no line for an interrupt that an editor
+/// asks for, as it does for a ctrl-c typed there
+#[cfg(unix)]
+#[test]
+fn repl_takes_a_line_that_crosses_an_interrupt_at_a_terminal_for_no_framed_input() {
+    let driver = r#"
+import json, os, pty, socket, subprocess, sys, time
+
+listener = socket.create_server(("127.0.0.1", 0))
+terminal, stdin = pty.openpty()
+session = subprocess.Popen(
+    [*sys.argv[1:], "--events", str(listener.getsockname()[1])],
+    stdin=stdin,
+    stdout=subprocess.DEVNULL,
+    start_new_session=True,
+)
+listener.settimeout(120)
+connection, _ = listener.accept()
+connection.settimeout(120)
+events = connection.makefile("r")
+said = []
+
+
+def until(key):
+    while True:
+        event = json.loads(events.readline())
+        if "session" not in event and "token" not in event:
+            said.append(event)
+        if key in event:
+            return
+
+
+def send(text):
+    os.write(terminal, text.encode() + b"\n")
+
+
+until("reading")
+send("\x1b[200~input()\x1b[201~")
+until("reading")
+connection.sendall(b'{"interrupt": true}\n')
+until("reading")
+send("late = 1")
+until("finished")
+time.sleep(1)
+send("\x1b[200~n = input()\x1b[201~")
+until("reading")
+send("bob")
+until("reading")
+# ctrl-d ends the read of a program whose line has come in part, and not the session
+send("\x1b[200~import sys; part = sys.stdin.readline()\x1b[201~")
+until("reading")
+for part in (b"ab", b"\x04", b"\x04"):
+    os.write(terminal, part)
+    time.sleep(0.5)
+until("reading")
+session.kill()
+print(*(json.dumps(event) for event in said), sep="\n")
+"#;
+    let dir = tempdir().expect("tempdir");
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let output = without_user_configuration(&mut Command::new(&python))
+        .args(["-c", driver, by_executable(), "repl", "--python", &python])
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .envs(cache_home(test_cache_home()))
+        .current_dir(dir.path())
+        .output()
+        .expect("the driver runs");
+    assert_eq!(
+        output_text(&output.stdout),
+        r#"{"reading": "input"}
+{"framed": true, "input": 1, "source": "input()"}
+{"reading": "program"}
+{"finished": 1, "ran": true}
+{"reading": "input"}
+{"framed": false, "input": 2, "source": "late = 1"}
+{"finished": 2, "ran": true}
+{"framed": true, "input": 3, "source": "n = input()"}
+{"reading": "program"}
+{"finished": 3, "ran": true}
+{"reading": "input"}
+{"framed": true, "input": 4, "source": "import sys; part = sys.stdin.readline()"}
+{"reading": "program"}
+{"finished": 4, "ran": true}
+{"reading": "input"}
+"#,
+        "{output:?}"
+    );
+}
+
+/// an interrupt that drops an input that is not whole has the session wait for a new one, which an
+/// editor is told: it sends the next line of the one unframed, and all of the other framed
+#[cfg(unix)]
+#[test]
+fn repl_waits_for_an_input_once_an_interrupt_drops_one_that_is_not_whole() {
+    let input = serde_json::json!({ "reading": "input" });
+    let continuation = serde_json::json!({ "reading": "continuation" });
+    let function = "def f():\n    a = 1\n\n    return a\n\nprint(f())";
+
+    // what a program leaves of its line is the start of an input nobody sent as one
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&input);
+    session.send_input("import sys\nc = sys.stdin.read(1)");
+    session.expect(&serde_json::json!({ "reading": "program" }));
+    session.send("x(1,\n");
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    session.expect(&continuation);
+    session.request(br#"{"interrupt": true}"#);
+    session.expect(&input);
+    session.send_input(function);
+    session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+    session.expect(&input);
+    let (status, stdout, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "1\n", "{stderr}");
+    assert!(stderr.contains("KeyboardInterrupt"), "{stderr}");
+
+    // the next line was on its way: it is an input by itself, and the one asked for comes after it
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&input);
+    session.send("if True:\n");
+    session.expect(&continuation);
+    session.request(br#"{"interrupt": true}"#);
+    session.expect(&input);
+    session.send("late = 1\n");
+    session.expect_input(false, "late = 1");
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    std::thread::sleep(Duration::from_secs(1));
+    session.send_input(function);
+    session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+    session.expect(&input);
+    let (status, stdout, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "1\n", "{stderr}");
+}
+
+/// a late line that reads standard input is asked for lines of its own, after which the input that was
+/// asked for before it is said to be waited for `again`, for an editor that has not sent it yet. here
+/// one sends nothing it was not asked for, and no input is asked for twice
+#[cfg(unix)]
+#[test]
+fn repl_asks_for_an_input_again_where_a_late_line_reads_one_of_its_own() {
+    let input = serde_json::json!({ "reading": "input" });
+    let program = serde_json::json!({ "reading": "program" });
+    let again = serde_json::json!({ "reading": "input", "again": true });
+    let finished = |number: u32| serde_json::json!({ "finished": number, "ran": true });
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&input);
+    // the answer to the program is on its way still, and an input is asked for
+    let interrupted = |session: &mut EditorSession, number: u32| {
+        session.send_input("input()");
+        session.expect(&program);
+        session.request(br#"{"interrupt": true}"#);
+        session.expect(&finished(number));
+        session.expect(&input);
+    };
+
+    interrupted(&mut session, 1);
+    session.send("read = [input(), input()]\n");
+    session.expect_input(false, "read = [input(), input()]");
+    for line in ["one\n", "two\n"] {
+        session.expect(&program);
+        session.send(line);
+    }
+    session.expect(&finished(2));
+    session.expect(&again);
+    // which is one in any pieces
+    session.send("\x1b[200~print(");
+    std::thread::sleep(Duration::from_millis(200));
+    session.send("\nread)\x1b[201~\n");
+    session.expect_input(true, "print(\nread)");
+    session.expect(&finished(3));
+    session.expect(&input);
+
+    // the wait of a line that reads one can be interrupted as well, its own line on its way
+    interrupted(&mut session, 4);
+    session.send("lost = input()\n");
+    session.expect_input(false, "lost = input()");
+    session.expect(&program);
+    session.request(br#"{"interrupt": true}"#);
+    session.expect(&finished(5));
+    session.expect(&again);
+    session.send("late = 2\n");
+    session.expect_input(false, "late = 2");
+    session.expect(&finished(6));
+    session.send_input("print(late)");
+    session.expect(&finished(7));
+    session.expect(&input);
+
+    // and that line can have arrived by then, and read one itself
+    interrupted(&mut session, 8);
+    let catches = "exec(\"import os, time\\ntry: input()\\nexcept KeyboardInterrupt:\\n open('caught', 'x')\\n while not os.path.exists('sent'): time.sleep(.01)\")";
+    session.send(&format!("{catches}\n"));
+    session.expect_input(false, catches);
+    session.expect(&program);
+    session.request(br#"{"interrupt": true}"#);
+    wait_for(&dir.path().join("caught"));
+    session.send("read = input()\n");
+    fs::write(dir.path().join("sent"), "").expect("a file");
+    session.expect(&finished(9));
+    session.expect_input(false, "read = input()");
+    session.expect(&program);
+    for part in ["th", "ree\n"] {
+        session.send(part);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    session.expect(&finished(10));
+    session.expect(&again);
+    session.send_input("print(read)");
+    session.expect(&finished(11));
+    session.expect(&input);
+
+    // a part of a line can be all that is read, whose rest is an input that is not the one asked for
+    interrupted(&mut session, 12);
+    session.send("import sys; start = sys.stdin.read(1)\n");
+    session.expect_input(false, "import sys; start = sys.stdin.read(1)");
+    session.expect(&program);
+    session.send("x");
+    session.expect(&finished(13));
+    std::thread::sleep(Duration::from_millis(500));
+    session.send("rest = 4\n");
+    session.expect_input(false, "rest = 4");
+    session.expect(&finished(14));
+    session.expect(&again);
+    session.send_input("print(start, rest)");
+    session.expect(&finished(15));
+    session.expect(&input);
+    let (status, stdout, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "['one', 'two']\n2\nthree\nx 4\n", "{stderr}");
+}
+
+/// a framed input is one whatever pieces it arrives in, also where a line for the program that an
+/// interrupt ended the wait for could have been on its way
+#[cfg(unix)]
+#[test]
+fn repl_takes_a_framed_input_whose_marker_arrives_in_pieces() {
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.send_input("input()");
+    session.expect(&serde_json::json!({ "reading": "program" }));
+    session.request(br#"{"interrupt": true}"#);
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.send("\x1b[20");
+    std::thread::sleep(Duration::from_secs(1));
+    session.send("0~'next'\x1b[201~\n");
+    session.expect_input(true, "'next'");
+    session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    let (status, stdout, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "'next'\n", "{stderr}");
+}
+
+/// the `source` of an input is what the editor sent, by which it knows which of its inputs a number
+/// is of whatever came between them
+#[test]
+fn repl_tells_an_editor_what_each_input_it_numbers_is() {
+    let input = serde_json::json!({ "reading": "input" });
+    let continuation = serde_json::json!({ "reading": "continuation" });
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&input);
+    let framed = [
+        ("  1 + 1  ", false),
+        ("\n\ndef f():\n    return 'a'\n\n\nf()\n\n", true),
+        ("'\"' + \"\\n\" + 'é 🐍\u{2028}'\n", true),
+        ("x: int = 'refused'\n", false),
+        ("def (", false),
+    ];
+    for (number, (source, ran)) in (1..).zip(framed) {
+        session.send_input(source);
+        session.expect(&serde_json::json!({ "finished": number, "ran": ran }));
+        session.expect(&input);
+    }
+
+    session.send("if True:\n");
+    session.expect(&continuation);
+    session.send("    'é'\n");
+    session.expect(&continuation);
+    session.send("  \n");
+    session.expect_input(false, "if True:\n    'é'\n  ");
+    session.expect(&serde_json::json!({ "finished": 6, "ran": true }));
+    session.expect(&input);
+    // one line that is no text in what standard input is read as
+    session
+        .stdin
+        .write_all(b"'\xff\xc3'\n")
+        .expect("the session reads");
+    session.expect_input(false, "'\u{fffd}\u{fffd}'");
+    session.expect(&serde_json::json!({ "finished": 7, "ran": false }));
+    session.expect(&input);
+    let (status, _, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+}
+
+/// an editor writes utf-8 to the session, for the program too, whatever python takes a user of the
+/// machine to type. what the session prints is as it would be without an editor
+#[test]
+fn repl_reads_utf_8_of_an_editor_whatever_the_locale() {
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start_with(dir.path(), &[], &[("PYTHONIOENCODING", "cp1252")]);
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.send_input(
+        "import sys\nread = input() + sys.stdin.readline() + sys.stdin.buffer.readline().decode()\n\
+         print(read == 'é🐍\u{2028}à\\nÿ\\n', sys.stdin.encoding, sys.stdin.errors, sys.stdout.encoding)",
+    );
+    for line in ["é🐍\u{2028}\n", "à\n", "ÿ\n"] {
+        session.expect(&serde_json::json!({ "reading": "program" }));
+        session.send(line);
+    }
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    let (status, stdout, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "True utf-8 strict cp1252\n", "{stderr}");
+}
+
+/// a framed input that is no text in utf-8 is refused whole: none of its
+/// lines runs by itself, and the next framed input is its own
+#[test]
+fn repl_refuses_a_framed_input_that_is_no_text() {
+    for text in [
+        &b"x = '\xff'\nprint('second')\nprint('third')"[..],
+        b"print('first')\nx = '\xff'",
+        // in a line that python decodes in pieces
+        &[&b"x = '"[..], &[b'a'; 10_000], b"\xff'\nprint('second')"].concat(),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        let mut session = EditorSession::start(dir.path(), &[]);
+        session.expect(&serde_json::json!({ "reading": "input" }));
+        session
+            .stdin
+            .write_all(&[b"\x1b[200~", text, b"\x1b[201~\n"].concat())
+            .expect("the session reads");
+        session.expect_input(true, &String::from_utf8_lossy(text));
+        session.expect(&serde_json::json!({ "finished": 1, "ran": false }));
+        session.expect(&serde_json::json!({ "reading": "input" }));
+        session.send_input("'next'");
+        session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+        let (status, stdout, stderr, _) = session.finish();
+        assert_eq!(status, Some(0), "{stderr}");
+        assert_eq!(stdout, "'next'\n", "{stderr}");
+        assert!(stderr.contains("the input is no text in"), "{stderr}");
+    }
+}
+
+/// a session that went on after an interrupt ends as any does, whatever code the interrupt was
+/// raised in: python before 3.14 remembers one raised in the source a string holds until it runs
+/// another
+#[cfg(unix)]
+#[test]
+fn repl_ends_well_after_an_interrupt_in_the_source_of_a_string() {
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    // what a traceback imports the first time runs the source of strings
+    session.send_input("exec('1 / 0')");
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session
+        .send_input("import pathlib\npathlib.Path('evaluating').touch()\nexec('while True: pass')");
+    wait_for(&dir.path().join("evaluating"));
+    std::thread::sleep(Duration::from_secs(1));
+    session.request(br#"{"interrupt": true}"#);
+    session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+    let (status, _, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+}
+
+/// an interrupt is handled as the program says, at the prompt as in an input: by its own handler, or
+/// by nothing where it ignores them
+#[cfg(unix)]
+#[test]
+fn repl_interrupts_through_the_program_s_own_handler() {
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.send_input(
+        "import pathlib
+import signal
+import time
+def handle(number, frame):
+    pathlib.Path('handled').touch()
+
+_ = signal.signal(signal.SIGINT, handle)",
+    );
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.request(br#"{"interrupt": true}"#);
+    wait_for(&dir.path().join("handled"));
+    session.send_input(
+        "_ = signal.signal(signal.SIGINT, signal.SIG_IGN)
+pathlib.Path('ignoring').touch()
+time.sleep(2)
+print('slept')",
+    );
+    wait_for(&dir.path().join("ignoring"));
+    session.request(br#"{"interrupt": true}"#);
+    session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.request(br#"{"interrupt": true}"#);
+    std::thread::sleep(Duration::from_secs(1));
+    session.send_input("print('went on')");
+    session.expect(&serde_json::json!({ "finished": 3, "ran": true }));
+    let (status, stdout, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+    assert_eq!(stdout, "slept\nwent on\n", "{stderr}");
+    assert_eq!(stderr, "");
+}
+
+/// what runs of the program's outside an input is interrupted as an input is: the package of the
+/// module a session starts in, which ends it, there being no session yet, and what an exception
+/// says it is
+#[cfg(unix)]
+#[test]
+fn repl_interrupts_the_program_s_code_wherever_it_runs() {
+    let dir = tempdir().expect("tempdir");
+    fs::create_dir(dir.path().join("package")).unwrap();
+    fs::write(dir.path().join("package/__init__.by"), asleep("importing")).unwrap();
+    fs::write(dir.path().join("package/main.by"), "").unwrap();
+    let mut session = EditorSession::start(dir.path(), &["--module", "package.main"]);
+    wait_for(&dir.path().join("importing"));
+    session.request(br#"{"interrupt": true}"#);
+    assert_eq!(session.next_event(), serde_json::Value::Null);
+    let (status, _, stderr, _) = session.finish();
+    assert_eq!(status, Some(130), "{stderr}");
+
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.send_input(
+        "import pathlib
+import time
+class Slow(Exception):
+    override def __str__(self) -> str:
+        pathlib.Path('saying').touch()
+        time.sleep(600)
+        return ''
+
+raise Slow",
+    );
+    wait_for(&dir.path().join("saying"));
+    session.request(br#"{"interrupt": true}"#);
+    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+    let (status, _, stderr, _) = session.finish();
+    assert_eq!(status, Some(0), "{stderr}");
+}
+
+/// an editor that goes while the session waits for an input ends it, but not under the input that
+/// runs next, which is the program's work, whatever standard input it reads
+#[cfg(unix)]
+#[test]
+fn repl_runs_an_input_to_its_end_for_an_editor_that_has_gone() {
+    let dir = tempdir().expect("tempdir");
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    // what is read of the events before the peek is not there for it
+    session.send("\x1b[200~1\x1b[201~\n");
+    // a connection closed with something unread in it is reset, so the next event fails at once.
+    // the last one before an input is that it is waited for
+    let mut unread = [0; 4096];
+    let started = Instant::now();
+    loop {
+        let read = session
+            .events
+            .get_ref()
+            .peek(&mut unread)
+            .expect("an event");
+        let text = String::from_utf8_lossy(&unread[..read]);
+        if let Some((_, after)) = text.split_once("finished")
+            && after.ends_with("\"input\"}\n")
+        {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(120), "{text}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let EditorSession {
+        child,
+        mut stdin,
+        events,
+        inputs: _,
+    } = session;
+    drop(events);
+    stdin
+        .write_all(
+            b"\x1b[200~import pathlib\nimport time\ntime.sleep(0.5)\ninput()\ninput()\n\
+              pathlib.Path('ran').touch()\x1b[201~\none\ntwo\n",
+        )
+        .expect("the session reads");
+    let output = child.wait_with_output().expect("the session ends");
+    let stderr = output_text(&output.stderr);
+    assert!(dir.path().join("ran").exists(), "{stderr}");
+    assert!(stderr.contains("the editor stopped listening"), "{stderr}");
+    drop(stdin);
+}
+
+/// an interrupt that arrives while the session waits for an input does what a `SIGINT` sent to
+/// `by repl` then does
+#[cfg(unix)]
+#[test]
+fn repl_waiting_for_an_input_is_interrupted_over_its_events_as_by_a_signal() {
+    let interrupted = |interrupt: &dyn Fn(&mut EditorSession)| {
+        let dir = tempdir().expect("tempdir");
+        let mut session = EditorSession::start(dir.path(), &[]);
+        session.expect(&serde_json::json!({ "reading": "input" }));
+        std::thread::sleep(Duration::from_millis(500));
+        interrupt(&mut session);
+        // the input is waited for as it was, which is not said again
+        std::thread::sleep(Duration::from_secs(1));
+        session.send_input("print('went on')");
+        session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+        // it can end before it says this, so what it says last is compared only after it
+        session.expect(&serde_json::json!({ "reading": "input" }));
+        session.finish()
+    };
+    let over_events = interrupted(&|session| session.request(br#"{"interrupt": true}"#));
+    let by_signal = interrupted(&|session| {
+        let status = Command::new("kill")
+            .args(["-INT", &session.child.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(status.success());
+    });
+    assert_eq!(over_events, by_signal);
+    assert_eq!(over_events.1, "went on\n");
+}
+
+/// `--events` reaches an editor by the name of the machine it is on, or by an ipv6 address
+#[test]
+fn repl_connects_to_an_editor_on_the_host_it_names() {
+    for (bound, host) in [("127.0.0.1", "localhost"), ("::1", "[::1]")] {
+        // a machine without ipv6 has no such address to listen on
+        let Ok(listener) = TcpListener::bind((bound, 0)) else {
+            continue;
+        };
+        let port = listener.local_addr().expect("the port").port();
+        let dir = tempdir().expect("tempdir");
+        let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+        let child = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(EnvVars::BY_REPL_EVENTS_TOKEN, "the editor's token")
+            .args(["repl", "--python", &python])
+            .args(["--events", &format!("{host}:{port}")])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn by");
+        // held until the session ends, which it does with an error once the editor has gone
+        let accepted = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a connection");
+            let mut events = String::new();
+            stream.read_to_string(&mut events).expect("events");
+            events
+        });
+        let output = child.wait_with_output().expect("the session ends");
+        // the token was sent before the session ended, or no connection was made at all
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            output_text(&output.stderr)
+        );
+        assert_eq!(
+            accepted.join().expect("a connection"),
+            // standard input has ended, so nothing is waited for
+            "{\"token\":\"the editor's token\"}\n"
+        );
+    }
 }
 
 /// a `KeyboardInterrupt` while the program reads standard input is the program's: its
@@ -30455,7 +32044,7 @@ fn fake_uv(script: &str) -> (tempfile::TempDir, std::ffi::OsString) {
 
 /// `by init` with `uv` found on `path`, in `dir`, outside any environment
 #[cfg(unix)]
-fn init_with_path(dir: &Path, path: &std::ffi::OsStr, args: &[&str]) -> std::process::Output {
+fn init_with_path(dir: &Path, path: &OsStr, args: &[&str]) -> std::process::Output {
     by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")

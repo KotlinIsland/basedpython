@@ -7037,6 +7037,19 @@ pub(super) fn report_index_out_of_bounds(
     ));
 }
 
+/// Report why applications of a `type def` that `node` makes could not be evaluated.
+pub(super) fn report_applications_not_evaluated(
+    context: &InferContext,
+    node: &ast::ExprSubscript,
+    reasons: &[String],
+) {
+    for reason in reasons {
+        if let Some(builder) = context.report_lint(&INVALID_ARGUMENT_TYPE, node) {
+            builder.into_diagnostic(reason);
+        }
+    }
+}
+
 /// Emit a diagnostic declaring that a type does not support subscripting.
 pub(super) fn report_not_subscriptable(
     context: &InferContext,

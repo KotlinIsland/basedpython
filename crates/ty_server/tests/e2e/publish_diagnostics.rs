@@ -1492,6 +1492,54 @@ package = "invalid"
         Ok(())
     }
 
+    /// the environment of an untrusted workspace is the workspace's own too. a `type def` is evaluated
+    /// again once an interpreter comes to an environment that had none, which runs it only where the
+    /// workspace is trusted
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_workspace_runs_no_interpreter_that_comes_to_its_environment() -> Result<()> {
+        let script = SystemPath::new("src/main.by");
+        let source = "type def F[X]:\n    return int\n\n\ndef f(a: F[str]): ...\n";
+        let interpreter = SystemPath::new("src/.venv/bin/python");
+
+        for is_untrusted in [true, false] {
+            let builder = TestServerBuilder::new()?;
+            let binaries = builder.file_path("src/.venv/bin");
+            std::fs::create_dir_all(binaries.as_std_path())?;
+            let mut server = builder
+                .with_workspace(SystemPath::new("src"), None)?
+                .with_file(script, source)?
+                .with_file(
+                    "src/.venv/pyvenv.cfg",
+                    format!("home = {binaries}\nversion = 3.13\n"),
+                )?
+                .with_file("src/.venv/lib/python3.13/site-packages/a.py", "")?
+                // it writes down that it ran, in a file beside the path it is run by
+                .with_script("python", "uv_failing.sh")?
+                .with_raw_initialization_options(json!({"untrustedWorkspace": is_untrusted}))
+                .build()
+                .wait_until_workspaces_are_initialized();
+            server.open_text_document(script, source, 1);
+            let ran = server.file_path("src/.venv/bin/uv-ran");
+            let refused = "type functions are not run in an untrusted workspace";
+
+            let without = format!("{:?}", server.document_diagnostic_request(script, None));
+            assert_eq!(without.contains(refused), is_untrusted, "{without}");
+            assert!(without.contains("`F` could not be evaluated"), "{without}");
+            assert!(!ran.as_std_path().exists());
+
+            std::os::unix::fs::symlink(
+                server.file_path("python").as_std_path(),
+                server.file_path(interpreter).as_std_path(),
+            )?;
+            server.did_change_watched_file(interpreter, lsp_types::FileChangeType::Created);
+            let with = format!("{:?}", server.document_diagnostic_request(script, None));
+            assert_eq!(with.contains(refused), is_untrusted, "{with}");
+            assert_eq!(ran.as_std_path().exists(), !is_untrusted, "{with}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn untrusted_workspace_keeps_semantic_diagnostics() -> Result<()> {
         let workspace_root = SystemPath::new("src");

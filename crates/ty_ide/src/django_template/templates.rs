@@ -46,6 +46,12 @@ pub(super) fn template_directories(db: &dyn Db, project: Project) -> Option<&[Sy
     searched(db, project).map(|searched| &*searched.directories)
 }
 
+/// those of [`template_directories`] that are an installed app's, which are where the app is and not
+/// where the settings say
+pub(super) fn app_template_directories(db: &dyn Db, project: Project) -> Option<&[SystemPathBuf]> {
+    searched(db, project).map(|searched| &*searched.of_apps)
+}
+
 /// every directory django compiles a template from as one of its own, or `None`
 /// where they can't all be named
 ///
@@ -63,6 +69,8 @@ pub(super) fn compiled_directories(db: &dyn Db, project: Project) -> Option<&[Sy
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 struct Searched {
     directories: Box<[SystemPathBuf]>,
+    /// those that are an installed app's
+    of_apps: Box<[SystemPathBuf]>,
     /// whether one of the engines names tag libraries itself
     names_libraries: bool,
 }
@@ -71,6 +79,7 @@ struct Searched {
 fn searched(db: &dyn Db, project: Project) -> Option<Searched> {
     let named = settings_files(db, project)?;
     let mut directories = Vec::new();
+    let mut of_apps = Vec::new();
     let mut names_libraries = false;
 
     for settings in &named {
@@ -78,12 +87,14 @@ fn searched(db: &dyn Db, project: Project) -> Option<Searched> {
         // did not read
         let Engines::Searching {
             directories: found,
+            of_apps: found_of_apps,
             names_libraries: names,
         } = engines_of(db, *settings)?
         else {
             return None;
         };
         directories.extend(found);
+        of_apps.extend(found_of_apps);
         names_libraries |= names;
     }
 
@@ -98,18 +109,22 @@ fn searched(db: &dyn Db, project: Project) -> Option<Searched> {
         if !named.contains(settings)
             && let Engines::Searching {
                 directories: found,
+                of_apps: found_of_apps,
                 names_libraries: names,
             } = engines_of(db, *settings)?
         {
             directories.extend(found);
+            of_apps.extend(found_of_apps);
             names_libraries |= names;
         }
     }
 
+    directories.extend_from_slice(&of_apps);
     directories.sort_unstable();
     directories.dedup();
     Some(Searched {
         directories: directories.into_boxed_slice(),
+        of_apps: of_apps.into_boxed_slice(),
         names_libraries,
     })
 }
@@ -118,10 +133,11 @@ fn searched(db: &dyn Db, project: Project) -> Option<Searched> {
 enum Engines {
     /// the module binds none, which makes it no settings module of its own
     Unbound,
-    /// every directory its engines load from, and whether one of them names tag
-    /// libraries itself
+    /// every directory its engines load from, those of the installed apps by
+    /// themselves, and whether one of them names tag libraries itself
     Searching {
         directories: Vec<SystemPathBuf>,
+        of_apps: Vec<SystemPathBuf>,
         names_libraries: bool,
     },
 }
@@ -135,6 +151,7 @@ fn engines_of(db: &dyn Db, settings: File) -> Option<Engines> {
     };
 
     let mut directories = Vec::new();
+    let mut of_apps = Vec::new();
     let mut searches_apps = false;
     let mut names_libraries = false;
 
@@ -187,13 +204,14 @@ fn engines_of(db: &dyn Db, settings: File) -> Option<Engines> {
                 return None;
             };
             for directory in app_directories(db, settings, app)? {
-                directories.push(directory.join(TEMPLATE_DIRECTORY));
+                of_apps.push(directory.join(TEMPLATE_DIRECTORY));
             }
         }
     }
 
     Some(Engines::Searching {
         directories,
+        of_apps,
         names_libraries,
     })
 }

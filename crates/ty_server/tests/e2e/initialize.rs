@@ -163,6 +163,20 @@ fn initialization_names_the_command_line_flags_an_editor_starts_by_with() -> Res
 
     let initialization_result = server.initialization_result().unwrap();
 
+    let mut repl = json!({
+        "events": true,
+        "eventsHost": true,
+        "eventsSession": true,
+        "inPlace": true,
+        "module": true,
+        "sessionFile": true,
+        "sourceRoot": true,
+    });
+    // a session on windows cannot be interrupted alone
+    if !cfg!(windows) {
+        repl["eventsInterrupt"] = json!(true);
+    }
+
     assert_eq!(
         initialization_result.capabilities.experimental,
         Some(json!({
@@ -170,13 +184,14 @@ fn initialization_names_the_command_line_flags_an_editor_starts_by_with() -> Res
             "check": { "sourceRoot": true },
             "collect-tests": { "sourceRoot": true },
             "compile": { "sourceRoot": true },
-            "repl": {
-                "events": true,
-                "inPlace": true,
-                "module": true,
-                "sessionFile": true,
+            "export-environment": {
+                "installedAt": true,
+                "map": true,
+                "python": true,
                 "sourceRoot": true,
+                "unless": true,
             },
+            "repl": repl,
             "restage": { "sourceRoot": true },
             "run": {
                 "coverage": true,

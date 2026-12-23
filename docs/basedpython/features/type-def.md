@@ -342,17 +342,39 @@ def dedupe[T](xs: list[T]) -> set[Hashed[T]]:
 dedupe([[1], [1]])  # error: a list is not hashable
 ```
 
-for a type parameter of a class or a type alias this is not reported, and the declared return type is used
+an application that a call solves has no result where it is rejected or cannot be evaluated, and is `Unknown`. not
+every one of them is reported. these are some that are `Unknown` without an error:
+
+- a type parameter of a class (`Box(1).get()`)
+- a type alias (`A[int]`)
+- type arguments that are written out (`f[int](1)`)
+- a call of a `partial` that is given the argument the type parameter is solved from (`partial(f)(1)`). where the
+    `partial` has it already (`partial(f, 1)()`), it is reported
+- a call of a value that is typed as a callable, such as a parameter or an attribute `cb: [T](T) -> Hashed[T]`
+- a function that is called through a `ParamSpec`, as in `asyncio.to_thread(f, 1)`
+- a call whose argument is a union that leaves a type parameter unsolved, such as `list[int] | list[str]` for a
+    `list[T]`
+
+in some places an application is `Unknown` even where the type function accepts its arguments:
+
+- a function that is passed where a callable of the form `(A) -> R` is wanted, as in `map(f, xs)`
+- a function that is held by a class attribute without an annotation, as in `class A: f = f`
+
+a call of an overloaded function uses the next overload when the type function rejects the arguments, as a bound of
+its type parameters does too, but not when it cannot be evaluated, since that says nothing about them
 
 ## execution
 
 - the body runs in the python of the project's environment, or otherwise in the `python3` on `PATH`
+- when the project's environment has no interpreter in it, no type function is run. an application in an
+    annotation is an error and is read as the declared return type, and a call that solves one is an error too
 - an application that takes longer than 10 seconds is stopped, and is an error
 - a type function from a dependency is not run
 - checking the body does not run it, and does not run another type function that the body applies to get a
     value, as in `return Other[X]`
-- when the environment variable `BY_NO_TYPE_FUNCTIONS` is set, no type function is run, and each application is
-    an error. the same goes for a workspace your editor does not trust
+- when the environment variable `BY_NO_TYPE_FUNCTIONS` is set, no type function is run, and an application in an
+    annotation is an error. a call that solves one is not reported, and is `Unknown`. the same goes for a workspace
+    your editor does not trust
 
 ## transpilation
 

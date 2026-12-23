@@ -86,7 +86,7 @@ use crate::types::signatures::{
 use crate::types::tuple::{TupleLength, TupleSpec, TupleSpecBuilder, TupleType, VariableSegment};
 use crate::types::type_alias::walk_type_alias_arguments;
 use crate::types::type_fn::{
-    rejected_application, signature_applies_type_fn, with_open_parameters,
+    NoResult, application_without_result, signature_applies_type_fn, with_open_parameters,
 };
 use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictOpenness, TypedDictSchema};
 use crate::types::typevar::ParamSpecAttrKind;
@@ -477,6 +477,28 @@ impl<'db> CallableItem<'db> {
 
     fn has_own_diagnostics(&self) -> bool {
         self.callable().as_result().is_err()
+    }
+
+    /// See [`Bindings::only_applications_not_evaluated`].
+    fn only_applications_not_evaluated(&self, db: &'db dyn Db) -> Option<Vec<String>> {
+        let callable = self.callable();
+        if callable.has_binding_errors() || callable.dunder_call_is_possibly_unbound {
+            return None;
+        }
+        let mut found: Vec<String> = callable
+            .applications_not_evaluated(|_| true)
+            .into_iter()
+            .map(String::from)
+            .collect();
+        if let Some(downstream) = self
+            .as_constructor()
+            .and_then(|binding| binding.downstream_constructor())
+            && downstream.as_result(db).is_err()
+        {
+            let reasons = downstream.only_applications_not_evaluated(db)?;
+            extend_unique(&mut found, reasons.iter().map(String::as_str));
+        }
+        Some(found)
     }
 
     fn error_priority(&self, db: &'db dyn Db) -> CallErrorPriority {
@@ -1056,6 +1078,22 @@ impl<'db> Bindings<'db> {
         } else {
             Err(CallErrorKind::PossiblyNotCallable)
         }
+    }
+
+    /// basedpython: why applications of a `type def` could not be evaluated, where the call fails
+    /// for nothing else: the arguments are what it takes
+    pub(crate) fn only_applications_not_evaluated(&self, db: &'db dyn Db) -> Option<Box<[String]>> {
+        let mut found: Vec<String> = Vec::new();
+        for element in &self.elements {
+            if element.as_result(db).is_err() {
+                let reasons = element
+                    .items
+                    .iter()
+                    .find_map(|item| item.only_applications_not_evaluated(db))?;
+                extend_unique(&mut found, reasons.iter().map(String::as_str));
+            }
+        }
+        (!found.is_empty()).then(|| found.into_boxed_slice())
     }
 
     /// basedpython: whether the call is callable at all and every argument found
@@ -2487,7 +2525,10 @@ impl<'db> Bindings<'db> {
         &self,
     ) -> impl Iterator<Item = (Type<'db>, Vec<(Option<usize>, usize)>)> + '_ {
         self.iter_flat()
-            .filter(|binding| binding.as_result().is_err())
+            .filter(|binding| {
+                binding.as_result().is_err()
+                    && binding.applications_not_evaluated(|_| true).is_empty()
+            })
             .map(|binding| {
                 // a call that fails for some other reason, like an argument it leaves out, fails
                 // whatever the operand is. with overloads, the implementation runs whichever
@@ -5253,6 +5294,19 @@ impl<'db> CallableBinding<'db> {
                 ))
             })
             .collect::<Option<_>>()?;
+
+        // which overload a call of the partial selects is known where one is left, or where no
+        // argument can be added to tell them apart
+        if signatures.len() == 1
+            || signatures
+                .iter()
+                .all(|(_, signature)| signature.parameters().iter().next().is_none())
+        {
+            let is_left = |index| signatures.iter().any(|(left, _)| *left == index);
+            let not_evaluated = self.applications_not_evaluated(is_left);
+            extend_unique(&mut partial_overload.not_evaluated, not_evaluated);
+        }
+
         if let Some(cases) = self.partial_keyword_cases() {
             return cases
                 .iter()
@@ -5735,6 +5789,11 @@ impl<'db> CallableBinding<'db> {
                             .matching_overloads()
                             .map(|(index, _)| index)
                             .collect(),
+                        not_evaluated: self
+                            .matching_overloads()
+                            .filter(|(_, overload)| !overload.not_evaluated.is_empty())
+                            .map(|(index, overload)| (index, overload.not_evaluated.clone()))
+                            .collect(),
                         snapshot: snapshotter.take(self),
                     });
                 } else {
@@ -6164,7 +6223,7 @@ impl<'db> CallableBinding<'db> {
             return Err(CallErrorKind::NotCallable);
         }
 
-        if self.has_binding_errors() {
+        if self.has_binding_errors() || !self.applications_not_evaluated(|_| true).is_empty() {
             return Err(CallErrorKind::BindingError);
         }
 
@@ -6225,6 +6284,47 @@ impl<'db> CallableBinding<'db> {
         }
 
         false
+    }
+
+    /// basedpython: why applications of a `type def` could not be evaluated, in the overloads that
+    /// determine the result of the call, of those `is_selectable` says it can select. another
+    /// overload that matches has no part in it
+    fn applications_not_evaluated(&self, is_selectable: impl Fn(usize) -> bool) -> Vec<&str> {
+        let mut found = Vec::new();
+        if let Some(OverloadCallResult::ArgumentTypeExpansion(expanded)) =
+            &self.overload_call_result
+        {
+            for case in &expanded.cases {
+                let selected: SmallVec<[usize; 2]> = case
+                    .matching_overloads
+                    .iter()
+                    .copied()
+                    .filter(|index| is_selectable(*index))
+                    .take(case.selected_overloads().len())
+                    .collect();
+                for (_, reasons) in case
+                    .not_evaluated
+                    .iter()
+                    .filter(|(index, _)| selected.contains(index))
+                {
+                    extend_unique(&mut found, reasons.iter().map(String::as_str));
+                }
+            }
+        } else {
+            let limit =
+                selected_overload_limit(self.overload_call_result.as_ref(), self.overloads.len());
+            for (_, overload) in self
+                .matching_overloads()
+                .filter(|(index, _)| is_selectable(*index))
+                .take(limit)
+            {
+                extend_unique(
+                    &mut found,
+                    overload.not_evaluated.iter().map(String::as_str),
+                );
+            }
+        }
+        found
     }
 
     /// Returns the index of the matching overload in the form of [`MatchingOverloadIndex`].
@@ -6488,6 +6588,14 @@ impl<'db> CallableBinding<'db> {
             return;
         }
 
+        let not_evaluated = self.applications_not_evaluated(|_| true);
+        for reason in &not_evaluated {
+            report_application(context, node, reason, compound_diag);
+        }
+        if !not_evaluated.is_empty() && !self.has_binding_errors() {
+            return;
+        }
+
         match self.overloads.as_slice() {
             [] => {}
             [overload] => {
@@ -6724,6 +6832,32 @@ enum OverloadCallResult<'db> {
     Ambiguous(Type<'db>),
 }
 
+fn extend_unique<'a, T: PartialEq<&'a str> + From<&'a str>>(
+    reasons: &mut Vec<T>,
+    more: impl IntoIterator<Item = &'a str>,
+) {
+    for reason in more {
+        if !reasons.iter().any(|known| *known == reason) {
+            reasons.push(reason.into());
+        }
+    }
+}
+
+/// Reports why an application of a `type def` that a call makes has no result.
+fn report_application(
+    context: &CallDiagnosticContext<'_, '_, '_, '_>,
+    node: ast::AnyNodeRef,
+    reason: &str,
+    compound_diag: Option<&CompoundDiagnostic<'_, '_>>,
+) {
+    if let Some(builder) = context.report_lint(&INVALID_ARGUMENT_TYPE, all_arguments_range(node)) {
+        let mut diag = builder.into_diagnostic(reason);
+        if let Some(compound_diag) = compound_diag {
+            compound_diag.add_context(context.db(), context.program_environment(), &mut diag);
+        }
+    }
+}
+
 /// Returns the maximum number of matches selected for a single argument list.
 /// Equivalent return types select the first match; ambiguous calls retain every match.
 /// Expansion has no direct selection because each expanded argument list is evaluated separately.
@@ -6758,6 +6892,9 @@ struct ExpandedCallEvaluation<'db> {
     /// only tracks candidates chosen before expansion. For example, unpacking `**kwargs` can
     /// remove a keyword that previously ruled out an overload.
     matching_overloads: SmallVec<[usize; 2]>,
+    /// basedpython: why applications of a `type def` could not be evaluated, with the overload
+    /// that makes them. the snapshot does not have every overload that matches
+    not_evaluated: Vec<(usize, Vec<String>)>,
     snapshot: CallableBindingSnapshot<'db>,
 }
 
@@ -11901,6 +12038,11 @@ pub(crate) struct Binding<'db> {
     /// Call binding errors, if any.
     errors: Vec<BindingError<'db>>,
 
+    /// basedpython: why applications of a `type def` in the signature could not be evaluated. the
+    /// arguments match all the same, so it is no error of theirs, and is one of the call only
+    /// where it selects this overload: see [`CallableBinding::applications_not_evaluated`]
+    not_evaluated: Vec<String>,
+
     /// The type `Self` denotes for the receiver this call is bound to.
     ///
     /// Specializing this binding can *introduce* `Self`, because a class type parameter's default
@@ -12063,6 +12205,7 @@ impl<'db> Binding<'db> {
             variadic_argument_matched_to_variadic_parameter: false,
             parameter_tys: Box::from([]),
             errors: vec![],
+            not_evaluated: vec![],
             receiver_self_type: None,
             call_numeric: NumericPromotion::SpecialCase,
         }
@@ -13034,10 +13177,17 @@ impl<'db> Binding<'db> {
         if self.errors.is_empty()
             && signature_applies_type_fn(db, self.signature_type)
             && let Some(specialization) = self.merged_specialization(db, env)
-            && let Some(message) = rejected_application(db, env, &self.signature, specialization)
+            && let Some(reason) =
+                application_without_result(db, env, &self.signature, specialization)
         {
-            self.errors
-                .push(BindingError::TypeFunctionRejected { message });
+            match reason {
+                NoResult::Rejected(message) => self
+                    .errors
+                    .push(BindingError::TypeFunctionRejected { message }),
+                NoResult::NotEvaluated(message) => {
+                    extend_unique(&mut self.not_evaluated, [message.as_str()]);
+                }
+            }
         }
     }
 
@@ -13423,6 +13573,7 @@ impl<'db> Binding<'db> {
             argument_matches: self.argument_matches.clone(),
             parameter_tys: self.parameter_tys.clone(),
             errors: self.errors.clone(),
+            not_evaluated: self.not_evaluated.clone(),
         }
     }
 
@@ -13435,6 +13586,7 @@ impl<'db> Binding<'db> {
             argument_matches,
             parameter_tys,
             errors,
+            not_evaluated,
         } = snapshot;
 
         self.return_ty = return_ty;
@@ -13444,6 +13596,7 @@ impl<'db> Binding<'db> {
         self.argument_matches = argument_matches;
         self.parameter_tys = parameter_tys;
         self.errors = errors;
+        self.not_evaluated = not_evaluated;
     }
 
     /// Returns a vector where each index corresponds to an argument position,
@@ -13531,6 +13684,7 @@ impl<'db> Binding<'db> {
         self.argument_matches = Box::from([]);
         self.parameter_tys = Box::from([]);
         self.errors.clear();
+        self.not_evaluated.clear();
     }
 }
 
@@ -13543,6 +13697,7 @@ struct BindingSnapshot<'db> {
     argument_matches: Box<[MatchedArgument<'db>]>,
     parameter_tys: Box<[Option<Type<'db>>]>,
     errors: Vec<BindingError<'db>>,
+    not_evaluated: Vec<String>,
 }
 
 #[derive(Clone, Debug, get_size2::GetSize, salsa::SalsaValue)]
@@ -13585,6 +13740,7 @@ impl CallableBindingSnapshot<'_> {
                     .argument_matches
                     .clone_from(&binding.argument_matches);
                 snapshot.parameter_tys.clone_from(&binding.parameter_tys);
+                snapshot.not_evaluated.clone_from(&binding.not_evaluated);
             }
 
             // If the errors in the snapshot was empty, then this binding is the matching overload
@@ -14151,12 +14307,12 @@ impl PartialEq for PropertyAccessorCallError<'_> {
                 .bindings
                 .iter_flat()
                 .flatten()
-                .flat_map(Binding::errors)
+                .map(|binding| (&binding.errors, &binding.not_evaluated))
                 .eq(other
                     .bindings
                     .iter_flat()
                     .flatten()
-                    .flat_map(Binding::errors))
+                    .map(|binding| (&binding.errors, &binding.not_evaluated)))
     }
 }
 
@@ -14821,13 +14977,7 @@ impl<'db> BindingError<'db> {
             }
 
             Self::TypeFunctionRejected { message } => {
-                let range = all_arguments_range(node);
-                if let Some(builder) = context.report_lint(&INVALID_ARGUMENT_TYPE, range) {
-                    let mut diag = builder.into_diagnostic(message);
-                    if let Some(compound_diag) = compound_diag {
-                        compound_diag.add_context(db, env, &mut diag);
-                    }
-                }
+                report_application(context, node, message, compound_diag);
             }
 
             Self::NoContextArgument { parameter } => {

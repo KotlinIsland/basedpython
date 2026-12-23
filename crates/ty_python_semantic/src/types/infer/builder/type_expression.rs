@@ -57,8 +57,8 @@ use crate::types::template::{
 };
 use crate::types::tuple::{TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::type_fn::{
-    TypeFnArguments, TypeFnOutcome, bind_type_arguments, evaluate_type_fn, not_evaluated,
-    unevaluated_type,
+    TypeArgumentsError, TypeFnArguments, TypeFnOutcome, bind_type_arguments, evaluate_type_fn,
+    not_evaluated, unevaluated_type,
 };
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::scope::{NodeWithScopeRef, ScopeKind};
@@ -3510,7 +3510,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         // are known: an argument that is a type parameter has a bound of its own
         let arguments = match bind_type_arguments(db, env, function, &given.build()) {
             Ok(arguments) => arguments,
-            Err(message) => {
+            Err(
+                TypeArgumentsError::DoNotFit(message) | TypeArgumentsError::OutOfBounds(message),
+            ) => {
                 if let Some(builder) = self.context.report_lint(&INVALID_TYPE_FORM, subscript) {
                     builder.into_diagnostic(message);
                 }

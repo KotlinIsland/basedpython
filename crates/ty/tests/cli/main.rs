@@ -4,6 +4,8 @@ mod baseline;
 mod config_option;
 mod django;
 mod exit_code;
+#[cfg(unix)]
+mod export_environment;
 mod file_selection;
 mod fixes;
 mod helper_names;

@@ -125,8 +125,8 @@ it. imports, `__file__` and child processes work as they do under `by run`. see
 `--min-version` works as it does for `by run`. two options are for editors:
 
 - `--session-file PATH` keeps the inputs that ran in `PATH`
-- `--events PORT` reports to a local port when the session waits for an input, when the
-    program reads standard input and when an input finishes
+- `--events [HOST:]PORT` reports when the session waits for an input, when the program reads
+    standard input and when an input finishes. without `HOST` the port is a local one
 
 ## `by build`
 

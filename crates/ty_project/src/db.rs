@@ -14,13 +14,13 @@ use crate::{ProgressReporter, Project, ProjectChecker, ProjectMetadata};
 use get_size2::StandardTracker;
 use ruff_db::Db as SourceDb;
 use ruff_db::diagnostic::Diagnostic;
-use ruff_db::files::{File, Files, system_path_to_file};
+use ruff_db::files::{File, Files, directory_listing, system_path_to_file};
 use ruff_db::source::source_text;
-use ruff_db::system::{DbWithWritableSystem, System, SystemPath, WritableSystem};
+use ruff_db::system::{DbWithWritableSystem, Metadata, System, SystemPath, WritableSystem};
 use ruff_db::vendored::VendoredFileSystem;
 use ruff_ranged_value::ValueSource;
 use salsa::{Database, Event, Setter};
-use ty_module_resolver::{BuildInput, system_module_search_paths};
+use ty_module_resolver::{BuildInput, pth_files, system_module_search_paths};
 use ty_python_core::ProgramFile;
 use ty_python_core::program::{
     FallibleStrategy, MisconfigurationStrategy, Program, UseDefaultStrategy,
@@ -30,6 +30,7 @@ use ty_python_semantic::dependency::DependencyMetadata;
 use ty_python_semantic::lint::{LintRegistry, RuleSelection};
 use ty_python_semantic::{
     AnalysisSettings, Db as SemanticDb, ExperimentalSettings, PythonVersionWithSource,
+    TypeFunctionInterpreter,
 };
 
 mod changes;
@@ -785,18 +786,10 @@ impl SemanticDb for ProjectDatabase {
         Some(project_file_list(self, self.project?))
     }
 
-    fn type_function_interpreter(&self) -> String {
+    fn type_function_interpreter(&self) -> Result<TypeFunctionInterpreter, String> {
         self.project
-            .and_then(|project| {
-                project
-                    .program_settings(self)
-                    .python_environment
-                    .as_ref()
-                    .ok()?
-                    .as_ref()?
-                    .interpreter(self.system())
-            })
-            .map_or_else(|| "python3".to_string(), |path| path.to_string())
+            .and_then(|project| project_interpreter(self, project).clone())
+            .unwrap_or_else(|| Ok(TypeFunctionInterpreter::on_path()))
     }
 
     fn is_excluded_directory(&self, path: &SystemPath) -> bool {
@@ -1789,6 +1782,60 @@ fn read_dependency_manifest(db: &dyn Db, file: File) -> Option<DependencyManifes
 #[salsa::tracked(returns(deref), heap_size = ruff_memory_usage::heap_size)]
 fn project_file_list(db: &dyn Db, project: Project) -> Box<[File]> {
     project.files(db).iter().collect()
+}
+
+/// the interpreter the python environment of `project` has, or why it has none that can be run.
+/// `None` where the project has no environment
+///
+/// an interpreter comes and goes with nothing the settings hold having changed. this is asked again
+/// with every change, as nothing is told of what a link leads to, nor of an environment that is not
+/// watched. what is made of the answer is only asked again where that is another one: an interpreter
+/// that is replaced where it is, that can be run now, or that starts with other `.pth` files or
+/// another `pyvenv.cfg` is, and what the one before it said or failed at is no answer about it
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+fn project_interpreter(
+    db: &dyn Db,
+    project: Project,
+) -> Option<Result<TypeFunctionInterpreter, String>> {
+    let environment = project
+        .program_settings(db)
+        .python_environment
+        .as_ref()
+        .ok()?
+        .as_ref()?;
+    db.report_untracked_read();
+    // read as files of the database too, so that there is a change once one of them is all that has
+    for directory in environment.interpreter_directories() {
+        let _ = directory_listing(db, &directory);
+    }
+    let system = db.system();
+    Some(match environment.interpreter(system) {
+        Ok(path) => {
+            let _ = system_path_to_file(db, &path)
+                .map(|file| (file.revision(db), file.permissions(db)));
+            let metadata = system.path_metadata(&path).ok();
+            let resolver_environment = project.program(db).resolver_environment(db);
+            let read_at_start = std::iter::once(environment.sys_prefix().join("pyvenv.cfg"))
+                .chain(pth_files(db, resolver_environment).iter().cloned())
+                .map(|path| {
+                    let _ = system_path_to_file(db, &path).map(|file| file.revision(db));
+                    let metadata = system.path_metadata(&path).ok();
+                    (path, metadata.as_ref().map(Metadata::revision))
+                })
+                .collect();
+            Ok(TypeFunctionInterpreter {
+                read_at_start,
+                canonical: system.canonicalize_path(&path).ok(),
+                revision: metadata.as_ref().map(Metadata::revision),
+                permissions: metadata.as_ref().and_then(Metadata::permissions),
+                path,
+            })
+        }
+        Err(why) => Err(format!(
+            "the project's python environment, `{}`, {why}",
+            &**environment.sys_prefix()
+        )),
+    })
 }
 
 /// basedpython: does any file in the project declare a protocol conformance?

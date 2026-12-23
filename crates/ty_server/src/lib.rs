@@ -83,7 +83,7 @@ use anyhow::Context;
 use lsp_server::Connection;
 use ruff_db::system::{OsSystem, SystemPathBuf};
 
-pub use crate::capabilities::{COMMAND_LINE_FLAGS, command_line_capabilities};
+pub use crate::capabilities::{COMMAND_LINE_FLAGS, FLAG_FEATURES, command_line_capabilities};
 pub use crate::command_line::{
     ByProgram, Choice, CommandLine, CommandOption, CommandValue, PathHint, Positional, ValueKind,
 };

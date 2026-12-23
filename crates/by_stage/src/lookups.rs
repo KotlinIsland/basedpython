@@ -9,14 +9,16 @@
 //! discovering a project reads its configuration, is added as paths of its own, spelled by
 //! `found_in`
 //!
-//! a path is spelled as the digest of a file's text, the digest of a directory's entries, the
-//! digest of those whose names start with one of some prefixes where only those were read, as
-//! pytest's search of every directory above a project for `test*` directories reads them, or
-//! `nothing`
+//! a path is spelled as the digest of a file's text, as where it leads and when it was written
+//! for a file that cannot be read as text, as the python a type function runs on cannot, the
+//! digest of a directory's entries, the digest of those whose names start with one of some
+//! prefixes where only those were read, as pytest's search of every directory above a project
+//! for `test*` directories reads them, or `nothing`
 
 use std::path::{Path, PathBuf};
 
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use ruff_db::file_revision::FileRevision;
 use ruff_db::files::File;
 use ruff_db::source::source_text;
 use ruff_db::system::{FileType, System, SystemPath};
@@ -35,9 +37,9 @@ pub fn looked_up(db: &dyn ruff_db::Db) -> Option<Vec<(PathBuf, String)>> {
 }
 
 /// what `db` found at the path `file` was looked up by, spelled so that [`all_hold`] reads it back:
-/// the digest of a file's text, the names in a directory, those of them starting with the
-/// prefixes they were read by where only those were read, or nothing. `None` for a file whose
-/// text could not be read, and for a notebook, whose text is not the file's
+/// the digest of a file's text, what [`identity`] says of one that is no text, the names in a
+/// directory, those of them starting with the prefixes they were read by where only those were
+/// read, or nothing. `None` for a notebook, whose text is not the file's
 fn found_by(db: &dyn ruff_db::Db, file: File) -> Option<(PathBuf, String)> {
     let path = file.path(db).as_system_path()?;
     let found = if let Ok(listing) = ruff_db::files::unrecorded_directory_listing(db, path) {
@@ -53,10 +55,14 @@ fn found_by(db: &dyn ruff_db::Db, file: File) -> Option<(PathBuf, String)> {
         }
     } else if file.exists(db) {
         let text = source_text(db, file);
-        if text.read_error().is_some() || text.is_notebook() {
+        if text.is_notebook() {
             return None;
         }
-        format!("file {}", content_digest(text.as_str().as_bytes()))
+        if text.read_error().is_some() {
+            identity(db.system(), path, file.revision(db), file.permissions(db))?
+        } else {
+            format!("file {}", content_digest(text.as_str().as_bytes()))
+        }
     } else {
         "nothing".to_owned()
     };
@@ -94,13 +100,27 @@ fn found_in_reading(system: &dyn System, path: &Path, prefixes: Option<&[&str]>)
                 None => listing_digest(entries.into_iter()),
             })
         }
-        Ok(_) => Some(format!(
-            "file {}",
-            content_digest(system.read_to_string(path).ok()?.as_bytes())
-        )),
+        Ok(metadata) => match system.read_to_string(path) {
+            Ok(text) => Some(format!("file {}", content_digest(text.as_bytes()))),
+            Err(_) => identity(system, path, metadata.revision(), metadata.permissions()),
+        },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some("nothing".to_owned()),
         Err(_) => None,
     }
+}
+
+/// a file that is no text, as [`found_by`] and [`found_in`] spell it: nothing a database computes is
+/// made of what it holds, but the answers of a python it runs are its own
+fn identity(
+    system: &dyn System,
+    path: &SystemPath,
+    revision: FileRevision,
+    permissions: Option<u32>,
+) -> Option<String> {
+    let leads_to = system.canonicalize_path(path).ok()?;
+    let digest = content_digest(leads_to.as_str().as_bytes());
+    let mode = permissions.unwrap_or_default();
+    Some(format!("binary {digest} {} {mode}", revision.as_u128()))
 }
 
 /// whether every one of `lookups` holds what it held, as `system` reads it now
@@ -181,6 +201,62 @@ mod tests {
         assert!(all_hold(&lookups, db.system()));
 
         std::fs::write(root.join("missing.py").as_std_path(), "").unwrap();
+        assert!(!all_hold(&lookups, db.system()));
+    }
+
+    /// a file that is no text holds until another is there, which a link can lead to as well
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_no_text_holds_until_it_is_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = SystemPathBuf::from_path_buf(dir.path().canonicalize().unwrap()).unwrap();
+        let python = root.join("python3").into_std_path_buf();
+        let written = std::time::SystemTime::UNIX_EPOCH;
+        for name in ["first", "second"] {
+            let binary = root.join(name).into_std_path_buf();
+            std::fs::write(&binary, b"\xcf\xfa\xed\xfe").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&binary)
+                .and_then(|file| file.set_modified(written))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink("first", &python).unwrap();
+        let db = database(&root);
+        let _ = ruff_db::files::system_path_to_file(&db, root.join("python3")).unwrap();
+
+        let lookups = looked_up(&db).unwrap();
+        assert!(all_hold(&lookups, db.system()));
+        std::fs::remove_file(&python).unwrap();
+        std::os::unix::fs::symlink("second", &python).unwrap();
+        assert!(!all_hold(&lookups, db.system()));
+        std::fs::remove_file(&python).unwrap();
+        std::os::unix::fs::symlink("first", &python).unwrap();
+        assert!(all_hold(&lookups, db.system()));
+
+        // in its place: another when it is written later, or can be run
+        let first = std::fs::File::open(&python).unwrap();
+        let permissions = first.metadata().unwrap().permissions();
+        first
+            .set_permissions(std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(!all_hold(&lookups, db.system()));
+        first.set_permissions(permissions.clone()).unwrap();
+        assert!(all_hold(&lookups, db.system()));
+        first.set_modified(std::time::SystemTime::now()).unwrap();
+        assert!(!all_hold(&lookups, db.system()));
+
+        // one that can be run and not read is no text either
+        first
+            .set_permissions(std::fs::Permissions::from_mode(0o111))
+            .unwrap();
+        let db = database(&root);
+        let _ = ruff_db::files::system_path_to_file(&db, root.join("python3")).unwrap();
+        let lookups = looked_up(&db).unwrap();
+        assert!(all_hold(&lookups, db.system()));
+        first.set_permissions(permissions).unwrap();
         assert!(!all_hold(&lookups, db.system()));
     }
 

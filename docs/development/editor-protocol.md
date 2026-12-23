@@ -1248,8 +1248,18 @@ camelCase, `true`
   "check": { "sourceRoot": true },
   "collect-tests": { "sourceRoot": true },
   "compile": { "sourceRoot": true },
+  "export-environment": {
+    "installedAt": true,
+    "map": true,
+    "python": true,
+    "sourceRoot": true,
+    "unless": true
+  },
   "repl": {
     "events": true,
+    "eventsHost": true,
+    "eventsInterrupt": true,
+    "eventsSession": true,
     "inPlace": true,
     "module": true,
     "sessionFile": true,
@@ -1273,7 +1283,10 @@ camelCase, `true`
 it runs every program, and every session, against the project's own directories (see
 [running a program in place](how-transpilation-works.md#running-a-program-in-place)),
 taking the flag, which does nothing more, for the editors that pass it, and its server
-answers [`by/retranspile`](#reloading-a-module-of-a-program-run-in-place). a flag that is
+answers [`by/retranspile`](#reloading-a-module-of-a-program-run-in-place). the names after
+`events` are what [`--events`](#by-repl-in-an-editor) does beyond what a `by` that names `events`
+alone has it do: it takes a host before the port, is asked to interrupt the session, which is
+not named on windows, and sends the session's source. a flag that is
 not named — or an answer with no `experimental` at all, from a `by` before this — is one this `by` does not
 take
 
@@ -1281,6 +1294,132 @@ an editor that starts a `by` other than the one its language server is — on a
 remote machine, in a container — asks that `by` instead, with
 `by command-line-flags`, which prints the same json on one line. a `by` from
 before the command refuses it, which says the same as an answer that names no flag
+
+### checking a project that runs on another machine
+
+an editor whose project runs in a container, over ssh or in wsl runs its language server itself,
+where the packages the project imports are not installed. the `by` where the project runs packs
+them, in that machine's copy of the project:
+
+```sh
+by export-environment --out /tmp/packed \
+    --installed-at /home/me/.cache/editor/env \
+    --map /app=/home/me/project
+```
+
+the command starts the interpreter of the project's environment to ask it where it is installed, and
+that environment can be one that the project brings. so an editor runs it, like `by run` and `by repl`,
+only for a project it trusts
+
+it writes two files to `--out`, whose text is the source of what the project imports. they are as
+readable as any file made there, so a directory made for them, with each one above it that is not
+there, is for its owner alone to enter. one that exists keeps its mode: who may enter it is for whoever
+made it to say. `environment.json` says what the environment is:
+
+```json
+{
+  "fingerprint": "5b1e…",
+  "changed": true,
+  "python": "/usr/local/bin/python3",
+  "prefix": "/usr/local",
+  "pythonVersion": "3.14",
+  "pythonPlatform": "linux"
+}
+```
+
+and `environment.zip` is the environment. the editor unpacks it at the path it gave as
+`--installed-at`, and gives its language server that directory as `environment.python` and
+`pythonPlatform` as `environment.python-platform`. the project is then checked against what it has
+where it runs, and *go to definition* reaches the source of its packages and of the standard library
+
+- the environment is the one `by run` would run the project on there, with `--python` and
+    `--source-root` as `by run` takes them. `pythonPlatform` is the project's
+    [`python-platform`](../basedpython/configuration.md), or that machine's when the project sets none.
+    `pythonVersion` is the interpreter's own. where neither the project nor the environment's files
+    say which version to check for, `by check` there takes its default and the editor's takes this
+
+- `--installed-at` and the second half of each `--map` are absolute paths of the editor's
+    machine, as its system writes them: `C:\Users\me\env` is one, whatever runs the command
+
+- `--map FROM=TO` says that the editor's `TO` holds the files of `FROM`. a package installed
+    editable from there is read out of the editor's copy, so an edit is seen as it is made. one
+    installed from anywhere else is packed. so is a directory above `FROM` that an editable install
+    or `PYTHONPATH` names, with what is below `FROM` in it: a module of the project that is imported
+    by its path from there, as `svc.models` from the directory that holds `svc`, is read from what is
+    packed, and an edit is seen through that import only after the next export. the option is
+    repeatable. a `FROM` can have a `=` in it: the one that separates the two is the one an absolute path of the
+    editor's machine follows, and a `--map` that has several of those is refused. a `FROM` that is
+    no directory there is warned about
+
+- an editable install of a basedpython project is read from the project's `build` directory, which
+    [`by build`](../basedpython/packaging.md) writes: the editor's copy has to have been built as well
+
+- of a directory that is packed since an editable install or `PYTHONPATH` names it, only what the
+    checker reads is packed, as the rest of it can be anything, secrets among it:
+
+    - the modules an import can name, the `py.typed` and `by.typed` beside them, and what `by build`
+        writes of a build (`.by-manifest`, `_by_build.json`)
+    - the `entry_points.txt` of a `.dist-info` or `.egg-info` directory at its top
+    - each file that a basedpython module there imports as a
+        [static resource](../basedpython/features/static-resources.md)
+    - all that is in the `templates` and `static` directories of the installed django apps, which the
+        django checks look names up in, but for bytecode and environments
+
+    nothing hidden is one of these, but for `.by-manifest`, and nor is what the directory is only on the
+    way to. a directory that holds none of them is there with nothing in it, as it can be imported as a
+    namespace. a resource, template or static file larger than 16 MB is left out with a warning, and so
+    is a resource that is imported from outside the directory. 20,000 directories are looked into, the
+    ones nearest the top first, but for another one that is searched, which comes before the rest, and
+    those that links lead to, which come last. that there are more is warned about. where the project is
+    below the directory, its own are packed too, and not counted, and are what an import by their path
+    from the directory reads
+
+- a directory on `PYTHONPATH` there is part of the environment, and read from the editor's copy or
+    packed as an editable install is. a directory outside the project that its configuration names,
+    in `environment.extra-paths` or `environment.typeshed`, is not, and has to be on the editor's
+    machine too, at the path the configuration has. the same goes for one that the `DIRS` or
+    `STATICFILES_DIRS` of django's settings names
+
+- `--unless FINGERPRINT` is the `fingerprint` of the environment the editor has. when that is
+    still what there is, `changed` is `false`, and nothing is packed. the fingerprint is made
+    of the names, sizes and times of the files, of where the links lead, and of the paths the
+    command is given, so another `--installed-at` is another environment. it is not made of what the
+    files hold: one rewritten with as many bytes, and given the time it had, is taken for the same
+
+- installed packages and the standard library are packed with all they hold but bytecode and hidden
+    directories. a hidden file is left out too where it is a link, or in a package that is one, which can
+    lead into a repository. a binary file of theirs, and an extension module anywhere, is packed with nothing in it, as
+    all that is asked of one is whether it is there
+
+- an environment inside another directory is left out: one that holds a `pyvenv.cfg`, or conda's
+    `conda-meta`, and a `bin` or `Scripts`. what is installed editable from inside such an environment
+    is packed, in a mapped directory too, since the editor's copy is without it
+
+- a file is left out with a warning when it cannot be read, or when the editor's machine could not
+    hold its name. so is one whose name differs from another's beside it only in case, whatever
+    that machine is, since a path does not say whether its disk tells the two apart
+
+- a symbolic link is packed as what it leads to, so a package that only a link names is there by
+    that name. links can lead back to where they are, so one that is reached only through another is
+    packed once, and left out with a warning after that, as is one that leads to a directory that
+    holds it
+
+- a directory that an editable install or `PYTHONPATH` names can hold the project, as `/` does. the
+    links there lead to all of the machine, those of each process in `/proc` among them, so none of
+    these is followed into a directory that is looked into itself, as that one is, or to one that
+    holds such a directory, and none twice to the same one: a package or a template that only such a
+    link names is not found. one warning names the first and says how many more there are
+
+unpack each environment into an empty directory: a file that is gone from the environment is not
+in the archive to say so
+
+there is no interpreter in an unpacked environment, and nothing is run on another in its place. a
+[type function](../basedpython/features/type-def.md#execution) that an annotation applies is reported
+as not evaluated and read as its declared return type. a call that solves its arguments is reported
+too, and is `Unknown`. one that gets them from a type parameter of a class, a type alias or type
+arguments that are written out is `Unknown` without a report. `by run` and the
+[collection of tests](#tests-and-what-they-test) say that the environment holds none. the editor runs
+those where the project runs
 
 ### completing `by` in a terminal
 
@@ -4091,41 +4230,135 @@ inside a function body included, and runs when the closing marker arrives. this 
 editor sends one
 
 an editor's console runs `by repl` as a process and talks to it through its standard streams.
-the language server lists the flags that its version of `by repl` takes, under `experimental.repl`
-in its answer to `initialize`
+the language server lists the flags that its version of `by repl` takes, and what `--events` does,
+under `experimental.repl` in its answer to `initialize`
 
 - **sending.** each input is written to `by repl`'s standard input framed, as above, followed by
-    a newline. a line for the program — what `input()` reads — is written as it is, unframed
+    a newline. a line for the program — what `input()` reads — is written as it is, unframed, and
+    ends with a newline too. with `--events`, below, both are utf-8 whatever the locale of the
+    session's machine or its `PYTHONIOENCODING` says, and `sys.stdin.encoding` is `utf-8`. what the
+    session prints is in the encoding python gives its output, as without it
 
 - **events.** over a pipe a console cannot tell whether `by repl` is waiting for an input or the
     program is reading standard input, and the two are sent differently. `--events PORT` has
     `by repl` tell it, on a connection of its own that program output cannot mix with: it
-    connects to `PORT` on the loopback interface (`127.0.0.1`) before the session starts, and
-    writes one line of json there for each event. the first line is
+    connects to `PORT` on the loopback interface (`127.0.0.1`) before the session starts, or with
+    `--events HOST:PORT` to an editor on another machine, and writes one line of json there for
+    each event. `HOST` is a name or an address, an ipv6 one in brackets: `host.docker.internal`
+    is the editor's machine to a session in one of docker desktop's containers. the first line is
     `{"token": T}`, where `T` is the value of `BY_REPL_EVENTS_TOKEN` in `by repl`'s environment
     (`null` when it is unset), for the console to know the connection is the session's; the
-    program does not see the variable. then:
+    program does not see the variable. nothing sent on the connection is encrypted. then:
 
-    | event                         | meaning                                                                                                                                                                                                                        |
-    | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-    | `{"reading": "input"}`        | `by repl` waits for the next input: send one, framed                                                                                                                                                                           |
-    | `{"reading": "continuation"}` | an input sent unframed is not whole yet, and `by repl` waits for its next line                                                                                                                                                 |
-    | `{"reading": "program"}`      | the program reads standard input — `input()`, `sys.stdin` or `sys.stdin.buffer` — and the next line is its own: send it unframed                                                                                               |
-    | `{"finished": N, "ran": R}`   | input `N`, as it is numbered in `<by-input-N>`, has finished. `R` is `true` when it ran, which makes it part of the session even when it raised, and `false` when it did not: it was refused, or interrupted before it started |
+    | event                                    | meaning                                                                                                                                                                                                                       |
+    | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+    | `{"reading": "input"}`                   | `by repl` waits for the next input: send one, framed                                                                                                                                                                          |
+    | `{"reading": "input", "again": true}`    | `by repl` waits for the input that the last `{"reading": "input"}` asked for, after something else was waited for: send one, framed, unless one has been sent since that                                                      |
+    | `{"reading": "continuation"}`            | an input sent unframed is not whole yet, and `by repl` waits for its next line                                                                                                                                                |
+    | `{"reading": "program"}`                 | the program waits for more of standard input — in `input()`, `sys.stdin` or `sys.stdin.buffer` — and the next line is its own: send it unframed                                                                               |
+    | `{"input": N, "framed": F, "source": T}` | an input has been given its number, `N` as in `<by-input-N>`. `F` is `true` when it came as one framed block, and `false` when it came a line at a time. `T` is what the input is, as it was sent                             |
+    | `{"session": S}`                         | the session's source is `S` from now on, the text `--session-file` keeps in a file, for a console that cannot read a file of the session's machine: sent as the module `--module` names starts to run, and as each input does |
+    | `{"finished": N, "ran": R}`              | input `N` has finished. `R` is `true` when it ran, which makes it part of the session even when it raised, and `false` when it did not: it was refused, or interrupted before it started                                      |
 
-    `reading` is sent each time standard input is read for that purpose, and `finished` before
-    the `reading` that follows it. what the session printed before an event is in its pipes before
-    the event is sent. a line sent while nothing is reading waits for whatever reads next, as
-    typed-ahead text does in a terminal; a thread of the program's that reads standard input
-    while the session waits for an input reads lines meant for either. the connection closes
-    when the session ends
+    `reading` is sent as something is about to be waited for: what has arrived already is read
+    with no event, whether it is a line sent ahead or what the program left of one. a read of the
+    program's that needs several lines, as `sys.stdin.read(6)` can, waits for each of them. a
+    console sends one thing for each `reading` — a framed input, or one line for the program — and
+    nothing for an `again` where it has sent the input already. so it never has two on their way, and
+    no framed input of its is ever read by the program. what there is to know of that:
+
+    - all that is sent ends with a newline. after a part of a line the rest of it is waited for,
+        and no event says so
+    - a wait for an input that an interrupt ends is not said again while nothing has arrived for
+        it: what it asked for is still to come, or on its way
+    - an interrupt drops an input whose continuation is waited for. the session says that it waits
+        for a new one, with `{"reading": "input"}`, unless the line sent for the continuation has
+        arrived by then, which it goes on with
+    - an interrupt can end a wait of the program's, or for a continuation, with the line sent for
+        it on its way. the session waits for an input by then and says so, and runs the line as
+        one that is not framed when it arrives. where the line is only the start of an input, no
+        continuation is said to be waited for: the framed input that was asked for is, and it is
+        an input of its own
+    - such a line can read standard input itself, once it runs as an input. what it reads is asked
+        for as the program's, and only there can the framed input sent for the session be read by
+        it. once it has finished, or an interrupt has ended that wait too, the session says
+        `{"reading": "input", "again": true}` where the framed input has yet to come
+    - an input sent for that wait has to be framed: a line that is not is taken for the one that
+        was on its way, and the next wait for an input is not said. with a terminal as its standard
+        input that is so even after a ctrl-c typed there, which drops the line, unless standard
+        output is that terminal too: python reads such a line by itself, and the next wait is said
+    - a signal handler of the program's that raises, as one for an alarm can, loses what arrives at
+        that moment, as it does in python, and the next wait is not said then. a `SIGINT` does not
+    - only what reads `sys.stdin` is known of, as `input()` at a terminal does not. a process the
+        program starts that reads the standard input it inherits, or `os.read(0, …)`, waits for a
+        line that no event asks for, and takes whatever arrives next. a thread of the program's
+        that reads while the session waits for an input can take what is sent for either, and the
+        session says that it waits for one once that read has ended. a framed input that one of
+        these takes is no input of the session's, and has no `input` event. one that a process or
+        `os.read(0, …)` takes after an interrupt has ended a wait is still taken to be on its way, and
+        no other is asked for
+    - standard input that is a file is never waited for, and bytes in it that are no text end the
+        session, as they end python
+    - on windows a pipe does not say whether something has arrived in it. a line sent ahead of
+        its `reading` is read all the same, and can be asked for too
+
+    `finished` comes before the `reading` that follows it, and what the session printed before one
+    of these is in its pipes before it is sent. the connection closes when the session ends
+
+    `input` is sent for every input that is given a number, in the order of the numbers, before
+    anything is printed about the input and before its `finished`. a framed block is given one
+    unless it is blank, and so is one whose `finished` says it did not run: one that an interrupt
+    drops while it is being read, or that is no text in utf-8. what the program leaves unread runs
+    as inputs that are not `framed`. the module `--module` names is no input of the console's, and
+    has neither event
+
+    a console finds which of its inputs a number is of by the `source`, and not by counting: an
+    interrupt, or a program that reads one, can keep an input from ever being given a number. the
+    `source` of a framed input is all there is between the markers, and that of another is its lines
+    as they arrived, without the end of the last. of a line the program has read a part of, that is
+    the rest. there is always one, also for an input that does not run:
+
+    - one that is dropped while it is being read has as much of it as had been read by then, which
+        is the start of what was sent
+    - each byte that is no text in utf-8 is a `U+FFFD`
+    - a line ends as it was sent, with `\n` or `\r\n`, but on windows, where python reads either, and
+        a `\r` alone, as `\n`. a terminal makes a `\r` a `\n` too
+    - an input that is dropped as its continuation is waited for is given no number, and has no event
+
+    an event a console does not know is for a later one, and passed over. a console reads them all
+    as they come: once more is unread than the connection holds the session waits, and after 30
+    seconds of that it ends. an input that ends the session itself, as `sys.exit()` does, is
+    followed by no `finished`, but by the connection closing
+
+    the session ends with its standard input, and not with the connection, which a console can
+    close its own end of and still hear of the session. of a connection that is gone altogether
+    the session learns once an event cannot be sent, and ends then, or once the input that is
+    running, or had arrived by then, has finished
+
+- **interrupting.** a `SIGINT` sent to `by repl` outside a terminal interrupts the running input,
+    which raises one `KeyboardInterrupt`, and the session goes on. a console that has no process to
+    signal, with the session in a container or on another machine, writes `{"interrupt": true}` on
+    a line of its own to the connection its events come on, which does the same. with either:
+
+    - a process the input has started is not interrupted, as ctrl-c in a terminal interrupts one,
+        and nor is the input while `os.system` waits for one
+    - an input that is still being sent is dropped whole: the rest of it is read as far as its
+        end, or the start of the next framed input, and is not run. its `finished` comes once it
+        has been read
+    - a session that is still starting, and has sent nothing but its token, ends
+    - a session that was started ignoring `SIGINT`, as a shell's `&` starts a command, goes on
+        ignoring it, and says so on standard error when it is asked to stop over its events
+
+    a `SIGINT` sent to every process of the tree reaches the input twice, so a console sends it to
+    `by repl` alone. in a terminal, a console's own included, `by repl` leaves a `SIGINT` to the
+    terminal, which sends one to the input for the ctrl-c typed there: a console with a terminal
+    writes that character to it, or asks over the connection. a session on windows takes no
+    request, and `eventsInterrupt` is not among what its `by` says it takes. a console that asks
+    for nothing more can close its end of the connection, and still hears of the session
 
 - **output.** the program's output, the printed values and the tracebacks are the process's
     standard output and standard error, as they are python's. prompts are written only when
     standard input is a terminal, so a console that reads a pipe shows none
-
-- **interrupting.** `by repl` itself ignores `SIGINT`, so a console interrupts the input that is
-    running by sending `SIGINT` to the process tree, as a terminal sends it to the process group
 
 - **enter.** whether enter runs the input or starts a new line is the language server's
     `by/inputStatus` request, given the input's text:

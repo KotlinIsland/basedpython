@@ -19,8 +19,9 @@ use super::class_base::ClassBase;
 use super::context::InferContext;
 use super::diagnostic::{
     INVALID_ARGUMENT_TYPE, INVALID_GENERIC_CLASS, NOT_CALLABLE, NOT_SUBSCRIPTABLE,
-    POSSIBLY_MISSING_IMPLICIT_CALL, report_index_out_of_bounds, report_invalid_key_on_typed_dict,
-    report_not_subscriptable, report_slice_step_size_zero, typed_dict_subscript_key_lint,
+    POSSIBLY_MISSING_IMPLICIT_CALL, report_applications_not_evaluated, report_index_out_of_bounds,
+    report_invalid_key_on_typed_dict, report_not_subscriptable, report_slice_step_size_zero,
+    typed_dict_subscript_key_lint,
 };
 use super::function::FunctionType;
 use super::infer::TypeContext;
@@ -293,10 +294,14 @@ impl DunderMethod {
     ) -> Option<Result<Type<'db>, SubscriptError<'db>>> {
         // The same receiver and key types recur across subscript expressions. Only the return
         // type and the callable's type are needed after overload resolution.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+        #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
         enum Outcome<'db> {
             Returned(Type<'db>),
             PossiblyUnbound(Type<'db>),
+            NotEvaluated {
+                return_ty: Type<'db>,
+                reasons: Box<[String]>,
+            },
             Invalid {
                 return_ty: Type<'db>,
                 callable_ty: Type<'db>,
@@ -304,7 +309,7 @@ impl DunderMethod {
             },
         }
 
-        #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+        #[salsa::tracked(returns(ref), cycle_initial=|_, _, _, _, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
         fn call_subscript_method<'db>(
             db: &'db dyn Db,
             program: Program<'db>,
@@ -328,23 +333,39 @@ impl DunderMethod {
                 Err(CallDunderError::PossiblyUnbound { bindings, .. }) => {
                     Some(Outcome::PossiblyUnbound(bindings.return_type(db, &env)))
                 }
-                Err(CallDunderError::CallError(kind, bindings, _)) => Some(Outcome::Invalid {
-                    return_ty: bindings.return_type(db, &env),
-                    callable_ty: bindings.callable_type(),
-                    kind,
-                }),
+                Err(CallDunderError::CallError(kind, bindings, _)) => {
+                    let return_ty = bindings.return_type(db, &env);
+                    Some(match bindings.only_applications_not_evaluated(db) {
+                        Some(reasons) => Outcome::NotEvaluated { return_ty, reasons },
+                        None => Outcome::Invalid {
+                            return_ty,
+                            callable_ty: bindings.callable_type(),
+                            kind,
+                        },
+                    })
+                }
                 Err(CallDunderError::MethodNotAvailable) => None,
             }
         }
 
-        let outcome = call_subscript_method(db, env.program(db), self, value_ty, slice_ty, tcx)?;
-        Some(match outcome {
+        let outcome =
+            call_subscript_method(db, env.program(db), self, value_ty, slice_ty, tcx).as_ref()?;
+        Some(match *outcome {
             Outcome::Returned(ty) => Ok(ty),
             Outcome::PossiblyUnbound(ty) => Err(SubscriptError::new(
                 ty,
                 SubscriptErrorKind::DunderPossiblyUnbound {
                     method: self,
                     value_ty,
+                },
+            )),
+            Outcome::NotEvaluated {
+                return_ty,
+                ref reasons,
+            } => Err(SubscriptError::new(
+                return_ty,
+                SubscriptErrorKind::ApplicationNotEvaluated {
+                    reasons: reasons.clone(),
                 },
             )),
             Outcome::Invalid {
@@ -448,6 +469,9 @@ pub(crate) enum SubscriptErrorKind<'db> {
         kind: CallErrorKind,
         callable_ty: Type<'db>,
     },
+    /// basedpython: the dunder takes the key, but applications of a `type def` in its signature
+    /// could not be evaluated.
+    ApplicationNotEvaluated { reasons: Box<[String]> },
     /// A `TypedDict` was subscripted with an invalid key.
     InvalidTypedDictKey {
         typed_dict: TypedDictType<'db>,
@@ -648,6 +672,9 @@ impl<'db> SubscriptErrorKind<'db> {
                     }
                 }
             },
+            Self::ApplicationNotEvaluated { reasons } => {
+                report_applications_not_evaluated(context, subscript, reasons);
+            }
             Self::InvalidTypedDictKey {
                 typed_dict,
                 slice_ty,

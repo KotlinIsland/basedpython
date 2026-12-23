@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use ruff_python_ast::PythonVersion;
 use serde_json::Value;
 
+use crate::TypeFunctionInterpreter;
+
 const WORKER: &str = include_str!("worker.py");
 
 /// How long python may take over one application, with the applications its body makes. Time the
@@ -35,10 +37,25 @@ static IDLE: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
 
+static UNANSWERED: AtomicU64 = AtomicU64::new(0);
+
+/// How many times this process wanted python to run the body of a type function and got no answer:
+/// there was none, or it could not be started, ended, or took too long.
+///
+/// Asked again it can give one, so nothing made without it is kept for later.
+pub fn type_functions_unanswered() -> u64 {
+    UNANSWERED.load(Ordering::SeqCst)
+}
+
+pub(super) fn count_unanswered<E>(_: &E) {
+    UNANSWERED.fetch_add(1, Ordering::SeqCst);
+}
+
 /// How many times this process has run the body of a type function.
 ///
 /// What a body returns depends on what python found when it ran, which no file says. A result kept
-/// beyond the process that made it is kept only where no type function ran while it was made.
+/// beyond the process that made it is kept only where no type function ran while it was made, but
+/// for the check that `by retranspile` keeps for as long as a program runs.
 pub fn type_function_runs() -> u64 {
     RUNS.load(Ordering::SeqCst)
 }
@@ -49,7 +66,7 @@ pub(super) fn count_run() {
 
 /// A python process running `worker.py`.
 pub(super) struct Worker {
-    interpreter: String,
+    interpreter: TypeFunctionInterpreter,
     child: Child,
     /// Closing this ends the process and the application it runs.
     requests: Option<ChildStdin>,
@@ -63,11 +80,15 @@ pub(super) struct Worker {
 
 impl Worker {
     /// Takes an idle worker of `interpreter`, or starts one.
-    pub(super) fn acquire(interpreter: &str) -> Result<Self, String> {
+    pub(super) fn acquire(interpreter: &TypeFunctionInterpreter) -> Result<Self, String> {
         let idle = {
             let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
+            // one that was started before another interpreter took the place of its own runs no more
+            idle.retain(|worker| {
+                worker.interpreter.path != interpreter.path || worker.interpreter == *interpreter
+            });
             idle.iter()
-                .position(|worker| worker.interpreter == interpreter)
+                .position(|worker| worker.interpreter == *interpreter)
                 .map(|index| idle.swap_remove(index))
         };
         if let Some(mut worker) = idle
@@ -96,7 +117,8 @@ impl Worker {
             .push(self);
     }
 
-    fn start(interpreter: &str) -> Result<Self, String> {
+    fn start(started: &TypeFunctionInterpreter) -> Result<Self, String> {
+        let interpreter = started.path.as_str();
         let failed = |error: std::io::Error| {
             format!("could not start `{interpreter}` to run a type function: {error}")
         };
@@ -107,7 +129,8 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(failed)?;
+            .map_err(failed)
+            .inspect_err(count_unanswered)?;
         let (Some(requests), Some(stdout), Some(mut errors)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -139,7 +162,7 @@ impl Worker {
         });
 
         let mut worker = Self {
-            interpreter: interpreter.to_string(),
+            interpreter: started.clone(),
             child,
             requests: Some(requests),
             runs_again: false,
@@ -177,10 +200,18 @@ impl Worker {
                 .and_then(|()| requests.flush())
                 .is_ok()
         });
-        if sent { Ok(()) } else { Err(self.exited()) }
+        if sent {
+            Ok(())
+        } else {
+            Err(self.exited()).inspect_err(count_unanswered)
+        }
     }
 
     pub(super) fn receive(&mut self) -> Result<Value, String> {
+        self.reply().inspect_err(count_unanswered)
+    }
+
+    fn reply(&mut self) -> Result<Value, String> {
         let started = Instant::now();
         let line = self.replies.recv_timeout(self.remaining.get());
         self.remaining
@@ -231,5 +262,33 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+// where python cannot fork, no worker is kept
+#[cfg(all(test, unix))]
+mod tests {
+    use super::Worker;
+    use crate::TypeFunctionInterpreter;
+
+    #[test]
+    fn a_worker_runs_no_more_once_another_interpreter_is_where_its_own_was() -> Result<(), String> {
+        let first = TypeFunctionInterpreter::on_path();
+        let worker = Worker::acquire(&first)?;
+        let started = worker.child.id();
+        worker.release();
+        let worker = Worker::acquire(&first)?;
+        assert_eq!(worker.child.id(), started);
+        worker.release();
+
+        let second = TypeFunctionInterpreter {
+            permissions: Some(0o755),
+            ..first.clone()
+        };
+        let worker = Worker::acquire(&second)?;
+        assert_ne!(worker.child.id(), started);
+        worker.release();
+        assert_ne!(Worker::acquire(&first)?.child.id(), started);
+        Ok(())
     }
 }

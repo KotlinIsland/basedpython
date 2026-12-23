@@ -1552,6 +1552,17 @@ where
     found.into_boxed_slice()
 }
 
+/// the directories of the installed apps that templates and static files are discovered in
+pub(super) fn app_resource_directories(db: &dyn Db, project: Project) -> Vec<SystemPathBuf> {
+    [
+        (template_search_order(db, project), TEMPLATE_DIRECTORY),
+        (static_search_order(db, project), STATIC_DIRECTORY),
+    ]
+    .into_iter()
+    .flat_map(|(order, directory)| order.apps.iter().map(move |app| app.join(directory)))
+    .collect()
+}
+
 /// find every file django could load, under the convention and under `order`
 ///
 /// the two are a union rather than a choice. a settings module that can't be

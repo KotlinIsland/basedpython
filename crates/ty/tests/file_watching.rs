@@ -32,6 +32,8 @@ use ty_project::watch::{
 };
 use ty_project::{ChangeResult, Db, ProjectDatabase, ProjectMetadata, UseUv, UvWorkspace};
 use ty_python_core::platform::PythonPlatform;
+#[cfg(unix)]
+use ty_python_semantic::Db as _;
 use ty_static::EnvVars;
 
 struct TestCase {
@@ -947,6 +949,160 @@ fn an_edit_to_an_ignore_file_reports_an_import_of_what_it_hides() -> anyhow::Res
     let changes = case.stop_watch(event_for_file(".ignore"));
     case.apply_changes(&changes);
     assert_eq!(reports(&case), Vec::<String>::new());
+
+    Ok(())
+}
+
+/// a type function is evaluated on the interpreter its environment has now, which comes, is replaced
+/// and goes with nothing the project's settings hold having changed, nor any file of the project
+#[cfg(unix)]
+#[test]
+fn a_type_function_is_evaluated_once_there_is_an_interpreter() -> anyhow::Result<()> {
+    let output = std::process::Command::new("python3")
+        .args(["-c", "import sys; print(sys._base_executable)"])
+        .output()?;
+    let python = SystemPathBuf::from(String::from_utf8(output.stdout)?.trim());
+    let home = python
+        .parent()
+        .context("a python in a directory")?
+        .to_owned();
+    let mut case = setup(|context: &mut SetupContext| {
+        context
+            .write_virtual_environment(context.join_project_path(".venv"), PythonVersion::PY313)?;
+        std::fs::write(
+            context.join_project_path(".venv/pyvenv.cfg"),
+            format!("home = {home}\nversion = 3.13\n"),
+        )?;
+        std::fs::remove_file(context.join_project_path(".venv/bin/python"))?;
+        context.write_project_file(
+            "main.by",
+            "type def Same[T]:\n    return T\n\n\ndef same(value: Same[int]) -> int:\n    return value\n",
+        )
+    })?;
+    let interpreter = case.project_path(".venv/bin/python3");
+    let reports = |case: &TestCase| case.render_diagnostics(&case.db().check());
+    assert!(reports(&case).contains("holds no python interpreter"));
+
+    // one that is not whole yet, as while it is being installed
+    std::fs::write(&interpreter, "")?;
+    let changes = case.take_watch_changes(event_for_file("python3"));
+    case.apply_changes(&changes);
+    let report = reports(&case);
+    assert!(report.contains("could not start"), "{report}");
+
+    std::fs::remove_file(&interpreter)?;
+    std::os::unix::fs::symlink(&python, &interpreter)?;
+    let changes = case.take_watch_changes(event_for_file("python3"));
+    case.apply_changes(&changes);
+    assert_eq!(reports(&case), "");
+
+    std::fs::remove_file(&interpreter)?;
+    let changes = case.stop_watch(event_for_file("python3"));
+    case.apply_changes(&changes);
+    let report = reports(&case);
+    assert!(report.contains("holds no python interpreter"), "{report}");
+
+    Ok(())
+}
+
+/// a python that was started for a type function runs no other once there is another `.pth` or
+/// `pyvenv.cfg` for python to read as it starts, which it has read already. a module that is installed
+/// is found as it is, and leaves the python that runs
+#[cfg(unix)]
+#[test]
+fn a_type_function_is_evaluated_with_what_python_reads_as_it_starts() -> anyhow::Result<()> {
+    let output = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sys; print(sys._base_executable, *sys.version_info[:2], sep='\\n')",
+        ])
+        .output()?;
+    let output = String::from_utf8(output.stdout)?;
+    let mut lines = output.lines();
+    let (Some(python), Some(major), Some(minor)) = (lines.next(), lines.next(), lines.next())
+    else {
+        anyhow::bail!("a python that says which it is: {output}");
+    };
+    let version = PythonVersion::try_from((major, minor))?;
+    let python = SystemPath::new(python);
+    let home = python.parent().context("a python in a directory")?;
+    let configuration =
+        |prompt: &str| format!("home = {home}\nversion = {version}\nprompt = {prompt}\n");
+    let make_environment = |venv: &SystemPath| -> anyhow::Result<()> {
+        std::fs::create_dir_all(venv.join("bin"))?;
+        std::fs::create_dir_all(venv.join(format!("lib/python{version}/site-packages")))?;
+        std::fs::write(venv.join("pyvenv.cfg"), configuration("int"))?;
+        std::os::unix::fs::symlink(python, venv.join("bin/python3"))?;
+        Ok(())
+    };
+    let mut case = setup(|context: &mut SetupContext| {
+        make_environment(&context.join_project_path(".venv"))?;
+        for (directory, returned) in [("first", "int"), ("second", "str")] {
+            context.write_file(
+                format!("{directory}/answers.py"),
+                &format!("def answer():\n    return {returned}\n"),
+            )?;
+        }
+        context.write_project_file(
+            "main.by",
+            "type def Answer[T]:\n    from answers import answer\n    return answer()\n\n\ndef answered(value: Answer[str]) -> int:\n    return value\n",
+        )?;
+        context.write_project_file(
+            "prompt.by",
+            r#"
+            type def Prompt[T]:
+                import pathlib
+                import sys
+
+                configuration = pathlib.Path(sys.prefix, "pyvenv.cfg").read_text()
+                return int if "prompt = int" in configuration else str
+
+
+            def prompted(value: Prompt[str]) -> int:
+                return value
+            "#,
+        )
+    })?;
+    let venv = case.project_path(".venv");
+    let site_packages = venv.join(format!("lib/python{version}/site-packages"));
+    let reports = |case: &TestCase| case.render_diagnostics(&case.db().check());
+    let report = reports(&case);
+    assert!(report.contains("No module named 'answers'"), "{report}");
+
+    // an editable install
+    std::fs::write(
+        site_packages.join("answers.pth"),
+        format!("{}\n", case.root_path().join("first")),
+    )?;
+    let changes = case.take_watch_changes(event_for_file("answers.pth"));
+    case.apply_changes(&changes);
+    assert_eq!(reports(&case), "");
+
+    let interpreter = case.db().type_function_interpreter();
+    std::fs::write(site_packages.join("installed.py"), "")?;
+    let changes = case.take_watch_changes(event_for_file("installed.py"));
+    case.apply_changes(&changes);
+    assert_eq!(case.db().type_function_interpreter(), interpreter);
+
+    std::fs::write(venv.join("pyvenv.cfg"), configuration("str"))?;
+    let changes = case.take_watch_changes(event_for_file("pyvenv.cfg"));
+    case.apply_changes(&changes);
+    let report = reports(&case);
+    assert!(report.contains("expected `int`, found `str`"), "{report}");
+    assert!(report.contains("prompt.by"), "{report}");
+
+    // the environment made again, of the same python
+    std::fs::remove_dir_all(&venv)?;
+    make_environment(&venv)?;
+    std::fs::write(
+        site_packages.join("answers.pth"),
+        format!("{}\n", case.root_path().join("second")),
+    )?;
+    let changes = case.stop_watch(event_for_file("answers.pth"));
+    case.apply_changes(&changes);
+    let report = reports(&case);
+    assert!(report.contains("expected `int`, found `str`"), "{report}");
+    assert!(!report.contains("prompt.by"), "{report}");
 
     Ok(())
 }

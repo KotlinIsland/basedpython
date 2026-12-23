@@ -17,10 +17,12 @@ use ruff_db::system::{OsSystem, System as _, SystemPath, SystemPathBuf};
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_ranged_value::RangedValue;
 use ruff_text_size::TextRange;
+use rustc_hash::FxHashSet;
 use ty_project::baseline::retain_visible_diagnostics;
 use ty_project::metadata::options::{EnvironmentOptions, Options, OutputFormat};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::{Db, ProjectDatabase, ProjectMetadata};
+use ty_site_packages::{PythonEnvironment, SysPrefixPathOrigin, UserPackages};
 use walkdir::WalkDir;
 
 use crate::ExitStatus;
@@ -38,8 +40,8 @@ use by_stage::packages::{
     staged_packages,
 };
 use by_stage::project::{
-    BY_SOURCES, COMPILABLE_SOURCES, DiscoveredProject, FrozenProjectDatabase, Rebuilder,
-    build_project_db, build_project_db_for, build_run_project_db, may_contain_sources,
+    BY_SOURCES, COMPILABLE_SOURCES, CheckedAgainst, DiscoveredProject, FrozenProjectDatabase,
+    Rebuilder, build_project_db, build_project_db_for, build_run_project_db, may_contain_sources,
     module_roots, source_files,
 };
 use by_stage::record::{BuildRecord, SearchPathRecord, parse_soundness, stage_build_record};
@@ -242,8 +244,8 @@ struct PreparedRun {
     entry: Option<Entry>,
     /// the stamps the run was given, which `config` holds with those it worked out for itself
     given_stamps: BTreeMap<String, String>,
-    /// the python environment the program is checked against, `None` for the project's own
-    checked_against: Option<SystemPathBuf>,
+    /// what the program is checked against, `None` for the project's own environment
+    checked_against: Option<CheckedAgainst>,
 }
 
 /// resolve and read the project around the working directory for `target`, on the interpreter
@@ -272,14 +274,16 @@ fn prepare_run(
     // both: they are two readings of the same configuration and must not be able
     // to disagree
     let project = ResolvedProject::discover(&cwd, source_roots)?;
-    let interpreter = discover_interpreter(python_flag, project.metadata())?;
+    let environment = RunEnvironment::discover(&project, python_flag)?;
+    let checked_against = environment.checked_against();
+    let RunEnvironment { interpreter, probe } = environment;
+    let probe = probe.ok();
     let python = interpreter.path.clone();
     // `run` executes on a specific interpreter, so by default target *its*
     // version: the emitted code (dataclass `slots=`, PEP 695 syntax, …) must
     // match what that python actually supports. an explicit `--min-version`
     // wins, but it cannot exceed the interpreter — that would emit code the
     // interpreter cannot parse
-    let probe = probe_interpreter(&python);
     let probed = probe.as_ref().map(|probe| probe.version);
     let mut config = match (min_version, probed) {
         (Some(flag), probed) => {
@@ -322,12 +326,8 @@ fn prepare_run(
     let given_stamps = config.stamps.clone();
     let target = config.min_version.to_string();
     by_stage::stamps::fill_discovered(&mut config.stamps, project.root(), Some(&target));
-    // the program is checked against the packages of the python it is about to run on
-    let checked_against = probe
-        .filter(|_| interpreter.named_for_run)
-        .map(|probe| probe.prefix);
     let (db, handles, rebuilder, root) =
-        build_run_project_db(&project.discovered, checked_against.as_deref())?;
+        build_run_project_db(&project.discovered, checked_against.as_ref())?;
     let roots = module_roots(&db, &root);
 
     // an explicit module always wins; otherwise the project's configured entry
@@ -491,7 +491,7 @@ pub(crate) fn stage_in_place(
                 &mut cache,
                 &db,
                 &project,
-                checked_against.as_deref(),
+                checked_against.as_ref(),
                 &entries,
                 entry,
                 &search_path,
@@ -642,7 +642,7 @@ struct RunLowering {
 impl RunLowering {
     fn build(
         project: &ResolvedProject,
-        checked_against: Option<&SystemPath>,
+        checked_against: Option<&CheckedAgainst>,
         options: &by_build::Options,
         toolchain: &by_build::Toolchain,
     ) -> anyhow::Result<Self> {
@@ -756,7 +756,7 @@ fn compile_in_place(
     cache: &mut RunCache,
     db: &ProjectDatabase,
     project: &ResolvedProject,
-    checked_against: Option<&SystemPath>,
+    checked_against: Option<&CheckedAgainst>,
     entries: &[TracebackEntry],
     main: &Entry,
     search_path: &[PathBuf],
@@ -1463,7 +1463,7 @@ pub(crate) fn default_project_python_version() -> PythonVersion {
         return latest_python_version();
     }
     probe_interpreter(&interpreter.path)
-        .map_or_else(|| Config::default().min_version, |probe| probe.version)
+        .map_or_else(|_| Config::default().min_version, |probe| probe.version)
 }
 
 /// The newest python this release can emit for.
@@ -1481,10 +1481,10 @@ fn latest_python_version() -> PythonVersion {
 /// declares, which python it targets — has to be the same answer. Resolving it
 /// per question was not only repeated work: the copies disagreed about failure,
 /// one falling back to the working directory where another gave up.
-struct ResolvedProject {
+pub(crate) struct ResolvedProject {
     root: PathBuf,
     /// what every database the command builds of the project is built from
-    discovered: DiscoveredProject,
+    pub(crate) discovered: DiscoveredProject,
     /// every layer of the project's configuration merged, the user-level one among them, as
     /// the checker reads them
     options: Options,
@@ -1493,7 +1493,7 @@ struct ResolvedProject {
 impl ResolvedProject {
     /// the project around `start`, with the source roots `source_roots`, a relative one taken
     /// from the working directory, see [`DiscoveredProject::with_source_roots`]
-    fn discover(start: &Path, source_roots: &[SystemPathBuf]) -> anyhow::Result<Self> {
+    pub(crate) fn discover(start: &Path, source_roots: &[SystemPathBuf]) -> anyhow::Result<Self> {
         let cwd = std::env::current_dir().context("failed to get current directory")?;
         let cwd = SystemPath::from_std_path(&cwd)
             .with_context(|| format!("non-utf8 path: {}", cwd.display()))?;
@@ -1512,7 +1512,7 @@ impl ResolvedProject {
         &self.root
     }
 
-    fn metadata(&self) -> &ProjectMetadata {
+    pub(crate) fn metadata(&self) -> &ProjectMetadata {
         self.discovered.metadata()
     }
 
@@ -1584,33 +1584,238 @@ impl ResolvedProject {
     }
 }
 
-/// what an interpreter says of itself, asked once
-struct Probed {
-    /// its `major.minor`, e.g. `3.9`, which `run` targets
-    version: PythonVersion,
-    /// its `sys.prefix`: the environment it runs in, as the checker takes one
-    prefix: SystemPathBuf,
+/// the python `by run` runs a project's program on
+pub(crate) struct RunEnvironment {
+    pub(crate) interpreter: Interpreter,
+    /// what the interpreter says of itself, or why it says nothing
+    pub(crate) probe: anyhow::Result<Probed>,
 }
 
-/// `python`'s version and the environment it runs in, or `None` when it cannot be run or what
-/// it says cannot be read
+impl RunEnvironment {
+    /// the interpreter `python_flag`, a `--python`, names for `project`, or the one discovery finds
+    pub(crate) fn discover(
+        project: &ResolvedProject,
+        python_flag: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let interpreter = discover_interpreter(python_flag, project.metadata())?;
+        let probe = probe_interpreter(&interpreter.path);
+        Ok(Self { interpreter, probe })
+    }
+
+    /// the packages the program is checked against, those of the python it runs on, `None` for the
+    /// environment the checker finds for the project itself
+    ///
+    /// several places can say which one that is, and the first whose packages are on python's
+    /// `sys.path` is right: where the interpreter says it is; its `sys.prefix`, which several
+    /// pythons can share, as one built into `/usr/local` does with debian's packages for another
+    /// there; and where it was found, which a shim's place says nothing about, but homebrew's
+    /// python has its packages beside its link on `PATH` alone. the packages of the user's own say
+    /// nothing of a place, whether or not python searches them: uv links every python from
+    /// `~/.local/bin`, beside `~/.local/lib`. they are named with the place where python has them on
+    ///
+    /// for the environment the checker finds for the project itself, and for a python on `PATH`
+    /// that has no directory of packages, neither is named
+    pub(crate) fn checked_against(&self) -> Option<CheckedAgainst> {
+        let probe = self
+            .probe
+            .as_ref()
+            .ok()
+            .filter(|_| self.interpreter.is_unknown_to_checker)?;
+        // where the interpreter was run, whose path can be relative
+        let system =
+            OsSystem::new(SystemPathBuf::from_path_buf(std::env::current_dir().ok()?).ok()?);
+        let packages = |path: &SystemPath| {
+            PythonEnvironment::new(path, SysPrefixPathOrigin::PythonCliFlag, &system)
+                .and_then(|environment| environment.site_packages_paths(&system))
+                .ok()
+        };
+        let canonical = |path: &SystemPath| {
+            system
+                .canonicalize_path(path)
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let searched: FxHashSet<_> = probe.path.iter().map(|path| canonical(path)).collect();
+        let user_site = probe.user_site.as_deref().map(canonical);
+        let named = system
+            .which(&self.interpreter.path)
+            .ok()
+            .filter(|path| system.is_file(path));
+        let executable = probe
+            .executable
+            .as_deref()
+            .and_then(SystemPath::from_std_path);
+        let found = executable
+            .into_iter()
+            .chain([&*probe.prefix])
+            .chain(named.as_deref())
+            .find(|path| {
+                packages(path).is_some_and(|packages| {
+                    packages
+                        .into_iter()
+                        .map(|it| canonical(&it))
+                        .any(|it| searched.contains(&it) && user_site.as_ref() != Some(&it))
+                })
+            })
+            // one that was named is said to have no packages. one that was not can do without
+            .or_else(|| {
+                (!self.interpreter.is_from_path || packages(&probe.prefix).is_some())
+                    .then_some(&*probe.prefix)
+            })?;
+        // several pythons can share a prefix, so the one that runs is what says which is meant, where
+        // the checker finds the same packages by it, or only those that this python searches
+        let selects = |path: &SystemPath| {
+            let environment =
+                PythonEnvironment::new(path, SysPrefixPathOrigin::PythonCliFlag, &system).ok()?;
+            let packages = environment
+                .site_packages_paths(&system)
+                .ok()
+                .map(|packages| {
+                    packages
+                        .into_iter()
+                        .map(|path| canonical(&path))
+                        .collect::<Vec<_>>()
+                });
+            Some((canonical(environment.sys_prefix()), packages))
+        };
+        let interpreter = (found == &*probe.prefix)
+            .then(|| selects(found))
+            .flatten()
+            .and_then(|(prefix, packages)| {
+                let given: Vec<_> = executable.into_iter().chain(named.as_deref()).collect();
+                // a link from outside the environment does not say which it is, where what it leads
+                // to does
+                let linked = given.iter().map(|path| canonical(path));
+                given
+                    .iter()
+                    .map(|path| path.to_path_buf())
+                    .chain(linked)
+                    .find(|path| {
+                        selects(path).is_some_and(|(its_prefix, its_packages)| {
+                            its_prefix == prefix
+                                && (its_packages == packages
+                                    || its_packages.is_some_and(|packages| {
+                                        packages.iter().any(|path| searched.contains(path))
+                                    }))
+                        })
+                    })
+            });
+        let environment = interpreter.unwrap_or_else(|| found.to_path_buf());
+        // as python spells it, and only where it searches it for its user. one that is searched for
+        // another reason, as `PYTHONPATH` names it, is a directory whose `.pth` files it leaves alone
+        let user_packages = probe
+            .path
+            .iter()
+            .position(|path| probe.is_user_site_enabled && Some(canonical(path)) == user_site)
+            .filter(|at| system.is_directory(&probe.path[*at]))
+            .map(|at| {
+                let before: FxHashSet<_> = probe.path[..at]
+                    .iter()
+                    .map(|path| canonical(path))
+                    .collect();
+                UserPackages {
+                    directory: SystemPath::absolute(&probe.path[at], system.current_directory()),
+                    after: packages(&environment)
+                        .into_iter()
+                        .flatten()
+                        .filter(|path| before.contains(&canonical(path)))
+                        .collect(),
+                }
+            });
+        Some(CheckedAgainst {
+            environment,
+            user_packages,
+        })
+    }
+}
+
+/// what an interpreter says of itself, asked once
+pub(crate) struct Probed {
+    /// its `major.minor`, e.g. `3.9`, which `run` targets
+    pub(crate) version: PythonVersion,
+    /// its `sys.prefix`: the environment it runs in, as the checker takes one
+    pub(crate) prefix: SystemPathBuf,
+    /// its `sys.executable`, `None` when it does not know it
+    pub(crate) executable: Option<PathBuf>,
+    /// where the packages are that its user installed for themselves, whether or not it searches it
+    user_site: Option<SystemPathBuf>,
+    /// its `site.ENABLE_USER_SITE`: whether it has packages of its user on at all
+    is_user_site_enabled: bool,
+    /// its `sys.path`, but for the working directory
+    path: Vec<SystemPathBuf>,
+}
+
+/// `python`'s version and the environment it runs in, or why it cannot be run or what it says
+/// cannot be read
 ///
 /// the environment is the one the interpreter reports rather than one derived from where its
 /// file is, so an interpreter named by path and the same one found on `PATH` are checked
 /// against one environment, a launcher script that runs another included
-fn probe_interpreter(python: &str) -> Option<Probed> {
-    let output = Command::new(python)
-        .arg("-c")
-        .arg("import json, sys; print(json.dumps([sys.version_info[0], sys.version_info[1], sys.prefix]))")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let (major, minor, prefix): (u8, u8, String) = serde_json::from_slice(&output.stdout).ok()?;
-    Some(Probed {
-        version: PythonVersion::from((major, minor)),
-        prefix: SystemPathBuf::from(prefix),
+///
+/// it imports `sys` alone, which is part of the interpreter, and asks `site` where python loaded
+/// that as it started: any other module it could be asked to write its answer with is the project's
+/// own where the project has one of that name
+fn probe_interpreter(python: &str) -> anyhow::Result<Probed> {
+    // around the answer: what else is on standard output is said by whatever starts the interpreter,
+    // or by what it runs as it starts
+    const MARK: &str = "\0by\0";
+    // of a python 2 as well, whose version is then what is wrong with it
+    const SCRIPT: &str = "import sys; getattr(sys.stdout, 'buffer', sys.stdout).write((\
+        '\\0by\\0%d\\0%d\\0%s\\0%s\\0%s\\0%d\\0%s\\0by\\0' % (sys.version_info[0], sys.version_info[1], sys.prefix, \
+        sys.executable or '', getattr(sys.modules.get('site'), 'USER_SITE', None) or '', \
+        getattr(sys.modules.get('site'), 'ENABLE_USER_SITE', None) is True, \
+        '\\0'.join(at for at in sys.path if isinstance(at, str)))\
+        ).encode('utf-8', 'surrogateescape'))";
+    let output = Command::new(python).arg("-c").arg(SCRIPT).output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "it ended with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    );
+    let mark = |from: usize| {
+        output.stdout[from..]
+            .windows(MARK.len())
+            .position(|window| window == MARK.as_bytes())
+            .map(|at| from + at)
+    };
+    let answer = mark(0)
+        .map(|at| at + MARK.len())
+        .and_then(|start| Some(&output.stdout[start..mark(start)?]))
+        .with_context(|| {
+            format!(
+                "it answered `{}`",
+                String::from_utf8_lossy(&output.stdout).escape_debug()
+            )
+        })?;
+    let mut parts = answer.split(|byte| *byte == 0).map(std::str::from_utf8);
+    let mut said = || -> anyhow::Result<&str> {
+        parts
+            .next()
+            .with_context(|| {
+                format!(
+                    "it answered `{}`",
+                    String::from_utf8_lossy(answer).escape_debug()
+                )
+            })?
+            .context("where it is installed is not unicode")
+    };
+    let version: (u8, u8) = (said()?.parse()?, said()?.parse()?);
+    let prefix = SystemPathBuf::from(said()?);
+    let executable = said()?;
+    // what is not unicode names no directory that the checker could read
+    let user_site = parts.next().and_then(Result::ok).unwrap_or_default();
+    let is_user_site_enabled = parts.next().and_then(Result::ok) == Some("1");
+    Ok(Probed {
+        version: PythonVersion::from(version),
+        prefix,
+        executable: (!executable.is_empty()).then(|| PathBuf::from(executable)),
+        user_site: (!user_site.is_empty()).then(|| SystemPathBuf::from(user_site)),
+        is_user_site_enabled,
+        path: parts
+            .flatten()
+            .filter(|path| !path.is_empty())
+            .map(SystemPathBuf::from)
+            .collect(),
     })
 }
 
@@ -2961,12 +3166,13 @@ const BY_REPL_SRC: &str = r#"# generated by `by repl` — the python half of a s
 _SCRIPT_NAMES = frozenset(globals())
 
 import ast
-import contextlib
+import codecs
 import importlib.machinery
 import io
 import json
 import linecache
 import os
+import select
 import signal
 import socket
 import sys
@@ -2980,114 +3186,225 @@ _PASTE_START = "\x1b[200~"
 _PASTE_END = "\x1b[201~"
 
 _INTERACTIVE = sys.stdin.isatty()
-
-# standard input as this file reads it, for the inputs: the program's `sys.stdin` can be
-# another object, which says when the program reads
-_STDIN = sys.stdin
-
-
-@contextlib.contextmanager
-def _holding_ctrl_c():
-    """A ctrl-c that arrives inside the block is raised once it has finished, so a message is
-    never cut short. Only the main thread receives signals, so only it has any to hold."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    interrupted = []
-    previous = signal.signal(signal.SIGINT, lambda *_: interrupted.append(True))
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGINT, previous)
-    if interrupted:
-        raise KeyboardInterrupt
+# whether python's `input` reads the terminal by itself, rather than what `sys.stdin` is
+_TYPED = _INTERACTIVE and sys.stdout.isatty()
+# whether an editor listens for events: what standard input is read for, and what becomes of an
+# input
+_EVENTS = os.environ.pop("BY_REPL_EVENTS", None) == "1"
 
 
-class _Interrupted(KeyboardInterrupt):
-    """A ctrl-c that arrived while `by repl` answered, with the answer it gave."""
-
-    def __init__(self, reply):
-        super().__init__()
-        self.reply = reply
+# the most bytes that one read of standard input asks for, which is what a pipe holds
+_MOST_READ = 65536
 
 
-class _Session:
-    """The connection to `by repl`, which says whether an input is whole and what it runs as."""
+class _CtrlC:
+    """Which ctrl-c is raised, and where. The session holds each one that arrives while it does
+    work of its own, and lets it through, to the handler the program has for it, only while the
+    program's code runs or an input is waited for: so an input is never read by half, a message never cut short, and
+    the end of an input never left untold. Only the main thread receives signals, so only it holds
+    any."""
 
     def __init__(self):
-        port = int(os.environ.pop("BY_REPL_PORT"))
-        token = os.environ.pop("BY_REPL_TOKEN")
-        # whether an editor listens for events: what standard input is read for, and when an
-        # input has finished
-        self.events = os.environ.pop("BY_REPL_EVENTS", None) == "1"
-        self._socket = socket.create_connection(("127.0.0.1", port))
-        self._reader = self._socket.makefile("r", encoding="utf-8", newline="\n")
-        # a thread of the program's can read standard input while the main thread talks to
-        # `by repl`, and each message goes whole
-        self._lock = threading.Lock()
-        # alone on its line, which is all `by repl` reads of a connection before it is the token
-        with _holding_ctrl_c():
-            self._socket.sendall((token + "\n").encode("ascii"))
+        # the program's handler, while the session has its own in the place of it
+        self._handler = None
+        self._arrived = False
+        self._holding = self._hold_one
+        # whether a read that is under way has read nothing yet, `None` with none under way
+        self._is_waiting = None
 
-    def _send(self, message):
-        data = (json.dumps(message) + "\n").encode("utf-8")
-        with self._lock:
-            self._socket.sendall(data)
+    def _hold_one(self, *_):
+        self._arrived = True
+        is_waiting, self._is_waiting = self._is_waiting, None
+        if is_waiting is not None and is_waiting():
+            self.check()
+            # the program's handler has not raised, so the read goes on
+            self._is_waiting = is_waiting
 
-    def tell(self, message):
-        with _holding_ctrl_c():
-            self._send(message)
+    def is_held(self):
+        return (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGINT) is self._holding
+        )
 
-    def ask(self, message):
-        # a ctrl-c that arrives while the answer is on its way is held until it has arrived,
-        # so the next question is not answered with this one's answer
-        line = ""
-        try:
-            with _holding_ctrl_c():
-                self._send(message)
-                line = self._reader.readline()
-        except KeyboardInterrupt:
-            if not line:
-                raise EOFError from None
-            raise _Interrupted(json.loads(line)) from None
-        if not line:
-            raise EOFError
-        return json.loads(line)
-
-    def event(self, event):
-        """Tell the editor `event`, after what has been printed so far: it is in the pipes
-        before the event is sent."""
-        if not self.events:
+    def hold(self):
+        """Hold each ctrl-c from now on, unless the program has them ignored, or handled by what
+        python knows nothing of and so could not put back."""
+        handler = signal.getsignal(signal.SIGINT)
+        if handler in (None, signal.SIG_IGN, self._holding):
             return
-        sys.stdout.flush()
-        sys.stderr.flush()
-        self.tell({"event": event})
+        # one that arrived before is the one that has just been raised
+        self._handler, self._arrived = handler, False
+        signal.signal(signal.SIGINT, self._holding)
+
+    def release(self):
+        """Give the program its handler back, and one that was held to it."""
+        if signal.getsignal(signal.SIGINT) is not self._holding:
+            return
+        signal.signal(signal.SIGINT, self._handler)
+        arrived, self._arrived = self._arrived, False
+        if arrived:
+            signal.raise_signal(signal.SIGINT)
+
+    def let_through(self, call, *args):
+        """Call `call`, which a ctrl-c interrupts. Each is held again once it has ended, if each
+        was."""
+        if not self.is_held():
+            return call(*args)
+        try:
+            try:
+                self.release()
+                return call(*args)
+            finally:
+                self.hold()
+        except BaseException:
+            # one that arrived as the others were about to be held kept them from it
+            self.hold()
+            raise
+
+    def read(self, read_into, size):
+        """What `read_into` reads into a buffer of `size` bytes. A ctrl-c interrupts it for as long
+        as it has read nothing, and is held from then on, where python would drop what was read."""
+        # the buffer is filled for each read, and a program can ask for all of a large input at once
+        size = min(size, _MOST_READ)
+        # what no text in utf-8 holds, and in any other encoding no line is, which ends in a newline
+        unread = b"\xff" * size
+        data = bytearray(unread)
+        self._is_waiting = lambda: data == unread
+        try:
+            self.check()
+            count = read_into(data)
+        finally:
+            self._is_waiting = None
+        return None if count is None else bytes(data[:count])
+
+    def check(self):
+        """Raise the one that is held, if one is."""
+        if self._arrived:
+            self.let_through(lambda: None)
 
 
-class _ProgramStdin(io.TextIOBase):
-    """`sys.stdin` for the program while an editor listens for events: each read says first
-    that the program is reading standard input, so the editor sends the next line as the
-    program's rather than as an input."""
+_CTRL_C = _CtrlC()
 
-    def __init__(self, stdin, session):
+
+class _HoldingCtrlC:
+    """Hold a ctrl-c that arrives inside the block, which the program's code can be what enters,
+    until the block has finished."""
+
+    def __enter__(self):
+        self._holds = (
+            threading.current_thread() is threading.main_thread() and not _CTRL_C.is_held()
+        )
+        if self._holds:
+            _CTRL_C.hold()
+
+    def __exit__(self, *_):
+        if self._holds:
+            _CTRL_C.release()
+
+
+class _Stdin(io.RawIOBase):
+    """Standard input, `stdin` as python opened it, that is waited for. While the session waits for
+    a line a ctrl-c is raised only where none has begun to arrive: python drops what it has read of
+    one when it is interrupted, and the rest would be read as a line of its own.
+
+    The session is given one line at a time, so that python's buffers hold none that is for the
+    program, and the program is given every whole one there is, so that they hold no start of one
+    when the session reads next."""
+
+    name = "<stdin>"
+    mode = "rb"
+
+    def __init__(self, stdin):
+        super().__init__()
+        # which would close what it reads as it goes
         self._stdin = stdin
-        self._session = session
-        self._buffer = _ProgramStdinBuffer(stdin.buffer, session)
+        # what has been read and not given yet
+        self._ahead = b""
+        # whether a part of the line the session is reading has been read
+        self._in_line = False
+        # how the line that has arrived in part starts, whose rest is then on its way
+        self._cut = b""
+        # whether the session is what reads, and what it waits for, if that is said
+        self._is_for_session = False
+        self._session_waits_for = None
+        # what was said to be waited for, until something arrives for it
+        self._said = None
+        # whether an input was said to be while a line could be on its way for a wait that an
+        # interrupt had ended. a terminal drops one when ctrl-c is typed there, and not when an
+        # editor asks for the interrupt, and the two look the same from here
+        self._is_line_owed = False
+        # whether that line has come and the input has not, which is then a paste still to come
+        # whatever is asked for before: the line can be one that reads this itself
+        self._is_input_owed = False
+        # tells an editor what is waited for
+        self.say = lambda purpose, again: None
 
-    def _reading(self):
-        self._session.event({"reading": "program"})
+    def for_session(self, purpose, read):
+        """What `read` returns, whose reads of this are the session's, for `purpose`."""
+        # what the program has left of a line is its own to have left
+        self._in_line = False
+        self._is_for_session, self._session_waits_for = True, purpose
+        try:
+            return read()
+        finally:
+            self._is_for_session = False
 
-    def read(self, size=-1):
-        self._reading()
-        return self._stdin.read(size)
+    def is_read_by_session(self):
+        # a thread of the program's can read while the session waits to
+        return self._is_for_session and threading.current_thread() is threading.main_thread()
 
-    def readline(self, size=-1):
-        self._reading()
-        return self._stdin.readline(size)
+    def _waits(self, purpose):
+        """Say that `purpose` is about to be waited for, unless it is not: an editor sends one thing
+        each time, so a wait that one can be on its way to already is not said again, or is said to
+        be the one there was where something else has been waited for since."""
+        again = (
+            self._is_input_owed
+            and purpose in ("input", "continuation")
+            and self._said != "input"
+        )
+        if again:
+            purpose = "input"
+            # what the program left of a line is no input that was asked for
+            self._is_line_owed = bool(self._cut)
+        if purpose in (None, self._said) or self._cut or self._has_arrived():
+            return
+        if self._said == "input" and purpose == "continuation":
+            # the line that was owed is the start of an input. the framed input that was asked for
+            # is still to come, and is no more of it
+            return
+        self.say(purpose, again)
+        self._is_line_owed = purpose == "input" and self._said is not None
+        self._said = purpose
 
-    def readlines(self, hint=-1):
-        self._reading()
-        return self._stdin.readlines(hint)
+    def _arrives(self, arrived):
+        """Something has, and with it what was said to be waited for, unless it is only the line that
+        was owed, which no paste is."""
+        line = self._cut + arrived
+        if _PASTE_START.encode("ascii") in line:
+            self._is_line_owed = self._is_input_owed = False
+            self._said = None
+        elif self._is_line_owed:
+            self._is_input_owed = True
+        else:
+            # the rest of a line is for what its start came for
+            if self._said != "program" and not self._cut:
+                self._is_input_owed = False
+            self._said = None
+        # the most of a line that says whether it is a paste
+        self._cut = line[line.rfind(b"\n") + 1 :][: len(_PASTE_START)]
+        self._is_line_owed = self._is_line_owed and bool(self._cut)
+
+    def typed(self, purpose, prompt):
+        """The next line typed for the session at the terminal this is, which python reads by
+        itself."""
+        with _HoldingCtrlC():
+            # python starts a line of its own, so no rest of one is on its way
+            self._cut = b""
+            self._waits(purpose)
+        line = self.for_session(None, lambda: _CTRL_C.let_through(input, prompt))
+        self._said, self._cut = None, b""
+        self._is_line_owed = self._is_input_owed = False
+        return line
 
     def readable(self):
         return True
@@ -3098,96 +3415,275 @@ class _ProgramStdin(io.TextIOBase):
     def isatty(self):
         return self._stdin.isatty()
 
-    @property
-    def buffer(self):
-        return self._buffer
+    def _has_arrived(self):
+        """Whether a read is known not to wait. Windows says so of no pipe."""
+        return sys.platform != "win32" and bool(select.select([self], [], [], 0)[0])
 
-    @property
-    def encoding(self):
-        return self._stdin.encoding
+    def readinto(self, buffer):
+        if not len(buffer):
+            return 0
+        is_for_session = self.is_read_by_session()
+        if not self._ahead:
+            # nothing that has been read is lost to a ctrl-c, nor that it has been
+            with _HoldingCtrlC():
+                self._waits(self._session_waits_for if is_for_session else "program")
+                stdin = self._stdin.buffer.raw
+                if not _CTRL_C.is_held() or (is_for_session and self._in_line):
+                    arrived = stdin.read(len(buffer))
+                else:
+                    arrived = _CTRL_C.read(stdin.readinto, len(buffer))
+                if arrived is None:
+                    return None
+                self._ahead = arrived
+                if arrived:
+                    self._arrives(arrived)
+                else:
+                    # a terminal goes on after an end of input, which is what came for the wait: the
+                    # rest of no line does
+                    self._said, self._cut, self._is_line_owed = None, b"", False
+        newline = self._ahead.find if is_for_session else self._ahead.rfind
+        end = min(newline(b"\n") + 1 or len(self._ahead), len(buffer))
+        data, self._ahead = self._ahead[:end], self._ahead[end:]
+        buffer[: len(data)] = data
+        self._in_line = bool(data) and not data.endswith(b"\n")
+        return len(data)
+
+
+class _Shared:
+    """What the session goes on reading when the program is done with it: `with sys.stdin` closes
+    it, and so does a wrapper the program has made of `sys.stdin.buffer` as it goes."""
+
+    def close(self):
+        pass
+
+    def detach(self):
+        raise io.UnsupportedOperation("detach")
+
+
+class _SharedBuffer(_Shared, io.BufferedReader):
+    pass
+
+
+class _SharedText(_Shared, io.TextIOWrapper):
+    """What is no text is an error as `errors` says to the program. the session reads each such
+    byte as half a surrogate pair, where an error would lose the line it is in, and with it the
+    end of an input."""
+
+    def __init__(self, raw, errors, **options):
+        self._errors = errors
+        self._raw = raw
+        codecs.register_error("by-repl", self._decoded)
+        super().__init__(_SharedBuffer(raw), errors="by-repl", **options)
+
+    def _decoded(self, error):
+        is_for_session = self._raw.is_read_by_session()
+        return codecs.lookup_error("surrogateescape" if is_for_session else self._errors)(error)
+
+    def reconfigure(self, *, encoding=None, errors=None, **options):
+        if encoding is None and errors is None:
+            super().reconfigure(**options)
+            return
+        # as python has it for an encoding named alone
+        errors = "strict" if errors is None else errors
+        codecs.lookup_error(errors)
+        super().reconfigure(encoding=encoding, errors="by-repl", **options)
+        self._errors = errors
 
     @property
     def errors(self):
-        return self._stdin.errors
-
-    @property
-    def newlines(self):
-        return self._stdin.newlines
-
-    def __getattr__(self, name):
-        return getattr(self._stdin, name)
+        return self._errors
 
 
-class _ProgramStdinBuffer(io.BufferedIOBase):
-    """`sys.stdin.buffer` for the program, saying it reads as `_ProgramStdin` does."""
-
-    def __init__(self, buffer, session):
-        self._inner = buffer
-        self._session = session
-
-    def _reading(self):
-        self._session.event({"reading": "program"})
-
-    def read(self, size=-1):
-        self._reading()
-        return self._inner.read(size)
-
-    def read1(self, size=-1):
-        self._reading()
-        return self._inner.read1(size)
-
-    def readinto(self, buffer):
-        self._reading()
-        return self._inner.readinto(buffer)
-
-    def readinto1(self, buffer):
-        self._reading()
-        return self._inner.readinto1(buffer)
-
-    def readline(self, size=-1):
-        self._reading()
-        return self._inner.readline(size)
-
-    def readable(self):
-        return True
-
-    def fileno(self):
-        return self._inner.fileno()
-
-    def isatty(self):
-        return self._inner.isatty()
-
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
+def _stdin():
+    """Standard input as the session and the program both read it. A file is never waited for, and
+    a terminal is read as python reads one unless an editor listens for when the program does."""
+    stdin = sys.stdin
+    if _EVENTS:
+        # an editor writes utf-8, whatever the machine python runs on takes a user to type
+        stdin.reconfigure(encoding="utf-8", errors=stdin.errors)
+    if stdin.seekable() or (_INTERACTIVE and not _EVENTS):
+        return stdin
+    lines = _SharedText(
+        _Stdin(stdin),
+        stdin.errors,
+        encoding=stdin.encoding,
+        # as python opens its own
+        newline=None if sys.platform == "win32" else "\n",
+    )
+    lines.mode = "r"
+    return lines
 
 
-def _read(prompt):
+_STDIN = sys.stdin = sys.__stdin__ = _stdin()
+# what reads `_STDIN`, where that is not python's own
+_RAW_STDIN = _STDIN.buffer.raw if isinstance(_STDIN, _SharedText) else None
+
+
+class _Session:
+    """The connection to `by repl`, which says whether an input is whole and what it runs as."""
+
+    def __init__(self):
+        port = int(os.environ.pop("BY_REPL_PORT"))
+        token = os.environ.pop("BY_REPL_TOKEN")
+        self._socket = socket.create_connection(("127.0.0.1", port))
+        self._reader = self._socket.makefile("r", encoding="utf-8", newline="\n")
+        # a thread of the program's can read standard input while the main thread talks to
+        # `by repl`, and each message goes whole
+        self._lock = threading.Lock()
+        # the event that the last input has finished, until the editor has been told
+        self._finished = None
+        # the start of an input, read along with the end of the one before it
+        self.next_line = None
+        # alone on its line, which is all `by repl` reads of a connection before it is the token
+        self._socket.sendall((token + "\n").encode("ascii"))
+
+    def _send(self, message):
+        data = (json.dumps(message) + "\n").encode("utf-8")
+        with self._lock:
+            self._socket.sendall(data)
+
+    def tell(self, message):
+        with _HoldingCtrlC():
+            self._send(message)
+
+    def ask(self, message):
+        self.tell(message)
+        line = self._reader.readline()
+        if not line:
+            raise EOFError
+        return json.loads(line)
+
+    def event(self, event):
+        """Tell the editor `event`, after what has been printed so far: it is in the pipes
+        before the event is sent."""
+        if not _EVENTS:
+            return
+        _flush()
+        self.tell({"event": event})
+
+    def finishes(self, number, ran):
+        """What `finish` says of input `number`: whether it `ran`. The module the session starts
+        in, input 0, is no input of the editor's."""
+        if number:
+            self._finished = {"finished": number, "ran": ran}
+
+    def does_not_run(self, text, framed):
+        """Number `text`, an input that `by repl` is not asked about, and which came `framed` or
+        not."""
+        if not _is_text(text):
+            # half a surrogate pair is no text in json either
+            text = "".join(
+                "\N{REPLACEMENT CHARACTER}" if "\ud800" <= character <= "\udfff" else character
+                for character in text
+            )
+        self.finishes(self.ask({"dropped": text, "framed": framed})["input"], False)
+
+    def finish(self):
+        """Tell the editor that the last input has finished, if it has not been told."""
+        if self._finished is not None and _EVENTS:
+            # a ctrl-c that this lets through leaves the event to be told
+            _flush()
+            finished, self._finished = self._finished, None
+            self.tell({"event": finished})
+
+
+def _say_interrupted():
+    sys.stderr.write("\nKeyboardInterrupt\n")
+
+
+def _flush():
+    # each can be an object of the program's
+    for stream in (sys.stdout, sys.stderr):
+        _CTRL_C.let_through(stream.flush)
+
+
+def _read(prompt, purpose):
+    """The next line, which an editor is told that `purpose` waits for once it has to be."""
     # what the last input printed is out before anything else is read, as it is on a terminal,
     # wherever the streams go
-    sys.stdout.flush()
-    sys.stderr.flush()
+    _flush()
+    if _INTERACTIVE and _RAW_STDIN is None:
+        return _CTRL_C.let_through(input, prompt) + "\n"
+    if _TYPED:
+        return _RAW_STDIN.typed(purpose, prompt) + "\n"
     if _INTERACTIVE:
-        return input(prompt) + "\n"
-    line = _STDIN.readline()
+        sys.stdout.write(prompt)
+        _flush()
+    if _RAW_STDIN is None:
+        line = _STDIN.readline()
+    else:
+        line = _RAW_STDIN.for_session(purpose, _STDIN.readline)
     if not line:
         raise EOFError
     return line
 
 
+def _is_text(text):
+    """Whether `text` holds none of what python reads bytes that are no text as."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _read_input(session):
-    """The next input: lines until `by repl` says they are whole, or a framed block."""
-    session.event({"reading": "input"})
-    line = _read(">>> ")
+    """The next input, and whether it came framed: a framed block, or lines until `by repl` says
+    they are whole."""
+    # one that arrived since the last input is not about this one, which can be here already
+    _CTRL_C.check()
+    line, session.next_line = session.next_line or _read(">>> ", "input"), None
     if line.startswith(_PASTE_START):
-        text = line[len(_PASTE_START):]
-        while _PASTE_END not in text:
-            text += _read("")
-        return text[: text.index(_PASTE_END)]
-    text = line
-    while session.ask({"status": text})["status"] == "incomplete":
-        session.event({"reading": "continuation"})
-        text += _read("... ")
-    return text
+        return _read_framed(session, line), True
+    text = ""
+    while True:
+        line, another, rest = line.partition(_PASTE_START)
+        text += line
+        if another:
+            # an input of its own, so there is no more of this one
+            session.next_line = another + rest
+            return text, False
+        if not _is_text(text):
+            return text, False
+        status = session.ask({"status": text})["status"]
+        _CTRL_C.check()
+        if status != "incomplete":
+            return text, False
+        line = _read("... ", "continuation")
+
+
+def _read_framed(session, line):
+    """The framed block that starts with `line`. A ctrl-c drops it whole, and nothing is left to
+    run: what has yet to arrive of it is read, as far as its end, or the start of another block
+    for one that is never sent the end of. It is an input that did not run all the same, unless it
+    is blank, which is known no earlier than what it holds is."""
+    text, line = "", line[len(_PASTE_START):]
+    dropped = said = False
+    while True:
+        try:
+            if line is None:
+                line = _read("", None)
+            _CTRL_C.check()
+        except KeyboardInterrupt:
+            dropped = True
+        another = ""
+        if dropped:
+            line, another, rest = (line or "").partition(_PASTE_START)
+        line, ended, after = line.partition(_PASTE_END)
+        text += line
+        line = None
+        if not another:
+            _, another, rest = after.partition(_PASTE_START)
+        if another:
+            session.next_line = another + rest
+        ended = ended or another
+        if dropped and not said and (text.strip() or ended):
+            if text.strip():
+                session.does_not_run(text, framed=True)
+            _say_interrupted()
+            said = True
+        if ended:
+            return "" if dropped else text
 
 
 def _codes(reply, text, filename):
@@ -3218,29 +3714,36 @@ def _codes(reply, text, filename):
 def _execute(session, namespace, number, codes):
     """Run `codes`, input `number`'s, which is part of the session from the moment it starts,
     whatever it raises."""
+    session.finishes(number, True)
+    session.tell({"ran": number})
     try:
-        session.tell({"ran": number})
         for code in codes:
-            exec(code, namespace)
+            _CTRL_C.let_through(exec, code, namespace)
     except SystemExit:
         raise
     except BaseException:
-        sys.stderr.write(_by_runner.format_exception(*sys.exc_info()))
+        try:
+            _CTRL_C.let_through(_report, *sys.exc_info())
+        except KeyboardInterrupt:
+            _say_interrupted()
 
 
-def _run(session, namespace, text):
-    """Run `text`, an input: the number it was given, and whether it ran, which makes it part
-    of the session whatever it raised."""
-    try:
-        reply = session.ask({"run": text})
-    except _Interrupted as interrupted:
-        # as python's repl drops an input interrupted while it compiles
-        sys.stderr.write("\nKeyboardInterrupt\n")
-        return interrupted.reply["input"], False
+def _report(kind, error, traceback):
+    # the program's own code says what its exceptions are, and can be what standard error is
+    sys.stderr.write(_by_runner.format_exception(kind, error, traceback))
+
+
+def _run(session, namespace, text, framed):
+    """Run `text`, an input, which came `framed` or not. Whether it ran, which makes it part of the
+    session whatever it raised, is what the session tells the editor once it has finished."""
+    reply = session.ask({"run": text, "framed": framed})
     number = reply["input"]
+    session.finishes(number, False)
+    # as python's repl drops an input interrupted while it compiles
+    _CTRL_C.check()
     if "python" not in reply:
         # refused: `by repl` has said why
-        return number, False
+        return
     filename = f"<by-input-{number}>"
     # what a traceback quotes for a line of the input, for as long as the session lasts
     linecache.cache[filename] = (len(text), None, text.splitlines(True), filename)
@@ -3249,12 +3752,9 @@ def _run(session, namespace, text):
     except Exception:
         sys.stderr.write("error: the python this input was transpiled to does not compile:\n")
         sys.stderr.write(_by_runner.format_exception(*sys.exc_info()))
-        return number, False
-    except KeyboardInterrupt:
-        sys.stderr.write("\nKeyboardInterrupt\n")
-        return number, False
+        return
+    _CTRL_C.check()
     _execute(session, namespace, number, codes)
-    return number, True
 
 
 def _start_in(session, main_module, start):
@@ -3274,7 +3774,8 @@ def _start_in(session, main_module, start):
             )
             package = spec = None
         else:
-            _, spec = _by_runner._entry_spec(start["module"])
+            # which imports the packages it is in
+            _, spec = _CTRL_C.let_through(_by_runner._entry_spec, start["module"])
             loader, package = spec.loader, spec.parent
         codes = _codes(start, start["text"], by_path)
     except Exception:
@@ -3293,10 +3794,24 @@ def _start_in(session, main_module, start):
     main_module.__loader__ = loader
     main_module.__package__ = package
     main_module.__spec__ = spec
+    _CTRL_C.check()
     _execute(session, main_module.__dict__, start["input"], codes)
 
 
 def main():
+    _CTRL_C.hold()
+    try:
+        _session()
+    finally:
+        # before 3.14, python ends as one that was interrupted does once a ctrl-c was raised inside
+        # an `exec` or `eval` of a string, as a `namedtuple` makes, though the session went on.
+        # it forgets that as it runs another
+        eval("None")
+        # what the program leaves to run as python ends is interrupted as it is without a session
+        _CTRL_C.release()
+
+
+def _session():
     session = _Session()
     sys.meta_path.insert(0, _by_runner._ByFinder())
     sys.excepthook = _by_runner._excepthook
@@ -3308,14 +3823,19 @@ def main():
     main_module = _by_runner._script_main(_SCRIPT_NAMES)
     sys.modules["__main__"] = main_module
     namespace = main_module.__dict__
-    if session.events:
-        sys.stdin = _ProgramStdin(_STDIN, session)
+    if _RAW_STDIN is not None:
+        _RAW_STDIN.say = lambda purpose, again: session.event(
+            {"reading": purpose, "again": True} if again else {"reading": purpose}
+        )
     try:
         start = session.ask({"start": True})
+        _CTRL_C.check()
         if "module" in start or "script" in start:
             _start_in(session, main_module, start)
     except KeyboardInterrupt:
-        sys.stderr.write("\nKeyboardInterrupt\n")
+        # there is no session yet for it to go on in: the module it starts in has not run
+        _say_interrupted()
+        raise SystemExit(128 + signal.SIGINT) from None
     except EOFError:
         return
     if _INTERACTIVE:
@@ -3325,18 +3845,35 @@ def main():
             pass
     while True:
         try:
-            text = _read_input(session)
+            _inputs(session, namespace)
+            return
+        except KeyboardInterrupt:
+            # a second one, that arrived before the first was dealt with and is dealt with as it is
+            pass
+
+
+def _inputs(session, namespace):
+    """Read inputs and run them, until there are no more."""
+    while True:
+        try:
+            _CTRL_C.hold()
+            session.finish()
+            text, framed = _read_input(session)
             if not text.strip():
                 continue
-            number, ran = _run(session, namespace, text)
-            session.event({"finished": number, "ran": ran})
+            if not _is_text(text):
+                session.does_not_run(text, framed)
+                sys.stderr.write(f"error: the input is no text in {_STDIN.encoding}\n")
+                continue
+            _run(session, namespace, text, framed)
         except EOFError:
             # the end of the session's input, or `by repl` has gone, and with it the session
             if _INTERACTIVE:
                 sys.stdout.write("\n")
             return
         except KeyboardInterrupt:
-            sys.stderr.write("\nKeyboardInterrupt\n")
+            _CTRL_C.hold()
+            _say_interrupted()
 
 
 if __name__ == "__main__":
@@ -13491,8 +14028,16 @@ mod tests {
     // the staging half of what these used to exercise lives in `by_stage` now,
     // because the language server needs the same answers and cannot depend on this
     // crate — and so do the tests for it
+    #[cfg(unix)]
+    use super::{CheckedAgainst, Interpreter, Probed, RunEnvironment, UserPackages};
     use crate::ExitStatus;
     use by_transforms::config::Config;
+    #[cfg(unix)]
+    use by_transforms::config::PythonVersion;
+    #[cfg(unix)]
+    use ruff_db::system::SystemPathBuf;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
 
     /// every module of by's own a program run in place imports by name is one `by build` and
@@ -13518,6 +14063,156 @@ mod tests {
                 "{file}"
             );
         }
+    }
+
+    /// a python of a prefix that has several is the one a program is checked against, also where it
+    /// is run by a link from outside the prefix. one of another environment is not taken for it, nor
+    /// is the place of the user's own packages, which a python built into it has for its own
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_one_python_of_several_is_checked_against_as_that_one() -> anyhow::Result<()> {
+        let directory = tempfile::TempDir::new()?;
+        let root = SystemPathBuf::from_path_buf(dunce::canonicalize(directory.path())?)
+            .map_err(|path| anyhow::anyhow!("{} is no text", path.display()))?;
+        for name in ["python3.12", "python3.13"] {
+            for prefix in ["usr", "other"] {
+                std::fs::create_dir_all(root.join(format!("{prefix}/lib/{name}/site-packages")))?;
+                std::fs::create_dir_all(root.join(format!("{prefix}/bin")))?;
+                let python = root.join(format!("{prefix}/bin/{name}"));
+                std::fs::write(&python, "")?;
+                std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        for directory in ["links", "home/bin", "home/lib/python3.12/site-packages"] {
+            std::fs::create_dir_all(root.join(directory))?;
+        }
+        for (link, to) in [
+            ("links/inside", "usr/bin/python3.12"),
+            ("links/outside", "other/bin/python3.12"),
+            ("home/bin/python3.12", "usr/bin/python3.12"),
+        ] {
+            std::os::unix::fs::symlink(root.join(to), root.join(link))?;
+        }
+
+        for (named, prefix, user, checked_against) in [
+            ("usr/bin/python3.12", "usr", "home", "usr/bin/python3.12"),
+            ("links/inside", "usr", "home", "usr/bin/python3.12"),
+            ("links/outside", "usr", "home", "usr"),
+            ("home/bin/python3.12", "usr", "home", "usr/bin/python3.12"),
+            (
+                "other/bin/python3.12",
+                "other",
+                "other",
+                "other/bin/python3.12",
+            ),
+        ] {
+            let path = root.join(named);
+            let user_site = root.join(user).join("lib/python3.12/site-packages");
+            // a python need not know its executable, nor have the packages of its user on
+            for (executable, is_user_site_enabled) in [
+                (Some(path.as_std_path().to_path_buf()), true),
+                (Some(path.as_std_path().to_path_buf()), false),
+                (None, true),
+                (None, false),
+            ] {
+                let environment = RunEnvironment {
+                    interpreter: Interpreter {
+                        path: path.to_string(),
+                        origin: String::new(),
+                        is_unknown_to_checker: true,
+                        is_from_path: false,
+                    },
+                    probe: Ok(Probed {
+                        version: PythonVersion::PY312,
+                        prefix: root.join(prefix),
+                        executable,
+                        user_site: Some(user_site.clone()),
+                        is_user_site_enabled,
+                        path: vec![
+                            user_site.clone(),
+                            root.join(prefix).join("lib/python3.12/site-packages"),
+                        ],
+                    }),
+                };
+                assert_eq!(
+                    environment.checked_against(),
+                    Some(CheckedAgainst {
+                        environment: root.join(checked_against),
+                        user_packages: is_user_site_enabled.then(|| UserPackages {
+                            directory: user_site.clone(),
+                            after: Vec::new(),
+                        }),
+                    }),
+                    "{named}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// the packages of a python's user are searched only where the python says it searches them for
+    /// its user, in its order: after those of a virtual environment, and before those of the python
+    /// it is of
+    #[cfg(unix)]
+    #[test]
+    fn a_user_s_packages_are_searched_where_python_searches_them() -> anyhow::Result<()> {
+        let directory = tempfile::TempDir::new()?;
+        let root = SystemPathBuf::from_path_buf(dunce::canonicalize(directory.path())?)
+            .map_err(|path| anyhow::anyhow!("{} is no text", path.display()))?;
+        let packages = |prefix: &str| root.join(prefix).join("lib/python3.12/site-packages");
+        let [venv, user, own, gone] = ["venv", "user", "usr", "gone"].map(packages);
+        for packages in [&venv, &user, &own] {
+            std::fs::create_dir_all(packages)?;
+        }
+        std::fs::create_dir_all(root.join("venv/bin"))?;
+        std::fs::create_dir_all(root.join("usr/bin"))?;
+        std::fs::write(root.join("venv/bin/python3"), "")?;
+        std::fs::write(
+            root.join("venv/pyvenv.cfg"),
+            format!(
+                "home = {}\ninclude-system-site-packages = true\nversion = 3.12.1\n",
+                root.join("usr/bin")
+            ),
+        )?;
+
+        let searched_after = |user_site: &str, is_enabled: bool, path: &[&SystemPathBuf]| {
+            let environment = RunEnvironment {
+                interpreter: Interpreter {
+                    path: root.join("venv/bin/python3").to_string(),
+                    origin: String::new(),
+                    is_unknown_to_checker: true,
+                    is_from_path: false,
+                },
+                probe: Ok(Probed {
+                    version: PythonVersion::PY312,
+                    prefix: root.join("venv"),
+                    executable: None,
+                    user_site: Some(SystemPathBuf::from(user_site)),
+                    is_user_site_enabled: is_enabled,
+                    path: path.iter().copied().cloned().collect(),
+                }),
+            };
+            let user_packages = environment.checked_against()?.user_packages?;
+            Some((user_packages.directory, user_packages.after))
+        };
+        assert_eq!(
+            searched_after(user.as_str(), true, &[&venv, &user, &own]),
+            Some((user.clone(), vec![venv.clone()]))
+        );
+        assert_eq!(
+            searched_after(user.as_str(), true, &[&user, &venv, &own]),
+            Some((user.clone(), Vec::new()))
+        );
+        assert_eq!(searched_after(user.as_str(), true, &[&venv, &own]), None);
+        assert_eq!(
+            searched_after(gone.as_str(), true, &[&venv, &gone, &own]),
+            None
+        );
+        // on `sys.path` for another reason, such as a `PYTHONPATH` that names it
+        assert_eq!(searched_after(user.as_str(), false, &[&user, &venv]), None);
+        // `USER_SITE` can be set to anything
+        assert_eq!(searched_after("42", true, &[&venv, &user, &own]), None);
+        Ok(())
     }
 
     /// a compiled module carries its name into every type it emits, and cpython
