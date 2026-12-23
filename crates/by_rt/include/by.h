@@ -10092,8 +10092,8 @@ static inline int By_RemapTwinsInClass(PyObject *cls, const By_Twins *twins) {
         return 0;
     }
     keys = PyMapping_Keys(dict);
-    Py_DECREF(dict);
     if (keys == NULL) {
+        Py_DECREF(dict);
         PyErr_Clear();
         return 0;
     }
@@ -10110,12 +10110,23 @@ static inline int By_RemapTwinsInClass(PyObject *cls, const By_Twins *twins) {
          * staleness one step along, and rebinding the name answers it. `By_StandsFor` says
          * which values that is */
         stands = By_StandsFor(value, twins);
-        if (stands != NULL && stands != value && PyObject_SetAttr(cls, key, stands) < 0) {
-            PyErr_Clear();
+        if (stands != NULL && stands != value) {
+            /* a `staticmethod` hands back what it holds, so the read above went through it.
+             * what takes the twin's place is held the same way, or an instance would bind it */
+            PyObject *entry = PyObject_GetItem(dict, key);
+            PyObject *held = entry != NULL && Py_IS_TYPE(entry, &PyStaticMethod_Type)
+                                 ? PyStaticMethod_New(stands)
+                                 : By_NewRef(stands);
+            if (entry == NULL || held == NULL || PyObject_SetAttr(cls, key, held) < 0) {
+                PyErr_Clear();
+            }
+            Py_XDECREF(held);
+            Py_XDECREF(entry);
         }
         Py_DECREF(value);
     }
     Py_DECREF(keys);
+    Py_DECREF(dict);
     return 0;
 }
 

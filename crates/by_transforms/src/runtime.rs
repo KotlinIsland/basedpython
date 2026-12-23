@@ -123,6 +123,8 @@ helpers! {
     NO_CASE_MATCHED = "_by_no_case_matched",
     LOOP_BIND = "_by_loop_bind",
     STATIC_PROPERTY = "_by_static_property",
+    NOBIND_MEMBERS = "_by_nobind_members",
+    NOBIND_CLASS = "_by_nobind_class",
     OPTIONAL = "Optional",
     FORCE_UNWRAP = "_force_unwrap",
     MAIN_ARGS = "_by_main_args",

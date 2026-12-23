@@ -54,7 +54,9 @@ use crate::{
         infer::original_class_type,
         inferred_declaration,
         known_instance::{DeprecatedInstance, FieldInstance},
-        member::{Member, class_member, class_member_with_symbol},
+        member::{
+            Member, class_member, class_member_with_symbol, inherited_class_body_declaration,
+        },
         mro::{Mro, MroIterator},
         required_init::is_bound_by_required_init,
         signatures::CallableSignature,
@@ -1927,8 +1929,81 @@ impl<'db> StaticClassLiteral<'db> {
         env: &ProgramEnvironment<'db>,
         name: &str,
         policy: MemberLookupPolicy,
-        mro_iter: impl Iterator<Item = ClassBase<'db>>,
+        mro_iter: impl Iterator<Item = ClassBase<'db>> + Clone,
     ) -> PlaceAndQualifiers<'db> {
+        /// basedpython: whether a value of a `Callable` type found under `name` is read as a
+        /// function is, which is made a method of the instance it is read through.
+        ///
+        /// Python code says so of a dunder alone. A class body in a `.by` file keeps such a value
+        /// from binding as it runs, so an attribute it declares reads as its type says. One it
+        /// binds without a type of its own is read as what it overrides is: `m = make()` is a
+        /// method where the base has `def m(self)`.
+        fn binds_as_a_function<'d>(
+            db: &'d dyn Db,
+            env: &ProgramEnvironment<'d>,
+            mro: impl Iterator<Item = ClassBase<'d>>,
+            name: &str,
+        ) -> bool {
+            // a stub describes a class python runs as it is, whichever language it is written in
+            let is_basedpython = |class: ClassType<'d>| {
+                class.static_class_literal(db).is_some_and(|class| {
+                    let source_type = class.file(db).source_type(db);
+                    source_type.is_basedpython() && !source_type.is_stub()
+                })
+            };
+            let own_place = |class: ClassType<'d>| match class
+                .own_class_member(db, env, None, name)
+                .inner
+                .place
+            {
+                Place::Defined(place) => Some(place),
+                Place::Undefined => None,
+            };
+            // a binding without a type of its own takes the annotation of a base as its declared type
+            let declares = |class: ClassType<'d>, place: DefinedPlace<'d>| {
+                place.origin.is_declared()
+                    && class.static_class_literal(db).is_none_or(|class| {
+                        let scope = class.body_scope(db);
+                        place_table(db, scope).symbol_id(name).is_none_or(|symbol| {
+                            inherited_class_body_declaration(db, scope, symbol).is_none()
+                        })
+                    })
+            };
+            let is_dunder = name.starts_with("__") && name.ends_with("__");
+
+            let Some((holder, held)) = mro
+                .filter_map(ClassBase::into_class)
+                .find_map(|class| Some((class, own_place(class)?)))
+            else {
+                return false;
+            };
+            if !is_basedpython(holder) {
+                return is_dunder;
+            }
+            if declares(holder, held) {
+                return false;
+            }
+            // the body ran knowing the bases of its own class, and nothing of what a subclass
+            // puts beside it
+            for class in holder
+                .iter_mro(db)
+                .skip(1)
+                .filter_map(ClassBase::into_class)
+            {
+                let Some(overridden) = own_place(class) else {
+                    continue;
+                };
+                if overridden.ty.is_bound_as_a_function(db) || (is_dunder && !is_basedpython(class))
+                {
+                    return true;
+                }
+                if declares(class, overridden) {
+                    return false;
+                }
+            }
+            false
+        }
+
         fn into_function_like_callable<'d>(
             db: &'d dyn Db,
             env: &ProgramEnvironment<'d>,
@@ -1947,6 +2022,15 @@ impl<'db> StaticClassLiteral<'db> {
                 Type::Intersection(intersection) => intersection.map_positive(db, env, |element| {
                     into_function_like_callable(db, env, *element)
                 }),
+                Type::TypeAlias(alias) => {
+                    let value = alias.value_type(db);
+                    let function_like = into_function_like_callable(db, env, value);
+                    if function_like == value {
+                        ty
+                    } else {
+                        function_like
+                    }
+                }
                 _ => ty,
             }
         }
@@ -1956,6 +2040,7 @@ impl<'db> StaticClassLiteral<'db> {
         } else {
             None
         };
+        let mro = mro_iter.clone();
         let result = MroLookup::new(db, env, mro_iter).class_member(
             name,
             policy,
@@ -1977,8 +2062,9 @@ impl<'db> StaticClassLiteral<'db> {
 
         // We generally treat dunder attributes with `Callable` types as function-like callables.
         // See `callables_as_descriptors.md` for more details.
-        if name.starts_with("__") && name.ends_with("__") {
-            member = member.map_type(|ty| into_function_like_callable(db, env, ty));
+        let function_like = member.map_type(|ty| into_function_like_callable(db, env, ty));
+        if function_like != member && binds_as_a_function(db, env, mro, name) {
+            member = function_like;
         }
 
         member

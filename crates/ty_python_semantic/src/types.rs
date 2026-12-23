@@ -312,6 +312,7 @@ pub(crate) mod type_fn;
 mod type_form;
 mod typed_dict;
 mod typevar;
+pub mod unbound_members;
 pub(crate) mod underscore_names;
 mod union_type_instance;
 mod unpacker;

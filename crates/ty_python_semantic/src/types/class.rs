@@ -911,7 +911,7 @@ impl<'db> ClassLiteral<'db> {
         env: &ProgramEnvironment<'db>,
         name: &str,
         policy: MemberLookupPolicy,
-        mro_iter: impl Iterator<Item = ClassBase<'db>>,
+        mro_iter: impl Iterator<Item = ClassBase<'db>> + Clone,
     ) -> PlaceAndQualifiers<'db> {
         match self {
             Self::Static(class) => class.class_member_from_mro(db, env, name, policy, mro_iter),

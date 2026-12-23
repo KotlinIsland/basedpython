@@ -968,6 +968,13 @@ pub(crate) trait TypeInfo {
         ty_python_semantic::ParametricIsPlan,
     )>;
 
+    /// the names `class`'s body binds whose value must be kept from binding the instance it is
+    /// read through
+    fn unbound_class_members(&self, class: &StmtClassDef) -> Vec<ruff_python_ast::name::Name>;
+
+    /// whether writing `target` puts a value in a class where it must be kept from binding
+    fn writes_unbound_class_member(&self, target: &ruff_python_ast::ExprAttribute) -> bool;
+
     /// every runtime soundness check `suite` makes under `positions` — the checker's one
     /// answer, which the native backend reads as well
     fn soundness_sites<'ast>(
@@ -2004,6 +2011,14 @@ impl TypeInfo for LoweringModel<'_> {
         ty_python_semantic::ParametricIsPlan,
     )> {
         SemanticModel::operand_guard(self, function)
+    }
+
+    fn unbound_class_members(&self, class: &StmtClassDef) -> Vec<ruff_python_ast::name::Name> {
+        ty_python_semantic::types::unbound_members::unbound_class_members(self, class)
+    }
+
+    fn writes_unbound_class_member(&self, target: &ruff_python_ast::ExprAttribute) -> bool {
+        ty_python_semantic::types::unbound_members::writes_unbound_class_member(self, target)
     }
 
     fn soundness_sites<'ast>(

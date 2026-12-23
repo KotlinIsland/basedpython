@@ -12,6 +12,8 @@
 //!   `_by_variance(1)(Sequence)` → `Sequence`, and `@_by_variance(1)` is dropped
 //!   (`crate::transforms::runtime_variance`), leaving a parameter written `in`, `out` or `in out`
 //!   where the checker wouldn't read the same variance off the class
+//!   `_by_nobind_class(A).a = f` → `A.a = f`, and `@_by_nobind_members("a")` is dropped
+//!   (`crate::transforms::unbound_members`)
 //! - `class P(_ByProtocol)` → `protocol P`, and `class Q(P, _ByProtocol)` → `protocol Q(P)`
 //!   (`crate::transforms::protocol_base`)
 //! - `@_by_abstract` over `@abstractmethod` → `abstract def` (`crate::transforms::modifiers`).
@@ -57,7 +59,7 @@ use crate::transforms::repeated_underscore::CodeNames;
 use crate::transforms::source_util::{line_past_end, line_start};
 use crate::type_info::TypeInfo;
 
-const REVERSED: [Helper; 16] = [
+const REVERSED: [Helper; 18] = [
     runtime::ABSTRACT,
     runtime::PROTOCOL,
     runtime::TOLD,
@@ -74,6 +76,8 @@ const REVERSED: [Helper; 16] = [
     runtime::INT_RANGE,
     runtime::LITERAL_RANGE,
     runtime::OVERLOADED,
+    runtime::NOBIND_MEMBERS,
+    runtime::NOBIND_CLASS,
 ];
 
 /// what an expression's replacement has to bind tighter than, to stay the same expression
@@ -797,6 +801,33 @@ impl<'src> RuntimeHelpersReverse<'src> {
         ))
     }
 
+    /// whether `expr` calls the runtime's `_by_nobind_members`, which is what finishes a class
+    fn is_finishing_call(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Call(call) if matches!(
+            call.func.as_ref(),
+            Expr::Name(name)
+                if self.reads_helper(name.id.as_str()) == Some(runtime::NOBIND_MEMBERS)
+        ))
+    }
+
+    /// `_by_nobind_class(target)` → `target`, which an attribute is read of
+    fn written_class(&mut self, call: &ExprCall) -> bool {
+        let spans = self.argument_spans(call);
+        let ([class], [span]) = (&*call.arguments.args, &*spans) else {
+            return false;
+        };
+        let least = OperatorPrecedence::CallAttribute;
+        let needed = *span == class.range() && OperatorPrecedence::from_expr(class) < least;
+        let (open, close) = self.outer_parentheses(call, needed);
+        if !call.arguments.keywords.is_empty()
+            || !self.respell(call, &spans, &[open.to_owned(), close.to_owned()])
+        {
+            return false;
+        }
+        self.visit_operand(class, Enclosing::Operand(least));
+        true
+    }
+
     /// write the variance `told`, a decorator telling the runtime what `class` varies by, onto
     /// each parameter the checker wouldn't read it off the class's body for
     fn declare_variances(&mut self, class: &ruff_python_ast::StmtClassDef, told: &Expr) {
@@ -968,6 +999,7 @@ impl<'src> RuntimeHelpersReverse<'src> {
             runtime::INT_RANGE => in_type && self.int_range(call),
             runtime::FORWARD => self.forward(call, enclosing),
             runtime::OVERLOADED => self.overloaded(call, enclosing),
+            runtime::NOBIND_CLASS => self.written_class(call),
             _ => false,
         }
     }
@@ -1049,12 +1081,15 @@ impl<'ast> Visitor<'ast> for RuntimeHelpersReverse<'_> {
         if let Stmt::ClassDef(class) = stmt {
             self.reverse_protocol(class);
             for decorator in &class.decorator_list {
-                if self.is_variance_call(&decorator.expression) {
+                let telling = self.is_variance_call(&decorator.expression);
+                if telling || self.is_finishing_call(&decorator.expression) {
                     self.edits
                         .push(Fix::safe_edit(Edit::range_deletion(TextRange::new(
                             line_start(self.source, decorator.start()),
                             line_past_end(self.source, decorator.end()),
                         ))));
+                }
+                if telling {
                     self.declare_variances(class, &decorator.expression);
                 }
             }
@@ -1707,6 +1742,30 @@ mod tests {
     fn a_decorator_of_their_own_called_the_same_stays() {
         let source = "def _by_variance(*codes):\n    return lambda c: c\n@_by_variance(1)\nclass Out[T]:\n    x = 1\n";
         assert_eq!(reverse_transpile(source, &config()).unwrap(), source);
+    }
+
+    #[test]
+    fn a_class_kept_from_binding_round_trips() {
+        let (out, back) = round_trip(indoc! {"
+            def f(x: object) -> None: ...
+            class A:
+                a: (object) -> None = f
+            class B(A): ...
+            def g(c: bool):
+                A.a = f
+                (A if c else B).a = f
+        "});
+        assert!(
+            out.contains("@_by_nobind_members(\"a\")\nclass A:"),
+            "{out}"
+        );
+        assert!(
+            out.contains("(_by_nobind_class(A if c else B)).a = f"),
+            "{out}"
+        );
+        assert!(!back.contains("_by_nobind"), "{back}");
+        assert!(back.contains("    A.a = f\n"), "{back}");
+        assert!(back.contains("    (A if c else B).a = f\n"), "{back}");
     }
 
     #[test]

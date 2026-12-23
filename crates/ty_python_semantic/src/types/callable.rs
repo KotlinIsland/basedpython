@@ -49,6 +49,19 @@ impl<'db> Type<'db> {
         }
     }
 
+    /// basedpython: whether a class attribute of this type is made a method of the instance it is
+    /// read through, as a function is and a `staticmethod` or a `classmethod` is not
+    pub(super) fn is_bound_as_a_function(self, db: &'db dyn Db) -> bool {
+        match self {
+            Type::Union(union) => union
+                .elements(db)
+                .iter()
+                .all(|ty| ty.is_bound_as_a_function(db)),
+            Type::TypeAlias(alias) => alias.value_type(db).is_bound_as_a_function(db),
+            _ => self.function_like_kind(db) == Some(CallableTypeKind::FunctionLike),
+        }
+    }
+
     /// Returns the function exposed by descriptor access or a bound method's `__func__`.
     pub(super) fn underlying_function(self, db: &'db dyn Db) -> Type<'db> {
         match self {

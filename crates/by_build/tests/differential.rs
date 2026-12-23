@@ -29898,6 +29898,40 @@ def install(cls: type) -> type:
 }
 
 #[test]
+fn a_callable_attribute_holds_the_compiled_function_without_binding_it() {
+    // the class is left interpreted, and holds the function in a `staticmethod`. moving the
+    // attribute onto the compiled function read through that and stored the function bare, which
+    // an instance then bound
+    agree_leaving(
+        "nobindtwin",
+        "\
+def greet(name: str) -> str:
+    return f\"hello {name}\"
+
+
+class Button:
+    on_click: (str) -> str = greet
+
+
+def press(button: Button) -> str:
+    return button.on_click(\"world\")
+
+
+def rebind() -> str:
+    Button.on_click = greet
+    return Button().on_click(\"again\")
+",
+        &[
+            "m.press(m.Button())",
+            "m.Button.on_click('class')",
+            "m.Button.on_click is m.greet",
+            "m.rebind()",
+        ],
+        &["Button", "press", "rebind"],
+    );
+}
+
+#[test]
 fn an_interpreted_subclass_instance_no_init_ran_on_has_no_int_field() {
     // an unset `int` field is told apart by a value an allocation does not leave, and the
     // class's own allocator writes it. python gives a class made by `type(...)` the generic

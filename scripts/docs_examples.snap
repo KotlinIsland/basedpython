@@ -66,6 +66,9 @@ features/call-sites.md example 5
     not in the output: _by_site_of_pair = site
     not in the output: return (state(0, site=_by_site_of_pair.at(_by_site_0)), state(1, site=_by_site_of_pair.at(_by_site_1)))
 
+features/callable-attributes.md example 2
+    not in the output: _by_nobind_class(Button).on_click = greet
+
 features/callable.md example 13
   1 error[invalid-implicit-return-in-function-with-stub-body]: def traced[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R: ...
 
@@ -251,15 +254,15 @@ features/destructuring.md example 12
     not in the output: if __by_let_0__ == 0:
     not in the output: del __by_let_0__
 
-features/differences-from-python.md example 6
+features/differences-from-python.md example 7
   1 warning[redundant-return-annotation]: def takes(x: float) -> None: ...
   3 error[invalid-argument-type]: takes(1)   # rejected
 
-features/differences-from-python.md example 7
+features/differences-from-python.md example 8
   1 error[invalid-implicit-return]: def bounded[T: (int, str)](x: T) -> T:
   2 Revealed type: `int`: reveal_type(x[0])  # int
 
-features/differences-from-python.md example 8
+features/differences-from-python.md example 9
   1 error[invalid-implicit-return-in-function-with-stub-body]: def constrained[T in (int, str)](x: T) -> T: ...
 
 features/editor.md example 1

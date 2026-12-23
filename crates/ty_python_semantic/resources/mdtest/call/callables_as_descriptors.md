@@ -433,6 +433,179 @@ class Method:
 Method.__call__.__code__
 ```
 
+## Dunder attributes of a basedpython class
+
+A class body in a `.by` file keeps a value from binding when the type of its attribute says nothing
+about binding. The attribute therefore reads as declared, whatever its name:
+
+`module.by`:
+
+```by
+def negate(value: Number) -> Number:
+    return value
+
+def make_comparison() -> (Number, Number) -> bool:
+    raise NotImplementedError
+
+class Number:
+    __neg__: (Number) -> Number = negate
+    __lt__ = make_comparison()
+
+    def __pos__(self) -> Number:
+        return self
+
+reveal_type(Number().__neg__)  # revealed: (Number) -> Number
+
+# error: [unsupported-operator]
+-Number()
+
+# error: [unsupported-operator]
+Number() < Number()
+
++Number()  # ok
+```
+
+Only the class that holds the value matters, so a Python class still gives its `.by` subclass a
+bound method:
+
+`python_base.py`:
+
+```py
+from typing import Callable
+
+def negate_base(value: "Base") -> "Base":
+    return value
+
+class Base:
+    __neg__: Callable[["Base"], "Base"] = negate_base
+```
+
+`subclass.by`:
+
+```by
+from python_base import Base
+
+class Sub(Base): ...
+
+reveal_type(-Sub())  # revealed: Base
+```
+
+An override that gives no type of its own takes the one of the base, and is read the way the base
+is. Anything that handles a `Base` can then handle it too:
+
+`override.by`:
+
+```by
+from python_base import Base, negate_base
+
+class Override(Base):
+    __neg__ = negate_base
+
+reveal_type(-Override())  # revealed: Base
+```
+
+## Overriding a method with a callable
+
+A binding without a type of its own is read as the class that declares the name reads it, whatever
+the name is, so what replaces a method is a method:
+
+`replaced.by`:
+
+```by
+def describe() -> (object) -> str:
+    return lambda x: "described"
+
+class Button:
+    def press(self) -> str:
+        return "pressed"
+    def __neg__(self) -> str:
+        return "negated"
+    on_click: (object) -> str = describe()
+
+class Labelled(Button):
+    press = describe()
+    __neg__ = describe()
+    on_click = describe()
+    unrelated = describe()
+
+class Derived(Labelled): ...
+
+reveal_type(Labelled().press())  # revealed: str
+reveal_type(Derived().press())  # revealed: str
+reveal_type(-Labelled())  # revealed: str
+reveal_type(Labelled().on_click(1))  # revealed: str
+reveal_type(Labelled().unrelated(1))  # revealed: str
+```
+
+A `let` that names no type declares none either, and an alias of a callable type is that type:
+
+`let.by`:
+
+```by
+type Description = (object) -> str
+
+def describe() -> Description:
+    return lambda x: "described"
+
+class Button:
+    def press(self) -> str:
+        return "pressed"
+
+class Labelled(Button):
+    let press = describe()
+
+reveal_type(Labelled().press())  # revealed: str
+```
+
+What a class overrides is found among its own bases, as those are all its body knows of. Here
+`Mixin` holds a callable, whichever class it is mixed with later:
+
+`mixed.by`:
+
+```by
+def describe() -> (object) -> str:
+    return lambda x: "described"
+
+class Button:
+    def press(self) -> str:
+        return "pressed"
+
+class Mixin:
+    press = describe()
+
+class Mixed(Mixin, Button): ...
+
+reveal_type(Mixed().press(1))  # revealed: str
+```
+
+A `.py` file reads any dunder as a method, so an override of one that it only binds is a method too:
+
+`python_base.py`:
+
+```py
+from collections.abc import Callable
+
+def negate() -> Callable[[object], str]:
+    return lambda x: "negated"
+
+class Number:
+    __neg__ = negate()
+    __pos__: Callable[[object], str] = negate()
+```
+
+`negated.by`:
+
+```by
+from python_base import Number, negate
+
+class Whole(Number):
+    __neg__ = negate()
+    __pos__ = negate()
+
+reveal_type(-Whole())  # revealed: str
+reveal_type(+Whole())  # revealed: str
+```
+
 ## `self`-binding behaviour of function-like `Callable`s
 
 Binding the `self` parameter of a function-like `Callable` creates a new `Callable` that is also

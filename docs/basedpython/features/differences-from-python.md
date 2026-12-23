@@ -54,6 +54,19 @@ python prints `3 3 3`, because the loop has one cell shared by every iteration.
 basedpython prints `1 2 3`. comprehension targets bind the same way. see
 [unique loop bindings](unique-loop-bindings.md)
 
+### a callable in a class attribute isn't made a method
+
+```by
+class Button:
+    on_click: (str) -> str = greet
+
+print(Button().on_click("world"))
+```
+
+python calls `greet(Button(), "world")`, because `greet` happens to be a function; basedpython
+calls `greet("world")`, as the annotation says. a `def` and an attribute with no annotation are
+methods as before. see [callable attributes](callable-attributes.md)
+
 ### imports are lazy by default
 
 every `import` and `from ... import` in a `.by` file is marked lazy, so the

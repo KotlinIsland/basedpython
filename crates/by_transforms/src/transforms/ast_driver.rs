@@ -53,8 +53,8 @@ use super::{
     runtime_union, runtime_variance, sentinel, some_ctor, soundness, statement_expression,
     static_resource, string_tag, super_keyword, symbolic_type_op, synthesized_types,
     template_expression, template_type, top_star, trailing_lambda, tuple_index, type_fn, type_is,
-    type_reification, typed_dict_literal, typed_lambda, typeof_keyword, unique_loop_bindings,
-    unpack, use_site_variance, visibility_rename,
+    type_reification, typed_dict_literal, typed_lambda, typeof_keyword, unbound_members,
+    unique_loop_bindings, unpack, use_site_variance, visibility_rename,
 };
 use crate::Config;
 use crate::columns::Runs;
@@ -2269,6 +2269,7 @@ pub(crate) fn run_against_source<'a>(
         polyfilled,
     );
     let soundness_pass = soundness::SoundnessPass::new(source_ref, written, config);
+    let unbound_members_pass = unbound_members::UnboundMembersPass::new(source_ref);
     let operand_guard_pass =
         operand_guard::OperandGuardPass::new(source_ref, written, &default_markers);
     let checked_cast_pass = checked_cast::CheckedCastPass {
@@ -2447,6 +2448,9 @@ pub(crate) fn run_against_source<'a>(
         // later pass (e.g. coalesce on a wrapped iterable) is claimed and
         // materialized inside the check rather than dropping it
         &soundness_pass,
+        // a class is finished by a decorator above its others, and a class written to is wrapped
+        // where it stands, so everything inside either still composes
+        &unbound_members_pass,
         // a `private` method is reached by its mangled name; the edit replaces
         // the attribute identifier alone, so it composes with any rewrite of the
         // receiver it is read from

@@ -119,6 +119,8 @@ type syntax, and how types are interpreted
 
 - [tuple type literals](tuple-types.md)
 - [callable arrow syntax](callable.md)
+- [callable attributes](callable-attributes.md): a class attribute typed as a callable is never
+    turned into a method
 - [implicit receivers (`int.() -> str`)](implicit-receivers.md)
 - [intersection, union and negation types](type-operators.md): `A & B`, `A or B` and `not T`
 - [unsafe unions](unsafe-union.md)

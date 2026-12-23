@@ -990,6 +990,67 @@ _by_function_type = type(_by_positional_names)
 _by_cell_type = type((lambda _x: lambda: _x)(None).__closure__[0])
 
 
+# what a class holds for an attribute typed as reading back the value itself: where the
+# value has a `__get__` that would answer something else, such as a function's, a
+# `staticmethod` hands it back to an instance and to the class alike. what can't be called
+# is how the class stores the attribute, as a slot is, and not its value
+def _by_nobind(value):
+    import functools
+    if isinstance(value, staticmethod) or not callable(value):
+        return value
+    # `partial` binds from python 3.14, and 3.13 warns that it will
+    if hasattr(type(value), "__get__") or isinstance(value, functools.partial):
+        return staticmethod(value)
+    return value
+
+
+# the same for the attributes a class body binds, once every other decorator has run: a
+# dataclass takes its defaults out of the class and puts them back. a name the class
+# doesn't hold is one its body didn't reach, or one it keeps elsewhere
+def _by_nobind_members(*names):
+    def finish(cls):
+        if isinstance(cls, type):
+            for name in names:
+                if name in cls.__dict__:
+                    value = cls.__dict__[name]
+                    # python wraps a function of either name as it makes the class
+                    if name in ("__class_getitem__", "__init_subclass__") and isinstance(value, classmethod):
+                        held = _by_nobind(value.__func__)
+                    else:
+                        held = _by_nobind(value)
+                    if held is not value:
+                        type.__setattr__(cls, name, held)
+        return cls
+    return finish
+
+
+# the same for a write to an attribute of a class: it stands in for the class as the
+# target, so the write happens where and as often as the statement makes it. a write to
+# `Box[int]` is one to `Box`, and any other object that turns out not to be a class has
+# nothing bound out of it
+def _by_nobind_class(target):
+    if not isinstance(target, type) and not isinstance(getattr(target, "__origin__", None), type):
+        return target
+    return _ByNoBindClass(target)
+
+
+class _ByNoBindClass:
+    __slots__ = ("_by_target",)
+    def __init__(self, target):
+        object.__setattr__(self, "_by_target", target)
+    def __getattribute__(self, name):
+        return getattr(object.__getattribute__(self, "_by_target"), name)
+    def __setattr__(self, name, value):
+        target = object.__getattribute__(self, "_by_target")
+        for kind in type(target).__mro__:
+            if name in kind.__dict__:
+                # the metaclass takes the write, so the class isn't what holds the value
+                if hasattr(type(kind.__dict__[name]), "__set__"):
+                    return setattr(target, name, value)
+                break
+        setattr(target, name, _by_nobind(value))
+
+
 class _by_static_property:
     def __init__(self, fget):
         self._fget = fget

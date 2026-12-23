@@ -133,6 +133,7 @@ features = [
   { "type system" = [
     { "tuple type literals" = "features/tuple-types.md" },
     { "callable arrow syntax" = "features/callable.md" },
+    { "callable attributes" = "features/callable-attributes.md" },
     { "implicit receivers" = "features/implicit-receivers.md" },
     { "intersection, union and negation types" = "features/type-operators.md" },
     { "unsafe unions" = "features/unsafe-union.md" },

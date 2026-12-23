@@ -2435,20 +2435,38 @@ fn an_annotated_assignment_to_a_slot_dunder_fills_the_slot_too() {
     assert_eq!(
         class_slot_aliases(
             "\
-from typing import Callable
-
-
 def _describe(self) -> str:
     return \"described\"
 
 
 class Tagged:
-    __repr__: Callable[[\"Tagged\"], str] = _describe
+    __repr__: object = _describe
 ",
             "Tagged"
         ),
         [("__repr__".to_string(), false)]
     );
+}
+
+#[test]
+fn a_slot_dunder_annotated_as_a_callable_declines() {
+    // python finds a `staticmethod` under the name, so its slot calls the function without the
+    // instance, where the adapter a compiled class fills the slot with would give it one
+    let declined = declines(
+        "\
+def _describe() -> str:
+    return \"described\"
+
+
+class Tagged:
+    __repr__: () -> str = _describe
+",
+    );
+    let [(name, reason)] = declined.as_slice() else {
+        panic!("{declined:?}");
+    };
+    assert_eq!(name, "Tagged");
+    assert!(reason.contains("_by_nobind_members"), "{reason}");
 }
 
 #[test]
