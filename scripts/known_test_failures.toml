@@ -1,0 +1,8 @@
+# tests that fail for a reason outside this repository on a machine it is developed on, which
+# `scripts/landing.py` lists rather than failing over. one that passes is reported, so that it is
+# taken off: a test that only fails under load does not belong here
+
+[[failure]]
+binary = "ty::by_e2e"
+test = "the_server_runs_a_management_command_of_a_by_project_through_by_run"
+reason = "a homebrew python's prefix is refused as an environment"

@@ -1108,6 +1108,9 @@ jobs:
       # narrowing that is wrong hides a module from every behavioural sweep over the
       # native compiler. nothing in the rust tests runs it
       - run: uv run --no-project --with pytest pytest scripts/native-sweeps/test_headerscope.py
+      # the landing script decides which failed checks and tests a change may land with, and is
+      # only ever run by hand
+      - run: uv run --no-project --with pytest pytest scripts/test_landing.py
       # a sweep over the native compiler that did nothing has to say so, and none runs here
       - run: uv run --no-project --with pytest pytest scripts/native-sweeps/test_sweeplib.py
       - run: uv run --python="${PYTHON_VERSION}" --directory=./python/ruff-ecosystem python -m unittest discover -s tests
