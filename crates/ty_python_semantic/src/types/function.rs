@@ -96,8 +96,8 @@ use crate::types::repeated_underscore::{
     WrittenNames, lower_repeated_underscores, parameter_slots, reads_from_enclosing_scope,
 };
 use crate::types::signatures::{
-    CallableSignature, DeferredAssertions, NarrowingGuard, NarrowingGuardKind, Parameters,
-    ReturnCallableTypeVarScope, Signature, SignatureRaises,
+    CallableSignature, DeferredAssertions, NarrowingGuard, NarrowingGuardKind, Parameter,
+    Parameters, ReturnCallableTypeVarScope, Signature, SignatureRaises,
 };
 use crate::types::stub_implementation::{stub_names_self, stub_return_type, stub_signatures};
 use crate::types::variance::{VarianceInferable, VarianceOrigin, VarianceTerm};
@@ -214,9 +214,9 @@ bitflags! {
         /// have its result used, even where the enclosing class says otherwise
         const MUST_USE_RETURN_VALUE = 1 << 12;
         /// basedpython-ui: the function is decorated with the framework's
-        /// `@composable` — its body is a composition scope. The decorator is
-        /// identity-typed (`[F](fn: F) -> F`), so the function keeps its literal
-        /// type and this flag is the only trace the decorator leaves
+        /// `@composable` — its body is a composition scope. The function keeps its
+        /// literal type, and the keyword parameters the decorator adds are read
+        /// into its signature: see [`OverloadLiteral::composable_signature`]
         const COMPOSABLE = 1 << 13;
         /// basedpython-ui: the function is decorated with the framework's
         /// `@builder` — a widget builder, which emits into the composition being
@@ -1240,6 +1240,43 @@ impl<'db> OverloadLiteral<'db> {
         signature
     }
 
+    /// basedpython-ui: [`Self::signature`] with the keyword parameters `@composable` adds, as
+    /// the function's callers see it
+    ///
+    /// `@composable` is declared `[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context site:
+    /// CallSite) -> R`. applying that would leave a callable type, which has lost the function's
+    /// `once` blocks and its definition, so what it adds is read off the declaration instead and
+    /// the function stays the function it was written as
+    pub(super) fn composable_signature(self, db: &'db dyn Db) -> Signature<'db> {
+        let signature = self.signature(db);
+        let added = self.composable_parameters(db);
+        if added.is_empty() {
+            signature
+        } else {
+            signature.with_keyword_suffix(db, added)
+        }
+    }
+
+    /// basedpython-ui: the keyword parameters `@composable` adds to this function, empty when it
+    /// is not a composable or the decorator adds none
+    pub(super) fn composable_parameters(self, db: &'db dyn Db) -> Vec<Parameter<'db>> {
+        if !self.has_known_decorator(db, FunctionDecorators::COMPOSABLE) {
+            return Vec::new();
+        }
+        let module = parsed_module(db, self.python_file(db)).load(db);
+        let function = self.body_scope(db).node(db).expect_function().node(&module);
+        let decorators = function_known_decorators(db, self.definition(db));
+        function
+            .decorator_list
+            .iter()
+            .filter_map(|decorator| decorators.expression_type(&decorator.expression))
+            .filter_map(Type::as_function_literal)
+            .filter(|decorator| decorator.is_known(db, KnownFunction::BasedpythonUiComposable))
+            .flat_map(|decorator| decorator.signature(db).keyword_parameters_added_to_pack(db))
+            .cloned()
+            .collect()
+    }
+
     /// basedpython: whether a call to this function returns a coroutine of what its body
     /// returns, as an `async def` that is not an asynchronous generator does
     fn returns_coroutine(self, db: &'db dyn Db) -> bool {
@@ -1288,7 +1325,7 @@ impl<'db> OverloadLiteral<'db> {
             Type::Callable(callable) => {
                 Either::Left(callable.signatures(db).overloads.iter().cloned())
             }
-            _ => Either::Right(std::iter::once(self.signature(db))),
+            _ => Either::Right(std::iter::once(self.composable_signature(db))),
         }
     }
 
@@ -2536,7 +2573,7 @@ impl<'db> FunctionLiteral<'db> {
             if let Some(signatures) = implementation.decorator_keyword_signatures(db) {
                 return CallableSignature::from_overloads(signatures);
             }
-            return CallableSignature::single(implementation.signature(db));
+            return CallableSignature::single(implementation.composable_signature(db));
         }
 
         CallableSignature::from_overloads(overloads.iter().enumerate().flat_map(
@@ -2545,7 +2582,7 @@ impl<'db> FunctionLiteral<'db> {
                 if *overload == self.last_definition {
                     Either::Left(std::iter::once(
                         overload
-                            .signature(db)
+                            .composable_signature(db)
                             .with_source_overload_index(Some(source_overload_index)),
                     ))
                 } else {
@@ -2566,7 +2603,7 @@ impl<'db> FunctionLiteral<'db> {
     /// a cross-module dependency directly on the full AST which will lead to cache
     /// over-invalidation.
     fn last_definition_signature(self, db: &'db dyn Db) -> Signature<'db> {
-        self.last_definition.signature(db)
+        self.last_definition.composable_signature(db)
     }
 
     /// Typed externally-visible "raw" signature of the last overload or implementation of this function.
@@ -4210,6 +4247,9 @@ pub enum KnownFunction {
     /// `basedpython_ui.app.compose_test` — composes its `root` block headlessly
     #[strum(serialize = "compose_test")]
     BasedpythonUiComposeTest,
+    /// `basedpython_ui.app.open_window` — composes its `root` block into another window
+    #[strum(serialize = "open_window")]
+    BasedpythonUiOpenWindow,
     /// `functools.total_ordering`
     TotalOrdering,
 
@@ -4362,7 +4402,9 @@ impl KnownFunction {
             | Self::BasedpythonUiDisposableEffect
             | Self::BasedpythonUiSideEffect
             | Self::BasedpythonUiProvide => matches!(module, KnownModule::BasedpythonUiRuntime),
-            Self::BasedpythonUiRunApp | Self::BasedpythonUiComposeTest => {
+            Self::BasedpythonUiRunApp
+            | Self::BasedpythonUiComposeTest
+            | Self::BasedpythonUiOpenWindow => {
                 matches!(module, KnownModule::BasedpythonUiApp)
             }
             Self::PydanticFieldValidator => {
@@ -4529,9 +4571,9 @@ pub(crate) mod tests {
                 | KnownFunction::BasedpythonUiDisposableEffect
                 | KnownFunction::BasedpythonUiSideEffect
                 | KnownFunction::BasedpythonUiProvide => KnownModule::BasedpythonUiRuntime,
-                KnownFunction::BasedpythonUiRunApp | KnownFunction::BasedpythonUiComposeTest => {
-                    KnownModule::BasedpythonUiApp
-                }
+                KnownFunction::BasedpythonUiRunApp
+                | KnownFunction::BasedpythonUiComposeTest
+                | KnownFunction::BasedpythonUiOpenWindow => KnownModule::BasedpythonUiApp,
                 KnownFunction::PytestImportOrSkip => KnownModule::PytestOutcomes,
 
                 KnownFunction::GetattrStatic => KnownModule::Inspect,

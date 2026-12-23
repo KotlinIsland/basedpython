@@ -73,9 +73,10 @@ def show(items: StateList[str], table: StateDict[str, int], total: Derived[float
 
 ## a composable keeps its function type
 
-`@composable` is identity-typed, so a decorated function is still the function it was written as — a
-trailing block, a `once` callback and every other function-literal feature keep working through it.
-The decorator is recognised through the package re-export and through its declaring module alike.
+Where `@composable` is identity-typed, as older releases of the framework declare it, a decorated
+function is still the function it was written as — a trailing block, a `once` callback and every
+other function-literal feature keep working through it. The decorator is recognised through the
+package re-export and through its declaring module alike.
 
 ```toml
 [environment]
@@ -114,4 +115,124 @@ def Row() -> None: ...
 
 reveal_type(Row)  # revealed: def Row()
 
+```
+
+## a composable takes the site it is called from
+
+`@composable` may add keyword parameters to the function it decorates. The function is still the one
+it was written as, with those parameters in its signature, so a `context site: CallSite` is filled
+at each call and a block still binds the composable's `once` parameter.
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/basedpython_ui/__init__.byi`:
+
+```byi
+from .runtime export composable
+from .app export compose_test
+```
+
+`/.venv/<path-to-site-packages>/basedpython_ui/runtime.byi`:
+
+```byi
+def composable[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context site: CallSite) -> R: ...
+```
+
+`/.venv/<path-to-site-packages>/basedpython_ui/app.byi`:
+
+```byi
+def compose_test(root: () -> None) -> None: ...
+```
+
+```by
+from basedpython_ui import composable, compose_test
+
+@composable
+def Counter(label: str, start: int = 0, **options: int): ...
+
+reveal_type(Counter)  # revealed: def Counter(label: str, start: int = 0, *, context site: CallSite, **options: int)
+
+@composable
+def Frame(once content: () -> None):
+    content()
+
+@composable
+def Labelled[T](value: T):
+    let copy: T = value
+
+@composable
+def App():
+    let seen: str
+    Counter("clicks")
+    Counter("clicks", start=1, width=2)
+    Labelled(1)
+    Frame:
+        seen = "set by the block"
+    reveal_type(seen)  # revealed: "set by the block"
+
+# error: [composable-outside-composition]
+App()
+
+compose_test:
+    App()
+
+# a call through a type that takes no site would have none to pass
+# error: [invalid-assignment]
+let root: () -> None = App
+```
+
+## an overloaded composable takes a site in every overload
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/basedpython_ui/runtime.byi`:
+
+```byi
+def composable[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context site: CallSite) -> R: ...
+```
+
+```by
+from typing import overload
+from basedpython_ui.runtime import composable
+
+@overload
+@composable
+def Show(value: int): ...
+@overload
+@composable
+def Show(value: str): ...
+@composable
+def Show(value: int | str): ...
+
+@composable
+def App():
+    Show(1)
+    Show("a")
+```
+
+## a parameter the decorator adds cannot be declared again
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/basedpython_ui/runtime.byi`:
+
+```byi
+def composable[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, context site: CallSite) -> R: ...
+```
+
+```by
+from basedpython_ui.runtime import composable
+
+@composable
+# error: [invalid-argument-type] "`Row` already takes `site`, which `@composable` adds"
+def Row(site: str): ...
 ```

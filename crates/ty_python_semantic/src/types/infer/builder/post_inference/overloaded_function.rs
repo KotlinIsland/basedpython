@@ -493,7 +493,7 @@ fn check_non_generic_overload_implementation_consistency<'db>(
     // generic without there being any type-variable domain to reason about, and skipping on it
     // would silently retire this check for every unannotated implementation
     if implementation
-        .signature(db)
+        .composable_signature(db)
         .without_inferred_parameter_holes(db)
         .is_none()
     {
@@ -504,7 +504,7 @@ fn check_non_generic_overload_implementation_consistency<'db>(
         .iter()
         .map(|overload| {
             overload
-                .signature(db)
+                .composable_signature(db)
                 .without_inferred_parameter_holes(db)
                 .map(|signature| (overload, signature))
         })

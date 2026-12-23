@@ -6081,7 +6081,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             }) => self.visit_coalesce_expression(left, right),
             ast::Expr::Call(_) | ast::Expr::BinOp(_) => {
                 // basedpython-ui: the callee of a `<receiver>.set_root(<root>)`
-                // call is inferred standalone, so the scope of the `root`
+                // or `run_app(<root>)` call is inferred standalone, so the scope of the `root`
                 // argument (a lambda, or a function passed by name) can learn
                 // whom it was handed to without the enclosing scope's inference
                 // — which may itself be waiting on that scope, for a lambda's
@@ -9041,17 +9041,20 @@ struct CurrentStatement<'ast, 'db> {
 
 /// basedpython-ui: whether `func` is spelled like the callee of a call whose
 /// argument's scope must learn whom it was handed to from a standalone
-/// inference of the callee — `<receiver>.set_root(<root>)`, `derived(<compute>)`,
+/// inference of the callee — `<receiver>.set_root(<root>)`, `run_app(<root>)`,
+/// `open_window(<root>)`, `compose_test(<root>)`, `derived(<compute>)`,
 /// `remember(<compute>)`. The shapes are syntactic; the checker resolves what
 /// the callee is when it reads the inference back
 fn is_basedpython_ui_argument_callee(func: &ast::Expr) -> bool {
-    match func {
-        ast::Expr::Attribute(attribute) => {
-            matches!(attribute.attr.as_str(), "set_root" | "derived" | "remember")
-        }
-        ast::Expr::Name(name) => matches!(name.id.as_str(), "derived" | "remember"),
-        _ => false,
-    }
+    let (name, is_attribute) = match func {
+        ast::Expr::Attribute(attribute) => (attribute.attr.as_str(), true),
+        ast::Expr::Name(name) => (name.id.as_str(), false),
+        _ => return false,
+    };
+    matches!(
+        name,
+        "run_app" | "open_window" | "compose_test" | "derived" | "remember"
+    ) || (is_attribute && name == "set_root")
 }
 
 /// put each deferred use of a fluid candidate where its nested scope is created among the uses of

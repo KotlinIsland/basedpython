@@ -65,7 +65,7 @@ use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId};
 use ty_python_core::{ProgramFile, SemanticIndex, semantic_index};
 
 use crate::types::composition::{
-    BlockKind, CompositionOwner, RootEntry, block_kind, composition_of_scope, computation_kind,
+    BlockKind, CompositionOwner, block_kind, composition_of_scope, computation_kind,
 };
 use crate::types::dedicated::basedpython_ui::{ObservableKind, is_composable, observable_kind};
 use crate::types::function::{FunctionDecorators, FunctionLiteral, KnownFunction, OverloadLiteral};
@@ -88,8 +88,8 @@ pub(crate) enum Invalidated<'db> {
     /// a composable, whose scope re-runs
     Composable(FunctionLiteral<'db>),
     /// the root of an entry point — the runtime's `root` scope: the block of
-    /// `run_app` / `compose_test`, or the function or lambda handed to
-    /// `Runtime.set_root`
+    /// `run_app` / `open_window` / `compose_test`, or the function or lambda
+    /// handed to one of them or to `Runtime.set_root`
     Root(ScopeId<'db>),
     /// a `derived` computation, which recomputes and then invalidates its own
     /// readers when its value changed
@@ -104,7 +104,7 @@ pub(crate) struct InvalidatedScope<'db> {
     /// what the runtime's trace calls the scope
     pub(crate) name: Name,
     /// the range of the name — for a root, of the entry point called or of
-    /// the argument handed to `set_root` — in the file `what` is in
+    /// the argument handed to it — in the file `what` is in
     pub(crate) declaration: TextRange,
 }
 
@@ -630,8 +630,7 @@ fn function_scope_reads<'db>(db: &'db dyn Db, function: FunctionLiteral<'db>) ->
 }
 
 /// [`StateReadEffects`] of the root whose scope is `scope`: what the `root`
-/// of `run_app` / `compose_test`, or the function or lambda handed to
-/// `Runtime.set_root`, reads and calls — walked as a composable body with no
+/// block of an entry point, or the function or lambda handed to one, reads and calls — walked as a composable body with no
 /// parameters of its own.
 #[salsa::tracked(returns(ref), heap_size = ruff_memory_usage::heap_size)]
 fn root_state_read_effects<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> StateReadEffects<'db> {
@@ -930,13 +929,11 @@ fn file_compositions<'db>(
     let module = parsed_module(db, program_file.python_file(db)).load(db);
     let index = semantic_index(db, program_file);
 
-    // the range of what was handed to `set_root`, when `scope` is its root
-    let set_root_declaration = |scope: FileScopeId| {
+    // the range of the lambda or function handed to an entry point, when `scope` is its root
+    let root_declaration = |scope: FileScopeId| {
         let composition = composition_of_scope(db, file, index, &module, scope)?;
-        if !matches!(
-            composition.owner,
-            CompositionOwner::Root(RootEntry::SetRoot)
-        ) || composition.owner_scope != scope
+        if !matches!(composition.owner, CompositionOwner::Root(_))
+            || composition.owner_scope != scope
         {
             return None;
         }
@@ -981,14 +978,14 @@ fn file_compositions<'db>(
                         name: node.name.id.clone(),
                         declaration: node.name.range(),
                     });
-                } else if let Some(declaration) = set_root_declaration(file_scope) {
+                } else if let Some(declaration) = root_declaration(file_scope) {
                     scopes.push(root(scope, declaration));
                 } else {
                     functions.push(literal);
                 }
             }
             NodeWithScopeKind::Lambda(lambda) => {
-                if let Some(declaration) = set_root_declaration(file_scope) {
+                if let Some(declaration) = root_declaration(file_scope) {
                     scopes.push(root(scope, declaration));
                 } else {
                     lambdas.push((scope, lambda.node(&module)));

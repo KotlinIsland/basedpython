@@ -50,8 +50,8 @@ use crate::types::dedicated::basedpython_ui::{
 };
 use crate::types::diagnostic::{
     COMPOSABLE_OUTSIDE_COMPOSITION, CONDITIONAL_SLOT, CONTENT_BLOCK_CONTROL_FLOW,
-    MUTABLE_STATE_VALUE, SILENT_MUTATION, STATE_WRITE_IN_COMPOSITION, UNOBSERVABLE_DEPENDENCY,
-    UNSTABLE_PARAMETER,
+    INVALID_ARGUMENT_TYPE, MUTABLE_STATE_VALUE, SILENT_MUTATION, STATE_WRITE_IN_COMPOSITION,
+    UNOBSERVABLE_DEPENDENCY, UNSTABLE_PARAMETER,
 };
 use crate::types::function::{FunctionType, KnownFunction};
 use crate::types::immutability::{
@@ -136,7 +136,9 @@ pub(crate) fn check_scope<'db, 'ast>(
         && let CompositionOwner::Composable(composable) = composition.owner
         && let NodeWithScopeKind::Function(function) = node
     {
-        check_parameter_stability(context, composable, function.node(module));
+        let function = function.node(module);
+        check_parameter_stability(context, composable, function);
+        check_added_parameters(context, composable, function);
     }
 
     let mut checker = CompositionChecker {
@@ -197,10 +199,12 @@ pub(crate) fn check_scope<'db, 'ast>(
 pub(crate) enum RootEntry {
     /// `run_app(...)`: the root block of a windowed app
     RunApp,
+    /// `open_window(...)`: the root block of another window of the app
+    OpenWindow,
     /// `compose_test(...)`: the root block of a headless test
     ComposeTest,
-    /// `Runtime.set_root(...)`: the runtime's own entry point, which the two
-    /// above wrap; a test or benchmark hands it a lambda or a function
+    /// `Runtime.set_root(...)`: the runtime's own entry point, which the
+    /// others wrap; a test or benchmark hands it a lambda or a function
     SetRoot,
 }
 
@@ -209,6 +213,7 @@ impl RootEntry {
     fn from_known(known: KnownFunction) -> Option<Self> {
         match known {
             KnownFunction::BasedpythonUiRunApp => Some(Self::RunApp),
+            KnownFunction::BasedpythonUiOpenWindow => Some(Self::OpenWindow),
             KnownFunction::BasedpythonUiComposeTest => Some(Self::ComposeTest),
             _ => None,
         }
@@ -217,6 +222,7 @@ impl RootEntry {
     const fn name(self) -> &'static str {
         match self {
             Self::RunApp => "run_app",
+            Self::OpenWindow => "open_window",
             Self::ComposeTest => "compose_test",
             Self::SetRoot => "set_root",
         }
@@ -427,7 +433,7 @@ pub(crate) fn composition_of_scope<'db, 'ast>(
                     }
                     // a plain `def` handed to the runtime as its root is a
                     // composition of its own; any other runs when called
-                    if let Some(span) = set_root_argument(
+                    if let Some((entry, span)) = root_argument(
                         db,
                         file,
                         index,
@@ -436,7 +442,7 @@ pub(crate) fn composition_of_scope<'db, 'ast>(
                         ScopeArgument::Named(function.name.as_str()),
                     ) {
                         return Some(composition(
-                            CompositionOwner::Root(RootEntry::SetRoot),
+                            CompositionOwner::Root(entry),
                             id,
                             span,
                             timing,
@@ -449,7 +455,7 @@ pub(crate) fn composition_of_scope<'db, 'ast>(
             }
             NodeWithScopeKind::Lambda(lambda) => {
                 let lambda = lambda.node(module);
-                if let Some(span) = set_root_argument(
+                if let Some((entry, span)) = root_argument(
                     db,
                     file,
                     index,
@@ -458,7 +464,7 @@ pub(crate) fn composition_of_scope<'db, 'ast>(
                     ScopeArgument::Lambda(lambda.range()),
                 ) {
                     return Some(composition(
-                        CompositionOwner::Root(RootEntry::SetRoot),
+                        CompositionOwner::Root(entry),
                         id,
                         span,
                         timing,
@@ -546,8 +552,9 @@ impl ScopeArgument<'_> {
 /// for a lambda's return type
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArgumentOf {
-    /// `<receiver>.set_root(<root>)`
-    SetRoot,
+    /// `<receiver>.set_root(<root>)`, `run_app(root=<root>)`, `open_window(root=<root>)`,
+    /// `compose_test(root=<root>)`
+    Root,
     /// `derived(<compute>)` / `remember(<compute>)`
     Computation,
 }
@@ -556,26 +563,25 @@ impl ArgumentOf {
     /// whether `func` is spelled like this call's callee — the same shapes
     /// the semantic index registers
     fn is_callee(self, func: &Expr) -> bool {
+        let (name, is_attribute) = match func {
+            Expr::Name(name) => (name.id.as_str(), false),
+            Expr::Attribute(attribute) => (attribute.attr.as_str(), true),
+            _ => return false,
+        };
         match self {
-            Self::SetRoot => {
-                matches!(func, Expr::Attribute(attribute) if attribute.attr.as_str() == "set_root")
+            Self::Root => {
+                matches!(name, "run_app" | "open_window" | "compose_test")
+                    || (is_attribute && name == "set_root")
             }
-            Self::Computation => {
-                let name = match func {
-                    Expr::Name(name) => name.id.as_str(),
-                    Expr::Attribute(attribute) => attribute.attr.as_str(),
-                    _ => return false,
-                };
-                matches!(name, "derived" | "remember")
-            }
+            Self::Computation => matches!(name, "derived" | "remember"),
         }
     }
 
-    /// the parameter the argument fills: its name and its position
-    const fn parameter(self) -> (&'static str, usize) {
+    /// the name of the parameter the argument fills
+    const fn parameter(self) -> &'static str {
         match self {
-            Self::SetRoot => ("root", 0),
-            Self::Computation => ("compute", 0),
+            Self::Root => "root",
+            Self::Computation => "compute",
         }
     }
 }
@@ -608,29 +614,54 @@ fn enclosing_call_argument<'db, 'ast>(
     let expression = index.try_expression(call.func.as_ref())?;
     let callee = infer_expression_types(db, expression, TypeContext::default())
         .try_expression_type(call.func.as_ref())?;
+    // a positional argument fills the parameter only at the parameter's own position, which
+    // is the callee's to say
+    let positional = &call.arguments.args;
+    if let Some(position) = positional
+        .iter()
+        .position(|argument| argument.range() == value.range())
+    {
+        if positional[..position].iter().any(Expr::is_starred_expr) {
+            return None;
+        }
+        let signatures = match callee {
+            Type::FunctionLiteral(function) => function.signature(db),
+            Type::BoundMethod(method) => method.bound_signatures(db)?,
+            _ => return None,
+        };
+        let [signature] = signatures.overloads.as_slice() else {
+            return None;
+        };
+        let parameter = signature.parameters().as_slice().get(position)?;
+        if parameter.name().is_none_or(|name| name != of.parameter()) {
+            return None;
+        }
+    }
     Some((callee, value))
 }
 
-/// Whether the scope `scope` is handed to `Runtime.set_root` as its `root` —
-/// `rt.set_root(lambda: App())`, `rt.set_root(root)` — in which case the
-/// argument's span is returned.
-fn set_root_argument<'db, 'ast>(
+/// The entry point the scope `scope` is handed to as its `root` —
+/// `rt.set_root(lambda: App())`, `compose_test(root=lambda: App())`,
+/// `rt.set_root(root)` — with the argument's span.
+fn root_argument<'db, 'ast>(
     db: &'db dyn Db,
     file: File,
     index: &'ast SemanticIndex<'db>,
     module: &'ast ParsedModuleRef,
     scope: FileScopeId,
     argument: ScopeArgument<'_>,
-) -> Option<Span> {
+) -> Option<(RootEntry, Span)> {
     let (callee, root) =
-        enclosing_call_argument(db, index, module, scope, ArgumentOf::SetRoot, argument)?;
-    let Type::BoundMethod(method) = callee else {
-        return None;
+        enclosing_call_argument(db, index, module, scope, ArgumentOf::Root, argument)?;
+    let entry = match callee {
+        Type::BoundMethod(method) => method
+            .function(db)
+            .is_some_and(|function| is_set_root(db, function))
+            .then_some(RootEntry::SetRoot)?,
+        Type::FunctionLiteral(function) => RootEntry::from_known(function.known(db)?)?,
+        _ => return None,
     };
-    method
-        .function(db)
-        .is_some_and(|function| is_set_root(db, function))
-        .then(|| Span::from(file).with_range(root.range()))
+    Some((entry, Span::from(file).with_range(root.range())))
 }
 
 /// The computation the lambda scope `scope`, written at `lambda`, is the
@@ -696,9 +727,14 @@ impl<'ast> Visitor<'ast> for CallArgumentFinder<'_, 'ast> {
         match expr {
             Expr::Lambda(_) => return,
             Expr::Call(call) if self.of.is_callee(&call.func) => {
-                let (name, position) = self.of.parameter();
-                if let Some(value) = call.arguments.find_argument_value(name, position)
-                    && self.argument.matches(value)
+                let argument = call.arguments.args.iter().chain(
+                    call.arguments
+                        .find_keyword(self.of.parameter())
+                        .map(|keyword| &keyword.value),
+                );
+                if let Some(value) = argument
+                    .into_iter()
+                    .find(|value| self.argument.matches(value))
                 {
                     self.found = Some((call, value));
                     return;
@@ -812,6 +848,39 @@ impl<'ast> Visitor<'ast> for NestedReturnChecker<'_, '_, 'ast> {
 // ---------------------------------------------------------------------------
 // `unstable-parameter`
 // ---------------------------------------------------------------------------
+
+/// Report each parameter of `composable` that `@composable` adds as well, which a call would
+/// pass once and the decorator takes for itself
+fn check_added_parameters<'db, 'ast>(
+    context: &InferContext<'db, 'ast>,
+    composable: FunctionType<'db>,
+    function: &'ast ast::StmtFunctionDef,
+) {
+    let db = context.db();
+    let added = composable
+        .literal(db)
+        .last_definition
+        .composable_parameters(db);
+    for parameter in function
+        .parameters
+        .args
+        .iter()
+        .chain(&function.parameters.kwonlyargs)
+    {
+        let node = &parameter.parameter;
+        if added
+            .iter()
+            .any(|added| added.keyword_name() == Some(&node.name.id))
+            && let Some(builder) = context.report_lint(&INVALID_ARGUMENT_TYPE, node)
+        {
+            builder.into_diagnostic(format_args!(
+                "`{composable}` already takes `{name}`, which `@composable` adds",
+                composable = composable.name(db),
+                name = node.name.id,
+            ));
+        }
+    }
+}
 
 /// Report each parameter of `composable` whose declared type is not stable:
 /// the runtime cannot compare such an argument, so the composable is never

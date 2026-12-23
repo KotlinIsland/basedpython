@@ -24,7 +24,7 @@ the distinction the checks are all about is *when* code runs:
 
 so a read in the body is a dependency of the composition, and a read in a handler is not. a write is the other way round: writing state while composing is an error, and a handler is where writes belong.
 
-the `root` block of `run_app` / `compose_test` starts a composition of its own, so composables may be called there.
+the `root` of `run_app`, `open_window` and `compose_test` starts a composition of its own, whether it is a block, a lambda or a function, so composables may be called there.
 
 ## what may be held in state
 

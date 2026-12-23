@@ -1273,16 +1273,16 @@ def App():
 python = "/.venv"
 ```
 
-The `root` block of `run_app` / `compose_test` is a composition of its own. So is whatever is handed
-to the runtime's own `Runtime.set_root` — a lambda or a function — which the two wrap and which a
-test or a benchmark drives directly.
+The `root` block of `run_app`, `open_window` and `compose_test` is a composition of its own. So is a
+lambda or a function handed to one of them as `root`, or to the runtime's own `Runtime.set_root`,
+which they wrap and which a test or a benchmark drives directly.
 
 `/.venv/<path-to-site-packages>/basedpython_ui/__init__.byi`:
 
 ```byi
 from .runtime export Runtime, composable
 from .widgets export Text
-from .app export run_app, compose_test
+from .app export run_app, open_window, compose_test
 ```
 
 `/.venv/<path-to-site-packages>/basedpython_ui/runtime.byi`:
@@ -1310,11 +1310,12 @@ def Text(text: str) -> None: ...
 class TestComposition: ...
 
 def run_app(title: str, root: () -> None) -> None: ...
-def compose_test(root: () -> None) -> TestComposition: ...
+def open_window(title: str, width: int, root: () -> None) -> None: ...
+def compose_test(width: int = 400, root: () -> None) -> TestComposition: ...
 ```
 
 ```by
-from basedpython_ui import Runtime, composable, Text, run_app, compose_test
+from basedpython_ui import Runtime, composable, Text, run_app, open_window, compose_test
 
 @composable
 def Counter(step: int = 1): ...
@@ -1324,6 +1325,16 @@ def main():
         Counter()
     let t = compose_test:
         Counter(step=2)
+    open_window("other", 400):
+        Counter()
+    run_app("app", lambda: Counter())
+    open_window("other", 400, root=lambda: Counter())
+    compose_test(root=lambda: Counter())
+
+    def app():
+        Counter()
+
+    compose_test(400, app)
 
 def bench(rt: Runtime):
     rt.set_root(lambda: Counter(2))

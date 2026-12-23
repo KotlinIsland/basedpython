@@ -158,6 +158,43 @@ fn merge_receiver_constraints<'db>(
 }
 
 impl<'db> CallableSignature<'db> {
+    /// basedpython: the keyword parameters a decorator adds to those of the function it is
+    /// given: `k` for one declared `[P: (*: *, **: *), R](fn: (**P) -> R) -> (**P, k: K) -> R`.
+    /// empty for a decorator of any other shape
+    pub(super) fn keyword_parameters_added_to_pack(
+        &self,
+        db: &'db dyn Db,
+    ) -> &'db [Parameter<'db>] {
+        let [decorator] = self.overloads.as_slice() else {
+            return &[];
+        };
+        let Some(function) = decorator.parameters.iter().next() else {
+            return &[];
+        };
+        let (Type::Callable(taken), Type::Callable(returned)) =
+            (function.annotated_type(), decorator.return_ty)
+        else {
+            return &[];
+        };
+        let ([taken], [returned]) = (
+            taken.signatures(db).overloads.as_slice(),
+            returned.signatures(db).overloads.as_slice(),
+        ) else {
+            return &[];
+        };
+        match (
+            taken.parameters.as_paramspec_with_prefix(),
+            returned.parameters.as_paramspec_with_suffix(),
+        ) {
+            (Some(([], pack)), Some(([], returned_pack, added)))
+                if pack.is_same_typevar_as(db, returned_pack) =>
+            {
+                added
+            }
+            _ => &[],
+        }
+    }
+
     pub(crate) fn single(signature: Signature<'db>) -> Self {
         Self {
             overloads: smallvec_inline![signature],
@@ -4016,6 +4053,17 @@ impl<'db> Signature<'db> {
     /// Create a new signature with the given parameters.
     fn with_parameters(self, parameters: Parameters<'db>) -> Self {
         Self { parameters, ..self }
+    }
+
+    /// basedpython: this signature with the keyword-only `suffix_params` added: see
+    /// [`Parameters::with_keyword_suffix`]
+    pub(super) fn with_keyword_suffix(
+        self,
+        db: &'db dyn Db,
+        suffix_params: impl IntoIterator<Item = Parameter<'db>>,
+    ) -> Self {
+        let parameters = self.parameters.with_keyword_suffix(db, suffix_params);
+        self.with_parameters(parameters)
     }
 
     /// Create a new signature with the given return type.

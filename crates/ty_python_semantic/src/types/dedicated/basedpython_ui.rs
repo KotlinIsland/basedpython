@@ -235,11 +235,13 @@ pub(crate) const fn is_slot_function(known: KnownFunction) -> bool {
 }
 
 /// whether `known` is one of the framework's entry points — `run_app`,
-/// `compose_test` — whose `root` block is where a composition starts
+/// `open_window`, `compose_test` — whose `root` block is where a composition starts
 pub(crate) const fn is_composition_root(known: KnownFunction) -> bool {
     matches!(
         known,
-        KnownFunction::BasedpythonUiRunApp | KnownFunction::BasedpythonUiComposeTest
+        KnownFunction::BasedpythonUiRunApp
+            | KnownFunction::BasedpythonUiComposeTest
+            | KnownFunction::BasedpythonUiOpenWindow
     )
 }
 

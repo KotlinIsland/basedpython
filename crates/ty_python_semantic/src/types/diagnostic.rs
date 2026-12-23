@@ -3881,7 +3881,8 @@ declare_lint! {
     /// of the framework's widget builders (`Text`, `Button`, `Column`, …) from somewhere that is not a
     /// composition: a function that is not itself a composable, a handler block, a lambda or a nested
     /// `def`. A composable's body, the `once` content blocks and `local` blocks written in it, and the
-    /// `root` block of `run_app` / `compose_test` are compositions.
+    /// `root` of `run_app` / `open_window` / `compose_test`, written as a block, a lambda or a function,
+    /// are compositions.
     ///
     /// ## Why is this bad?
     ///
