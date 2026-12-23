@@ -189,6 +189,18 @@ to meet:
 a traceback through a compiled function names its `.by` file and line. a debugger does not stop
 inside one: see [debugging](debugger.md#compiled-modules)
 
+the `__file__` of a module in the tree `by compile` writes is its extension, as it is for any extension
+module. a test runner that looks for test files finds the `.py`, imports it by name, is given the
+extension beside it, and refuses the two as different modules:
+
+- `python -m unittest discover`, and django's `manage.py test`, fail with
+    `module incorrectly imported from`. name the module instead: `python -m unittest pkg.test_it`,
+    `manage.py test shop.tests`
+- `pytest` fails with `ImportPathMismatchError`. `pytest --import-mode=importlib` runs each test file from
+    its `.py`, against the compiled modules it imports
+
+or leave the tests interpreted, by [naming the files to compile](#choosing-what-to-compile)
+
 ## configuration
 
 flags are in [the cli reference](../cli-reference.md#by-compile). two project options trade a
