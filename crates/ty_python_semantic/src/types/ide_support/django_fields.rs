@@ -5,8 +5,8 @@
 //! asked for the strings it reads (see [`django::class_attribute_field_strings`] and
 //! [`django::queryset_call_field_strings`]), and the one under the cursor is read against its
 //! model with the very reading the checker reports from. a keyword is found among the keywords
-//! the checker reads (see [`django::queryset_call_field_keywords`]), and read as a string of the
-//! same text
+//! the checker reads (see [`django::queryset_call_field_keywords`] and, for the `Q`s of a model's
+//! constraints, [`django::class_attribute_field_strings`]), and read as a string of the same text
 
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::find_node::covering_node;
@@ -301,8 +301,6 @@ fn field_string_at<'db>(
                     }
                 }
             }
-            // a keyword names fields only as one of a queryset method's
-            _ if matches!(holder, Holder::Keyword(_)) && node.is_statement() => return None,
             AnyNodeRef::StmtAssign(ast::StmtAssign { targets, value, .. }) => {
                 let [ast::Expr::Name(name)] = targets.as_slice() else {
                     return None;
@@ -361,12 +359,7 @@ fn class_attribute_strings<'db>(
     } else {
         None
     };
-    let call_class = |call: &ast::ExprCall| {
-        call.func
-            .inferred_type(model)?
-            .as_class_literal()?
-            .as_static()
-    };
+    let expression_type = |expression: &ast::Expr| expression.inferred_type(model);
     django::class_attribute_field_strings(
         db,
         &model.program_environment(),
@@ -374,7 +367,7 @@ fn class_attribute_strings<'db>(
         enclosing,
         name.id.as_str(),
         value,
-        call_class,
+        &expression_type,
         only,
     )
 }

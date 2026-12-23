@@ -39,6 +39,7 @@ use super::{
     queryset_call_keywords, queryset_or_manager_lookup_models, resolve_prefetch_related,
     resolve_select_related, resolve_update_kwarg, resolves_added_name,
 };
+use super::{collect_q_lookup_keywords, is_q_instance, is_relation_lookup};
 use crate::Db;
 use crate::place::Place;
 use crate::types::class::CodeGeneratorKind;
@@ -57,6 +58,9 @@ pub(in crate::types) enum FieldSite {
     ModelOrdering,
     /// a model's `Meta.indexes`, `Meta.unique_together` or `Meta.constraints`
     ModelLocalFields(LocalFieldsOption),
+    /// a name an expression or a condition of a model's `Meta.indexes` or `Meta.constraints`
+    /// refers to
+    ModelExpressionReference(ExpressionOption),
     /// a model form's `Meta.fields`
     ModelFormFields,
     /// a model form's `Meta.exclude`
@@ -127,6 +131,12 @@ impl FieldSite {
                 "unique together with the others"
             }
             Self::ModelLocalFields(LocalFieldsOption::Constraints) => "a column of a constraint",
+            Self::ModelExpressionReference(ExpressionOption::Indexes) => {
+                "a field an index's expression reads"
+            }
+            Self::ModelExpressionReference(ExpressionOption::Constraints) => {
+                "a field a constraint's expression or condition reads"
+            }
             Self::ModelFormFields => "a field of the form",
             Self::ModelFormExclude => "left out of the form",
             Self::SerializerFields => "a field of the serializer",
@@ -208,6 +218,13 @@ pub(in crate::types) enum FieldReading<'db> {
     },
     /// a name `Model._check_local_fields` reads, `descending` where a leading `-` may order it
     LocalField { descending: bool },
+    /// a name an index's or a constraint's expression refers to, which django's checks read by
+    /// its first segment as `Model._check_local_fields` does, `ordered` where it is an entry of an
+    /// `OrderByList`, which reads a leading `-` as descending
+    ExpressionReference {
+        option: ExpressionOption,
+        ordered: bool,
+    },
     /// an option of `admin`, read as django's admin checks read it
     Admin {
         option: AdminOption,
@@ -283,6 +300,9 @@ pub(in crate::types) enum FieldFailure {
     Unknown { model: Box<str>, segment: Box<str> },
     /// `name` is a many-to-many field of `model`, which the option can't name
     ManyToMany { model: Box<str>, name: Box<str> },
+    /// `path` goes on from a relation of `model` to a field of the model it points at, which a
+    /// constraint can't refer to
+    Joined { model: Box<str>, path: Box<str> },
     /// django's admin checks refuse the entry
     Admin(AdminMiss),
     /// `name` is a lookup on `model` but no attribute of its instances, which the code reading
@@ -451,6 +471,41 @@ impl<'db> FieldString<'db> {
                     ),
                 };
                 FieldPath::single(model, names, span, failure)
+            }
+            FieldReading::ExpressionReference { option, .. } => {
+                let path = self.path();
+                let (name, rest) = path
+                    .split_once("__")
+                    .map_or((path, None), |(name, rest)| (name, Some(rest)));
+                // `BaseConstraint._check_references` leaves out `pk`, which `Options.get_field`
+                // doesn't know
+                if option == ExpressionOption::Constraints && name == "pk" {
+                    return FieldPath::nothing();
+                }
+                let start = value.len() - path.len();
+                let (names, failure) = match resolve_local_field(db, env, model, name) {
+                    LocalField::Found => {
+                        let joined = match (option, rest) {
+                            (ExpressionOption::Constraints, Some(rest)) => {
+                                joined_failure(db, env, model, name, rest, path)
+                            }
+                            _ => None,
+                        };
+                        (lookup_names(db, env, model, name), joined)
+                    }
+                    LocalField::ManyToMany => (
+                        SegmentNames::Field(Name::new(name)),
+                        Some(FieldFailure::ManyToMany {
+                            model: model.name(db).as_str().into(),
+                            name: name.into(),
+                        }),
+                    ),
+                    LocalField::Unknown => (
+                        lookup_names(db, env, model, name),
+                        Some(FieldFailure::unknown(db, model, name)),
+                    ),
+                };
+                FieldPath::single(model, names, start..start + name.len(), failure)
             }
             FieldReading::Admin {
                 option,
@@ -679,6 +734,9 @@ impl<'db> FieldString<'db> {
             FieldFailure::ManyToMany { model, name } => {
                 format!("`{owner}` can't name the many-to-many field `{name}` of model `{model}`")
             }
+            FieldFailure::Joined { model, path } => {
+                format!("`{owner}` can't refer to the joined field `{path}` of model `{model}`")
+            }
             FieldFailure::Admin(AdminMiss::Field { model, segment }) => {
                 format!("Model `{model}` has no field `{segment}` (in `{owner}`)")
             }
@@ -720,7 +778,10 @@ impl FieldString<'_> {
     /// the path the string's reading reads, with the prefix of an expression's ordering left out
     fn path(&self) -> &str {
         match self.reading {
-            FieldReading::ExpressionOrdering => self.value.strip_prefix('-').unwrap_or(&self.value),
+            FieldReading::ExpressionOrdering
+            | FieldReading::ExpressionReference { ordered: true, .. } => {
+                self.value.strip_prefix('-').unwrap_or(&self.value)
+            }
             _ => &self.value,
         }
     }
@@ -818,6 +879,25 @@ fn lookup_path<'db>(
             .collect(),
         failure,
     }
+}
+
+/// why `BaseConstraint._check_references` refuses `path`, which goes on past `name`, a field of
+/// `model`, to `rest`: `name` is a relation, and the first segment of `rest` no lookup of it, so
+/// that the path joins the model the relation points at (`models.E041`)
+fn joined_failure<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+    rest: &str,
+    path: &str,
+) -> Option<FieldFailure> {
+    let field = field_ref(db, env, model, name)?;
+    let next = rest.split("__").next()?;
+    (field.is_relation && !is_relation_lookup(next)).then(|| FieldFailure::Joined {
+        model: model.name(db).as_str().into(),
+        path: path.into(),
+    })
 }
 
 /// why `dates()` or `datetimes()` refuses the field `path` reaches, `read` against a model:
@@ -1225,10 +1305,10 @@ fn is_wanted(only: Option<TextRange>, literal: &ast::ExprStringLiteral) -> bool 
     only.is_none_or(|only| only == literal.range())
 }
 
-/// the field strings of `class`'s body binding `name` to `value`, or `only` the one whose literal
-/// is at that range. `enclosing` is the class whose body `class` is declared in, which a nested
-/// `Meta` is read for, and `call_class` answers the class an element of an index or constraint
-/// list calls
+/// the field strings of `class`'s body binding `name` to `value`, or `only` the one whose literal,
+/// or keyword name, is at that range. `enclosing` is the class whose body `class` is declared in,
+/// which a nested `Meta` is read for, and `expression_type` answers the type of an expression of
+/// `value`
 #[expect(clippy::too_many_arguments)]
 pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
     db: &'db dyn Db,
@@ -1237,9 +1317,11 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
     enclosing: Option<StaticClassLiteral<'db>>,
     name: &'a str,
     value: &'a ast::Expr,
-    call_class: impl Fn(&ast::ExprCall) -> Option<StaticClassLiteral<'db>>,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
     only: Option<TextRange>,
 ) -> Vec<FieldString<'db>> {
+    let call_class =
+        |call: &ast::ExprCall| expression_type(&call.func)?.as_class_literal()?.as_static();
     let strings = |site, models: SmallVec<_>, reading, checked| Strings {
         site,
         owner: name,
@@ -1328,15 +1410,55 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
     if let Some(option) = LocalFieldsOption::from_name(name)
         && let Some((models, checked)) = option_models()
     {
-        return strings(
+        let mut found = strings(
             FieldSite::ModelLocalFields(option),
-            models,
+            models.clone(),
             FieldReading::LocalField {
                 descending: option == LocalFieldsOption::Indexes,
             },
             checked,
         )
         .of(&option.entries(db, value, call_class));
+        let option = match option {
+            LocalFieldsOption::Indexes => ExpressionOption::Indexes,
+            LocalFieldsOption::Constraints => ExpressionOption::Constraints,
+            LocalFieldsOption::UniqueTogether => return found,
+        };
+        for reference in expression_references(db, env, option, value, expression_type) {
+            let (literal, value, text_start, ordered) = match reference {
+                Reference::String(source) => {
+                    if !is_wanted(only, source.literal) {
+                        continue;
+                    }
+                    let literal = source.literal;
+                    let text_start = text_start(literal);
+                    (
+                        literal.range(),
+                        literal.value.to_str(),
+                        text_start,
+                        source.ordered,
+                    )
+                }
+                Reference::Keyword(keyword) => {
+                    if only.is_some_and(|only| only != keyword.range()) {
+                        continue;
+                    }
+                    let start = Some(keyword.start());
+                    (keyword.range(), keyword.as_str(), start, false)
+                }
+            };
+            found.push(FieldString {
+                site: FieldSite::ModelExpressionReference(option),
+                owner: Name::new(name),
+                literal,
+                value: value.into(),
+                text_start,
+                models: models.clone(),
+                reading: FieldReading::ExpressionReference { option, ordered },
+                checked,
+            });
+        }
+        return found;
     }
 
     if name == "ordering" {
@@ -1461,6 +1583,102 @@ pub(in crate::types) fn class_attribute_field_strings<'a, 'db>(
     }
 
     Vec::new()
+}
+
+/// a model option whose indexes or constraints refer to fields in their expressions
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum ExpressionOption {
+    /// `Meta.indexes`
+    Indexes,
+    /// `Meta.constraints`
+    Constraints,
+}
+
+/// a name an index's or a constraint's expression refers to: a string read as an `F()`, or the
+/// name of a keyword of a `Q`
+enum Reference<'a> {
+    String(SourceString<'a>),
+    Keyword(&'a ast::Identifier),
+}
+
+/// the names `Model._get_expr_references` reads off the indexes or the constraints `value` lists,
+/// for the checks django runs on each: the `F()`s and the strings read as `F()`s of the
+/// expressions an `Index` or a `UniqueConstraint` is given in place of `fields`, a string among
+/// them an `F()` too, and the lookups and the `F()`s of the `Q` a `CheckConstraint` or a
+/// `UniqueConstraint` is given as its `condition`. a class overriding django's `__init__` or
+/// `check` may read them in any way, and is left alone
+fn expression_references<'a, 'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    option: ExpressionOption,
+    value: &'a ast::Expr,
+    expression_type: &dyn Fn(&ast::Expr) -> Option<Type<'db>>,
+) -> Vec<Reference<'a>> {
+    const CONSTRAINTS_MODULE: &str = "django.db.models.constraints";
+    let Some(elements) = list_or_tuple_elements(value) else {
+        return Vec::new();
+    };
+    let references = |expr: &'a ast::Expr, found: &mut Vec<Reference<'a>>| {
+        let mut expressions = Expressions {
+            db,
+            env,
+            expression_type,
+            found: Vec::new(),
+            outer: Vec::new(),
+        };
+        expressions.visit_expr(expr);
+        found.extend(expressions.found.into_iter().map(Reference::String));
+        let mut keywords = Vec::new();
+        collect_q_lookup_keywords(db, env, expr, expression_type, &mut keywords);
+        found.extend(
+            keywords
+                .into_iter()
+                .filter_map(|keyword| keyword.arg.as_ref())
+                .map(Reference::Keyword),
+        );
+    };
+    let mut found = Vec::new();
+    for call in elements.iter().filter_map(ast::Expr::as_call_expr) {
+        let Some(class) = expression_type(&call.func)
+            .and_then(Type::as_class_literal)
+            .and_then(ClassLiteral::as_static)
+        else {
+            continue;
+        };
+        let reads = |module, name| {
+            has_base_named(db, class, module, name)
+                && member_definer_is_djangos(db, class, "__init__")
+                && member_definer_is_djangos(db, class, "check")
+        };
+        let (expressions, condition) = match option {
+            ExpressionOption::Indexes => (reads("django.db.models.indexes", "Index"), false),
+            ExpressionOption::Constraints if reads(CONSTRAINTS_MODULE, "UniqueConstraint") => {
+                (true, true)
+            }
+            ExpressionOption::Constraints => (false, reads(CONSTRAINTS_MODULE, "CheckConstraint")),
+        };
+        if expressions {
+            for argument in &call.arguments.args {
+                match argument {
+                    ast::Expr::StringLiteral(literal) => {
+                        found.push(Reference::String(SourceString {
+                            literal,
+                            ordered: false,
+                        }));
+                    }
+                    argument => references(argument, &mut found),
+                }
+            }
+        }
+        // the checks read a condition only where it is a `Q`
+        if condition
+            && let Some(keyword) = call.arguments.find_keyword("condition")
+            && is_q_instance(db, env, expression_type(&keyword.value))
+        {
+            references(&keyword.value, &mut found);
+        }
+    }
+    found
 }
 
 /// the module neapolitan declares its views in
@@ -2348,7 +2566,7 @@ pub(in crate::types) fn field_candidates<'db>(
             }
             match string.reading {
                 // `Model._check_local_fields` refuses a many-to-many field
-                FieldReading::LocalField { .. } => {
+                FieldReading::LocalField { .. } | FieldReading::ExpressionReference { .. } => {
                     !super::is_many_to_many_instance(db, env, field.declared_ty)
                 }
                 FieldReading::FormField { .. } => {

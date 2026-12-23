@@ -4849,11 +4849,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         } else {
             None
         };
-        let call_class = |call: &ast::ExprCall| {
-            self.try_expression_type(&call.func)?
-                .as_class_literal()?
-                .as_static()
-        };
+        let expression_type = |expression: &ast::Expr| self.try_expression_type(expression);
         let strings = django::class_attribute_field_strings(
             db,
             env,
@@ -4861,7 +4857,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             enclosing,
             name.id.as_str(),
             value,
-            call_class,
+            &expression_type,
             None,
         );
         self.report_django_field_strings(&strings);

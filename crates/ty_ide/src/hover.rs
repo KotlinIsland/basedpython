@@ -1112,6 +1112,94 @@ def q():
     }
 
     #[test]
+    fn hover_django_lookup_of_a_constraint_condition() {
+        let test = crate::goto_definition::test::django_lookup_builder("")
+            .with_django_settings()
+            // django checks the constraints of a model `ModelBase` registers
+            .site_packages(
+                "django/db/models/base.pyi",
+                "from typing import Any, ClassVar\n\
+                 from typing_extensions import Self\n\
+                 from django.db.models.manager import Manager\n\
+                 \n\
+                 class ModelBase(type): ...\n\
+                 \n\
+                 class Model(metaclass=ModelBase):\n\
+                 \x20   objects: ClassVar[Manager[Self]]\n\
+                 \x20   pk: Any",
+            )
+            .site_packages(
+                "django/db/models/__init__.pyi",
+                "from django.db.models.base import Model as Model\n\
+                 from django.db.models.constraints import CheckConstraint as CheckConstraint\n\
+                 from django.db.models.fields import CharField as CharField\n\
+                 from django.db.models.manager import Manager as Manager\n\
+                 from django.db.models.query_utils import Q as Q",
+            )
+            .site_packages(
+                "django/db/models/query_utils.pyi",
+                "from typing import Any\n\
+                 \n\
+                 class Q:\n\
+                 \x20   def __init__(self, *args: Any, **kwargs: Any) -> None: ...\n\
+                 \x20   def __invert__(self) -> Q: ...",
+            )
+            .site_packages(
+                "django/db/models/constraints.pyi",
+                "from typing import Any\n\
+                 \n\
+                 class BaseConstraint:\n\
+                 \x20   def check(self, model: Any, connection: Any) -> list[Any]: ...\n\
+                 \n\
+                 class CheckConstraint(BaseConstraint):\n\
+                 \x20   def __init__(self, *, condition: Any, name: str) -> None: ...",
+            )
+            .source(
+                "manage.py",
+                "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'settings')\n",
+            )
+            .source("settings.py", "INSTALLED_APPS = ['shelves']\n")
+            .source("shelves/__init__.py", "")
+            .source(
+                "shelves/models.py",
+                r#"
+from django.db import models
+
+class Shelf(models.Model):
+    place = models.CharField(max_length=10)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=~models.Q(pla<CURSOR>ce=""), name="placed"),
+        ]
+"#,
+            )
+            .build();
+
+        assert_snapshot!(test.hover(), @r#"
+        (field of Shelf) place: CharField[str, str]
+        ---------------------------------------------
+        `null=False` · a field a constraint's expression or condition reads
+
+        ---------------------------------------------
+        ```python
+        (field of Shelf) place: CharField[str, str]
+        ```
+        ---
+        `null=False` · a field a constraint's expression or condition reads
+        ---------------------------------------------
+        info[hover]: Hovered content is
+         --> src/shelves/models.py:9:56
+          |
+        9 |             models.CheckConstraint(condition=~models.Q(place=""), name="placed"),
+          |                                                        ^^^-^
+          |                                                        |  |
+          |                                                        |  Cursor offset
+          |                                                        source
+        "#);
+    }
+
+    #[test]
     fn hover_django_named_values_list_row() {
         // django's `values_list(named=True)` makes each row an instance of a named tuple class
         let test = crate::goto_definition::test::django_lookup_builder(

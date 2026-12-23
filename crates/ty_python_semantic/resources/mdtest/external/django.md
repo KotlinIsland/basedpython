@@ -9908,7 +9908,7 @@ class Book(models.Model):
     class Meta:
         indexes = [
             models.Index(fields=["-title", "author_id"], include=["author"], name="ok"),
-            # an expression's references aren't read
+            # error: [invalid-field-lookup] "Model `Book` has no field `nope` (in `indexes`)"
             models.Index(Lower("nope"), name="lower"),
             # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `indexes`)"
             models.Index(fields=["titel"], name="typo"),
@@ -9922,6 +9922,65 @@ class Book(models.Model):
             models.CheckConstraint(condition=models.Q(title="x"), name="check"),
             # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in `constraints`)"
             models.UniqueConstraint(fields=["titel"], name="unique"),
+        ]
+```
+
+## Field names in the expressions of a model's indexes and constraints
+
+the checks read the fields an index's or a constraint's expressions refer to as well, each by the
+first name of its path: an `F()`, a string an `Index` or a `UniqueConstraint` is given in place of
+`fields`, and a lookup of the `Q` a `CheckConstraint` or a `UniqueConstraint` is given as its
+`condition`. a constraint refuses a path going on through a relation to a field of another model
+(`models.E041`), where an index reads the relation alone, and a condition that is no `Q` isn't read
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["main"]
+```
+
+`main.py`:
+
+```py
+from django.db import models
+from django.db.models import F, Q
+from django.db.models.functions import Lower
+from django.db.models.lookups import GreaterThan
+
+class Book(models.Model):
+    title = models.CharField(max_length=100)
+
+class Shelf(models.Model):
+    place = models.CharField(max_length=100)
+    book = models.ForeignKey(Book, on_delete=models.CASCADE)
+    books = models.ManyToManyField(Book, related_name="shelved")
+
+    class Meta:
+        indexes = [
+            models.Index(Lower("place"), F("book__titel"), name="shelf_place"),  # ok
+            # error: [invalid-field-lookup] "Model `Shelf` has no field `plac` (in `indexes`)"
+            models.Index("plac", name="shelf_name"),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=Q(place__startswith="a") | Q(book__in=[1]), name="shelf_check"),  # ok
+            models.UniqueConstraint(Lower("place"), "book", condition=Q(pk__gt=0), name="shelf_unique"),  # ok
+            models.CheckConstraint(condition=GreaterThan(F("plac"), 0), name="shelf_lookup"),  # ok
+            # error: [invalid-field-lookup] "Model `Shelf` has no field `plac` (in `constraints`)"
+            models.CheckConstraint(condition=~Q(plac="a"), name="shelf_typo"),
+            # error: [invalid-field-lookup] "`constraints` can't refer to the joined field `book__title` of model `Shelf`"
+            models.CheckConstraint(condition=Q(book__title="a"), name="shelf_joined"),
+            # error: [invalid-field-lookup] "`constraints` can't name the many-to-many field `books` of model `Shelf`"
+            models.UniqueConstraint(Lower("books"), name="shelf_books"),
+            # error: [invalid-field-lookup] "Model `Shelf` has no field `plac` (in `constraints`)"
+            models.UniqueConstraint(fields=["place"], condition=Q(place=F("plac")), name="shelf_partial"),
         ]
 ```
 
