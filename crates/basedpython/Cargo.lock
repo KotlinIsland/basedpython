@@ -231,6 +231,9 @@ dependencies = [
 [[package]]
 name = "by_ir"
 version = "0.0.0"
+dependencies = [
+ "idna",
+]
 
 [[package]]
 name = "by_irbuild"

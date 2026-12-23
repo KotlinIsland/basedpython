@@ -530,11 +530,18 @@ impl Prepared {
     }
 }
 
-/// refuse a module that is not well-formed
+/// refuse a module that is not well-formed, or that python could not load the extension of
 ///
 /// codegen is only correct for verified BIR, so skipping the check would trade a clear error for
 /// a miscompile
 fn verify(module: &ModuleIr) -> Result<()> {
+    if module.name.init_symbol().is_none() {
+        bail!(
+            "python has no way to load an extension module named `{}`: the init function it would \
+             look for has a name C cannot spell",
+            module.name.dotted()
+        );
+    }
     if let Err(errors) = verify_module(module) {
         let detail = errors
             .iter()

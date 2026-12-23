@@ -40,7 +40,7 @@ use ty_python_semantic::{Db as _, LoweringModel};
 
 mod common;
 
-use common::Scratch;
+use common::{Scratch, missing_toolchain};
 
 /// a test whose *source* needs a newer interpreter than this one has nothing to
 /// say: neither leg can run it, so there is nothing to compare
@@ -49,15 +49,6 @@ use common::Scratch;
 /// guaranteed, because a toolchain below it never gets built
 fn supports(toolchain: &Toolchain, least: (u8, u8)) -> bool {
     toolchain.version.is_none_or(|version| version >= least)
-}
-
-/// whether a build error means there is no C compiler, rather than that the compiler
-/// produced something one rejected
-fn missing_toolchain(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        let text = cause.to_string();
-        text.contains("could not run the C compiler") || text.contains("No such file or directory")
-    })
 }
 
 fn environment() -> Option<(String, Toolchain)> {
@@ -54640,6 +54631,79 @@ print(isinstance(pkg.b.Sub(), pkg.a.Base), isinstance(qkg.b.Sub(), qkg.a.Kept), 
 print(type(qkg.a.Kept.r).__name__ == ('method_descriptor' if native else 'function'))
 ",
         "True True True 2\nTrue",
+    );
+}
+
+#[test]
+fn a_star_import_of_a_package_reaches_a_submodule_import_cannot_spell() {
+    // an `__all__` holds strings, so `from pkg import *` imports `pkg/0001_b` while `pkg.a` is
+    // still being imported. `rkg` computes its `__all__`, so every submodule is counted, and
+    // `qkg` has none, so its star import imports nothing. `skg.0001_b` is reached by no import,
+    // and lays `Raised` out beside a base that has a layout of its own
+    let derived = |module: &str, base: &str, bases: &str| {
+        format!(
+            "\
+from {module}.a import {base}
+
+class Sub({bases}):
+    def r(self) -> int:
+        return 2
+"
+        )
+    };
+    let based = |base: &str, after: &str| {
+        format!(
+            "\
+class {base}:
+    def __init__(self) -> None:
+        self.x = 1
+
+    def r(self) -> int:
+        return self.x
+
+{after}
+"
+        )
+    };
+    let Some(project) = AgreeingProject::new(
+        "derivedunspelt",
+        &[
+            ("pkg/__init__", "__all__ = [\"0001_b\"]\n"),
+            ("pkg/a", &based("Base", "from pkg import *")),
+            ("pkg/0001_b", &derived("pkg", "Base", "Base")),
+            ("qkg/__init__", "\n"),
+            ("qkg/a", &based("Kept", "from qkg import *")),
+            ("qkg/0001_b", &derived("qkg", "Kept", "Kept")),
+            (
+                "rkg/__init__",
+                "\
+def _names() -> list[str]:
+    return [\"0001_b\"]
+
+__all__ = _names()
+",
+            ),
+            ("rkg/a", &based("Guessed", "from rkg import *")),
+            ("rkg/0001_b", &derived("rkg", "Guessed", "Guessed")),
+            ("skg/__init__", "\n"),
+            ("skg/a", &based("Raised", "")),
+            ("skg/0001_b", &derived("skg", "Raised", "Raised, Exception")),
+        ],
+        &["Base", "Guessed", "Raised"],
+    ) else {
+        return;
+    };
+    project.agree(
+        "\
+from importlib import import_module
+for package, base in [('pkg', 'Base'), ('qkg', 'Kept'), ('rkg', 'Guessed'), ('skg', 'Raised')]:
+    root = getattr(import_module(package + '.a'), base)
+    sub = import_module(package + '.0001_b').Sub
+    print(isinstance(sub(), root), sub().r(), super(sub, sub()).r())
+import qkg.a
+print(type(qkg.a.Kept.r).__name__ == ('method_descriptor' if native else 'function'))
+",
+        "True 2 1\nTrue 2 1\nTrue 2 1\nTrue 2 1\nTrue",
     );
 }
 

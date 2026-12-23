@@ -2602,45 +2602,279 @@ fn compile_writes_each_package_member_at_its_own_place_in_the_output_tree() {
     );
 }
 
-#[test]
-fn compile_refuses_two_sources_that_would_write_the_same_artifact() {
-    // laying the output out as the module tree settles the collision between two
-    // package members, but not this one: neither directory here has a name python
-    // could import, so neither file has a dotted name and both fall back to their
-    // stem. one artefact would be written twice and only the second kept, which is
-    // the silent loss the tree was meant to end — so it is refused before anything
-    // is written rather than half-performed
-    let dir = Scratch::new("by_cli_artifact_clash");
-    std::fs::create_dir_all(dir.join("a-one")).unwrap();
-    std::fs::create_dir_all(dir.join("b-two")).unwrap();
-    std::fs::write(
-        dir.join("pyproject.toml"),
-        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
-    )
-    .unwrap();
-    std::fs::write(dir.join("a-one/m.py"), "def tag() -> int:\n    return 1\n").unwrap();
-    std::fs::write(dir.join("b-two/m.py"), "def tag() -> int:\n    return 2\n").unwrap();
+/// the project of [`compile_writes_a_module_import_cannot_name_beside_its_python`]
+fn write_project_import_cannot_name(dir: &Path) {
+    let migration = |app: &str| {
+        format!(
+            "from shop.base import Base
 
-    let out = dir.join("o");
+APP = {app:?}
+
+class Migration(Base):
+    def app(self) -> str:
+        return super().tag() + APP
+"
+        )
+    };
+    let (shop, blog) = (migration("shop"), migration("blog"));
+    write_project(
+        dir,
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n",
+            ),
+            (
+                "shop/base.py",
+                "class Base:\n    def tag(self) -> str:\n        return \"app \"\n",
+            ),
+            ("shop/__init__.py", ""),
+            ("shop/migrations/__init__.py", ""),
+            ("shop/migrations/0001_initial.py", &shop),
+            ("shop/migrations/a-b.by", &shop),
+            ("shop/migrations/class.py", &shop),
+            (
+                "shop/migrations/0002_relative.py",
+                &shop.replace("from shop.base", "from ..base"),
+            ),
+            ("shop/migrations/café.py", &shop),
+            ("blog/__init__.py", ""),
+            ("blog/migrations/__init__.py", ""),
+            ("blog/migrations/0001_initial.py", &blog),
+            ("2-run.py", &shop),
+        ],
+    );
+}
+
+/// `import` cannot spell `0001_initial`, and python imports it by any other means under its
+/// place in the package, which is where its extension goes: each app's migration beside its own
+/// python, and neither at the root of the tree, where it would be a module nobody wrote
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn compile_writes_a_module_import_cannot_name_beside_its_python() {
+    let Some(python) = native_interpreter() else {
+        eprintln!("skipping: no interpreter new enough for a native build");
+        return;
+    };
+    let dir = Scratch::new("by_cli_compile_unspellable");
+    write_project_import_cannot_name(&dir);
+    let build = dir.join("build");
+    let compile = || {
+        by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .env(EnvVars::PYTHON, &python)
+            .arg("compile")
+            .current_dir(&*dir)
+            .output()
+            .expect("failed to spawn by")
+    };
+
+    let output = compile();
+    let stderr = output_text(&output.stderr);
+    if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
+        eprintln!("skipping: no working C toolchain");
+        return;
+    }
+    assert!(output.status.success(), "by compile failed:\n{stderr}");
+
+    let imported = Command::new(&python)
+        .args([
+            "-c",
+            "import importlib, os, pickle, sys, sysconfig
+suffix = sysconfig.get_config_var('EXT_SUFFIX')
+for name in sys.argv[1:]:
+    module = importlib.import_module(name)
+    assert module.__file__ == os.path.join(os.getcwd(), *name.split('.')) + suffix, module.__file__
+    migration = module.Migration
+    assert migration.__module__ == name, migration.__module__
+    assert type(pickle.loads(pickle.dumps(migration()))) is migration
+    print(name, migration().app(), type(vars(migration)['app']).__name__)",
+        ])
+        .args([
+            "shop.migrations.0001_initial",
+            "blog.migrations.0001_initial",
+            "shop.migrations.a-b",
+            "shop.migrations.class",
+            "shop.migrations.café",
+            "2-run",
+            "shop.migrations.0002_relative",
+        ])
+        .env("PYTHONIOENCODING", "utf-8")
+        .current_dir(&build)
+        .output()
+        .expect("failed to spawn python");
+    assert_eq!(
+        output_text(&imported.stdout).lines().collect::<Vec<_>>(),
+        [
+            "shop.migrations.0001_initial app shop method_descriptor",
+            "blog.migrations.0001_initial app blog method_descriptor",
+            "shop.migrations.a-b app shop method_descriptor",
+            "shop.migrations.class app shop method_descriptor",
+            "shop.migrations.café app shop method_descriptor",
+            "2-run app shop method_descriptor",
+            // its base is one the checker cannot resolve, so its `super()` call is interpreted
+            "shop.migrations.0002_relative app shop function",
+        ],
+        "{stderr}\n{}",
+        output_text(&imported.stderr)
+    );
+
+    // an extension an older build left at the root is one the tree's manifest names, and
+    // nothing this run writes
+    let stale = build.join("0001_initial.c");
+    fs::write(&stale, "").unwrap();
+    let manifest = build.join(".by-manifest");
+    let recorded = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        recorded.contains("\nshop/migrations/0001_initial.c\n"),
+        "{recorded}"
+    );
+    fs::write(&manifest, format!("{recorded}0001_initial.c\n")).unwrap();
+    let extensions = || -> Vec<std::time::SystemTime> {
+        ["shop", "blog"]
+            .iter()
+            .flat_map(|app| fs::read_dir(build.join(app).join("migrations")).unwrap())
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".built-from"))
+            .map(|entry| entry.metadata().unwrap().modified().unwrap())
+            .collect()
+    };
+    let before = extensions();
+    // each app's modules, its `__init__` among them
+    assert_eq!(before.len(), 8);
+    let output = compile();
+    assert!(output.status.success(), "{}", output_text(&output.stderr));
+    assert!(!stale.exists());
+    assert_eq!(
+        extensions(),
+        before,
+        "an unchanged module is not recompiled"
+    );
+}
+
+/// a program run in place takes the extension of a module by the name it imports it under, and
+/// where none can be right it runs the module's python: `a b`, whose extension python could not
+/// load, and what is below `my-dir`, whose imports of each other are not known
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_compiled_reaches_a_module_import_cannot_spell() {
+    let Some(python) = native_interpreter() else {
+        eprintln!("skipping: no interpreter new enough for a native build");
+        return;
+    };
+    let dir = Scratch::new("by_cli_run_unspellable");
+    let source = "class M:\n    def who(self) -> str:\n        return __name__\n";
+    write_project(
+        &dir,
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n",
+            ),
+            ("shop/0001_x.by", source),
+            ("shop/café.by", source),
+            ("shop/a b.by", source),
+            ("my-dir/x.by", source),
+            (
+                "main.by",
+                "import importlib
+
+def main():
+    for name in [\"shop.0001_x\", \"shop.café\", \"shop.a b\", \"my-dir.x\"]:
+        m = importlib.import_module(name).M
+        print(m().who() == name, m.__module__ == name, type(vars(m)[\"who\"]).__name__)
+",
+            ),
+        ],
+    );
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["run", "--compiled", "--python"])
+        .arg(&python)
+        .arg("main")
+        .current_dir(&*dir)
+        .output()
+        .expect("failed to spawn by");
+    let stderr = output_text(&output.stderr);
+    if stderr.contains("C toolchain") || stderr.contains("no working C compiler") {
+        eprintln!("skipping: no working C toolchain");
+        return;
+    }
+    assert_eq!(
+        output_text(&output.stdout).lines().collect::<Vec<_>>(),
+        [
+            "True True method_descriptor",
+            "True True method_descriptor",
+            "True True function",
+            "True True function",
+        ],
+        "{stderr}"
+    );
+}
+
+/// a module no import reaches under its own name has no extension python would load, and one
+/// below a directory `import` cannot name is one the compiler cannot follow the imports of. each
+/// is left to its python, saying why, and the rest of the project is compiled
+#[test]
+fn compile_leaves_a_module_no_extension_can_stand_for_to_its_python() {
+    let dir = Scratch::new("by_cli_unnameable_module");
+    let source = "def tag() -> int:\n    return 1\n";
+    write_project(
+        &dir,
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n",
+            ),
+            ("pkg/__init__.py", ""),
+            ("pkg/a.b.py", source),
+            ("pkg/a b.py", source),
+            ("pkg/m.py", source),
+            ("a-one/m.py", source),
+            ("b-two/m.py", source),
+            ("b-two/__init__.py", ""),
+        ],
+    );
     let result = by_command()
         .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["compile", "-o"])
-        .arg(&out)
-        .arg("--emit-c-only")
-        .current_dir(&dir)
+        .args(["compile", "--emit-c-only"])
+        .current_dir(&*dir)
         .output()
         .expect("failed to spawn by");
     if refused_for_python_version(&result) {
         return;
     }
-    assert!(!result.status.success(), "the clash is refused");
     let stderr = output_text(&result.stderr);
-    assert!(
-        stderr.contains("would both be compiled as the module `m`"),
-        "{stderr}"
-    );
-    // and it said so before writing either one
-    assert!(!out.join("m.c").exists(), "{stderr}");
+    assert!(result.status.success(), "{stderr}");
+    for (path, reason) in [
+        (
+            "a.b.py",
+            "python reads the `.` in `a.b` as the end of a package's name",
+        ),
+        ("a b.py", "C has no way to spell `a b` in one"),
+        ("m.py", "no `import` can name the directory `a-one`"),
+        ("m.py", "no `import` can name the directory `b-two`"),
+        ("__init__.py", "no `import` can name the directory `b-two`"),
+    ] {
+        assert!(
+            stderr.lines().any(|line| line.starts_with("skipping ")
+                && line.contains(&format!("{path}: "))
+                && line.contains(reason)),
+            "{path}: {reason}\n{stderr}"
+        );
+    }
+    let build = dir.join("build");
+    assert!(build.join("pkg/m.c").is_file(), "{stderr}");
+    assert!(build.join("a-one/m.py").is_file(), "{stderr}");
+    for absent in ["m.c", "a b.c", "a/b.c", "a-one/m.c", "b-two/m.c"] {
+        assert!(!build.join(absent).exists(), "{absent}\n{stderr}");
+    }
 }
 
 /// a `.byi` is the stub of the `.by` beside it, as a `.pyi` is of a `.py`: the `.by` is compiled
@@ -2752,8 +2986,9 @@ fn compile_checks_and_writes_a_stub_it_compiles_nothing_of() {
     assert!(!dir.join("build/module.c").exists(), "{stderr}");
 }
 
-/// a stub claims no module of its own, so the clash between the two implementations of `m` is
-/// still refused, and named for them rather than for the stub beside them
+/// two sources one module is written in would write one artefact, and only the second would be
+/// kept, so the clash is refused before either is written. a stub claims no module of its own,
+/// so the refusal names the two implementations of `m` rather than the stub beside them
 #[test]
 fn compile_refuses_two_implementations_of_a_module_with_a_stub() {
     let dir = Scratch::new("by_cli_compile_stub_clash");
@@ -2790,46 +3025,6 @@ fn compile_refuses_two_implementations_of_a_module_with_a_stub() {
             && !clash.contains("m.byi`")),
         "{stderr}"
     );
-}
-
-#[test]
-fn compile_declines_a_package_body_whose_package_has_no_importable_name() {
-    // an `__init__.py` is the body of the package its directory names, and `a-one`
-    // is not a name python can import — so there is no package for the file to be
-    // the body of. compiled under its stem it became a module called `__init__`,
-    // which loads and answers `__name__ == "__init__"`: its relative imports have
-    // no package to be relative to and its submodules are bound to nothing. a
-    // sibling that *is* nameable from its own directory still compiles, because
-    // its stem really is the only name it could be imported under
-    let dir = Scratch::new("by_cli_unnameable_package");
-    std::fs::create_dir_all(dir.join("a-one")).unwrap();
-    std::fs::write(
-        dir.join("pyproject.toml"),
-        "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.13\"\n",
-    )
-    .unwrap();
-    std::fs::write(dir.join("a-one/__init__.py"), "VALUE = 1\n").unwrap();
-    std::fs::write(dir.join("a-one/inner.py"), "VALUE = 2\n").unwrap();
-
-    let out = dir.join("o");
-    let result = by_command()
-        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
-        .args(["compile", "-o"])
-        .arg(&out)
-        .arg("--emit-c-only")
-        .current_dir(&dir)
-        .output()
-        .expect("failed to spawn by");
-    if refused_for_python_version(&result) {
-        return;
-    }
-    let stderr = output_text(&result.stderr);
-    // declining one source is not a failed build — the rest of the project is
-    // compiled, and what was left out is said rather than silently produced
-    assert!(result.status.success(), "{stderr}");
-    assert!(stderr.contains("skipping"), "{stderr}");
-    assert!(!out.join("__init__.c").exists(), "{stderr}");
-    assert!(out.join("inner.c").exists(), "{stderr}");
 }
 
 #[test]

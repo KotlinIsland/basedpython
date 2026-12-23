@@ -8894,6 +8894,31 @@ static inline int By_AdoptTwinAttributes(const By_Twins *twins) {
     return 0;
 }
 
+/* the module a class belongs to, carried onto the type that takes the class's place
+ *
+ * a `class` statement reads `__module__` off the module's `__name__`, which is the name the
+ * module was imported under. a spec states it when the module is compiled, and one file is
+ * reached under more than one name: `backend/app/models.py` is `backend.app.models` from
+ * the project and `app.models` to a program run from `backend/`. `body` is the class's dict
+ * as the statement left it, so what it holds is the answer the statement gave */
+static inline int By_CarryModuleName(PyObject *body, PyObject *twin, PyObject *type) {
+    PyObject *written, *held, *target;
+    if (body == NULL || !PyDict_Check(body) || type == NULL || twin == type) return 0;
+    if (!PyType_Check(type) || !PyType_HasFeature((PyTypeObject *)type, Py_TPFLAGS_HEAPTYPE)) {
+        return 0;
+    }
+    target = ((PyTypeObject *)type)->tp_dict;
+    written = PyDict_GetItemString(body, "__module__");
+    held = target == NULL ? NULL : PyDict_GetItemString(target, "__module__");
+    if (written == NULL || held == NULL || !PyUnicode_Check(written) || !PyUnicode_Check(held)
+        || PyUnicode_Compare(written, held) == 0) {
+        return PyErr_Occurred() ? -1 : 0;
+    }
+    if (PyDict_SetItemString(target, "__module__", written) < 0) return -1;
+    PyType_Modified((PyTypeObject *)type);
+    return 0;
+}
+
 /* what the module body wrote over a member *after* the `class` statement, carried onto the
  * type that took the class's place
  *

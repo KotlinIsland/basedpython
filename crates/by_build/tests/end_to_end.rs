@@ -25,7 +25,7 @@ use by_ir::rtype::RType;
 
 mod common;
 
-use common::Scratch;
+use common::{Scratch, missing_toolchain};
 
 /// a test whose *source* needs a newer interpreter than this one has nothing to
 /// say: neither leg can run it, so there is nothing to compare
@@ -1487,6 +1487,117 @@ fn a_package_is_built_as_a_tree_and_imports_under_its_dotted_names() {
         // that happened to be lying beside it
         assert!(fields[4].ends_with(&toolchain.ext_suffix), "{printed}");
     }
+}
+
+/// one file is reached under more than one name: a program run from `backend/` imports
+/// `backend/app.py` as `app`, whatever the project calls it. a class belongs to the module it
+/// was imported in, which is where `pickle` goes looking for it
+#[test]
+fn a_class_belongs_to_the_module_its_extension_is_imported_as() {
+    let Some((python, toolchain)) = environment() else {
+        return;
+    };
+    let dir = Scratch::new("by_e2e_other_name");
+    let options = Options {
+        language: by_irbuild::Language::Python,
+        ..Options::default()
+    };
+    let source = "class Plain:
+    def tag(self) -> int:
+        return 1
+
+class Derived(Plain):
+    def tag(self) -> int:
+        return 2
+
+class Says:
+    __module__ = 'elsewhere'
+    def tag(self) -> int:
+        return 3
+
+def tag() -> int:
+    return 4
+";
+    let built = match build_source(
+        source,
+        ModuleName::new("by_e2e_backend.app"),
+        &toolchain,
+        &dir,
+        &options,
+    ) {
+        Ok(built) => built,
+        Err(error) => {
+            assert!(missing_toolchain(&error), "{error:#}");
+            eprintln!("skipping: no working C toolchain ({error})");
+            return;
+        }
+    };
+    assert!(built.declined.is_empty(), "{:?}", built.declined);
+
+    for name in ["by_e2e_backend.app", "app"] {
+        let ask = format!(
+            "import importlib, pickle, sys\n\
+             sys.path.insert(0, {root:?})\n\
+             sys.path.insert(0, {backend:?})\n\
+             m = importlib.import_module({name:?})\n\
+             assert type(vars(m.Plain)['tag']).__name__ != 'function', m.__file__\n\
+             pickled = type(pickle.loads(pickle.dumps(m.Derived()))) is m.Derived\n\
+             print(m.Plain.__module__, repr(m.Derived), m.Says.__module__, m.tag.__module__, pickled)\n",
+            root = dir.display().to_string(),
+            backend = dir.join("by_e2e_backend").display().to_string(),
+        );
+        assert_eq!(
+            script(&python, &dir, &ask).trim(),
+            format!("{name} <class '{name}.Derived'> elsewhere {name} True")
+        );
+    }
+}
+
+/// cpython spells the init function of a module with a name outside ascii in punycode
+#[test]
+fn an_extension_with_a_name_outside_ascii_loads() {
+    let Some((python, toolchain)) = environment() else {
+        return;
+    };
+    let dir = Scratch::new("by_e2e_not_ascii");
+    let options = Options {
+        language: by_irbuild::Language::Python,
+        ..Options::default()
+    };
+    for name in ["by_e2e_café", "by_e2e_٣-é"] {
+        if let Err(error) = build_source(&member_source(7), name, &toolchain, &dir, &options) {
+            assert!(missing_toolchain(&error), "{name}: {error:#}");
+            eprintln!("skipping: no working C toolchain ({error})");
+            return;
+        }
+        let printed = script(
+            &python,
+            &dir,
+            &format!(
+                "import importlib\n\
+                 m = importlib.import_module({name:?})\n\
+                 print(m.tag(), m.Member().tag, m.Member.__module__ == {name:?}, m.__file__)\n"
+            ),
+        );
+        assert!(printed.starts_with("7 7 True "), "{printed}");
+        assert!(printed.trim().ends_with(&toolchain.ext_suffix), "{printed}");
+    }
+}
+
+/// python looks for `PyInit_a b` in the extension of a module named `a b`, which C has no way to
+/// define, so building one is an error rather than an extension that cannot be imported
+#[test]
+fn a_name_with_no_init_function_is_refused() {
+    let dir = Scratch::new("by_e2e_no_init_name");
+    let error = by_build::emit_source(
+        "def f() -> int:\n    return 1\n",
+        "a b",
+        None,
+        &dir,
+        &Options::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("named `a b`"), "{error}");
 }
 
 /// a module that is nothing but its interpreted twin

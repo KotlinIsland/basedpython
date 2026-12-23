@@ -829,6 +829,12 @@ impl ty_python_core::Db for ProjectDatabase {
             .is_none_or(|project| project.is_source_file(self, file))
     }
 
+    fn project_source_files(&self) -> Vec<File> {
+        self.project.map_or_else(Vec::new, |project| {
+            (&project.source_files(self)).into_iter().collect()
+        })
+    }
+
     fn project_root(&self) -> Option<&SystemPath> {
         self.project.map(|project| project.root(self))
     }
@@ -1184,6 +1190,10 @@ pub(crate) mod testing {
     impl ty_python_core::Db for TestDb {
         fn should_check_file(&self, file: ruff_db::files::File) -> bool {
             crate::should_check_file(self, file)
+        }
+
+        fn project_source_files(&self) -> Vec<ruff_db::files::File> {
+            (&self.project().source_files(self)).into_iter().collect()
         }
 
         fn block_scoped_declarations(&self, _file: ruff_db::files::File) -> bool {

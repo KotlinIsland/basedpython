@@ -34,6 +34,7 @@ use std::collections::{HashMap, HashSet};
 use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::source_text;
+use ruff_db::system::SystemPath;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::{Ranged, TextRange};
@@ -144,7 +145,7 @@ pub(crate) fn derived_through_an_unread_base(db: &dyn Db, model: &SemanticModel<
 struct Derived {
     /// the module that writes it
     file: File,
-    /// its dotted name
+    /// its dotted name, or `shop/0001_initial.py::Migration` in a file `import` has no name for
     name: String,
     /// the range of its `class` statement
     range: TextRange,
@@ -159,8 +160,9 @@ struct Project {
     /// the modules of the project each one's import statements name, wherever they stand,
     /// leaving out the statements python never runs
     imports: HashMap<File, Vec<File>>,
-    /// every module of the project, with its name
-    modules: HashMap<File, ModuleName>,
+    /// every module of the project, with the name `import` has for it, which a file such as
+    /// `0001_initial.py` is without
+    modules: HashMap<File, Option<ModuleName>>,
     /// the modules writing a class with a base the checker can say nothing about, which may
     /// be a class of any module where python runs
     unread_bases: HashSet<File>,
@@ -168,6 +170,9 @@ struct Project {
 
 /// every class statement and every import of the first-party modules of the project, taken
 /// once for a build rather than once for each module it lowers
+///
+/// a file `import` has no name for is one of them: python runs `0001_initial.py` through
+/// `importlib`, and a class it writes derives from what it imports as any other does
 #[salsa::tracked(returns(ref))]
 fn project<'db>(db: &'db dyn Db, environment: ResolverEnvironment<'db>) -> Project {
     let modules = ty_module_resolver::modules_where(db, environment, |module| {
@@ -178,17 +183,23 @@ fn project<'db>(db: &'db dyn Db, environment: ResolverEnvironment<'db>) -> Proje
                 .file(db)
                 .is_some_and(|file| db.is_project_source(file))
     });
+    let mut files: Vec<(File, Option<ModuleName>)> = modules
+        .iter()
+        .filter_map(|module| Some((module.file(db)?, Some(module.name(db).clone()))))
+        .collect();
+    let named: HashSet<File> = files.iter().map(|(file, _)| *file).collect();
+    let mut unnamed: Vec<File> = db
+        .project_source_files()
+        .into_iter()
+        .filter(|file| !named.contains(file) && !file.is_stub(db) && db.is_project_source(*file))
+        .collect();
+    unnamed.sort_by(|a, b| a.path(db).as_str().cmp(b.path(db).as_str()));
+    files.extend(unnamed.into_iter().map(|file| (file, None)));
     let mut project = Project {
-        modules: modules
-            .iter()
-            .filter_map(|module| Some((module.file(db)?, module.name(db).clone())))
-            .collect(),
+        modules: files.iter().cloned().collect(),
         ..Project::default()
     };
-    for module in &modules {
-        let Some(file) = module.file(db) else {
-            continue;
-        };
+    for (file, name) in files {
         let program_file = db.program_file(file);
         let parsed = parsed_module(db, program_file.python_file(db)).load(db);
         let model = SemanticModel::new(db, program_file);
@@ -238,7 +249,10 @@ fn project<'db>(db: &'db dyn Db, environment: ResolverEnvironment<'db>) -> Proje
                         .or_default()
                         .push(Derived {
                             file,
-                            name: format!("{}.{}", module.name(db), class.name),
+                            name: match &name {
+                                Some(name) => format!("{name}.{}", class.name),
+                                None => format!("{}::{}", path_in_project(db, file), class.name),
+                            },
                             range: class.range(),
                         });
                 }
@@ -254,6 +268,15 @@ fn project<'db>(db: &'db dyn Db, environment: ResolverEnvironment<'db>) -> Proje
     project.modules.shrink_to_fit();
     project.unread_bases.shrink_to_fit();
     project
+}
+
+/// the path of `file` below the project root, with `/` between its components
+fn path_in_project(db: &dyn Db, file: File) -> String {
+    let path = file.path(db).as_str();
+    db.project_root()
+        .and_then(|root| SystemPath::new(path).strip_prefix(root).ok())
+        .map_or(path, SystemPath::as_str)
+        .replace('\\', "/")
 }
 
 /// every module of the project `ours` can import, directly or through others, while its body
@@ -302,7 +325,7 @@ fn reached_from(
 fn imported_modules(
     db: &dyn Db,
     environment: ResolverEnvironment<'_>,
-    modules: &HashMap<File, ModuleName>,
+    modules: &HashMap<File, Option<ModuleName>>,
     model: &SemanticModel<'_>,
     statements: &Statements<'_>,
 ) -> Vec<File> {
@@ -317,6 +340,7 @@ fn imported_modules(
     let mut imported = Vec::new();
     for (import, guards) in &statements.imports {
         let mut names: Vec<ModuleName> = Vec::new();
+        let mut unnamed: Vec<File> = Vec::new();
         match import {
             Import::Plain(node) => {
                 for alias in &node.names {
@@ -334,7 +358,10 @@ fn imported_modules(
                         let Some(package) = resolved(&module) else {
                             continue;
                         };
-                        names.extend(starred_submodules(db, modules, package, &module));
+                        let (starred, starred_unnamed) =
+                            starred_submodules(db, modules, package, &module);
+                        names.extend(starred);
+                        unnamed.extend(starred_unnamed.into_iter().filter(|found| *found != file));
                     } else if let Some(imported) = ModuleName::new(alias.name.as_str()) {
                         let mut submodule = module.clone();
                         submodule.extend(&imported);
@@ -344,7 +371,7 @@ fn imported_modules(
                 names.extend(module.ancestors());
             }
         }
-        let found: Vec<File> = names.iter().filter_map(resolved).collect();
+        let found: Vec<File> = names.iter().filter_map(resolved).chain(unnamed).collect();
         if found.is_empty()
             || guards
                 .iter()
@@ -361,7 +388,8 @@ fn imported_modules(
     imported
 }
 
-/// the submodules of `package`, written in `file`, that `from package import *` imports
+/// the submodules of `package`, written in `file`, that `from package import *` imports: the
+/// names of those that have one, and the files of those that do not
 ///
 /// python imports each name the package's `__all__` gives that is not yet an attribute of
 /// it, and where it has no `__all__` it imports nothing beyond what the package imported
@@ -376,23 +404,45 @@ fn imported_modules(
 /// # pkg/a.py
 /// from pkg import *  # imports `pkg.b`
 /// ```
+///
+/// the names are strings, so one `import` cannot spell is a submodule as well: with
+/// `__all__ = ["0001_b"]` the same statement imports `pkg/0001_b.py`
 fn starred_submodules(
     db: &dyn Db,
-    modules: &HashMap<File, ModuleName>,
+    modules: &HashMap<File, Option<ModuleName>>,
     file: File,
     package: &ModuleName,
-) -> Vec<ModuleName> {
+) -> (Vec<ModuleName>, Vec<File>) {
     let parsed = parsed_module(db, db.program_file(file).python_file(db)).load(db);
     let mut all = DunderAll::default();
     all.visit_body(parsed.suite());
+    let directory = file.path(db).as_system_path().and_then(SystemPath::parent);
+    let mut unnamed: Vec<File> = modules
+        .iter()
+        .filter(|(_, name)| name.is_none())
+        .filter_map(|(file, _)| {
+            let path = file.path(db).as_system_path()?;
+            let starred = path.parent() == directory
+                && (all.unread
+                    || all
+                        .names
+                        .iter()
+                        .any(|name| path.file_stem() == Some(name.as_str())));
+            starred.then_some(*file)
+        })
+        .collect();
+    unnamed.sort_by(|a, b| a.path(db).as_str().cmp(b.path(db).as_str()));
     if all.unread {
-        return modules
+        let named = modules
             .values()
+            .flatten()
             .filter(|name| name.parent().as_ref() == Some(package))
             .cloned()
             .collect();
+        return (named, unnamed);
     }
-    all.names
+    let named = all
+        .names
         .iter()
         .filter_map(|name| ModuleName::new(name))
         .map(|name| {
@@ -400,7 +450,8 @@ fn starred_submodules(
             submodule.extend(&name);
             submodule
         })
-        .collect()
+        .collect();
+    (named, unnamed)
 }
 
 /// the names a module gives its `__all__`, wherever it gives them

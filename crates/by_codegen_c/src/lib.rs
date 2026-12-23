@@ -3315,7 +3315,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
                      }};\n\
                      static PyTypeObject {type_name}_asend_type = {{\n\
                      \x20   PyVarObject_HEAD_INIT(NULL, 0)\n\
-                     \x20   .tp_name = \"{dotted}.{0}.ascend\",\n\
+                     \x20   .tp_name = {ascend_name},\n\
                      \x20   .tp_basicsize = sizeof({type_name}_asend),\n\
                      \x20   .tp_dealloc = (destructor){type_name}_asend_dealloc,\n\
                      \x20   .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC\n\
@@ -3371,12 +3371,11 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
                      \x20   .am_aiter = {type_name}_aiter,\n\
                      \x20   .am_anext = {type_name}_anext,\n\
                      }};",
-                    class.name,
                     kind = kind_member,
                     sent = mangle_member(crate::GENERATOR_SENT),
                     thrown = mangle_member(crate::GENERATOR_THROWN),
                     state = mangle_member(crate::GENERATOR_STATE),
-                    dotted = dotted,
+                    ascend_name = c_string(&format!("{dotted}.{}.ascend", class.name)),
                     qualname = c_string(&resume.qualname),
                 );
                 format!(
@@ -3415,6 +3414,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
     let dunders = dunder_initializers(class, &type_name);
 
     let dotted = module.name.dotted();
+    let tp_name = c_string(&format!("{dotted}.{}", class.name));
     // a static struct is what a class no name reaches gets: a generator's state or a
     // closure's environment, neither of which anything can ask about
     if !heap_type(class) {
@@ -3450,9 +3450,8 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
         };
         let _ = write!(
             out,
-            "static PyTypeObject {type_name} = {{\n             PyVarObject_HEAD_INIT(NULL, 0)\n             .tp_name = \"{dotted}.{}\",\n             .tp_basicsize = sizeof({struct_name}),\n             .tp_itemsize = 0,\n             .tp_dealloc = (destructor){type_name}_dealloc,\n{flags}{weakrefs}{recycled}{iterator}{dunders}             .tp_methods = {type_name}_methods,\n             .tp_getset = {type_name}_getset,\n{construction}         }};\n\
-",
-            class.name
+            "static PyTypeObject {type_name} = {{\n             PyVarObject_HEAD_INIT(NULL, 0)\n             .tp_name = {tp_name},\n             .tp_basicsize = sizeof({struct_name}),\n             .tp_itemsize = 0,\n             .tp_dealloc = (destructor){type_name}_dealloc,\n{flags}{weakrefs}{recycled}{iterator}{dunders}             .tp_methods = {type_name}_methods,\n             .tp_getset = {type_name}_getset,\n{construction}         }};\n\
+"
         );
         return out;
     }
@@ -3607,13 +3606,12 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
          \x20   {{Py_tp_getset, (void *){type_name}_getset}},\n\
          {slots}\x20   {{0, NULL}},\n}};\n\
          static PyType_Spec {type_name}_spec = {{\n\
-         \x20   \"{dotted}.{}\",\n\
+         \x20   {tp_name},\n\
          \x20   {basicsize},\n\
          \x20   0,\n\
          \x20   Py_TPFLAGS_DEFAULT{basetype}{collected},\n\
          \x20   {type_name}_slots,\n}};\n\
-\n",
-        class.name
+\n"
     );
     out.push_str(&emit_class_keywords(class, &type_name));
     out
@@ -12723,7 +12721,7 @@ fn emit_module_init(module: &ModuleIr) -> String {
     // from: this is a multi-phase init, so python builds the module from the
     // *spec*'s name and never reads this one. it says the last component because
     // that is what the init symbol beside it is named after
-    let last = module.name.last_component();
+    let last = c_string(module.name.last_component());
     // `m_methods` is NULL and the natives are installed from the exec slot
     // instead, so they land *after* the interpreted definitions rather than
     // being overwritten by them
@@ -13070,6 +13068,10 @@ fn emit_module_init(module: &ModuleIr) -> String {
             "    if (By_AdoptTwinAttributes(&by_twins) < 0) return -1;"
         );
         for (slot, class) in twins.iter().enumerate() {
+            let _ = writeln!(
+                adopt_init,
+                "    if (By_CarryModuleName(by_body[{slot}], by_twin[{slot}], by_type[{slot}]) < 0) return -1;"
+            );
             if class.decorators.is_empty() {
                 let _ = writeln!(
                     adopt_init,
@@ -14026,7 +14028,7 @@ fn emit_module_init(module: &ModuleIr) -> String {
          }};\n\n\
          {}\
          static struct PyModuleDef by_module = {{\n\
-         \x20   PyModuleDef_HEAD_INIT, \"{last}\", NULL, 0, NULL, by_slots, NULL, NULL, {}\n\
+         \x20   PyModuleDef_HEAD_INIT, {last}, NULL, 0, NULL, by_slots, NULL, NULL, {}\n\
          }};\n\n\
          PyMODINIT_FUNC {}(void) {{\n\
          \x20   /* before `by_module` itself is handed over: a module definition is a\n\

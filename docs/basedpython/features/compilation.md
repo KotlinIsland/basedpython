@@ -77,6 +77,16 @@ the arguments are files, not module names, and a hand-written `.py` compiles as 
 a file decides what is compiled, not what is written: the whole project is checked and transpiled
 either way
 
+a module `import` cannot spell, such as a django migration, `shop/migrations/0001_initial.py`, compiles
+like any other, and `importlib.import_module("shop.migrations.0001_initial")` finds its extension. three
+kinds of file are left to their python, and the command names each with the reason:
+
+- one with a `.` in its name before the extension, such as `a.b.py`, which no import reaches
+- one whose name has a space, or ascii punctuation other than `_` and `-`, such as `a b.py`: python looks
+    for a function named after the module in its extension, and C cannot spell that one
+- one below a directory `import` cannot name, such as `my-app/`, since how the modules there use each
+    other is not known. with a `pyproject.toml` of its own, `my-app/` compiles from inside
+
 each run describes itself and nothing before it, so `by compile a.by` followed by
 `by compile b.by` leaves `b` native and `a` interpreted. name everything you want in one run
 

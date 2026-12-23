@@ -1861,20 +1861,14 @@ impl ModuleIr {
         }
     }
 
-    /// the C identifier for the module's init function, which cpython looks up by
-    /// name when loading the extension
+    /// the C identifier for the module's init function — see [`ModuleName::init_symbol`]
     ///
-    /// the name is not [mangled](crate::mangle::mangle), because cpython asks for exactly
-    /// `PyInit_<name>`. a character a C identifier cannot hold becomes `_`, which no
-    /// interpreter will find either, but which leaves the C building
+    /// a name with none is refused by the build before its C reaches a compiler, and the
+    /// bare prefix stands in for it here
     pub fn init_symbol(&self) -> String {
-        let name: String = self
-            .name
-            .last_component()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        format!("PyInit_{name}")
+        self.name
+            .init_symbol()
+            .unwrap_or_else(|| "PyInit_".to_string())
     }
 }
 
@@ -1940,6 +1934,28 @@ impl ModuleName {
     /// it is emphatically **not** the file name — see [`Self::relative_path`]
     pub fn last_component(&self) -> &str {
         self.dotted.rsplit('.').next().unwrap_or(&self.dotted)
+    }
+
+    /// the name of the init function cpython looks up when it loads the extension, or
+    /// `None` where that name is no C identifier, so that no emitted function can have it
+    ///
+    /// it is cpython's rule (`get_encoded_name` in `importdl.c`), which is why it is not
+    /// [mangled](crate::mangle::mangle). an ascii name follows `PyInit_`, any other is
+    /// spelled in punycode after `PyInitU_`, and in both a `-` is written `_`: `a-b` is
+    /// looked up as `PyInit_a_b` and `naïve` as `PyInitU_nave_6pa`. nothing else is replaced,
+    /// so a module named `a b` is looked up as `PyInit_a b`
+    pub fn init_symbol(&self) -> Option<String> {
+        let name = self.last_component();
+        let symbol = if name.is_ascii() {
+            format!("PyInit_{name}")
+        } else {
+            format!("PyInitU_{}", idna::punycode::encode_str(name)?)
+        }
+        .replace('-', "_");
+        symbol
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            .then_some(symbol)
     }
 
     /// where the module's file belongs inside an output tree, given the suffix the
@@ -2091,6 +2107,27 @@ mod tests {
         let module = ModuleIr::new("pkg.sub.mod");
         assert_eq!(module.init_symbol(), "PyInit_mod");
         assert_eq!(ModuleIr::new("mod").init_symbol(), "PyInit_mod");
+    }
+
+    /// each of these was read off the `ImportError` cpython raises for an extension without
+    /// the function it looks up, or off its `importdl.c`
+    #[test]
+    fn the_init_symbol_is_the_one_cpython_derives_from_the_name() {
+        for (name, symbol) in [
+            ("pkg.0001_initial", Some("PyInit_0001_initial")),
+            ("a-b", Some("PyInit_a_b")),
+            ("my-app.x", Some("PyInit_x")),
+            ("naïve", Some("PyInitU_nave_6pa")),
+            ("٣x", Some("PyInitU_x_eqc")),
+            ("a b", None),
+            ("é b", None),
+        ] {
+            assert_eq!(
+                ModuleName::new(name).init_symbol().as_deref(),
+                symbol,
+                "{name}"
+            );
+        }
     }
 
     /// a package's file is called `__init__`, but cpython still derives the init

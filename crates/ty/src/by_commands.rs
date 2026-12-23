@@ -13,6 +13,7 @@ use ruff_db::diagnostic::{
 };
 use ruff_db::files::system_path_to_file;
 use ruff_db::system::{OsSystem, System as _, SystemPath, SystemPathBuf};
+use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_ranged_value::RangedValue;
 use ruff_text_size::TextRange;
 use ty_project::baseline::retain_visible_diagnostics;
@@ -715,7 +716,8 @@ fn in_place_module_name(search_path: &[PathBuf], by_path: &Path) -> Option<by_ir
         .map(|directory| canonical(directory))
         .filter_map(|directory| Some(by_path.strip_prefix(directory).ok()?.to_path_buf()))
         .min_by_key(|relative| relative.components().count())?;
-    dotted_module_name(&relative)
+    directories_import_names(&relative).ok()?;
+    dotted_module_name(&relative).ok()
 }
 
 /// build an extension of each of `entries`, a program's modules, into the run cache `cache`, for
@@ -1199,18 +1201,19 @@ fn stage_by_typed_markers(
 /// imported under: that path with its separators turned into dots. `pkg/__init__.py` is the package `pkg` itself,
 /// which is the name a class defined in it reports as its `__module__`.
 ///
-/// `None` when the path names no module: nothing but `__init__.py` at the root,
-/// or a component that is not plain text. A caller with no name has nothing to
-/// compile, and guessing one would be worse than saying so.
-fn dotted_module_name(relative: &Path) -> Option<by_ir::ModuleName> {
+/// A component need not be an identifier: `import` cannot spell `0001_initial`, and
+/// `importlib.import_module("shop.migrations.0001_initial")` imports it all the same.
+///
+/// `Err` says why the path names no module an extension can be built for.
+fn dotted_module_name(relative: &Path) -> Result<by_ir::ModuleName, NoExtension> {
     let mut components: Vec<&str> = Vec::new();
     for component in relative.components() {
         let std::path::Component::Normal(name) = component else {
-            return None;
+            return Err(NoExtension::NoName);
         };
-        components.push(name.to_str()?);
+        components.push(name.to_str().ok_or(NoExtension::NoName)?);
     }
-    let last = components.pop()?;
+    let last = components.pop().ok_or(NoExtension::NoName)?;
     let stem = last
         .strip_suffix(".py")
         .or_else(|| last.strip_suffix(".by"))
@@ -1222,14 +1225,81 @@ fn dotted_module_name(relative: &Path) -> Option<by_ir::ModuleName> {
         components.push(stem);
     }
     if components.is_empty() {
-        return None;
+        return Err(NoExtension::RootInitializer);
+    }
+    if let Some(dotted) = components.iter().find(|component| component.contains('.')) {
+        return Err(NoExtension::DotInName((*dotted).to_owned()));
     }
     let dotted = components.join(".");
-    Some(if is_package {
+    let name = if is_package {
         by_ir::ModuleName::package(dotted)
     } else {
         by_ir::ModuleName::new(dotted)
-    })
+    };
+    if name.init_symbol().is_none() {
+        return Err(NoExtension::NoInitSymbol(name.last_component().to_owned()));
+    }
+    Ok(name)
+}
+
+/// Refuses `relative`, a source's path below its module root, where a directory in it is one
+/// `import` cannot name.
+///
+/// The modules below such a directory import each other, relatively or with the directory on
+/// `sys.path`, and the resolver follows none of it. How the compiler emits a class rests on
+/// which others derive from it, so an extension built there could answer wrongly. A file with
+/// such a name in a package that has none is reached by nothing but `importlib` and the
+/// `__all__` of its package.
+fn directories_import_names(relative: &Path) -> Result<(), NoExtension> {
+    for directory in relative.parent().unwrap_or(Path::new("")) {
+        let directory = directory.to_str().ok_or(NoExtension::NoName)?;
+        if !is_identifier(directory) {
+            return Err(NoExtension::DirectoryNoImportNames(directory.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+/// Why a source has no extension, which leaves it to its python.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoExtension {
+    /// Its path is not plain text below a directory python imports from.
+    NoName,
+    /// It is the `__init__` of a directory that is itself on `sys.path`, which is no package.
+    RootInitializer,
+    /// This file or directory has a `.` in its name, which python reads as the package before
+    /// it and the module after it.
+    DotInName(String),
+    /// It is below this directory, which no `import` can name.
+    DirectoryNoImportNames(String),
+    /// Python looks up an init function named after this module, and C cannot spell the name.
+    NoInitSymbol(String),
+}
+
+impl std::fmt::Display for NoExtension {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoName => f.write_str("its path names no module"),
+            Self::RootInitializer => f.write_str(
+                "it is the `__init__` of a directory python imports from, which is no package",
+            ),
+            Self::DotInName(name) => write!(
+                f,
+                "python reads the `.` in `{name}` as the end of a package's name, \
+                 so no import reaches it"
+            ),
+            Self::DirectoryNoImportNames(name) => write!(
+                f,
+                "no `import` can name the directory `{name}`, \
+                 so how the modules below it use each other is not known"
+            ),
+            Self::NoInitSymbol(name) => write!(
+                f,
+                "python looks for a function named after the module in its extension, \
+                 and C has no way to spell `{name}` in one"
+            ),
+        }
+    }
 }
 
 /// The dotted module name `file` is imported under, as the project resolves it.
@@ -1238,56 +1308,56 @@ fn dotted_module_name(relative: &Path) -> Option<by_ir::ModuleName> {
 /// the search paths (`src/pkg/m.py` in a src-layout project is `pkg.m`, not
 /// `src.pkg.m`), for a `pkg/__init__.py` whose module is `pkg`, and for a
 /// namespace package, which a walk looking for `__init__.py` would stop short of.
-/// It also refuses a directory that merely holds `.py` files — cpython's own
-/// `config-3.13-darwin` is not a package, and its name is not even an identifier.
 ///
-/// `None` when no search path reaches the file. Such a file has no dotted name to
-/// be had: the only way to import it is from its own directory, under its stem.
+/// `None` for a file `import` reaches under no name: one no search path holds, one with a
+/// component in its path that is no identifier, and one another module is found ahead of.
+/// Its path still names it — see [`compiled_module`].
 fn resolved_module_name(db: &ProjectDatabase, file: ruff_db::files::File) -> Option<String> {
     let program_file = ty_python_semantic::Db::program_file(db, file);
     let module = ty_module_resolver::file_to_module(db, program_file.resolver_file(db))?;
     Some(module.name(db).to_string())
 }
 
-/// The name `path` is compiled under — dotted, and knowing whether it is a
-/// package's.
+/// The name a source is compiled under, and the directory of the output tree its artefacts are
+/// laid out below: together they are the path of the source's own python, `python`, less its
+/// extension, so that python finds the extension wherever it finds the python.
+///
+/// `root` is the directory of the tree the source's module root is laid out at, and `resolved`
+/// the name the project resolves the source to.
 ///
 /// The *dotted* name because it is what the emitted types carry: cpython reads a
 /// class's `__module__` off the front of its `tp_name`, so a class in
 /// `tkinter/m.py` compiled as plain `m` reports a module nothing can look up —
 /// and `dataclasses` does exactly that lookup.
 ///
-/// Package or not because the two are written to different files. The resolver
-/// names a package after its directory, so an `__init__.py` it resolved is that
-/// package, and its artefact is the `__init__` inside the directory. A file the
-/// resolver could not reach has no dotted name at all: it falls back to its stem,
-/// which is the only name it could be imported under, from its own directory.
+/// The resolver names nothing `import` cannot spell and nothing another module is found ahead
+/// of, and the path names those: `shop/migrations/0001_initial.py` is
+/// `shop.migrations.0001_initial`, as `importlib.import_module` has it.
 ///
-/// `None` where even that fallback names nothing the source meant. An
-/// `__init__.py` is the body of the package its directory names, and a directory
-/// the resolver could not reach names no package — `a-one/__init__.py` is the
-/// plainest case, since `a-one` is not an identifier and nothing can import it.
-/// Compiling such a file under its stem produces a module called `__init__`: it
-/// loads, it answers `__name__ == "__init__"`, its relative imports have no
-/// package to be relative to, and its submodules are bound to nothing. Two of
-/// them in different directories then claim one artefact, which is how the clash
-/// error was first proven reachable. A source whose own identity the artefact
-/// cannot carry is declined rather than half-built.
-fn compiled_module_name(
-    db: &ProjectDatabase,
-    path: &Path,
-    file: ruff_db::files::File,
-) -> anyhow::Result<Option<by_ir::ModuleName>> {
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .context("a source file has no usable module name")?;
-    Ok(match resolved_module_name(db, file) {
-        Some(resolved) if stem == "__init__" => Some(by_ir::ModuleName::package(resolved)),
-        Some(resolved) => Some(by_ir::ModuleName::new(resolved)),
-        None if stem == "__init__" => None,
-        None => Some(by_ir::ModuleName::new(stem)),
-    })
+/// Only the file itself may have such a name — see [`directories_import_names`].
+fn compiled_module(
+    resolved: Option<&str>,
+    root: &Path,
+    python: &Path,
+) -> Result<(by_ir::ModuleName, PathBuf), NoExtension> {
+    let below_root = python.strip_prefix(root).unwrap_or(python);
+    directories_import_names(below_root)?;
+    if let Some(resolved) = resolved {
+        let name = if python.file_stem() == Some(OsStr::new("__init__")) {
+            by_ir::ModuleName::package(resolved)
+        } else {
+            by_ir::ModuleName::new(resolved)
+        };
+        let below = name.relative_path(".py");
+        if python.ends_with(&below) {
+            let directory = python
+                .ancestors()
+                .nth(below.components().count())
+                .unwrap_or(Path::new(""));
+            return Ok((name, directory.to_path_buf()));
+        }
+    }
+    Ok((dotted_module_name(below_root)?, root.to_path_buf()))
 }
 
 /// says on standard error which of the `--source-root` directories `roots`, a relative one taken
@@ -2111,24 +2181,26 @@ pub(crate) fn cmd_compile(
     // what each source will be compiled as, worked out before anything is written:
     // two sources that land on the same artefact used to leave only the second, and
     // nothing said so
-    let mut planned: Vec<(&(PathBuf, ruff_db::files::File), by_ir::ModuleName)> =
+    let mut planned: Vec<(&(PathBuf, ruff_db::files::File), by_ir::ModuleName, PathBuf)> =
         Vec::with_capacity(handles.len());
     let mut claimed: HashMap<PathBuf, &Path> = HashMap::new();
     for handle in compile_targets(&db, &handles) {
         let (path, file) = handle;
-        let Some(name) = compiled_module_name(&db, path, *file)? else {
-            eprintln!(
-                "skipping {}: it is the body of the package `{}` names, \
-                 and no import path reaches that directory",
-                path.display(),
-                path.parent().unwrap_or(path).display()
-            );
-            continue;
+        let compiled = compiled_module(
+            resolved_module_name(&db, *file).as_deref(),
+            &by_stage::staging::laid_out_root(layout_of_tree, &roots, &root, path),
+            &laid_out_transpile(layout_of_tree, &roots, &root, path),
+        );
+        let (name, directory) = match compiled {
+            Ok(compiled) => compiled,
+            Err(reason) => {
+                eprintln!("skipping {}: {reason}", path.display());
+                continue;
+            }
         };
         // keyed on the artefact rather than on the name, because the artefact is
-        // what would be overwritten — and a file the resolver cannot name falls
-        // back to its stem, which two directories can share
-        let artifact = name.relative_path("");
+        // what would be overwritten: a `m.by` and a `m.py` beside it are one module
+        let artifact = directory.join(name.relative_path(""));
         if let Some(first) = claimed.insert(artifact, path.as_path()) {
             anyhow::bail!(
                 "`{}` and `{}` would both be compiled as the module `{}`, \
@@ -2138,7 +2210,7 @@ pub(crate) fn cmd_compile(
                 name.dotted()
             );
         }
-        planned.push((handle, name));
+        planned.push((handle, name, directory));
     }
 
     // the tree is finished whatever happens in here, so a run that gives up
@@ -2150,7 +2222,7 @@ pub(crate) fn cmd_compile(
         if let Err(error) = staging.mark_as_output() {
             break 'compiling Err(error);
         }
-        for ((path, file), name) in planned {
+        for ((path, file), name, directory) in planned {
             let source = match fs::read_to_string(path)
                 .with_context(|| format!("could not read {}", path.display()))
             {
@@ -2197,14 +2269,7 @@ pub(crate) fn cmd_compile(
                 &source,
             ));
 
-            // the artefacts are written below the directory of the tree the module's root is laid
-            // out at, at the path its name gives: beside the module's python
-            let module_out = out_dir.join(by_stage::staging::laid_out_root(
-                layout_of_tree,
-                &roots,
-                &root,
-                path,
-            ));
+            let module_out = out_dir.join(directory);
             let built = match if emit_c_only {
                 by_build::emit_lowered(lowered, &source, Some(&toolchain), &module_out, &options)
             } else {
@@ -13136,8 +13201,8 @@ mod tests {
     use super::{
         BY_BOOT_PATH, BY_COLLECT_FILENAME, BY_COVERAGE_PLUGIN_FILENAME, BY_DJANGO_FILENAME,
         BY_PROJECT_FILENAME, BY_PYTEST_PLUGIN_FILENAME, BY_REPL_FILENAME, BY_RUNNER_FILENAME,
-        BY_TEAMCITY_FILENAME, COMPILABLE_SOURCES, DiscoveredProject, build_project_db,
-        compile_targets, dotted_module_name, in_place_module_name, reverse_dir,
+        BY_TEAMCITY_FILENAME, COMPILABLE_SOURCES, DiscoveredProject, NoExtension, build_project_db,
+        compile_targets, compiled_module, dotted_module_name, in_place_module_name, reverse_dir,
         reverse_dir_converting,
     };
     // the staging half of what these used to exercise lives in `by_stage` now,
@@ -13179,11 +13244,11 @@ mod tests {
     fn a_file_inside_the_tree_is_named_for_its_whole_path() {
         assert_eq!(
             dotted_module_name(Path::new("pkg/sub/main.py")),
-            Some(by_ir::ModuleName::new("pkg.sub.main"))
+            Ok(by_ir::ModuleName::new("pkg.sub.main"))
         );
         assert_eq!(
             dotted_module_name(Path::new("top.py")),
-            Some(by_ir::ModuleName::new("top"))
+            Ok(by_ir::ModuleName::new("top"))
         );
     }
 
@@ -13192,15 +13257,64 @@ mod tests {
     #[test]
     fn a_packages_init_is_named_for_the_package() {
         let name = dotted_module_name(Path::new("pkg/__init__.py"));
-        assert_eq!(name, Some(by_ir::ModuleName::package("pkg")));
+        assert_eq!(name, Ok(by_ir::ModuleName::package("pkg")));
         // and its artefact is the `__init__` inside the package, not a file
         // called `pkg` beside it — that is the only place cpython's finder looks
         assert_eq!(
             name.map(|name| name.relative_path(".so")),
-            Some(PathBuf::from("pkg/__init__.so"))
+            Ok(PathBuf::from("pkg/__init__.so"))
         );
         // and at the root there is no package for it to be, so there is no name
-        assert_eq!(dotted_module_name(Path::new("__init__.py")), None);
+        assert_eq!(
+            dotted_module_name(Path::new("__init__.py")),
+            Err(NoExtension::RootInitializer)
+        );
+    }
+
+    /// an extension is laid out where the python of its source is, whatever names that source:
+    /// the resolver, which knows nothing `import` cannot spell, or the path itself
+    #[test]
+    fn a_compiled_module_is_laid_out_beside_its_python() {
+        for (resolved, root, python, name, directory) in [
+            (Some("pkg.m"), "", "pkg/m.py", "pkg.m", ""),
+            (Some("pkg.m"), "src", "src/pkg/m.py", "pkg.m", "src"),
+            // the root nearest the file is not always the one the resolver finds it below
+            (Some("src.pkg.m"), "src", "src/pkg/m.py", "src.pkg.m", ""),
+            // `pkg/foo/__init__.py` is found ahead of it
+            (None, "", "pkg/foo.py", "pkg.foo", ""),
+            (None, "", "app/0001_initial.py", "app.0001_initial", ""),
+            (None, "src", "src/app/class.py", "app.class", "src"),
+            (None, "", "2-run.py", "2-run", ""),
+        ] {
+            assert_eq!(
+                compiled_module(resolved, Path::new(root), Path::new(python)),
+                Ok((by_ir::ModuleName::new(name), PathBuf::from(directory))),
+                "{python}"
+            );
+        }
+        assert_eq!(
+            compiled_module(
+                Some("pkg"),
+                Path::new("src"),
+                Path::new("src/pkg/__init__.py")
+            ),
+            Ok((by_ir::ModuleName::package("pkg"), PathBuf::from("src")))
+        );
+        let below = |directory: &str| NoExtension::DirectoryNoImportNames(directory.to_owned());
+        for (python, reason) in [
+            ("__init__.py", NoExtension::RootInitializer),
+            ("app/a.b.py", NoExtension::DotInName("a.b".to_owned())),
+            ("my-app/x.py", below("my-app")),
+            ("my-app/__init__.py", below("my-app")),
+            ("app/v1.2/sub/x.py", below("v1.2")),
+            ("app/a b.py", NoExtension::NoInitSymbol("a b".to_owned())),
+        ] {
+            assert_eq!(
+                compiled_module(None, Path::new(""), Path::new(python)),
+                Err(reason),
+                "{python}"
+            );
+        }
     }
 
     /// a program run in place imports a `.by` by its path below the nearest directory at the head
@@ -13221,6 +13335,13 @@ mod tests {
             None,
             "a module no directory of the search path holds has no name"
         );
+        assert_eq!(
+            name("pkg/0001_a.by"),
+            Some(by_ir::ModuleName::new("pkg.0001_a"))
+        );
+        for python_only in ["my-dir/pkg/m.by", "pkg/a b.by", "pkg/a.b.by"] {
+            assert_eq!(name(python_only), None, "{python_only}");
+        }
     }
 
     /// `by compile` claims a `.byi` with the sources of the tree it writes, and compiles none:

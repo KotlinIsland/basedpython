@@ -20,6 +20,14 @@ pub trait Db: ModuleResolverDb {
         self.should_check_file(file)
     }
 
+    /// basedpython: every file a walk of the project finds, whichever files of it a run was
+    /// asked about, and none for a database of no project. the module resolver lists only what
+    /// `import` can name, so a reading of the whole program asks here for the rest, such as a
+    /// django migration, `0001_initial.py`
+    fn project_source_files(&self) -> Vec<File> {
+        Vec::new()
+    }
+
     /// basedpython: the root of the project, which `by build` lays out a file below no module
     /// root relative to, `None` for a database of no project
     fn project_root(&self) -> Option<&SystemPath> {

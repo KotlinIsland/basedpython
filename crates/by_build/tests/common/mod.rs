@@ -152,3 +152,12 @@ fn undoing_the_translation_gives_back_what_was_printed() {
         undo_newline_translation(&translated("a\nb"))
     );
 }
+
+/// whether a build error means there is no C compiler, rather than that the compiler
+/// produced something one rejected
+pub(crate) fn missing_toolchain(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let text = cause.to_string();
+        text.contains("could not run the C compiler") || text.contains("No such file or directory")
+    })
+}
