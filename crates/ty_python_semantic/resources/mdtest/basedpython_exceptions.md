@@ -1581,7 +1581,7 @@ error[invalid-argument-type]: Argument to function `takes` is incorrect
   --> src/mdtest_snippet.by:11:7
    |
 11 | takes(fails)
-   |       ^^^^^ Expected `(int, /) -> str raises ValueError`, found `def fails(x: int) -> str`
+   |       ^^^^^ Expected `(int) -> str raises ValueError`, found `def fails(x: int) -> str`
 info: its exception set is `TypeError`, where `ValueError` is allowed
 info: Function defined here
  --> src/mdtest_snippet.by:1:5

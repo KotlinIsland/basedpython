@@ -60,7 +60,7 @@ def f(x: protocol(def m(self, n: int) -> str)) -> None:
 
 def g(x: protocol(m: (int) -> str)) -> None:
     # a data member of callable type is not bound, so it keeps its parameter
-    reveal_type(x.m)  # revealed: (int, /) -> str
+    reveal_type(x.m)  # revealed: (int) -> str
 ```
 
 ### The first parameter is always the receiver
@@ -72,7 +72,7 @@ than a positional-only `int` parameter — every *later* bare name keeps the cal
 ```by
 def f(x: protocol(def m(int) -> str; def n(self, int) -> str)) -> None:
     reveal_type(x.m)  # revealed: () -> str
-    reveal_type(x.n)  # revealed: (int, /) -> str
+    reveal_type(x.n)  # revealed: (int) -> str
 ```
 
 ### Full parameter spec

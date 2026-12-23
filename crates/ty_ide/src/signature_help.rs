@@ -1993,7 +1993,7 @@ def ab(a: int, *, c: int):
         let result = test.signature_help().expect("Should have signature help");
         let active_signature = &result.signatures[result.active_signature.unwrap_or(0)];
 
-        assert_eq!(active_signature.label, "(int, /, **K) -> None");
+        assert_eq!(active_signature.label, "(int, **K) -> None");
         let labels: Vec<_> = active_signature
             .parameters
             .iter()

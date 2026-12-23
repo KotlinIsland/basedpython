@@ -383,13 +383,13 @@ a receiver callable nests like any other type expression
 from typing import Callable
 
 a: list[int.() -> str] = []
-reveal_type(a)  # revealed: list[(int, /) -> str]
+reveal_type(a)  # revealed: list[(int) -> str]
 
 def optional(b: int.() -> str | None) -> None:
-    reveal_type(b)  # revealed: ((int, /) -> str) | None
+    reveal_type(b)  # revealed: ((int) -> str) | None
 
 def curried(fn: int.() -> str.() -> bytes) -> None:
-    reveal_type(fn)  # revealed: (int, /) -> ((str, /) -> bytes)
+    reveal_type(fn)  # revealed: (int) -> ((str) -> bytes)
 ```
 
 ## inline protocols
@@ -399,13 +399,13 @@ direction — as a protocol member's type, and as the receiver itself
 
 ```by
 def data_member(p: protocol(fn: int.() -> str)) -> None:
-    reveal_type(p.fn)  # revealed: (int, /) -> str
+    reveal_type(p.fn)  # revealed: (int) -> str
 
 def method_member(p: protocol(def f(self, cb: int.() -> str) -> None)) -> None:
-    reveal_type(p.f)  # revealed: (cb: (int, /) -> str) -> None
+    reveal_type(p.f)  # revealed: (cb: (int) -> str) -> None
 
 def receiver_of_protocol(fn: protocol(a: int).() -> None) -> None:
-    reveal_type(fn)  # revealed: (protocol(a: int), /) -> None
+    reveal_type(fn)  # revealed: (protocol(a: int)) -> None
 ```
 
 ## names that resolve with no binding behind them

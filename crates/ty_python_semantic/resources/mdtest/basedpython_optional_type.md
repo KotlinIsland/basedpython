@@ -54,8 +54,8 @@ callable, not over what it returns. an optional return needs its own parentheses
 
 ```by
 def f(g: (int) -> str?, h: (int) -> (str?)) -> None:
-    reveal_type(g)  # revealed: ((int, /) -> str) | None
-    reveal_type(h)  # revealed: (int, /) -> str | None
+    reveal_type(g)  # revealed: ((int) -> str) | None
+    reveal_type(h)  # revealed: (int) -> str | None
 ```
 
 ## the marker after a use-site type modifier is over the modified type

@@ -33,7 +33,7 @@ the first parameter of a method is always the receiver. the ones after it are wr
 
 ```by
 a: protocol(def m(self, n: int) -> str)  # a.m is `(n: int) -> str`
-b: protocol(def m(self, int) -> str)     # b.m is `(int, /) -> str`
+b: protocol(def m(self, int) -> str)     # b.m is `(int) -> str`
 c: protocol(m: (int) -> str)             # an attribute that holds a callable
 ```
 

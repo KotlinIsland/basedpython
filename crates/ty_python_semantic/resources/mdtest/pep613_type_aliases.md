@@ -1258,7 +1258,7 @@ def f(either: Either, both: Both, one: One, negative: Negative, pair: Pair, conv
     reveal_type(one)  # revealed: 1
     reveal_type(negative)  # revealed: -1
     reveal_type(pair)  # revealed: (int, str)
-    reveal_type(converter)  # revealed: (int, /) -> str
+    reveal_type(converter)  # revealed: (int) -> str
 ```
 
 a right-hand side that spells no type is reported at the alias, and not again where it is used

@@ -4148,10 +4148,13 @@ impl<'db> FmtDetailed<'db> for DisplayCallableType<'_, 'db> {
                     if signature.parameters().is_top() {
                         f.write_str("Top[")?;
                     }
-                    signature
-                        .parameters()
-                        .display_with(db, self.env, settings.clone())
-                        .fmt_detailed(f)?;
+                    DisplayParameters {
+                        is_type_argument: true,
+                        ..signature
+                            .parameters()
+                            .display_with(db, self.env, settings.clone())
+                    }
+                    .fmt_detailed(f)?;
                     if signature.parameters().is_top() {
                         f.write_str("]")?;
                     }
@@ -4615,6 +4618,7 @@ impl<'db> Parameters<'db> {
             db,
             env,
             settings,
+            is_type_argument: false,
         }
     }
 }
@@ -4624,6 +4628,9 @@ struct DisplayParameters<'a, 'db> {
     db: &'db dyn Db,
     env: &'a ProgramEnvironment<'db>,
     settings: DisplaySettings<'db>,
+    /// basedpython: whether the list stands on its own as what a `ParamSpec` is given, where
+    /// `(int)` is the type `int` in parentheses and the list of it is `(int,)`
+    is_type_argument: bool,
 }
 
 impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
@@ -4649,7 +4656,10 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
 
                 // Handle special separators
                 if parameter.is_positional_only() && !after_synthetic_unpack {
-                    needs_slash = true;
+                    // basedpython: a parameter without a name can only be passed by position, so
+                    // `/` says something only about one that has a name
+                    needs_slash |=
+                        !basedpython_display_enabled() || parameter.display_name().is_some();
                 } else if needs_slash {
                     if !first {
                         f.write_str(arg_separator)?;
@@ -4784,6 +4794,14 @@ impl<'db> FmtDetailed<'db> for DisplayParameters<'_, 'db> {
             ParametersKind::ParamSpec(typevar) => {
                 display_parameter_variable(f, typevar)?;
             }
+        }
+
+        if self.is_type_argument
+            && basedpython_display_enabled()
+            && let [parameter] = self.parameters.as_slice()
+            && parameter.display_name().is_none()
+        {
+            f.write_char(',')?;
         }
 
         if multiline {

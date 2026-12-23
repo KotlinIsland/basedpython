@@ -1068,7 +1068,7 @@ def f(a: (int) -> None) -> tuple[int, int]:
 
 # error: [invalid-syntax] "a trailing lambda block's value binds a single name"
 # error: [invalid-syntax] "Expected a statement"
-# error: [not-iterable] "Object of type `def f(a: (int, /) -> None) -> (int, int)` is not iterable"
+# error: [not-iterable] "Object of type `def f(a: (int) -> None) -> (int, int)` is not iterable"
 p, q = f:
     # error: [invalid-syntax] "Unexpected indentation"
     # error: [unresolved-reference] "Name `it` used when not defined"

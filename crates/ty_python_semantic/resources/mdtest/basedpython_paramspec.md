@@ -39,8 +39,8 @@ class A[P: (*: *, **: *)]:
         raise NotImplementedError
 
 def f(a: A[(int, str)]):
-    reveal_type(a)  # revealed: A[(int, str, /)]
-    reveal_type(a.get())  # revealed: (int, str, /) -> None
+    reveal_type(a)  # revealed: A[(int, str)]
+    reveal_type(a.get())  # revealed: (int, str) -> None
     a.get()(1, "x")
     a.get()("wrong", "x")  # error: [invalid-argument-type]
 ```
@@ -51,8 +51,8 @@ round-trips to `class A[P: (*: *, **: *)]` and back
 ## a named field keeps its name
 
 specializing with a parameters spec preserves each field's name and the `/` and `*` markers, so the
-parameters are the ones written. a bare type has no name to be passed by, hence the implicit `/`
-after it
+parameters are the ones written. a bare type has no name to be passed by, so it is positional-only
+without a `/` after it
 
 ```by
 class A[P: (*: *, **: *)]:
@@ -60,10 +60,10 @@ class A[P: (*: *, **: *)]:
         raise NotImplementedError
 
 a = A[(int, foo: str)]()
-reveal_type(a)  # revealed: final A[(int, /, foo: str)]
+reveal_type(a)  # revealed: final A[(int, foo: str)]
 
 def use(a: A[(int, foo: str)]):
-    reveal_type(a.get())  # revealed: (int, /, foo: str) -> None
+    reveal_type(a.get())  # revealed: (int, foo: str) -> None
     a.get()(1, "x")
     a.get()(1, foo="x")
     a.get()(1, foo=2)  # error: [invalid-argument-type]
@@ -78,7 +78,7 @@ class A[P: (*: *, **: *)]:
         raise NotImplementedError
 
 def use(b: A[(int, *, foo: str)]):
-    reveal_type(b.get())  # revealed: (int, /, *, foo: str) -> None
+    reveal_type(b.get())  # revealed: (int, *, foo: str) -> None
     b.get()(1, foo="x")
     # error: [too-many-positional-arguments]
     # error: [missing-argument] "No argument provided for required parameter `foo`"
@@ -93,7 +93,7 @@ class A[P: (*: *, **: *)]:
         raise NotImplementedError
 
 def use(c: A[(int, /, b: str)]):
-    reveal_type(c.get())  # revealed: (int, /, b: str) -> None
+    reveal_type(c.get())  # revealed: (int, b: str) -> None
     c.get()(1, "x")
     c.get()(1, b="x")
 ```
@@ -122,7 +122,7 @@ class A[P: (*: *, **: *)]:
         raise NotImplementedError
 
 def use(d: A[(int, *rest: str, **opts: bytes)]):
-    reveal_type(d.get())  # revealed: (int, /, *rest: str, **opts: bytes) -> None
+    reveal_type(d.get())  # revealed: (int, *rest: str, **opts: bytes) -> None
 ```
 
 ## `(T1, …, **P) -> R` is `Callable[Concatenate[T1, …, P], R]`
@@ -133,7 +133,7 @@ from typing import ParamSpec, Callable, Concatenate
 P = ParamSpec("P")
 
 def g(arrow: (str, int, **P) -> bool, callable: Callable[Concatenate[str, int, P], bool]):
-    reveal_type(arrow)  # revealed: (str, int, /, *args: *P, **kwargs: **P) -> bool
+    reveal_type(arrow)  # revealed: (str, int, *args: *P, **kwargs: **P) -> bool
     arrow = callable
     callable = arrow
 ```
@@ -285,7 +285,7 @@ class W[P: (*: *, **: *)]:
 def log(x: str, context level: str) -> None: ...
 
 def use(w: W[(str, context level: str)]):
-    reveal_type(w.call())  # revealed: (str, /, context level: str) -> None
+    reveal_type(w.call())  # revealed: (str, context level: str) -> None
     context level = "info"
     w.call()("x")
 ```
@@ -301,7 +301,7 @@ class Deferred[P: (*: *, **: *) = (str, context level: str)]:
 type Handler[P: (*: *, **: *) = (context level: str,)] = (**P) -> None
 
 def use(d: Deferred, h: Handler):
-    reveal_type(d.call())  # revealed: (str, /, context level: str) -> None
+    reveal_type(d.call())  # revealed: (str, context level: str) -> None
     reveal_type(h)  # revealed: (context level: str) -> None
     context level = "info"
     d.call()("x")
@@ -319,7 +319,7 @@ def prefixed[P: (*: *, **: *), R](fn: (**P) -> R) -> (int, **P) -> R:
 def with_level(x: int, context level: str) -> str:
     return level
 
-reveal_type(prefixed(with_level))  # revealed: (int, /, x: int, context level: str) -> str
+reveal_type(prefixed(with_level))  # revealed: (int, x: int, context level: str) -> str
 ```
 
 ## a bare `**kwargs: T` is still a kwargs catch-all, not a `ParamSpec`
@@ -349,7 +349,7 @@ class C[**P]:
 from stub import C
 
 def f(c: C[[str, int]]):
-    reveal_type(c.get())  # revealed: (str, int, /) -> int
+    reveal_type(c.get())  # revealed: (str, int) -> int
 ```
 
 ## a top-parameters bound declares a `ParamSpec` in a stub too

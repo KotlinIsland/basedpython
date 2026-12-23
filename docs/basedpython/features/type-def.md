@@ -123,7 +123,7 @@ type def Handler[X]:
 def f(a: Version[int], b: Entry[int], c: Handler[int]):
     reveal_type(a)  # 1
     reveal_type(b)  # (str, int | None)
-    reveal_type(c)  # (int, /) -> None
+    reveal_type(c)  # (int) -> None
 ```
 
 - an operator between two values is the usual operator, so `return 1 | 2` is `3`. use `Literal[1, 2]` for

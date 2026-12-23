@@ -521,7 +521,7 @@ features/keyword-variadic.md example 2
   2 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> (**Kwargs) -> None: ...
   3 error[invalid-implicit-return-in-function-with-stub-body]: def with_int(self) -> (int, **Kwargs) -> None: ...
   6 Revealed type: `(*, foo: int, bar: str) -> None`: reveal_type(a.get())       # (*, foo: int, bar: str) -> None
-  7 Revealed type: `(int, /, *, foo: int, bar: str) -> None`: reveal_type(a.with_int())  # (int, /, *, foo: int, bar: str) -> None
+  7 Revealed type: `(int, *, foo: int, bar: str) -> None`: reveal_type(a.with_int())  # (int, *, foo: int, bar: str) -> None
 
 features/keyword-variadic.md example 3
   4 Revealed type: `final A[x=int, y=str]`: reveal_type(A(x=1, y="s"))  # final A[x=int, y=str]
@@ -533,7 +533,7 @@ features/keyword-variadic.md example 4
 
 features/keyword-variadic.md example 5
   2 error[invalid-implicit-return-in-function-with-stub-body]: def get(self) -> (T, **Kwargs) -> None: ...
-  5 Revealed type: `(bytes, /, *, foo: int) -> None`: reveal_type(t.get())  # (bytes, /, *, foo: int) -> None
+  5 Revealed type: `(bytes, *, foo: int) -> None`: reveal_type(t.get())  # (bytes, *, foo: int) -> None
 
 features/keyword-variadic.md example 6
   2 error[invalid-implicit-return-in-function-with-stub-body]: def second(self) -> (**Q) -> None: ...
@@ -1067,7 +1067,7 @@ features/type-def.md example 4
 features/type-def.md example 5
  11 Revealed type: `1`: reveal_type(a)  # 1
  12 Revealed type: `(str, int | None)`: reveal_type(b)  # (str, int | None)
- 13 Revealed type: `(int, /) -> None`: reveal_type(c)  # (int, /) -> None
+ 13 Revealed type: `(int) -> None`: reveal_type(c)  # (int) -> None
 
 features/type-def.md example 6
   6 error[invalid-type-form]: def f(a: Hashed[list[int]]): ...  # error: a list is not hashable

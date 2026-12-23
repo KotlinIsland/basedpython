@@ -56,7 +56,7 @@ def each(
     reveal_type(negation)  # revealed: B[not int]
     reveal_type(tuple_type)  # revealed: B[(int, str)]
     reveal_type(tuple_optional)  # revealed: B[(1 | None, int)]
-    reveal_type(arrow)  # revealed: B[(int, /) -> str]
+    reveal_type(arrow)  # revealed: B[(int) -> str]
     reveal_type(dynamic_type)  # revealed: B[Any]
     reveal_type(keyword_union)  # revealed: B[int | str]
     reveal_type(nested)  # revealed: B[B[1 | None]]
@@ -77,7 +77,7 @@ class M[K, V]: ...
 
 def f(x: M[K=int, V=str], y: (int, /, name: str) -> bool, z: (a: int, b: str)) -> None:
     reveal_type(x)  # revealed: M[int, str]
-    reveal_type(y)  # revealed: (int, /, name: str) -> bool
+    reveal_type(y)  # revealed: (int, name: str) -> bool
     reveal_type(z)  # revealed: (a: int, b: str)
 ```
 

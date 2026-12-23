@@ -26,7 +26,7 @@ def use(alias: Alias, maybe: Maybe, handler: Handler):
     reveal_type(items)  # revealed: final list[F]
     reveal_type(alias)  # revealed: dict[str, F]
     reveal_type(maybe)  # revealed: F | None
-    reveal_type(handler)  # revealed: (F, /) -> F
+    reveal_type(handler)  # revealed: (F) -> F
     reveal_type(nested)  # revealed: final dict[str, list[F | None]]
 
 class F: ...
@@ -110,8 +110,8 @@ class Bar(Foo[F?]): ...
 def use(maybe: Maybe, both: Both, handler: Handler, method: Method, bar: Bar):
     reveal_type(maybe)  # revealed: list[F | None]
     reveal_type(both)  # revealed: list[F & G]
-    reveal_type(handler)  # revealed: list[(F, /) -> None]
-    reveal_type(method)  # revealed: list[(int, /) -> F]
+    reveal_type(handler)  # revealed: list[(F) -> None]
+    reveal_type(method)  # revealed: list[(int) -> F]
     reveal_type(maybes)  # revealed: final list[F | None]
     reveal_type(bar.get())  # revealed: F | None
 
@@ -129,8 +129,8 @@ Both = Callable[(F, int), F]
 Returns = Callable[(int, str), F]
 
 def use(both: Both, returns: Returns):
-    reveal_type(both)  # revealed: (F, int, /) -> F
-    reveal_type(returns)  # revealed: (int, str, /) -> F
+    reveal_type(both)  # revealed: (F, int) -> F
+    reveal_type(returns)  # revealed: (int, str) -> F
 
 class F: ...
 ```

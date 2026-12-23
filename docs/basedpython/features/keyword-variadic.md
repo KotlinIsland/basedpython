@@ -28,7 +28,7 @@ class A[**Kwargs]:
 
 def f(a: A[foo=int, bar=str]):
     reveal_type(a.get())       # (*, foo: int, bar: str) -> None
-    reveal_type(a.with_int())  # (int, /, *, foo: int, bar: str) -> None
+    reveal_type(a.with_int())  # (int, *, foo: int, bar: str) -> None
 ```
 
 ## inference from keyword arguments
@@ -72,7 +72,7 @@ class Two[T, **Kwargs]:
     def get(self) -> (T, **Kwargs) -> None: ...
 
 def f(t: Two[bytes, foo=int]):
-    reveal_type(t.get())  # (bytes, /, *, foo: int) -> None
+    reveal_type(t.get())  # (bytes, *, foo: int) -> None
 ```
 
 ## defaults

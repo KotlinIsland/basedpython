@@ -208,7 +208,7 @@ class Two[T, **Kwargs]:
 
 def f(t: Two[bytes, foo=int]):
     reveal_type(t)  # revealed: Two[bytes, foo=int]
-    reveal_type(t.get())  # revealed: (bytes, /, *, foo: int) -> None
+    reveal_type(t.get())  # revealed: (bytes, *, foo: int) -> None
     t.get()(b"", foo=1)
     t.get()(b"", foo="wrong")  # error: [invalid-argument-type]
 ```
@@ -256,7 +256,7 @@ class A[**Kwargs]:
         raise NotImplementedError
 
 def f(a: A[foo=int]):
-    reveal_type(a.prefixed())  # revealed: (int, /, *, foo: int) -> None
+    reveal_type(a.prefixed())  # revealed: (int, *, foo: int) -> None
     a.prefixed()(3, foo=1)
 ```
 
@@ -265,7 +265,7 @@ unspecialized, the prefix is spelled before the pack:
 ```by
 class B[**Kwargs]:
     def prefixed(self) -> (int, **Kwargs) -> None:
-        reveal_type(self.prefixed())  # revealed: (int, /, **Kwargs) -> None
+        reveal_type(self.prefixed())  # revealed: (int, **Kwargs) -> None
         raise NotImplementedError
 ```
 

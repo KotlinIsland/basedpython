@@ -78,7 +78,7 @@ reveal_type(f2)  # revealed: str
 reveal_type(f3)  # revealed: str
 
 reveal_type(d(plain))  # revealed: str
-reveal_type(d(option=True))  # revealed: (fn: (int, /) -> None, /) -> str
+reveal_type(d(option=True))  # revealed: (fn: (int) -> None, /) -> str
 ```
 
 An option is still checked, in either shape.

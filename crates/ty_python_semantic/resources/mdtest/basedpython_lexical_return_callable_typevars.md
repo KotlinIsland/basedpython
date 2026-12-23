@@ -123,7 +123,7 @@ def remembers_first[T]() -> (T) -> T:
 
     return remember
 
-reveal_type(remembers_first)  # revealed: def remembers_first[T]() -> ((T, /) -> T)
+reveal_type(remembers_first)  # revealed: def remembers_first[T]() -> ((T) -> T)
 
 remember: (int) -> int = remembers_first()
 # error: [invalid-argument-type]

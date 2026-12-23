@@ -428,7 +428,7 @@ def f(a: Pair[int], b: Run[int], c: Empty[int], d: Takes[int], e: TakesAny[int])
     reveal_type(a)  # revealed: (int, str)
     reveal_type(b)  # revealed: (*: int)
     reveal_type(c)  # revealed: ()
-    reveal_type(d)  # revealed: (int, /) -> str
+    reveal_type(d)  # revealed: (int) -> str
     reveal_type(e)  # revealed: (...) -> int
 
 def g(a: Dynamic[int], c: Class[int]):
@@ -451,7 +451,7 @@ type def Function[X]:
 
 def f(a: Optional[int], b: Function[int]):
     reveal_type(a)  # revealed: int | None
-    reveal_type(b)  # revealed: (int, /) -> str
+    reveal_type(b)  # revealed: (int) -> str
 ```
 
 ## a named tuple is its fields
@@ -585,7 +585,7 @@ type def Anything[X]:
 def f(a: Row[str], b: Handler[int, str], c: Visitor[int], d: Anything[int]):
     reveal_type(a.id)  # revealed: int
     reveal_type(a.value)  # revealed: str
-    reveal_type(b)  # revealed: (int, str, /, *, flag: bool) -> list[(int, /) -> None]
+    reveal_type(b)  # revealed: (int, str, *, flag: bool) -> list[(int) -> None]
     reveal_type(c)  # revealed: (node: int, *rest: int, **options: str) -> bool
     reveal_type(d)  # revealed: (...) -> int
 ```
@@ -880,7 +880,7 @@ type def Id[X]:
     return X
 
 def f(a: Id[(int) -> str], b: Id[HasName], c: Id[type[int]], d: Id[1.5], e: Id[(int, str)]):
-    reveal_type(a)  # revealed: (int, /) -> str
+    reveal_type(a)  # revealed: (int) -> str
     reveal_type(b)  # revealed: HasName
     reveal_type(c)  # revealed: type[int]
     reveal_type(d)  # revealed: 1.5

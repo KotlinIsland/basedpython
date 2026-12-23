@@ -513,7 +513,7 @@ type fills it
 ```by
 def serve(handler: (int, context level: str) -> str) -> str:
     context level = "info"
-    reveal_type(handler)  # revealed: (int, /, context level: str) -> str
+    reveal_type(handler)  # revealed: (int, context level: str) -> str
     return handler(1)
 
 def unfilled(handler: (int, context level: str) -> str):
@@ -542,7 +542,7 @@ e: (context level: str, /) -> None
 f: (context *args: int) -> None
 
 def placed(ok: (int, context level: str, *, x: int) -> None, borrowed: (context once body: () -> None) -> None):
-    reveal_type(ok)  # revealed: (int, /, context level: str, *, x: int) -> None
+    reveal_type(ok)  # revealed: (int, context level: str, *, x: int) -> None
     reveal_type(borrowed)  # revealed: (context once body: () -> None) -> None
 ```
 
