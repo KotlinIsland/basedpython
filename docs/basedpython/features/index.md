@@ -98,6 +98,8 @@ type-checking improvements with no new syntax — they work in `.by` and `.py` f
     rendering of its own
 - [operator dispatch](operator-dispatch.md) — an operand of the right class reaches the dunder,
     whatever its type arguments
+- [descriptor overrides](descriptor-overrides.md) — a subclass's `__get__` can't change what an
+    attribute typed as its base reads as
 
 </div>
 

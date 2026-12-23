@@ -320,6 +320,7 @@ mod visitor;
 
 mod definition;
 pub(crate) mod definition_resolution;
+mod descriptor_override;
 #[cfg(test)]
 mod property_tests;
 pub(crate) mod subscript;

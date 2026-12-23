@@ -283,6 +283,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INCOMPATIBLE_STUB_ATTRIBUTE);
     registry.register_lint(&INCOMPATIBLE_STUB_BASES);
     registry.register_lint(&INVALID_OPERATOR_OVERRIDE);
+    registry.register_lint(&INVALID_DESCRIPTOR_OVERRIDE);
     registry.register_lint(&ESCAPING_LOOP_VARIABLE);
     registry.register_lint(&MUTABLE_STATE_VALUE);
     registry.register_lint(&SILENT_MUTATION);
@@ -3542,6 +3543,57 @@ declare_lint! {
     pub(crate) static INVALID_OPERATOR_OVERRIDE = {
         summary: "detects an operator dunder of a subclass that python asks in place of an ancestor's, and that answers differently",
         status: LintStatus::stable("0.0.2"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a class with a `__get__` whose base has none, where reading a value of the class
+    /// doesn't give a value of the base.
+    ///
+    /// ## Why is this bad?
+    /// Python looks for a `__get__` on the class of a value stored in a class. Where it finds one,
+    /// reading the attribute gives what `__get__` returns, and otherwise the value itself. So a
+    /// subclass that adds a `__get__` changes what is read from an attribute typed as its base.
+    ///
+    /// A class that defines no `__get__` is treated as having one that returns the value itself. A
+    /// subclass's `__get__` has to accept a read through any instance and through the class, and
+    /// return a value of the base's type. A class with no base but `object` is not checked.
+    ///
+    /// The class itself is a value too, read through the `__get__` of its metaclass. So a class
+    /// whose metaclass has one is checked against each base whose metaclass has none.
+    ///
+    /// ## Example
+    ///
+    /// ```python
+    /// class A:
+    ///     size: int = 1
+    ///
+    /// class B(A):
+    ///     def __get__(self, instance: object, owner: type) -> int:  # error: not an `A`
+    ///         return 1
+    ///
+    /// class C:
+    ///     a: A = B()
+    ///
+    /// C().a.size  # AttributeError: 'int' object has no attribute 'size'
+    /// ```
+    ///
+    /// Return a value of the base's type instead, or don't inherit from the base:
+    ///
+    /// ```python
+    /// class A:
+    ///     size: int = 1
+    ///
+    /// class B(A):
+    ///     def __get__(self, instance: object, owner: type) -> A:
+    ///         return A()
+    /// ```
+    pub(crate) static INVALID_DESCRIPTOR_OVERRIDE = {
+        summary: "detects a `__get__` that changes what an attribute typed as a base reads as",
+        status: LintStatus::stable("0.0.10"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }

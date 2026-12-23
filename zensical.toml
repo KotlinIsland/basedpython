@@ -123,6 +123,7 @@ features = [
     { "non-terminating functions" = "features/non-terminating-functions.md" },
     { "string formatting" = "features/string-formatting.md" },
     { "operator dispatch" = "features/operator-dispatch.md" },
+    { "descriptor overrides" = "features/descriptor-overrides.md" },
   ] },
   { "type system" = [
     { "tuple type literals" = "features/tuple-types.md" },

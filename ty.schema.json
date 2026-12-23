@@ -1695,6 +1695,16 @@
             }
           ]
         },
+        "invalid-descriptor-override": {
+          "title": "detects a `__get__` that changes what an attribute typed as a base reads as",
+          "description": "## What it does\nChecks for a class with a `__get__` whose base has none, where reading a value of the class\ndoesn't give a value of the base.\n\n## Why is this bad?\nPython looks for a `__get__` on the class of a value stored in a class. Where it finds one,\nreading the attribute gives what `__get__` returns, and otherwise the value itself. So a\nsubclass that adds a `__get__` changes what is read from an attribute typed as its base.\n\nA class that defines no `__get__` is treated as having one that returns the value itself. A\nsubclass's `__get__` has to accept a read through any instance and through the class, and\nreturn a value of the base's type. A class with no base but `object` is not checked.\n\nThe class itself is a value too, read through the `__get__` of its metaclass. So a class\nwhose metaclass has one is checked against each base whose metaclass has none.\n\n## Example\n\n```python\nclass A:\n    size: int = 1\n\nclass B(A):\n    def __get__(self, instance: object, owner: type) -> int:  # error: not an `A`\n        return 1\n\nclass C:\n    a: A = B()\n\nC().a.size  # AttributeError: 'int' object has no attribute 'size'\n```\n\nReturn a value of the base's type instead, or don't inherit from the base:\n\n```python\nclass A:\n    size: int = 1\n\nclass B(A):\n    def __get__(self, instance: object, owner: type) -> A:\n        return A()\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "invalid-enum-member-annotation": {
           "title": "detects type annotations on enum members",
           "description": "## What it does\n\nChecks for enum members that have explicit type annotations.\n\n## Why is this bad?\n\nThe [typing spec] states that type checkers should infer a literal type for all enum members. An\nexplicit type annotation on an enum member is misleading because the annotated type will be\nincorrect — the actual runtime type is the enum class itself, not the annotated type.\n\nIn CPython's `enum` module, annotated assignments with values are still treated as members at\nruntime, but the annotation will confuse readers of the code.\n\n## Examples\n\n```python\nfrom enum import Enum\n\n\nclass Pet(Enum):\n    CAT = 1  # OK\n    # enum members should not be annotated\n    DOG: int = 2  # error\n```\n\nUse instead:\n\n```python\nfrom enum import Enum\n\n\nclass Pet(Enum):\n    CAT = 1\n    DOG = 2\n```\n\n## References\n\n- [Typing spec: Enum members](https://typing.python.org/en/latest/spec/enums.html#enum-members)\n\n[typing spec]: https://typing.python.org/en/latest/spec/enums.html#enum-members",

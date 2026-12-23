@@ -2531,7 +2531,7 @@ Dynamic bases are ignored when descriptor detection requires a concrete `__get__
 
 ```py
 class GeneratedGetMeta(type):
-    __get__: Callable[[object, object | None, type], str]
+    __get__: Callable[[object, object | None, type], str]  # error: [invalid-descriptor-override]
 
     def __new__(mcls, name: str, bases: tuple[type, ...], namespace: dict[str, object]):
         def generated_get(descriptor: object, instance: object | None, owner: type) -> str:

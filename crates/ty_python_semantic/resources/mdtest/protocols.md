@@ -3309,7 +3309,7 @@ When the metaclass defines `__get__`, its return type determines instance reads.
 
 ```py
 class Getter(type):
-    def __get__(cls, instance: object, owner: type | None = None) -> str:
+    def __get__(cls, instance: object, owner: type | None = None) -> str:  # error: [invalid-descriptor-override]
         return "value"
 
 class HasGetter(Protocol):

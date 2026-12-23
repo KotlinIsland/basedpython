@@ -250,7 +250,7 @@ class's metaclass.
 
 ```py
 class DescriptorMeta(type):
-    def __get__(cls, instance: object, owner: type | None = None) -> object:
+    def __get__(cls, instance: object, owner: type | None = None) -> object:  # error: [invalid-descriptor-override]
         return 1
 
     def __set__(cls, instance: object, value: int) -> None: ...
@@ -307,7 +307,7 @@ attribute returns that exact class object, and the binding is read-only.
 
 ```py
 class GetterOnly(type):
-    def __get__(cls, instance: object, owner: type | None = None) -> int:
+    def __get__(cls, instance: object, owner: type | None = None) -> int:  # error: [invalid-descriptor-override]
         return 1
 
 class NonDataMeta(type):
@@ -632,7 +632,7 @@ when reading the attribute and after assigning to it:
 from typing import Any
 
 class DescriptorMeta(type):
-    def __get__(self, instance: object, owner: type | None = None) -> str:
+    def __get__(self, instance: object, owner: type | None = None) -> str:  # error: [invalid-descriptor-override]
         return "descriptor"
 
     def __set__(self, instance: object, value: object) -> None:

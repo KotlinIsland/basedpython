@@ -1225,7 +1225,7 @@ A tuple can be an enum member, but a tuple subclass that defines `__get__` is a 
 
 ```py
 class TupleDescriptor(tuple[int, ...]):
-    def __get__(self, instance: object, owner: type) -> int:
+    def __get__(self, instance: object, owner: type) -> int:  # error: [invalid-descriptor-override]
         return 0
 
 class Point(Enum):
@@ -1243,7 +1243,7 @@ class Label(Enum):
     SHORT = "short"
     LONG = "long"
 
-    def __get__(self, instance: object, owner: type) -> str:
+    def __get__(self, instance: object, owner: type) -> str:  # error: [invalid-descriptor-override]
         return self.value
 
 class Color(Enum):

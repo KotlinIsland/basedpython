@@ -2678,7 +2678,7 @@ fn variable_kind<'db>(
 }
 
 /// Returns the definition to use as the secondary annotation for an overridden symbol.
-fn symbol_definition<'db>(
+pub(super) fn symbol_definition<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
     symbol: ScopedSymbolId,

@@ -237,6 +237,10 @@ pub(crate) fn check_static_class_definitions<'db>(
     // as that dunder does
     crate::types::operator_override::check_operator_overrides(context, class, class_node);
 
+    // basedpython: a `__get__` over a base that has none changes what an attribute typed as the
+    // base is read as
+    crate::types::descriptor_override::check_descriptor_override(context, class);
+
     // Check that the class does not have a cyclic definition
     if let Some(inheritance_cycle) = class.inheritance_cycle(context.db()) {
         if inheritance_cycle.is_participant()
