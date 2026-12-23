@@ -387,7 +387,7 @@ def hawk() -> Check:
     )
 
 
-def checks(scratch: Path) -> list[Check]:
+def checks(state: Path, scratch: Path) -> list[Check]:
     """Every check, the quickest to fail first."""
     dev = ("uv", "run", "--only-dev", "--locked")
     native = ("by_build", "by_ir", "by_irbuild", "by_opt", "by_codegen_c", "by_rt")
@@ -429,6 +429,9 @@ def checks(scratch: Path) -> list[Check]:
                 *("--stage", "manual", "--all-files"),
             ],
             True,
+            # prek locks its home for as long as a hook runs, and every commit on the machine
+            # waits for that lock
+            {"PREK_HOME": str(state / "prek")},
             # prek also exits with 0 when it finds nothing to run the hook on
             judge=lambda code, log: Verdict(code == 0 and "Passed" in log),
         ),
@@ -496,7 +499,8 @@ def main() -> int:
         ) as temporary:
             scratch = Path(temporary).resolve()
             (scratch / ".metadata_never_index").touch()
-            failed = land(ROOT, Path(common) / "by-landing", checks(scratch))
+            state = Path(common) / "by-landing"
+            failed = land(ROOT, state, checks(state, scratch))
     except Refused as why:
         print(f"refused: {why}", file=sys.stderr)
         return 2
