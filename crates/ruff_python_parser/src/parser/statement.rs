@@ -687,34 +687,11 @@ impl<'src> Parser<'src> {
                 if self.peek() == TokenKind::Def {
                     return self.parse_with_modifier(start, DecoratorList::new());
                 }
-                // `class a = 1` — class variable declaration
-                if declares_a_name(self.peek()) && self.peek2().1 == TokenKind::Equal {
-                    return self.parse_class_var_decl(start);
+                // `class a = 1`, `class var x: T`, `class let x: T`
+                if self.class_declares_variable_at(0) {
+                    return self.parse_class_variable(start);
                 }
-                // `class var x: T` / `class let x: T` — the annotated class
-                // variable, the declared-type counterpart of `class x = 1`.
-                // `class` is unambiguous here: a class definition always follows
-                // its name with `(`, `[` or `:`, so a binding keyword and a name
-                // is the declaration
-                if self.peek() == TokenKind::Identifier && declares_a_name(self.peek2().1) {
-                    let keyword_range = self.peek_nth(0).1;
-                    let keyword = self.src_text(keyword_range).to_owned();
-                    if matches!(keyword.as_str(), "let" | "var") {
-                        return self.parse_class_var_annot_decl(start, &keyword);
-                    }
-                    // a class definition always follows its name with `(`, `[` or
-                    // `:`, so two names is a declaration whose binding keyword is
-                    // not one. say so rather than read `class private var x` as a
-                    // class named `private` with a one-line body
-                    let name_end = self.peek_nth(1).1.end();
-                    self.add_error(
-                        ParseErrorType::OtherError(format!(
-                            "`{keyword}` is not a binding keyword — a class variable \
-                             is `class let` or `class var`"
-                        )),
-                        TextRange::new(start, name_end),
-                    );
-                }
+                self.check_class_binding_keyword();
                 Stmt::ClassDef(self.parse_class_definition(DecoratorList::new(), start))
             }
             // basedpython: `type def F[X]:` is a type function — a compound
@@ -1397,24 +1374,15 @@ impl<'src> Parser<'src> {
                 // variable, which composes with any declaration. left alone
                 // anything else parses on as a nested class named by the binding
                 // keyword
-                let (first_kind, binding) = self.peek_nth(0);
-                let (named, name_range) = self.peek_nth(1);
-                let binding_kw = self.src_text(binding).to_owned();
-                let declares_class_var =
-                    matches!(binding_kw.as_str(), "let" | "var") && declares_a_name(named);
-                let assigns_class_var = declares_a_name(first_kind) && named == TokenKind::Equal;
-                if declares_class_var || assigns_class_var {
+                if self.class_declares_variable_at(0) {
                     let only_visibility = self
                         .src_text(TextRange::new(start, self.current_token_range().start()))
                         .split_whitespace()
                         .all(|word| matches!(word, "private" | "protected"));
                     if only_visibility {
-                        return if declares_class_var {
-                            self.parse_class_var_annot_decl(start, &binding_kw)
-                        } else {
-                            self.parse_class_var_decl(start)
-                        };
+                        return self.parse_class_variable(start);
                     }
+                    let name_range = self.peek_nth(1).1;
                     self.add_error(
                         ParseErrorType::OtherError(
                             "a `class` variable takes no modifier but `private` or `protected`"
@@ -1523,6 +1491,18 @@ impl<'src> Parser<'src> {
         }
 
         if self.at(TokenKind::Async) {
+            // `private async for x in y: ...` — a modifier has only a function to
+            // apply to here, so the `async` statement is reported and read without it
+            let (after_async, after_async_range) = self.peek_nth(0);
+            if after_async != TokenKind::Def {
+                self.add_error(
+                    ParseErrorType::OtherError(
+                        "expected `def` after a modifier and `async`".to_string(),
+                    ),
+                    after_async_range,
+                );
+                return self.parse_async_statement();
+            }
             // `abstract async def`, `final async def`, … — the modifier applies
             // to an async function
             self.bump(TokenKind::Async);
@@ -1593,10 +1573,23 @@ impl<'src> Parser<'src> {
         );
         // consume "class"
         self.bump(TokenKind::Class);
+        self.parse_untyped_class_var(start, DeclarationMarkerKind::ClassVar, visibility)
+    }
+
+    /// Parses the `NAME [= value]` of a class variable that states no type, whose keywords
+    /// have been consumed: `class a = 1`, `class var a = 1` and `class let a [= 1]`.
+    /// `start` is where the declaration's first keyword is.
+    fn parse_untyped_class_var(
+        &mut self,
+        start: TextSize,
+        kind: DeclarationMarkerKind,
+        visibility: MemberVisibility,
+    ) -> Stmt {
         let name = self.parse_identifier();
-        self.bump(TokenKind::Equal);
-        let value = self.parse_declaration_value();
-        // Synthetic annotation pointing at the "class" keyword text in the source
+        let value = self
+            .eat(TokenKind::Equal)
+            .then(|| Box::new(self.parse_declaration_value()));
+        // Synthetic annotation pointing at the keyword text in the source
         // so the transform can identify this form.
         let class_range = TextRange::new(start, name.range.start());
         let target = Expr::Name(ast::ExprName {
@@ -1606,9 +1599,7 @@ impl<'src> Parser<'src> {
             node_index: AtomicNodeIndex::NONE,
         });
         let annotation = Expr::Name(ast::ExprName {
-            id: Name::new_static(
-                DeclarationMarker::new(DeclarationMarkerKind::ClassVar, visibility).id(),
-            ),
+            id: Name::new_static(DeclarationMarker::new(kind, visibility).id()),
             ctx: ExprContext::Invalid,
             range: class_range,
             node_index: AtomicNodeIndex::NONE,
@@ -1617,7 +1608,7 @@ impl<'src> Parser<'src> {
         Stmt::AnnAssign(ast::StmtAnnAssign {
             target: Box::new(target),
             annotation: Box::new(annotation),
-            value: Some(Box::new(value)),
+            value,
             simple: true,
             is_context: false,
             range: self.node_range(start),
@@ -1643,27 +1634,73 @@ impl<'src> Parser<'src> {
         self.parse_trailing_lambda_value(value).expr
     }
 
-    /// basedpython: parses `class var x: T [= v]` and `class let x: T [= v]` —
-    /// the class variable whose type is declared rather than inferred from a
+    /// basedpython: whether the `class` at chain position `idx` declares a class variable —
+    /// `class x = v`, `class let x`, `class var x` — rather than defining a class, whose name
+    /// is always followed by `(`, `[`, `:` or the end of the statement. Position 0 is the
+    /// current token; positions >=1 use [`Parser::peek_nth`]
+    fn class_declares_variable_at(&mut self, idx: usize) -> bool {
+        let (first, first_range) = self.peek_nth(idx);
+        let second = self.peek_nth(idx + 1).0;
+        declares_a_name(first)
+            && (second == TokenKind::Equal
+                || (matches!(self.src_text(first_range), "let" | "var") && declares_a_name(second)))
+    }
+
+    /// basedpython: parses the class variable that the `class` at the current token declares,
+    /// as [`Parser::class_declares_variable_at`] found it to
+    fn parse_class_variable(&mut self, start: TextSize) -> Stmt {
+        if self.peek2().1 == TokenKind::Equal {
+            return self.parse_class_var_decl(start);
+        }
+        let keyword_range = self.peek_nth(0).1;
+        let keyword = self.src_text(keyword_range).to_owned();
+        self.parse_class_binding_decl(start, &keyword)
+    }
+
+    /// basedpython: reports the `class` definition at the current token when two names follow
+    /// its `class`. A class definition never has them, so this is a declaration whose binding
+    /// keyword is not one: `class private var x` would otherwise read as a class named
+    /// `private` with a one-line body
+    fn check_class_binding_keyword(&mut self) {
+        let (first, first_range) = self.peek_nth(0);
+        let (second, second_range) = self.peek_nth(1);
+        if !declares_a_name(first) || !declares_a_name(second) {
+            return;
+        }
+        let keyword = self.src_text(first_range).to_owned();
+        self.add_error(
+            ParseErrorType::OtherError(format!(
+                "`{keyword}` is not a binding keyword — a class variable \
+                 is `class let` or `class var`"
+            )),
+            TextRange::new(self.current_token_range().start(), second_range.end()),
+        );
+    }
+
+    /// basedpython: parses `class var x [: T] [= v]` and `class let x [: T] [= v]` —
+    /// the class variable whose type may be declared rather than inferred from a
     /// value, which `class x = 1` cannot express.
     ///
-    /// A `var` is an ordinary `ClassVar`; a `let` is read-only, which python
+    /// A `var` is an ordinary `ClassVar`, and needs a type or a value as a plain
+    /// `var` does; a `let` is read-only, which python
     /// spells `Final` in a class body. A read-only one written without a value
     /// has nowhere to be bound — `__init__` binds an instance — which is what
     /// ty's `final-without-value` says, in the one place that knows a stub
     /// declares types and never values.
-    fn parse_class_var_annot_decl(&mut self, start: TextSize, keyword: &str) -> Stmt {
+    fn parse_class_binding_decl(&mut self, start: TextSize, keyword: &str) -> Stmt {
         self.error_if_not_basedpython(
             "a `class` variable declaration is not valid in .py files".to_string(),
         );
         self.bump(TokenKind::Class);
+        let binding_range = self.current_token_range();
+        self.bump(TokenKind::Identifier); // consume "let" / "var"
         // the declaration carries one marker, and `class var` already fills it.
         // another modifier in the chain would take the slot and the declaration
         // would silently stop being a class variable — reject it instead. the
-        // name is the only thing that may follow the binding keyword, so a token
-        // other than the `:` after it is a keyword that has nowhere to go
-        if self.peek2().1 != TokenKind::Colon {
-            let extra = self.peek_nth(0).1;
+        // name is the only thing that may follow the binding keyword, so a name
+        // with another after it is a keyword that has nowhere to go
+        if declares_a_name(self.peek()) {
+            let extra = self.current_token_range();
             self.add_error(
                 ParseErrorType::OtherError(format!(
                     "`class {keyword}` takes no other modifier — `{}` has nowhere to go",
@@ -1671,13 +1708,36 @@ impl<'src> Parser<'src> {
                 )),
                 TextRange::new(start, extra.end()),
             );
+            while declares_a_name(self.peek()) {
+                self.bump_any();
+            }
         }
-        let marker = if keyword == "let" {
-            DeclarationMarkerKind::Final
+        let is_let = keyword == "let";
+        let stmt = if self.peek() == TokenKind::Colon {
+            let marker = if is_let {
+                DeclarationMarkerKind::Final
+            } else {
+                DeclarationMarkerKind::ClassVarAnnot
+            };
+            self.parse_modifier_annot_decl(start, marker)
         } else {
-            DeclarationMarkerKind::ClassVarAnnot
+            if !is_let && self.peek() != TokenKind::Equal {
+                self.add_error(
+                    ParseErrorType::OtherError(
+                        "`class var` declaration requires a type or an initializer".to_string(),
+                    ),
+                    binding_range,
+                );
+            }
+            let marker = if is_let {
+                DeclarationMarkerKind::Final
+            } else {
+                DeclarationMarkerKind::ClassVar
+            };
+            let visibility =
+                prefix_visibility(self.src_text(TextRange::new(start, binding_range.start())));
+            self.parse_untyped_class_var(start, marker, visibility)
         };
-        let stmt = self.parse_modifier_annot_decl(start, marker);
 
         // an accessor block turns the declaration into a property, which is a
         // member of the *instance* — `class` is the class-variable modifier, and
@@ -1717,8 +1777,37 @@ impl<'src> Parser<'src> {
         if std::mem::take(&mut self.expr_consumed_suite) {
             return;
         }
-        self.eat(TokenKind::Semi);
-        self.eat(TokenKind::Newline);
+        self.eat_simple_statement_terminator();
+    }
+
+    /// Consumes the `;` and the newline that end a simple statement, and reports another
+    /// statement on the same line that no `;` separates from it.
+    fn eat_simple_statement_terminator(&mut self) {
+        // The order of the token is important here.
+        let has_eaten_semicolon = self.eat(TokenKind::Semi);
+        let has_eaten_newline = self.eat(TokenKind::Newline);
+
+        if !has_eaten_newline {
+            if !has_eaten_semicolon && self.at_simple_stmt() {
+                // test_err simple_stmts_on_same_line
+                // a b
+                // a + b c + d
+                // break; continue pass; continue break
+                self.add_error(
+                    ParseErrorType::SimpleStatementsOnSameLine,
+                    self.current_token_range(),
+                );
+            } else if self.at_compound_stmt() && !self.at(TokenKind::Match) {
+                // `match` can also be an identifier. Report this error when parsing it as a keyword.
+
+                // test_err simple_and_compound_stmt_on_same_line
+                // a; if b: pass; b
+                self.add_error(
+                    ParseErrorType::SimpleAndCompoundStatementOnSameLine,
+                    self.current_token_range(),
+                );
+            }
+        }
     }
 
     /// Parses `let x = 5` → produces a synthetic `AnnAssign` that the
@@ -2994,31 +3083,7 @@ impl<'src> Parser<'src> {
             return stmt;
         }
 
-        // The order of the token is important here.
-        let has_eaten_semicolon = self.eat(TokenKind::Semi);
-        let has_eaten_newline = self.eat(TokenKind::Newline);
-
-        if !has_eaten_newline {
-            if !has_eaten_semicolon && self.at_simple_stmt() {
-                // test_err simple_stmts_on_same_line
-                // a b
-                // a + b c + d
-                // break; continue pass; continue break
-                self.add_error(
-                    ParseErrorType::SimpleStatementsOnSameLine,
-                    self.current_token_range(),
-                );
-            } else if self.at_compound_stmt() && !self.at(TokenKind::Match) {
-                // `match` can also be an identifier. Report this error when parsing it as a keyword.
-
-                // test_err simple_and_compound_stmt_on_same_line
-                // a; if b: pass; b
-                self.add_error(
-                    ParseErrorType::SimpleAndCompoundStatementOnSameLine,
-                    self.current_token_range(),
-                );
-            }
-        }
+        self.eat_simple_statement_terminator();
 
         stmt
     }

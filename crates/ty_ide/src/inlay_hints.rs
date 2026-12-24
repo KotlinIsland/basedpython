@@ -4230,7 +4230,8 @@ fn should_skip_import(db: &dyn Db, module: ty_module_resolver::Module, ty: Type)
 }
 
 /// basedpython: the initializer of a declaration that names no type — `let a = v`,
-/// `var a = v`, `context a = v` and the modifier chains that lower like `var`
+/// `class let a = v`, `var a = v`, `context a = v` and the modifier chains that lower like
+/// `var`
 ///
 /// the parser models a declaration as an annotated assignment whose annotation is
 /// a synthetic marker spanning the keyword text. a declaration that *does* name a
@@ -4249,6 +4250,7 @@ pub(crate) fn untyped_declaration_value(assign: &ast::StmtAnnAssign) -> Option<&
             matches!(
                 marker.kind,
                 ruff_python_ast::helpers::DeclarationMarkerKind::Let
+                    | ruff_python_ast::helpers::DeclarationMarkerKind::Final
                     | ruff_python_ast::helpers::DeclarationMarkerKind::Assign
             )
         })
@@ -14450,6 +14452,9 @@ def make() -> CallSite: ...
             let f: int = foo()
             var g: int = foo()
             let h
+
+            class A:
+                class let i = foo()
             ",
         );
 

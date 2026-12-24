@@ -117,3 +117,53 @@ reveal_type(a)  # revealed: 1
 
 a = 2  # error: [invalid-assignment]
 ```
+
+## `class let` with no declared type
+
+A `class let` may leave its type to its value, as a `let` may. It is `Final` like the typed form, so
+neither the class nor an instance may assign it, and a subclass may not override it.
+
+```by
+class A:
+    class let limit = 1
+
+reveal_type(A.limit)  # revealed: 1
+
+A.limit = 2  # error: [invalid-assignment]
+A().limit = 2  # error: [invalid-assignment]
+
+class B(A):
+    limit = 2  # error: [override-of-final-variable]
+```
+
+## a `class let` with no value
+
+It is reported as a valueless `let` is.
+
+```by
+class A:
+    # error: [final-without-value]
+    class let typed: int
+    # error: [final-without-value]
+    class let untyped
+```
+
+## `class var` with no declared type
+
+`class var x = v` is the class variable `class x = v` is.
+
+```by
+class A:
+    class var count = 1
+
+A.count = 2
+A().count = 2  # error: [invalid-attribute-access]
+```
+
+With neither a type nor a value it declares nothing, as a bare `var` does.
+
+```by
+class B:
+    # error: [invalid-syntax] "`class var` declaration requires a type or an initializer"
+    class var count
+```

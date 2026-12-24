@@ -59,10 +59,16 @@ fn synthetic_let(ann: &Expr) -> Option<Option<&Expr>> {
     declaration_marker(ann, DeclarationMarkerKind::Let)
 }
 
-/// detect a synthetic basedpython `final` annotation (`__final__[T]`), produced
-/// by the parser for `final x: T` and modifier chains like `final override x: T`
-fn synthetic_final(ann: &Expr) -> Option<&Expr> {
-    declaration_marker(ann, DeclarationMarkerKind::Final).flatten()
+/// detect a synthetic basedpython `final` annotation, produced by the parser for
+/// `final x: T`, modifier chains like `final override x: T` and `class let x [: T]`:
+/// returns `Some(None)` for the bare `__final__` of a `class let` that states no type, or
+/// `Some(type_expr)` for `__final__[T]`
+#[expect(
+    clippy::option_option,
+    reason = "a marker with no type is not the same as no marker"
+)]
+fn synthetic_final(ann: &Expr) -> Option<Option<&Expr>> {
+    declaration_marker(ann, DeclarationMarkerKind::Final)
 }
 
 /// whether `ann` is the synthetic class variable marker of `[visibility] class NAME = value`
@@ -204,20 +210,13 @@ impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
             && let Some(type_ann) = synthetic_final(annotation)
             && let Some(prefix) = declaration_prefix(item, target, f.context().source())
         {
-            // `[modifiers] final [modifiers] NAME: T [= v]` — the surface modifier prefix is
-            // rendered verbatim from source (it may carry a stripped sibling
-            // modifier, e.g. `final override`), then the recovered type
-            write!(
-                f,
-                [
-                    text(prefix),
-                    space(),
-                    target.format(),
-                    token(":"),
-                    space(),
-                    type_ann.format()
-                ]
-            )?;
+            // `[modifiers] final [modifiers] NAME: T [= v]`, `class let NAME [: T] [= v]` —
+            // the surface modifier prefix is rendered verbatim from source (it may carry a
+            // stripped sibling modifier, e.g. `final override`), then the recovered type
+            write!(f, [text(prefix), space(), target.format()])?;
+            if let Some(t) = type_ann {
+                write!(f, [token(":"), space(), t.format()])?;
+            }
             if let Some(v) = value {
                 assigned_value(v, padding).fmt(f)?;
             }
@@ -238,7 +237,7 @@ impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
             && synthetic_classvar(annotation)
             && let Some(prefix) = declaration_prefix(item, target, f.context().source())
         {
-            // `[visibility] class NAME = value` — the keyword prefix is rendered
+            // `[visibility] class [var] NAME = value` — the keyword prefix is rendered
             // verbatim from source, so a visibility keyword ahead of `class`
             // survives the round trip
             write!(f, [text(prefix), space(), target.format()])?;

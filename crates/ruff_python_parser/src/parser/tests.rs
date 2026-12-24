@@ -5209,3 +5209,221 @@ fn some_on_a_variadic_parameter_is_one_error() {
         );
     }
 }
+
+/// the declaration `source`, the body of a class, parses to, with the errors reported on it
+fn class_body_declaration(source: &str) -> (ruff_python_ast::StmtAnnAssign, Vec<String>) {
+    let body = source.replace('\n', "\n    ");
+    let parsed = parse_basedpython_module_with_errors(&format!("class A:\n    {body}\n"));
+    let errors = parsed
+        .errors()
+        .iter()
+        .map(|error| error.error.to_string())
+        .collect();
+    let [Stmt::ClassDef(class)] = parsed.suite().as_ref() else {
+        panic!(
+            "expected one class for `{source}`, got {:?}",
+            parsed.suite()
+        );
+    };
+    let [Stmt::AnnAssign(declaration)] = class.body.as_ref() else {
+        panic!(
+            "expected one declaration for `{source}`, got {:?}",
+            class.body
+        );
+    };
+    (declaration.clone(), errors)
+}
+
+/// `class let` and `class var` may leave the type to the value, and a `class let` the value
+/// too, as `let` and `var` do
+#[test]
+fn class_variable_declarations_without_a_type() {
+    use ruff_python_ast::helpers::{DeclarationMarker, DeclarationMarkerKind, MemberVisibility};
+
+    for (source, kind, visibility, has_value) in [
+        (
+            "class let l",
+            DeclarationMarkerKind::Final,
+            MemberVisibility::Public,
+            false,
+        ),
+        (
+            "class let l;",
+            DeclarationMarkerKind::Final,
+            MemberVisibility::Public,
+            false,
+        ),
+        (
+            "class let type",
+            DeclarationMarkerKind::Final,
+            MemberVisibility::Public,
+            false,
+        ),
+        (
+            "class let l = 1",
+            DeclarationMarkerKind::Final,
+            MemberVisibility::Public,
+            true,
+        ),
+        (
+            "class var l = 1",
+            DeclarationMarkerKind::ClassVar,
+            MemberVisibility::Public,
+            true,
+        ),
+        (
+            "private class let l",
+            DeclarationMarkerKind::Final,
+            MemberVisibility::Private,
+            false,
+        ),
+        (
+            "protected class var l = 1",
+            DeclarationMarkerKind::ClassVar,
+            MemberVisibility::Protected,
+            true,
+        ),
+    ] {
+        let (declaration, errors) = class_body_declaration(source);
+        assert_eq!(errors, [""; 0], "{source}");
+        assert_eq!(
+            DeclarationMarker::of(&declaration.annotation),
+            Some((DeclarationMarker::new(kind, visibility), None)),
+            "{source}"
+        );
+        assert_eq!(declaration.value.is_some(), has_value, "{source}");
+    }
+}
+
+/// a `class var` with neither a type nor a value declares nothing, as a bare `var` does
+#[test]
+fn a_bare_class_var_is_rejected() {
+    let (_, errors) = class_body_declaration("class var x");
+    assert_eq!(
+        errors,
+        ["`class var` declaration requires a type or an initializer"]
+    );
+}
+
+/// a second modifier after the binding keyword is one error, whatever the declaration goes on
+/// to say, and the declaration under it is still read
+#[test]
+fn a_class_variable_takes_no_modifier_after_its_binding_keyword() {
+    for source in [
+        "class let final x: int",
+        "class let final x = 1",
+        "class let final x",
+        "class let match final x: int",
+        "class var private x: int = 1",
+    ] {
+        let (declaration, errors) = class_body_declaration(source);
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        assert!(
+            errors[0].contains("takes no other modifier"),
+            "{source}: {errors:?}"
+        );
+        let Expr::Name(target) = declaration.target.as_ref() else {
+            panic!("expected a name target for `{source}`");
+        };
+        assert_eq!(target.id.as_str(), "x", "{source}");
+    }
+}
+
+/// a declaration ends where any other simple statement does, whether or not it has a value
+#[test]
+fn a_declaration_needs_a_separator_before_the_next_statement() {
+    for declaration in [
+        "class let x 1",
+        "class let x (y)",
+        "class let x = 1 2",
+        "class let x: int = 1 2",
+        "class var x = 1 y: int = 3",
+        "class x = 1 2",
+        "let x = 1 2",
+        "private x = 1 2",
+    ] {
+        let source = format!("class A:\n    {declaration}\n");
+        let errors = parse_basedpython_module_with_errors(&source)
+            .errors()
+            .iter()
+            .map(|error| error.error.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            errors,
+            ["Simple statements must be separated by newlines or semicolons"],
+            "{declaration}"
+        );
+    }
+}
+
+/// a modifier before `async` applies to the function after it, so anything else there is reported
+#[test]
+fn a_modifier_before_async_needs_a_function() {
+    for statement in [
+        "private async",
+        "private async let x",
+        "private async for x in y: ...",
+        "private class async let x",
+        "@foo\n    private async",
+        "@foo\n    private class async x",
+    ] {
+        let source = format!("class A:\n    {statement}\n");
+        let parsed = parse_basedpython_module_with_errors(&source);
+        assert!(!parsed.errors().is_empty(), "{statement}");
+    }
+}
+
+/// whatever follows `class let` / `class var`, in a class or outside one, in a basedpython file
+/// or a python one, with a decorator above it or without, parses without panicking
+#[test]
+fn a_class_variable_declaration_never_panics() {
+    for keyword in [
+        "let",
+        "var",
+        "private let",
+        "final var",
+        "let let",
+        "var type",
+        "async let",
+        "async",
+    ] {
+        for tail in [
+            "",
+            " x",
+            " x y",
+            " x y z:",
+            " x:",
+            " x =",
+            " x: int =",
+            " x()",
+            " x.y",
+            " x[0]",
+            " x, y",
+            " x;",
+            " x; y",
+            " x += 1",
+            " match",
+            " match x:",
+            " (x)",
+            " 1",
+            " def f",
+        ] {
+            for prefix in ["", "private ", "final ", "@foo\n", "@foo\nprivate "] {
+                for in_class in [true, false] {
+                    let declaration = format!("{prefix}class {keyword}{tail}");
+                    let source = if in_class {
+                        format!("class A:\n    {}\n", declaration.replace('\n', "\n    "))
+                    } else {
+                        declaration
+                    };
+                    for is_basedpython in [true, false] {
+                        let _ = parse(
+                            &source,
+                            ParseOptions::from(Mode::Module).with_basedpython(is_basedpython),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

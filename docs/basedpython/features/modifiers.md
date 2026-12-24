@@ -160,7 +160,9 @@ a method with `@abstractmethod`, and an `abstract def` in a stub, behave as in p
 | `var x: int`                | `x: int`                          |
 | `class count = 0`           | `count: ClassVar = 0`             |
 | `class var count: int`      | `count: ClassVar[int]`            |
+| `class var count = 0`       | `count: ClassVar = 0`             |
 | `class let ORIGIN: P = P()` | `ORIGIN: Final[P] = P()`          |
+| `class let LIMIT = 1`       | `LIMIT: Final = 1`                |
 | `newtype UserId = int`      | `UserId = NewType("UserId", int)` |
 
 a variable that is declared in a block, such as the body of an `if`, only exists in that block.
@@ -200,7 +202,8 @@ name = 1  # error: [invalid-assignment]
 ### class variables
 
 `class x = 0`, `class var` and `class let` declare a variable of the class. they can only be
-used in a class body. a `class let` cannot be assigned again, and needs a value
+used in a class body. a `class let` cannot be assigned again, and needs a value. a `class var`
+needs a type or a value
 
 ### newtype
 

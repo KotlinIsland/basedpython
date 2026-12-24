@@ -734,10 +734,10 @@ impl<'src> Modifiers<'src> {
                     "]".to_owned(),
                     slice.range().end(),
                 )));
-            } else if matches!(node.annotation.as_ref(), Expr::Name(n) if is_let_marker_id(n.id.as_str()))
+            } else if matches!(node.annotation.as_ref(), Expr::Name(n) if is_let_marker_id(n.id.as_str()) || is_final_marker_id(n.id.as_str()))
             {
-                // valueless untyped `let x` → `x: Final` — an uninitialized
-                // read-only declaration
+                // valueless untyped `let x` / `class let x` → `x: Final` — an
+                // uninitialized read-only declaration
                 self.needs_final_annotation = true;
                 self.edits.push(Fix::safe_edit(Edit::range_replacement(
                     format!("{name}: {}", self.written.imported("typing", "Final")),
@@ -749,11 +749,11 @@ impl<'src> Modifiers<'src> {
 
         match node.annotation.as_ref() {
             Expr::Name(ann) => {
-                // untyped: `let a = v`, `class a = v`, `newtype Foo = v`
+                // untyped: `let a = v`, `class let a = v`, `class a = v`, `newtype Foo = v`
                 let value_range = self.value_range(node, value);
                 let prefix_range = TextRange::new(stmt_start, value_range.start());
                 match ann.id.as_str() {
-                    id if is_let_marker_id(id) => {
+                    id if is_let_marker_id(id) || is_final_marker_id(id) => {
                         self.needs_final_annotation = true;
                         self.edits.push(Fix::safe_edit(Edit::range_replacement(
                             format!("{name}: {} = ", self.written.imported("typing", "Final")),
@@ -1811,6 +1811,50 @@ mod tests {
                 from typing import Final
                 class A:
                     ORIGIN: Final[int] = 0
+            "},
+        );
+    }
+
+    #[test]
+    fn class_variable_without_a_type() {
+        check(
+            indoc! {"
+                class A:
+                    class let limit = 1
+                    class var seen = [1]
+                    private class let hidden = 2
+                    protected class var total = (
+                        1
+                        + 2
+                    )
+            "},
+            indoc! {"
+                from typing import ClassVar, Final
+                class A:
+                    limit: Final = 1
+                    seen: ClassVar = [1]
+                    __hidden: Final = 2
+                    _total: ClassVar = (
+                        1
+                        + 2
+                    )
+            "},
+        );
+    }
+
+    #[test]
+    fn valueless_class_let_without_a_type() {
+        check(
+            indoc! {"
+                class A:
+                    class let a
+                    private class let b
+            "},
+            indoc! {"
+                from typing import Final
+                class A:
+                    a: Final
+                    __b: Final
             "},
         );
     }

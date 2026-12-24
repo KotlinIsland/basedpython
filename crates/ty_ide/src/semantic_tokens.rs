@@ -8774,6 +8774,8 @@ class A:
     class count = 0
     class var total: int = 0
     class let ORIGIN: int = 0
+    class let limit = 0
+    class var seen = 0
 ",
         );
 
@@ -8792,6 +8794,12 @@ class A:
         "ORIGIN" @ 73..79: Variable [definition, readonly]
         "int" @ 81..84: Class
         "0" @ 87..88: Number
+        "class let" @ 93..102: Keyword
+        "limit" @ 103..108: Variable [definition]
+        "0" @ 111..112: Number
+        "class var" @ 117..126: Keyword
+        "seen" @ 127..131: Variable [definition]
+        "0" @ 134..135: Number
         "#);
     }
 

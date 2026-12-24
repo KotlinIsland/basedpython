@@ -48,6 +48,10 @@ class ClassVars:
     class var total: int = 0
     class var kind: str
     class let ORIGIN: tuple[int, int] = (0, 0)
+    class   let   limit = 1
+    class   var   seen = 2
+    private  class let  hidden = 3
+    class  let  unbound
 
 
 # `final` annotations (Final in every scope), including a modifier chain where the
@@ -164,6 +168,10 @@ class ClassVars:
     class var total: int = 0
     class var kind: str
     class let ORIGIN: tuple[int, int] = (0, 0)
+    class   let limit                 = 1
+    class   var seen                  = 2
+    private  class let hidden         = 3
+    class  let unbound
 
 
 # `final` annotations (Final in every scope), including a modifier chain where the

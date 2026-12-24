@@ -496,7 +496,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     // `let x = v` — read-only, which python spells `Final` outside a
                     // class body
                     DeclarationMarkerKind::Let if in_class_scope => TypeQualifiers::empty(),
-                    DeclarationMarkerKind::Let => TypeQualifiers::FINAL,
+                    // `class let x = v` is read-only in one
+                    DeclarationMarkerKind::Let | DeclarationMarkerKind::Final => {
+                        TypeQualifiers::FINAL
+                    }
                     // `class x = v`
                     DeclarationMarkerKind::ClassVar => TypeQualifiers::CLASS_VAR,
                     // `[modifiers] x = v`, and the `init(private var a)` parameter
@@ -505,10 +508,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     DeclarationMarkerKind::Annot | DeclarationMarkerKind::Assign => {
                         TypeQualifiers::empty()
                     }
-                    // these always wrap a declared type
-                    DeclarationMarkerKind::Final | DeclarationMarkerKind::ClassVarAnnot => {
-                        return None;
-                    }
+                    // this always wraps a declared type
+                    DeclarationMarkerKind::ClassVarAnnot => return None,
                 };
                 Some(DeclaredType::new(
                     None,

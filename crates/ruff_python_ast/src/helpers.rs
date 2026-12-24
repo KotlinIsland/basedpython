@@ -1485,11 +1485,12 @@ pub fn if_let_keyword_range(
 pub enum DeclarationMarkerKind {
     /// `let x [: T]` — read-only, and `Final` outside a class body
     Let,
-    /// `final x: T` and `class let x: T` — `Final` in every scope
+    /// `final x: T` and `class let x [: T]` — `Final` in every scope
     Final,
     /// `class var x: T` — a class variable whose type is declared
     ClassVarAnnot,
-    /// `class x = v` — a class variable whose type is read off its value
+    /// `class x = v` and `class var x = v` — a class variable whose type is read off its
+    /// value
     ClassVar,
     /// `[modifiers] x: T` — a declaration whose modifiers carry no type meaning
     Annot,
