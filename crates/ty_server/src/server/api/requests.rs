@@ -110,6 +110,7 @@ pub(super) use check_workspace::CheckWorkspaceRequestHandler;
 pub(crate) use check_workspace::SuspendedWorkspaceRequestKind;
 pub(super) use classified_references::ClassifiedReferencesRequestHandler;
 pub(super) use code_action::CodeActionRequestHandler;
+pub(crate) use code_action::OPTIMIZE_IMPORTS;
 pub(super) use code_action_resolve::CodeActionResolveRequestHandler;
 pub(super) use code_lens::CodeLensRequestHandler;
 pub(super) use collect_tests::CollectTestsHandler;

@@ -3,6 +3,7 @@ use lsp_types::CodeActionResolveRequest;
 use lsp_types::{self as types};
 
 use ruff_linter::codes::Rule;
+use ruff_linter::rules::isort::SORTING_RULES;
 
 use crate::edit::WorkspaceEditTracker;
 use crate::fix::Fixes;
@@ -168,22 +169,6 @@ pub(super) fn resolve_edit_for_organize_imports(
     Ok(tracker.into_workspace_edit())
 }
 
-/// The rules that put a module's imports in order, the way isort does.
-fn import_sorting_rules() -> impl Iterator<Item = Rule> {
-    [
-        Rule::UnsortedImports,       // I001
-        Rule::MissingRequiredImport, // I002
-        // Note: ModuleImportNotAtTopOfFile's fixes are unsafe. We include them
-        // here in order to match isort's behaviour and what we believe
-        // developers want. Since the fixes are unsafe, we're relying on this
-        // edit action not performing them unless the user has opted-in to these
-        // fixes in their settings (i.e: `extend-safe-fixes` in the
-        // `pyproject.toml` or similar).
-        Rule::ModuleImportNotAtTopOfFile, // E402
-    ]
-    .into_iter()
-}
-
 /// Builds the settings for a fix pass that runs exactly `rules` and nothing else, or `None` when
 /// the document's script metadata is invalid.
 fn settings_for_rules(
@@ -199,7 +184,7 @@ pub(super) fn organize_imports_edit(
     query: &DocumentQuery,
     encoding: PositionEncoding,
 ) -> crate::Result<Fixes> {
-    let Some(linter_settings) = settings_for_rules(query, import_sorting_rules()) else {
+    let Some(linter_settings) = settings_for_rules(query, SORTING_RULES.into_iter()) else {
         return Ok(Fixes::default());
     };
     crate::fix::fix_all(query, &linter_settings, encoding)
@@ -266,7 +251,9 @@ fn optimize_imports_settings(
 ) -> Option<ruff_linter::settings::LinterSettings> {
     settings_for_rules(
         query,
-        import_sorting_rules().chain(std::iter::once(Rule::UnusedImport)), // F401
+        SORTING_RULES
+            .into_iter()
+            .chain(std::iter::once(Rule::UnusedImport)), // F401
     )
 }
 
@@ -289,7 +276,7 @@ pub(super) fn format_and_optimize_imports_edit(
 /// to delete anything from it, so *Reformat Code* sorts imports without pruning them. Dropping the
 /// unused ones is what *Optimize Imports* is for, and the user asks for that separately.
 fn format_and_organize_imports_edit(snapshot: &DocumentSnapshot) -> crate::Result<Fixes> {
-    let Some(settings) = settings_for_rules(snapshot.query(), import_sorting_rules()) else {
+    let Some(settings) = settings_for_rules(snapshot.query(), SORTING_RULES.into_iter()) else {
         return Ok(Fixes::default());
     };
     format_and_imports_edit(snapshot, &settings)

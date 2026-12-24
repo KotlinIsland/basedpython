@@ -29,6 +29,7 @@ pub(crate) use diagnostics::{
     TranspileVerdicts, publish_all_document_diagnostics, publish_diagnostics_if_needed,
     publish_settings_diagnostics,
 };
+pub(crate) use requests::OPTIMIZE_IMPORTS;
 pub(crate) use requests::SuspendedWorkspaceRequestKind;
 pub(in crate::server) use requests::{
     answer_collect_tests, check_edited_test_items, warm_django_structure,

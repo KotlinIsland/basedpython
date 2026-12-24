@@ -51,7 +51,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub(crate) fn new(project_root: &Path) -> Self {
+    pub fn new(project_root: &Path) -> Self {
         Self {
             preview: PreviewMode::Disabled,
             cache_dir: cache_dir(project_root),

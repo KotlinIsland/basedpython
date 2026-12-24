@@ -793,3 +793,339 @@ subprocess.check_output([\"ls\"])
 
     Ok(())
 }
+
+/// the actions `file` is offered when a client asks for `only`
+fn source_actions(
+    files: &[(&str, &str)],
+    file: &str,
+    only: Option<&'static str>,
+) -> Result<Vec<lsp_types::CodeActionResponse>> {
+    let mut builder = TestServerBuilder::new()?.with_workspace(SystemPath::new(""), None)?;
+    for (path, content) in files {
+        builder = builder.with_file(path, content)?;
+    }
+    let mut server = builder.build().wait_until_workspaces_are_initialized();
+    let content = files
+        .iter()
+        .find_map(|(path, content)| (*path == file).then_some(*content))
+        .expect("the file to be one of the project's");
+    server.open_text_document(file, content, 1);
+
+    let params = lsp_types::CodeActionParams {
+        text_document: lsp_types::TextDocumentIdentifier {
+            uri: server.file_uri(file),
+        },
+        range: Range::default(),
+        context: lsp_types::CodeActionContext {
+            diagnostics: Vec::new(),
+            only: only.map(|kind| vec![lsp_types::CodeActionKind::new(kind)]),
+            trigger_kind: None,
+        },
+        work_done_progress_params: lsp_types::WorkDoneProgressParams::default(),
+        partial_result_params: lsp_types::PartialResultParams::default(),
+    };
+    Ok(server
+        .send_request_await::<CodeActionRequest>(params)
+        .unwrap_or_default())
+}
+
+/// `content` as `main.by`, with its imports optimized, in a project of `others`
+fn optimized(others: &[(&str, &str)], content: &str) -> Result<String> {
+    let mut files = others.to_vec();
+    files.push(("main.by", content));
+    let actions = source_actions(&files, "main.by", Some("source.optimizeImports.by"))?;
+    Ok(applied(&actions, "Optimize imports", content))
+}
+
+/// an import only an extension's member is read through is used, so it stays
+#[test]
+fn optimize_imports_sorts_and_removes_the_unused() -> Result<()> {
+    let colours = "\
+from enum import Enum
+
+extension Enum:
+    let lower_name: str
+        get() = self.name.lower()
+";
+    insta::assert_snapshot!(optimized(&[("colours.by", colours)], "\
+import sys
+import os
+from enum import Enum, auto
+import colours
+import abc
+
+class Colour(Enum):
+    RED = 1
+
+def describe(colour: Colour) -> str:
+    return colour.lower_name + sys.argv[0] + abc.__name__
+")?, @"
+    import abc
+    import sys
+    from enum import Enum
+
+    import colours
+
+
+    class Colour(Enum):
+        RED = 1
+
+    def describe(colour: Colour) -> str:
+        return colour.lower_name + sys.argv[0] + abc.__name__
+    ");
+    Ok(())
+}
+
+/// what stays: an import whose report is suppressed, one that tests whether its module is
+/// installed, and the order of imports buff is told not to sort
+#[test]
+fn optimize_imports_keeps_what_a_comment_or_a_probe_keeps() -> Result<()> {
+    insta::assert_snapshot!(optimized(&[], "\
+import sys  # isort: skip
+import json  # ty: ignore[unused-import]
+import os
+try:
+    import zlib
+except ImportError:
+    pass
+
+def f():
+    import re
+
+sys
+")?, @"
+    import sys  # isort: skip
+    import json  # ty: ignore[unused-import]
+
+    try:
+        import zlib
+    except ImportError:
+        pass
+
+    def f():
+        pass
+
+    sys
+    ");
+    Ok(())
+}
+
+/// the rule being off is about what is reported, and buff's configuration about how it sorts
+#[test]
+fn optimize_imports_reads_the_project_s_configuration() -> Result<()> {
+    let pyproject = "\
+[project]
+name = \"shop\"
+version = \"0\"
+
+[tool.ty.rules]
+unused-import = \"ignore\"
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+";
+    insta::assert_snapshot!(optimized(&[("pyproject.toml", pyproject)], "\
+import sys
+import json
+import os
+from io import StringIO
+
+sys, StringIO, json
+")?, @"
+    from io import StringIO
+    import json
+    import sys
+
+    sys, StringIO, json
+    ");
+
+    let excluded = "\
+[project]
+name = \"shop\"
+version = \"0\"
+
+[tool.ruff]
+extend-exclude = [\"main.by\"]
+";
+    insta::assert_snapshot!(optimized(&[("pyproject.toml", excluded)], "\
+import sys
+import json
+import os
+
+sys, json
+")?, @"
+    import sys
+    import json
+
+    sys, json
+    ");
+    Ok(())
+}
+
+/// asked for by name alone: a python file's are buff's to optimize, a request for everything is
+/// the menu of a place in the file, and there is no action where there is nothing to do
+#[test]
+fn optimize_imports_is_offered_only_where_it_applies() -> Result<()> {
+    let unused = "import os\n";
+    let kind = Some("source.optimizeImports.by");
+    let offered = |file, content, only| -> Result<bool> {
+        let actions = source_actions(&[(file, content)], file, only)?;
+        Ok(actions.iter().any(|action| {
+            matches!(
+                action,
+                lsp_types::CodeActionResponse::CodeAction(action)
+                    if action.title == "Optimize imports"
+            )
+        }))
+    };
+    assert!(offered("main.by", unused, kind)?);
+    assert!(offered("main.by", unused, Some("source"))?);
+    assert!(!offered("main.by", unused, None)?);
+    assert!(!offered("main.by", unused, Some("source.fixAll"))?);
+    assert!(!offered("main.py", unused, kind)?);
+    assert!(!offered("main.by", "import os\n\nos\n", kind)?);
+    assert!(!offered("main.by", "import os\nimport (\n", kind)?);
+    Ok(())
+}
+
+/// an import another rebinds goes with it when both are unused, so asking again changes nothing
+#[test]
+fn optimize_imports_leaves_nothing_for_a_second_request() -> Result<()> {
+    let source = "\
+import os
+import os.path
+import json as os
+
+def f():
+    import sys, sys.monitoring
+";
+    let once = optimized(&[], source)?;
+    insta::assert_snapshot!(once, @"
+
+    def f():
+        pass
+    ");
+    assert!(
+        source_actions(
+            &[("main.by", &once)],
+            "main.by",
+            Some("source.optimizeImports.by")
+        )?
+        .is_empty()
+    );
+
+    // the last is read, and does not redefine the one before it
+    let read = "import os\nimport os.path\n\nos.path\n";
+    assert!(
+        source_actions(
+            &[("main.by", read)],
+            "main.by",
+            Some("source.optimizeImports.by")
+        )?
+        .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn optimize_imports_keeps_what_the_configuration_requires() -> Result<()> {
+    let pyproject = "\
+[tool.ruff.lint.isort]
+required-imports = [\"import os\", \"from io import StringIO as Text\"]
+";
+    insta::assert_snapshot!(optimized(&[("pyproject.toml", pyproject)], "\
+import sys
+import os  # keep me
+from io import StringIO as Text, BytesIO
+")?, @"
+    import os  # keep me
+    from io import StringIO as Text
+    ");
+    Ok(())
+}
+
+#[test]
+fn optimize_imports_keeps_the_comments_of_what_it_keeps() -> Result<()> {
+    insta::assert_snapshot!(optimized(&[], "\
+from io import (
+    StringIO,  # why it is here
+    BytesIO)
+from json import (
+    dumps,  # and this one
+    loads  # gone
+    ,)
+from abc import (
+    ABC,
+    abstractmethod
+    , ABCMeta)
+
+StringIO, dumps, ABC, ABCMeta
+")?, @"
+    from abc import ABC, ABCMeta
+    from io import (
+        StringIO,  # why it is here
+    )
+    from json import (
+        dumps,  # and this one
+    )
+
+    StringIO, dumps, ABC, ABCMeta
+    ");
+    Ok(())
+}
+
+/// the positions of an edit are in the client's encoding, and a line keeps its ending
+#[test]
+fn optimize_imports_of_a_file_with_carriage_returns_and_wide_characters() -> Result<()> {
+    let source = "\"\"\"\u{1f3a8}\"\"\"\r\nx = '\u{1f3a8}'; import os\r\nimport sys\r\n";
+    assert_eq!(
+        optimized(&[], source)?,
+        "\"\"\"\u{1f3a8}\"\"\"\r\nx = '\u{1f3a8}'; \r\n"
+    );
+    Ok(())
+}
+
+/// the statements of a line continued after a semicolon are deleted as one
+#[test]
+fn optimize_imports_of_statements_joined_by_semicolons() -> Result<()> {
+    for (source, expected) in [
+        ("import abc; \\\n  import re\nx = 1\n", "x = 1\n"),
+        (
+            "import abc; \\\r\n  import re; \\\r\n  import os\r\nx = 1\r\n",
+            "x = 1\r\n",
+        ),
+        ("import abc; \\\n  import re; x = 1\n", "x = 1\n"),
+        ("x = 1; \\\n  import abc; \\\n  import re", "x = 1; "),
+        (
+            "from json import dumps, loads; \\\n  import abc; \\\n  import re\ndumps\n",
+            "from json import dumps; \ndumps\n",
+        ),
+        (
+            "def f():\n    import abc; \\\n    import re\n    return 1\n",
+            "def f():\n    return 1\n",
+        ),
+        (
+            "def f():\n    import abc; \\\n    import re\n    import os; import sys\n",
+            "def f():\n    pass\n",
+        ),
+        (
+            "import abc;\nimport re  # \\\nimport os\nx = 1\n",
+            "\nx = 1\n",
+        ),
+    ] {
+        assert_eq!(optimized(&[], source)?, expected, "of {source:?}");
+    }
+    Ok(())
+}
+
+/// each of a run of deleted statements is deleted once
+#[test]
+fn optimize_imports_of_a_long_run_of_unused_imports() -> Result<()> {
+    let mut source = (0..1500)
+        .map(|n| format!("import m{n}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    source.push_str("x = 1\n");
+    assert_eq!(optimized(&[], &source)?, "x = 1\n");
+    Ok(())
+}

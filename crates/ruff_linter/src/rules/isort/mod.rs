@@ -18,6 +18,7 @@ use types::{AliasData, ImportBlock, TrailingComma};
 use crate::Locator;
 use crate::line_width::{LineLength, LineWidthBuilder};
 use crate::package::PackageRoot;
+use crate::registry::Rule;
 use ruff_python_ast::PythonVersion;
 
 mod annotate;
@@ -34,6 +35,19 @@ pub mod settings;
 mod sorting;
 mod split;
 mod types;
+
+/// basedpython: the rules whose fixes put a module's imports in order, the way isort does
+pub const SORTING_RULES: [Rule; 3] = [
+    Rule::UnsortedImports,       // I001
+    Rule::MissingRequiredImport, // I002
+    // Note: ModuleImportNotAtTopOfFile's fixes are unsafe. We include them
+    // here in order to match isort's behaviour and what we believe
+    // developers want. Since the fixes are unsafe, we're relying on the
+    // editor's import actions not performing them unless the user has opted-in
+    // to these fixes in their settings (i.e: `extend-safe-fixes` in the
+    // `pyproject.toml` or similar).
+    Rule::ModuleImportNotAtTopOfFile, // E402
+];
 
 #[derive(Debug)]
 pub(crate) struct AnnotatedAliasData<'a> {

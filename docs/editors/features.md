@@ -92,7 +92,9 @@ Server provides the following code actions:
 
 `source.organizeImports.ruff` only sorts, because sorting is the whole of isort's job. When you also
 want unused imports removed — what an editor's *Optimize Imports* command usually means — ask for
-`source.optimizeImports.ruff` instead.
+`source.optimizeImports.ruff` instead. In a basedpython file it only sorts: whether an import
+there is used can depend on types, so `by server` answers `source.optimizeImports.by` for it, which
+removes the unused ones and sorts the rest.
 
 `source.formatAndOptimizeImports.ruff` does that and then formats what it left behind, against a
 single buffer, so it comes back as one edit and one undo step. Requesting the import action and

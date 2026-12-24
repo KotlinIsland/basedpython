@@ -107,6 +107,7 @@ pub use types::{
     parameter_request, parametrize_mark, pytest_collection_errors, pytest_global_plugin_files,
     pytest_markers, pytest_registered_plugin_files, pytest_run_may_collect, pytest_test_cases,
     pytest_tests_in_file, unread_fixture_request_conflict, unread_import_removals, unread_imports,
+    unused_import_removals,
 };
 
 /// the environment variable that turns fluid specializations off

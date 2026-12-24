@@ -20,6 +20,7 @@
 //! what they found until the server reports a change, so a completion offering hundreds of
 //! imports doesn't look at the file system for each
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,10 +30,15 @@ use ruff_db::file_revision::FileRevision;
 use ruff_db::files::{DirectoryListing, FileError, directory_listing, system_path_to_file};
 use ruff_db::parsed::ParsedModuleRef;
 use ruff_db::system::{FileType, System, SystemPath, SystemPathBuf};
+use ruff_linter::linter::lint_fix;
 use ruff_linter::package::PackageRoot;
 use ruff_linter::packaging::{DirectoryEntry, EntryKind, PackageFiles, detect_package_root_in};
+use ruff_linter::rules::isort::SORTING_RULES;
 use ruff_linter::rules::isort::placement::{ImportOrder, sort_import_statements_in};
 use ruff_linter::settings::LinterSettings;
+use ruff_linter::settings::flags::Noqa;
+use ruff_linter::settings::types::UnsafeFixes;
+use ruff_linter::source_kind::SourceKind;
 use ruff_python_ast::{PySourceType, PythonVersion};
 use ruff_workspace::configuration::Configuration;
 use ruff_workspace::files::{ConfigurationFiles, GlobResult, glob_by_listing};
@@ -40,8 +46,9 @@ use ruff_workspace::pyproject::{
     find_fallback_target_version_in, find_settings_toml_in, user_settings_toml_in,
 };
 use ruff_workspace::resolver::{
-    ConfigurationOrigin, ConfigurationTransformer, resolve_root_settings_in,
+    ConfigurationOrigin, ConfigurationTransformer, match_any_exclusion, resolve_root_settings_in,
 };
+use ruff_workspace::{FileResolverSettings, Settings};
 use rustc_hash::FxHashMap;
 use ty_project::Db;
 use ty_python_core::ProgramFile;
@@ -75,6 +82,76 @@ fn order<'a>(db: &'a dyn Db, file: ProgramFile<'a>) -> Option<ImportOrder<Projec
         config.target_version,
         files,
     ))
+}
+
+/// buff's rules about the imports of the module at `path`
+pub(crate) struct ModuleImports<'a> {
+    system: &'a dyn System,
+    path: &'a Path,
+    directory: &'a Path,
+    settings: Arc<BuffSettings>,
+}
+
+impl<'a> ModuleImports<'a> {
+    /// `None` where buff's configuration excludes the module from linting
+    pub(crate) fn new(system: &'a dyn System, path: &'a Path, project_root: &Path) -> Option<Self> {
+        let directory = path.parent().unwrap_or(path);
+        let settings = settings_for(system, directory, project_root);
+        match_any_exclusion(
+            path,
+            &settings.file_resolver,
+            Some(&settings.linter.exclude),
+            None,
+        )
+        .is_none()
+        .then_some(Self {
+            system,
+            path,
+            directory,
+            settings,
+        })
+    }
+
+    /// whether every module is to have the import of `qualified_name` bound as `bound_name`
+    pub(crate) fn requires(&self, qualified_name: &str, bound_name: &str) -> bool {
+        let required = &self.settings.linter.isort.required_imports;
+        required.iter().any(|required| {
+            required.bound_name() == bound_name
+                && required.qualified_name().to_string() == qualified_name
+        })
+    }
+
+    /// `source`, the contents of the module, with its imports sorted as buff's *Organize imports*
+    /// sorts them, or `None` where that changes nothing: where they are sorted already, and where
+    /// `source` does not parse
+    pub(crate) fn sorted(&self, source: &str, source_type: PySourceType) -> Option<String> {
+        let mut linter = LinterSettings::clone(&self.settings.linter);
+        linter.rules = SORTING_RULES.into_iter().collect();
+        let package_root =
+            detect_package_root_in(&SystemFiles(self.system), self.directory, &linter);
+        let source = SourceKind::Python {
+            code: source.to_string(),
+            is_stub: source_type.is_stub(),
+            is_basedpython: source_type.is_basedpython(),
+        };
+        let fixed = lint_fix(
+            self.path,
+            package_root.map(PackageRoot::root),
+            Noqa::Enabled,
+            self.settings.unsafe_fixes,
+            &linter,
+            &source,
+            source_type,
+        )
+        .ok()?;
+        if fixed.result.has_invalid_syntax() {
+            return None;
+        }
+        match fixed.transformed {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(sorted) => Some(sorted.source_code().to_string()),
+        }
+    }
 }
 
 /// the isort settings that apply to one file, and what isort needs to know about the file to
@@ -117,7 +194,7 @@ impl<'a> IsortConfig<'a> {
         file: Option<&Path>,
         project_root: &Path,
     ) -> Self {
-        let settings = settings_for(system, directory, project_root);
+        let settings = settings_for(system, directory, project_root).linter.clone();
         let package_root =
             detect_package_root_in(files, directory, &settings).map(Path::to_path_buf);
         let target_version = file
@@ -327,7 +404,25 @@ impl ConfigurationTransformer for Unchanged {
 /// at
 struct Resolved {
     revisions: Vec<(PathBuf, Option<FileRevision>)>,
-    settings: Arc<LinterSettings>,
+    settings: Arc<BuffSettings>,
+}
+
+/// the settings buff sorts a file's imports with
+struct BuffSettings {
+    linter: Arc<LinterSettings>,
+    /// which files buff leaves alone
+    file_resolver: FileResolverSettings,
+    unsafe_fixes: UnsafeFixes,
+}
+
+impl From<Settings> for BuffSettings {
+    fn from(settings: Settings) -> Self {
+        Self {
+            linter: Arc::new(settings.linter),
+            file_resolver: settings.file_resolver,
+            unsafe_fixes: settings.unsafe_fixes,
+        }
+    }
 }
 
 /// the resolved settings, by the directory, project root and user configuration directory they
@@ -336,9 +431,9 @@ static RESOLVED: LazyLock<Mutex<FxHashMap<ResolvedKey, Resolved>>> = LazyLock::n
 
 type ResolvedKey = (PathBuf, PathBuf, Option<SystemPathBuf>);
 
-/// the linter settings buff reads for a file in `directory`, from the cache while no file
-/// resolving them looked at has changed
-fn settings_for(system: &dyn System, directory: &Path, project_root: &Path) -> Arc<LinterSettings> {
+/// the settings buff reads for a file in `directory`, from the cache while no file resolving them
+/// looked at has changed
+fn settings_for(system: &dyn System, directory: &Path, project_root: &Path) -> Arc<BuffSettings> {
     let user_config_directory = system.user_config_directory();
     let key = (
         directory.to_path_buf(),
@@ -381,7 +476,7 @@ fn settings_for(system: &dyn System, directory: &Path, project_root: &Path) -> A
     settings
 }
 
-/// the linter settings buff reads for a file in `directory`, from the configuration files of
+/// the settings buff reads for a file in `directory`, from the configuration files of
 /// `files`. a configuration file that can't be read or is invalid is passed over for the next,
 /// as buff falls back on the next configuration too
 fn resolve(
@@ -389,7 +484,7 @@ fn resolve(
     directory: &Path,
     project_root: &Path,
     user_config_directory: Option<&SystemPath>,
-) -> LinterSettings {
+) -> BuffSettings {
     if let Some(path) = find_settings_toml_in(files, directory).ok().flatten()
         && let Ok(settings) = resolve_root_settings_in(
             files,
@@ -399,7 +494,7 @@ fn resolve(
             ConfigurationOrigin::Ancestor,
         )
     {
-        return settings.settings.linter;
+        return settings.settings.into();
     }
     // the user's own configuration resolves its paths against the current directory buff runs
     // in, which the project root stands in for, and takes the target version the closest
@@ -416,7 +511,7 @@ fn resolve(
             },
         )
     {
-        return settings.settings.linter;
+        return settings.settings.into();
     }
     let configuration = Configuration {
         target_version: find_fallback_target_version_in(files, directory).map(Into::into),
@@ -424,8 +519,8 @@ fn resolve(
     };
     configuration
         .into_settings(project_root)
-        .map(|settings| settings.linter)
-        .unwrap_or_else(|_| LinterSettings::new(project_root))
+        .unwrap_or_else(|_| Settings::new(project_root))
+        .into()
 }
 
 #[cfg(test)]

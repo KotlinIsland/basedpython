@@ -77,6 +77,24 @@ these are reported, but `--fix` does not remove them:
 - an import in a `try` that handles `ImportError`, because it could be a test for whether the module is installed. use
     `importlib.util.find_spec` for that
 
+## in an editor
+
+`by server` has a code action, `source.optimizeImports.by`, that removes the unused imports of a `.by` file and sorts the
+others. *Optimize Imports* in the intellij plugin uses it. to run it when a file is saved in vs code:
+
+```json
+{
+  "[python]": {
+    "editor.codeActionsOnSave": {
+      "source.optimizeImports.by": "explicit"
+    }
+  }
+}
+```
+
+it removes the imports that `--fix` does, also when the rule is off. it keeps an import that the `required-imports` option
+of [`buff`](linter.md) asks for
+
 ## suppressing
 
 to keep an import that is not used, ignore the rule on that line:
@@ -94,4 +112,5 @@ the `F401` rule of [`buff`](linter.md) does not check `.by` and `.byi` files, be
 used. in those files:
 
 - `# noqa: F401` has no effect, and `RUF100` reports it when it is enabled
+- the code action `source.optimizeImports.ruff` sorts the imports and does not remove any
 - the `lint.pyflakes.allowed-unused-imports` option does not apply

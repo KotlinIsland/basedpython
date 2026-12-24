@@ -5,7 +5,7 @@ use ruff_python_ast::{self as ast, ExceptHandler, Stmt};
 use ruff_python_index::Indexer;
 use ruff_python_trivia::{PythonWhitespace, has_leading_content, is_python_whitespace};
 use ruff_source_file::{LineRanges, NewlineWithTrailingNewline};
-use ruff_text_size::{Ranged, TextLen, TextSize};
+use ruff_text_size::{Ranged, TextLen, TextRange, TextSize};
 
 /// Return the [`Edit`] to use when deleting a [`Stmt`].
 ///
@@ -27,17 +27,24 @@ pub fn delete_stmt(stmt: &Stmt, parent: Option<&Stmt>, source: &str, indexer: &I
         // it with a `pass`.
         Edit::range_replacement("pass".to_string(), stmt.range())
     } else {
-        if let Some(semicolon) = trailing_semicolon(stmt.end(), source) {
-            let next = next_stmt_break(semicolon, source);
-            Edit::deletion(stmt.start(), next)
-        } else if has_leading_content(stmt.start(), source) {
-            Edit::range_deletion(stmt.range())
-        } else if let Some(start) = indexer.preceded_by_continuations(stmt.start(), source) {
-            Edit::deletion(start, stmt.end())
-        } else {
-            let range = source.full_lines_range(stmt.range());
-            Edit::range_deletion(range)
-        }
+        delete_joined_stmts(stmt.range(), source, indexer)
+    }
+}
+
+/// basedpython: the [`Edit`] that deletes the statements of `range`, which starts where the first
+/// does and ends where the last does, as [`delete_stmt`] deletes one. semicolons join them into one
+/// logical line, and deleting each on its own can delete the text between two of them twice: up to
+/// the second for the first, and back to the continuation it follows for the second
+pub fn delete_joined_stmts(range: TextRange, source: &str, indexer: &Indexer) -> Edit {
+    if let Some(semicolon) = trailing_semicolon(range.end(), source) {
+        let next = next_stmt_break(semicolon, source);
+        Edit::deletion(range.start(), next)
+    } else if has_leading_content(range.start(), source) {
+        Edit::range_deletion(range)
+    } else if let Some(start) = indexer.preceded_by_continuations(range.start(), source) {
+        Edit::deletion(start, range.end())
+    } else {
+        Edit::range_deletion(source.full_lines_range(range))
     }
 }
 
@@ -153,10 +160,11 @@ fn next_stmt_break(semicolon: TextSize, source: &str) -> TextSize {
 mod tests {
     use anyhow::Result;
     use ruff_python_ast::Stmt;
+    use ruff_python_index::Indexer;
     use ruff_python_parser::parse_module;
-    use ruff_text_size::{Ranged, TextSize};
+    use ruff_text_size::{Ranged, TextRange, TextSize};
 
-    use super::{next_stmt_break, trailing_semicolon};
+    use super::{delete_joined_stmts, next_stmt_break, trailing_semicolon};
 
     /// Parse the given source using [`Mode::Module`] and return the first statement.
     fn parse_first_stmt(source: &str) -> Result<Stmt> {
@@ -195,6 +203,32 @@ x = 1 \
             Some(TextSize::from(10))
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn delete_joined() -> Result<()> {
+        // each deletes the first two statements
+        for (contents, expected) in [
+            ("import a; import b\nx = 1\n", "x = 1\n"),
+            ("import a; \\\n  import b\nx = 1\n", "x = 1\n"),
+            ("import a; \\\n  import b; x = 1\n", "x = 1\n"),
+            ("import a; import b;\nx = 1\n", "\nx = 1\n"),
+            ("import a; import b", ""),
+            ("\\\nimport a; import b\n", "\n"),
+        ] {
+            let parsed = parse_module(contents)?;
+            let indexer = Indexer::from_tokens(parsed.tokens(), contents);
+            let suite = parsed.suite();
+            let range = TextRange::new(suite[0].start(), suite[1].end());
+            let edit = delete_joined_stmts(range, contents, &indexer);
+            let mut deleted = contents.to_string();
+            deleted.replace_range(
+                edit.range().to_std_range(),
+                edit.content().unwrap_or_default(),
+            );
+            assert_eq!(deleted, expected, "of {contents:?}");
+        }
         Ok(())
     }
 

@@ -9,6 +9,7 @@ use lsp_types::{
 use std::str::FromStr;
 
 use crate::PositionEncoding;
+use crate::server::OPTIMIZE_IMPORTS;
 
 bitflags::bitflags! {
     /// Represents the resolved client capabilities for the language server.
@@ -783,6 +784,7 @@ pub(crate) fn server_capabilities(
                                 .iter()
                                 .map(|kind| CodeActionKind::new(kind.code_action_kind())),
                         )
+                        .chain(std::iter::once(OPTIMIZE_IMPORTS))
                         .collect(),
                 ),
                 resolve_provider: Some(true),

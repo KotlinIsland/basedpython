@@ -1298,6 +1298,86 @@ help: Remove the unused import `collections.deque`
   |
 ```
 
+## the fix removes the comma of an alias from the line it is on
+
+```by
+from json import (
+    dumps,  # read below
+    loads  # snapshot
+    ,)
+
+dumps({})
+```
+
+```snapshot
+warning[unused-import]: `json.loads` imported but unused
+ --> src/mdtest_snippet.by:3:5
+  |
+3 |     loads  # snapshot
+  |     ^^^^^
+help: Remove the unused import `json.loads`
+  |
+2 |     dumps,  # read below
+  -     loads  # snapshot
+  -     ,)
+3 +     )
+4 |
+  |
+```
+
+## the comment of an alias goes with it, wherever its comma is
+
+```by
+from json import (
+    dumps,
+    loads  # snapshot
+    ,)
+
+dumps({})
+```
+
+```snapshot
+warning[unused-import]: `json.loads` imported but unused
+ --> src/mdtest_snippet.by:3:5
+  |
+3 |     loads  # snapshot
+  |     ^^^^^
+help: Remove the unused import `json.loads`
+  |
+1 | from json import (
+  -     dumps,
+  -     loads  # snapshot
+  -     ,)
+2 +     dumps,)
+3 |
+  |
+```
+
+## the fix deletes the statements of a continued line as one
+
+```by
+# error: [unused-import]
+import abc; \
+    import re  # snapshot
+
+x = 1
+```
+
+```snapshot
+warning[unused-import]: `re` imported but unused
+ --> src/mdtest_snippet.by:3:12
+  |
+3 |     import re  # snapshot
+  |            ^^
+help: Remove the unused import `re`
+  |
+1 | # error: [unused-import]
+  - import abc; \
+  -     import re  # snapshot
+2 |
+  |
+```
+
 ## the fix writes `pass` where removing the import would leave a block empty
 
 ```by

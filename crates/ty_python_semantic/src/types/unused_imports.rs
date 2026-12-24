@@ -22,6 +22,8 @@
 //! - an import inside a `try` that handles `ImportError` probes for the module, so it is
 //!   reported without a fix, and says how to probe without importing
 
+use std::collections::BTreeMap;
+
 use ruff_db::files::File;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::source_text;
@@ -31,7 +33,9 @@ use ruff_python_ast::name::Name;
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use ruff_python_ast::{self as ast};
 use ruff_python_index::Indexer;
-use ruff_python_trivia::{PythonWhitespace, is_python_whitespace};
+use ruff_python_trivia::{
+    PythonWhitespace, SimpleTokenKind, SimpleTokenizer, is_python_whitespace,
+};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -83,7 +87,7 @@ pub(crate) fn report_unused_imports(
         return;
     }
 
-    let unused_by_scope = unused_by_scope(db, file, &parsed, inferred);
+    let unused_by_scope = unused_by_scope(db, file, &parsed, inferred, None);
     if unused_by_scope.is_empty() {
         return;
     }
@@ -149,18 +153,57 @@ pub(crate) fn unread_imports(
     if parsed.has_syntax_errors() {
         return Vec::new();
     }
-    unused_by_scope(db, file, &parsed, inferred)
+    unused_by_scope(db, file, &parsed, inferred, None)
         .into_iter()
         .flat_map(|(scope, unused)| {
             let at_module = scope.file_scope_id(db).is_global();
-            unused.into_iter().map(move |import| UnreadImport {
-                statement: import.statement,
-                alias_index: import.alias_index,
-                binding: import.binding,
-                at_module,
-            })
+            unused
+                .into_iter()
+                .map(move |import| import.into_unread(at_module))
         })
         .collect()
+}
+
+/// the edits that remove every import of `file`, a `.by` file, that `unused-import` has a fix for,
+/// whether or not the rule is selected, and every one unused once those that rebind its name are
+/// gone. an import whose `unused-import` a comment suppresses stays, and so does one `keep` answers
+/// `true` for, given its qualified name (`a.b.c` for `from a.b import c`) and the name it is bound
+/// as. `inferred` holds the diagnostics of the whole file's inference
+pub(crate) fn unused_import_removals(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    inferred: &TypeCheckDiagnostics,
+    keep: &dyn Fn(&str, &str) -> bool,
+) -> Vec<Edit> {
+    let source_file = file.file(db);
+    if !source_file.source_type(db).is_basedpython() {
+        return Vec::new();
+    }
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    if parsed.has_syntax_errors() {
+        return Vec::new();
+    }
+    let env = ProgramEnvironment::from_file(file);
+    let context = ImportContext::new(db, file, &env, &parsed);
+    let source = source_text(db, source_file);
+    let goes = |scope: ScopeId<'_>, import: &UnusedImport| {
+        if !context.fixable(import) || keep(&import.qualified_name, &source[import.binding]) {
+            return false;
+        }
+        let mut infer_context = InferContext::new(db, &env, scope, source_file, file, &parsed);
+        let reportable = infer_context.is_reportable(&UNUSED_IMPORT, import.binding);
+        infer_context.defuse();
+        reportable
+    };
+    let removed: Vec<_> = unused_by_scope(db, file, &parsed, inferred, Some(&goes))
+        .into_iter()
+        .flat_map(|(_, unused)| unused)
+        .map(|import| (import.statement, import.alias_index))
+        .collect();
+    if removed.is_empty() {
+        return Vec::new();
+    }
+    Removals::new(db, &parsed, source.as_str(), removed.into_iter()).into_edits()
 }
 
 /// the edits that remove `imports`, imports of `file` [`unread_imports`] answered, as the fix of
@@ -173,32 +216,25 @@ pub(crate) fn unread_import_removals(
 ) -> Vec<Edit> {
     let parsed = parsed_module(db, file.python_file(db)).load(db);
     let source = source_text(db, file.file(db));
-    let removals = Removals::new(
+    Removals::new(
         db,
         &parsed,
         source.as_str(),
         imports
             .iter()
             .map(|import| (import.statement, import.alias_index)),
-    );
-    // the statements deleted next to one another share their edits
-    let mut edits: Vec<Edit> = imports
-        .iter()
-        .filter_map(|import| removals.edits(import.statement))
-        .flatten()
-        .collect();
-    edits.sort_by_key(|edit| (edit.start(), edit.end()));
-    edits.dedup();
-    edits
+    )
+    .into_edits()
 }
 
 /// the imports nothing reads in each of the scopes `unused-import` checks, a module's and its
-/// functions', leaving out the scopes that have none
+/// functions', leaving out the scopes that have none. see [`unused_in_scope`] for `goes`
 fn unused_by_scope<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     parsed: &ParsedModuleRef,
     inferred: &TypeCheckDiagnostics,
+    goes: Option<Goes<'_, 'db>>,
 ) -> Vec<(ScopeId<'db>, Vec<UnusedImport>)> {
     let source_file = file.file(db);
     let index = semantic_index(db, file);
@@ -225,8 +261,7 @@ fn unused_by_scope<'db>(
     let uses = Uses::new(db, file, index, parsed, inferred);
     checked_scopes()
         .filter_map(|scope| {
-            let file_scope = scope.file_scope_id(db);
-            let unused = unused_in_scope(db, index, file_scope, parsed, &uses, source_file);
+            let unused = unused_in_scope(db, index, scope, parsed, &uses, source_file, goes);
             (!unused.is_empty()).then_some((scope, unused))
         })
         .collect()
@@ -344,14 +379,23 @@ struct UnusedImport {
     binding: TextRange,
 }
 
+/// whether an unused import of a scope is to be removed
+type Goes<'a, 'db> = &'a dyn Fn(ScopeId<'db>, &UnusedImport) -> bool;
+
+/// the imports nothing reads in `scope_id`, the ones the rule reports in one round. given `goes`,
+/// the ones it answers `true` for instead, and with them those that are unused once they are gone:
+/// of `import os` and then `import os.path`, neither read, the rule reports the second alone, and
+/// the first when nothing follows it
 fn unused_in_scope<'db>(
     db: &'db dyn Db,
     index: &'db SemanticIndex<'db>,
-    scope: FileScopeId,
+    scope_id: ScopeId<'db>,
     parsed: &ParsedModuleRef,
     uses: &Uses<'db>,
     file: File,
+    goes: Option<Goes<'_, 'db>>,
 ) -> Vec<UnusedImport> {
+    let scope = scope_id.file_scope_id(db);
     let is_stub = file.is_stub(db);
     let place_table = index.place_table(scope);
     let use_def = index.use_def_map(db, scope);
@@ -417,20 +461,27 @@ fn unused_in_scope<'db>(
             .iter()
             .filter_map(|(_, definition)| *definition)
             .collect();
-        for (position, &definition) in since_unbound.iter().enumerate() {
-            if uses.reads(definition) {
-                break;
-            }
+        let unread = since_unbound
+            .iter()
+            .position(|definition| uses.reads(*definition))
+            .unwrap_or(since_unbound.len());
+        // the binding that rebinds the name next, of the ones that stay
+        let mut next = since_unbound.get(unread).copied();
+        for &definition in since_unbound[..unread].iter().rev() {
             // a binding the name goes on to be rebound by is reported only when the import
             // rebinding it redefines it — the unused import `F811` reports as redefined.
             // reporting every one at once is what lets the fix remove them all in one round
-            if let Some(&next) = since_unbound.get(position + 1)
-                && !redefines(db, parsed, next, definition)
-            {
-                continue;
+            let import = next
+                .is_none_or(|next| redefines(db, parsed, next, definition))
+                .then(|| reportable_import(db, definition, parsed))
+                .flatten();
+            let gone = goes
+                .is_some_and(|goes| import.as_ref().is_some_and(|import| goes(scope_id, import)));
+            if !gone {
+                next = Some(definition);
             }
-            if let Some(import) = reportable_import(db, definition, parsed) {
-                unused.push(import);
+            if goes.is_none() || gone {
+                unused.extend(import);
             }
         }
     }
@@ -634,6 +685,15 @@ impl<'db> ImportContext<'db> {
 }
 
 impl UnusedImport {
+    fn into_unread(self, at_module: bool) -> UnreadImport {
+        UnreadImport {
+            statement: self.statement,
+            alias_index: self.alias_index,
+            binding: self.binding,
+            at_module,
+        }
+    }
+
     fn report(
         &self,
         context: &InferContext<'_, '_>,
@@ -686,7 +746,7 @@ struct Removals<'a> {
     source: &'a str,
     indexer: Indexer,
     /// each statement with an alias to remove, by its start, with the aliases to remove
-    statements: FxHashMap<TextSize, (&'a ast::Stmt, Vec<usize>)>,
+    statements: BTreeMap<TextSize, (&'a ast::Stmt, Vec<usize>)>,
     /// each deleted statement, by its start, with the run of adjacent deleted statements in
     /// its suite it belongs to
     deleted: FxHashMap<TextSize, usize>,
@@ -697,8 +757,8 @@ struct Removals<'a> {
 struct Run<'a> {
     statements: Vec<&'a ast::Stmt>,
     /// whether the run is the whole of a suite that may not be left empty, so its last
-    /// statement is written as `pass`. deleting each one before it takes the separator after
-    /// it too, so a suite written on one line (`import os; import sys`) is left as `pass`
+    /// statement is written as `pass`, in place of the whole of its line: a suite written on one
+    /// line (`import os; import sys`) is left as `pass`
     leaves_pass: bool,
 }
 
@@ -720,7 +780,7 @@ impl<'a> Removals<'a> {
 
         let mut suites = Suites {
             wanted: &wanted,
-            statements: FxHashMap::default(),
+            statements: BTreeMap::default(),
             deleted: FxHashMap::default(),
             runs: Vec::new(),
             in_module: true,
@@ -740,25 +800,60 @@ impl<'a> Removals<'a> {
     fn edits(&self, statement: TextRange) -> Option<Vec<Edit>> {
         let start = statement.start();
         if let Some(&run) = self.deleted.get(&start) {
-            let run = &self.runs[run];
-            let last = run.statements.len() - 1;
-            return Some(
-                run.statements
-                    .iter()
-                    .enumerate()
-                    .map(|(position, stmt)| {
-                        if run.leaves_pass && position == last {
-                            Edit::range_replacement("pass".to_owned(), stmt.range())
-                        } else {
-                            ruff_python_edits::delete_stmt(stmt, None, self.source, &self.indexer)
-                        }
-                    })
-                    .collect(),
-            );
+            return Some(self.run_edits(&self.runs[run]).collect());
         }
         let (stmt, aliases) = self.statements.get(&start)?;
         let names = import_aliases(stmt)?;
         Some(remove_aliases(self.source, stmt, names, aliases))
+    }
+
+    /// the edits deleting the statements of `run`, one for each logical line of it
+    fn run_edits(&self, run: &Run<'a>) -> impl Iterator<Item = Edit> {
+        let pass = run.leaves_pass.then(|| run.statements.last()).flatten();
+        run.statements
+            .chunk_by(|stmt, next| self.on_one_logical_line(stmt, next))
+            .map(move |line| {
+                let start = line[0].start();
+                let last = line[line.len() - 1];
+                if pass.is_some_and(|pass| pass.start() == last.start()) {
+                    Edit::replacement("pass".to_owned(), start, last.end())
+                } else {
+                    ruff_python_edits::delete_joined_stmts(
+                        TextRange::new(start, last.end()),
+                        self.source,
+                        &self.indexer,
+                    )
+                }
+            })
+    }
+
+    /// whether a semicolon joins `next` to `stmt`, the statement before it in its suite, so every
+    /// line that ends between the two is continued
+    fn on_one_logical_line(&self, stmt: &ast::Stmt, next: &ast::Stmt) -> bool {
+        let between = &self.source[TextRange::new(stmt.end(), next.start())];
+        // the backslash that ends a comment continues nothing
+        !between.contains('#')
+            && !between
+                .replace("\\\r\n", "")
+                .replace("\\\n", "")
+                .replace("\\\r", "")
+                .contains(['\n', '\r'])
+    }
+
+    /// every edit, sorted and without overlaps
+    fn into_edits(self) -> Vec<Edit> {
+        let mut edits: Vec<Edit> = self
+            .runs
+            .iter()
+            .flat_map(|run| self.run_edits(run))
+            .collect();
+        for (stmt, aliases) in self.statements.values() {
+            if let Some(names) = import_aliases(stmt) {
+                edits.extend(remove_aliases(self.source, stmt, names, aliases));
+            }
+        }
+        edits.sort_by_key(|edit| (edit.start(), edit.end()));
+        edits
     }
 }
 
@@ -775,7 +870,7 @@ fn import_aliases(stmt: &ast::Stmt) -> Option<&[ast::Alias]> {
 /// alias, and with it the whole statement, into runs of neighbours
 struct Suites<'a, 'w> {
     wanted: &'w FxHashMap<TextSize, Vec<usize>>,
-    statements: FxHashMap<TextSize, (&'a ast::Stmt, Vec<usize>)>,
+    statements: BTreeMap<TextSize, (&'a ast::Stmt, Vec<usize>)>,
     deleted: FxHashMap<TextSize, usize>,
     runs: Vec<Run<'a>>,
     /// whether the suite being visited is the module's own, which may be left empty
@@ -854,10 +949,31 @@ fn remove_aliases(
             edits.push(Edit::deletion(start, next.start()));
         } else {
             // the run ends the statement, and something before it is kept
-            edits.push(Edit::deletion(aliases[first - 1].end(), end));
+            let kept = aliases[first - 1].end();
+            if source[TextRange::new(kept, start)].contains('#') {
+                // a comment between the two stays, since it can be about what is kept. only
+                // parentheses leave room for one, so the comma before it can stay too, and one
+                // after the run can't
+                let end = comma_after(source, end).map_or(end, TextRange::end);
+                edits.push(Edit::deletion(start, end));
+            } else {
+                // the comma after the run is left in place of the one before it, and a comment
+                // before that comma goes with the run
+                let end = comma_after(source, end).map_or(end, TextRange::start);
+                edits.push(Edit::deletion(kept, end));
+            }
         }
     }
     edits
+}
+
+/// the comma that follows the alias ending at `end`, which can be on a later line
+fn comma_after(source: &str, end: TextSize) -> Option<TextRange> {
+    SimpleTokenizer::starts_at(end, source)
+        .skip_trivia()
+        .next()
+        .filter(|token| token.kind() == SimpleTokenKind::Comma)
+        .map(|comma| comma.range())
 }
 
 /// the whole lines the aliases `first..=last` occupy, when they occupy lines of their own
@@ -887,6 +1003,10 @@ fn own_lines(
         return None;
     }
     let line_end = source.line_end(end);
+    // without its comma the line can't go: the comma would follow the one before the run
+    if comma_after(source, end).is_some_and(|comma| comma.start() >= line_end) {
+        return None;
+    }
     let rest = source[TextRange::new(end, line_end)].trim_whitespace_start();
     let rest = rest
         .strip_prefix(',')

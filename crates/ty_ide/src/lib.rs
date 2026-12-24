@@ -49,6 +49,7 @@ mod merge;
 mod method_kind;
 mod module_rename;
 mod on_type_formatting;
+mod optimize_imports;
 mod override_members;
 mod pasted_imports;
 mod pytest_markers;
@@ -143,6 +144,7 @@ pub use module_rename::{
     FileMove, ModuleRenameEdits, SkipReason, SkippedImport, module_rename_edits,
 };
 pub use on_type_formatting::{Reindent, on_type_formatting};
+pub use optimize_imports::optimize_imports;
 pub use override_members::{
     ClassMembersToOverride, MemberOverrides, MemberToOverride, members_to_override,
     override_members,

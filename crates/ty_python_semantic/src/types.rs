@@ -339,6 +339,19 @@ pub fn unread_imports(db: &dyn Db, file: ProgramFile<'_>) -> Vec<unused_imports:
     unused_imports::unread_imports(db, file, &inferred)
 }
 
+/// basedpython: the edits that remove every import of `file`, a `.by` file, that `unused-import`
+/// has a fix for, whether or not the rule is selected, and every one unused once those that rebind
+/// its name are gone, sorted and without overlaps. an import stays where `keep` answers `true` for
+/// its qualified name (`a.b.c` for `from a.b import c`) and the name it is bound as
+pub fn unused_import_removals(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    keep: &dyn Fn(&str, &str) -> bool,
+) -> Vec<ruff_diagnostics::Edit> {
+    let inferred = inferred_diagnostics(db, file);
+    unused_imports::unused_import_removals(db, file, &inferred, keep)
+}
+
 /// basedpython: the edits that remove `imports`, some of what [`unread_imports`] answered for
 /// `file`, as the fix of `unused-import` removes them, sorted and without overlaps
 pub fn unread_import_removals(

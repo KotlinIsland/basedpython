@@ -539,6 +539,18 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
         LintDiagnosticGuardBuilder::new(self, lint, range, reachability)
     }
 
+    /// basedpython: whether `ranged` is somewhere `lint` can be reported, whether or not its rule
+    /// is selected or the file is one that is checked: in code that can run, that no comment
+    /// suppresses the lint for
+    pub(super) fn is_reportable<T: Ranged>(&self, lint: &'static LintMetadata, ranged: T) -> bool {
+        let range = ranged.range();
+        !self.is_in_no_type_check()
+            && suppressions(self.db(), self.python_file())
+                .find_suppression(range, LintId::of(lint))
+                .is_none()
+            && self.is_range_reachable(range)
+    }
+
     /// Optionally return a builder for a diagnostic guard.
     ///
     /// This only returns a builder if the current context allows a diagnostic

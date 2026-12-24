@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use lsp_types::{self as types, Code, CodeActionRequest, CodeActionResponse, TextEdit, Uri};
 use ruff_text_size::Ranged;
-use ty_ide::{FileEdit, RefactorKind, code_actions, refactors};
+use ty_ide::{FileEdit, RefactorKind, code_actions, optimize_imports, refactors};
 use ty_project::{ProjectDatabase, SemanticDb as _};
 use types::CodeActionKind;
 
@@ -19,6 +19,11 @@ use crate::server::api::traits::{BackgroundDocumentRequestHandler, RetriableRequ
 use crate::session::DocumentSnapshot;
 use crate::session::client::Client;
 use crate::{DIAGNOSTIC_NAME, PositionEncoding};
+
+/// the kind of the action that sorts a basedpython file's imports and removes the ones nothing
+/// uses
+pub(crate) const OPTIMIZE_IMPORTS: CodeActionKind =
+    CodeActionKind::new("source.optimizeImports.by");
 
 pub(crate) struct CodeActionRequestHandler;
 
@@ -257,6 +262,25 @@ impl BackgroundDocumentRequestHandler for CodeActionRequestHandler {
                 };
                 actions.extend(action.map(CodeActionResponse::CodeAction));
             }
+        }
+
+        // only for a client that names the kind, or `source` above it: it is what an editor's own
+        // *Optimize imports* runs, and what one runs on save, not a fix for the code at the range
+        if only.is_some()
+            && is_requested(only.as_deref(), &OPTIMIZE_IMPORTS)
+            && !snapshot.is_django_template()
+            && let Some(edit) = optimize_imports(db, program_file)
+        {
+            let edits = vec![FileEdit { file, edit }];
+            actions.push(CodeActionResponse::CodeAction(lsp_types::CodeAction {
+                title: "Optimize imports".to_string(),
+                kind: Some(OPTIMIZE_IMPORTS),
+                edit: Some(lsp_types::WorkspaceEdit {
+                    changes: to_lsp_edits(db, snapshot.encoding(), edits),
+                    ..lsp_types::WorkspaceEdit::default()
+                }),
+                ..lsp_types::CodeAction::default()
+            }));
         }
 
         if actions.is_empty() {
