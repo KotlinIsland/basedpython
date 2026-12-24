@@ -86,7 +86,41 @@ one, publishes the same `__slots__`, and refuses `p.extra = 5` and `vars(p)` as 
 does. a slot stays out of the dict a base gave the instance, as python keeps it, so
 `vars()` does not name it and `copy` and `pickle` are handed it beside the dict.
 
-the dict is a **managed** one, which python keeps in the pre-header — so the
+a class over a base from outside the module, such as a builtin, has what a `class` statement
+would add to that base: a dict where the base has none, and weak references where the base
+has none and its instances are all one size:
+
+```python
+class Row(list):
+    pass
+
+
+class Pair(tuple):
+    pass
+
+
+Row().note = 1
+weakref.ref(Row())
+Pair().note = 1
+weakref.ref(Pair())  # TypeError: cannot create weak reference to 'Pair' object
+```
+
+what the base has is only known once the module runs, so module init reads it off the base and
+asks for the rest as it builds the type, on every python version. an attribute the class assigns in its own `__init__`
+is a field, and `vars()`, `copy` and `pickle` name it beside the rest. over a base with a dict
+of its own `vars()` answers with that dict, which does not hold the fields:
+
+```python
+class Failed(Exception):
+    def __init__(self, code: int):
+        super().__init__(code)
+        self.code = code
+
+
+vars(Failed(3))  # python: {'code': 3}; compiled: {}
+```
+
+the dict of a class that owns its layout is a **managed** one, which python keeps in the pre-header — so the
 struct, its base's prefix and every offset a compiled function reads are
 untouched. what it costs is allocation: the pre-header and the two words a
 collected type carries grow every instance, and a dict of arbitrary values has to
@@ -106,7 +140,7 @@ moment its constructor returns moved neither benchmark, which is what says the
 four words are the whole of it.
 
 nothing below python 3.13 publishes a way to walk or release a managed dict, so
-there the class is built exactly as it was before dicts existed and refuses the
+there such a class is built exactly as it was before dicts existed and refuses the
 new attribute again. a class whose *generated* code cannot run without a dict
 is not left to that. `@dataclass` writes an `__init__` that assigns one attribute
 per annotation, and that is ordinary python assuming an ordinary instance, so on
@@ -897,9 +931,7 @@ NS.kinds is KINDS  # python: True; compiled: False
 a tuple subclass written in C may keep fields past its items — `time.struct_time` keeps the
 ones it does not index — so it cannot be made again from them, and one holding something
 that moved is left as the body made it. one holding nothing that moved is the instance itself,
-so a tuple holding it beside a class of the module is still settled. an instance of a compiled
-tuple or frozenset subclass that holds a name of its own is left as the body made it too,
-since the compiled class keeps no instance dict to put it in:
+so a tuple holding it beside a class of the module is still settled:
 
 ```python
 STAMP = time.struct_time((Ten, 2, 3, 4, 5, 6, 7, 8, 9))

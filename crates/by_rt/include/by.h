@@ -2202,21 +2202,57 @@ static inline char By_Truthy(PyObject *o) {
 #define By_TypeData(obj, cls) ((void *)(obj))
 #endif
 
-/* the flag naming a type whose instances keep their attributes *inline*, where reading
- * the dict is what builds it
- *
- * such a type is refused a licence outright: an inline type's dict does not exist until
- * something asks for it, so there is no word to read and asking is an allocation per
- * instance. 3.13 is where the two became separate flags — before it every managed dict
- * was an inline one, so naming the managed flag there names exactly the same set of
- * types */
-#if PY_VERSION_HEX >= 0x030D0000
-#define BY_INLINE_VALUES_FLAG Py_TPFLAGS_INLINE_VALUES
-#elif PY_VERSION_HEX >= 0x030B0000
-#define BY_INLINE_VALUES_FLAG Py_TPFLAGS_MANAGED_DICT
-#else
-#define BY_INLINE_VALUES_FLAG 0
+/* how far ahead of an instance the word for a managed dict is, on the versions whose layout of
+ * it is written out in `By_DictAhead`. a free-threaded build has it elsewhere */
+#if PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030F0000 && !defined(Py_GIL_DISABLED)
+#define BY_MANAGED_DICT_WORD (-3 * (Py_ssize_t)sizeof(PyObject *))
 #endif
+
+/* where an instance of `type` keeps the word for its dict, counted from the instance: 0 for a
+ * type whose instances have none, and -1 where it takes a call to reach */
+static inline Py_ssize_t By_DictWordOf(PyTypeObject *type) {
+#ifdef BY_MANAGED_DICT_WORD
+    if (type->tp_flags & Py_TPFLAGS_MANAGED_DICT) return BY_MANAGED_DICT_WORD;
+#endif
+    return type->tp_dictoffset < 0 ? -1 : type->tp_dictoffset;
+}
+
+#ifdef BY_MANAGED_DICT_WORD
+/* the dict of an instance whose type has a managed one, borrowed, or NULL where there is none
+ * to ask: `*unbuilt` is then whether the instance holds names of its own all the same
+ *
+ * an instance can keep its attributes beside itself until something asks for the dict, and
+ * asking builds one. so what is read here is only how many there are: 3.12 marks the word of
+ * such an instance in its lowest bit and points it at the values, and from 3.13 the values
+ * stand past the instance, from 3.14 for every type whose instances are all one size. the
+ * count is one byte of either */
+static inline PyObject *By_DictAhead(PyObject *o, int *unbuilt) {
+    PyObject *word = *(PyObject **)((char *)o + BY_MANAGED_DICT_WORD);
+#if PY_VERSION_HEX >= 0x030D0000
+    *unbuilt = word == NULL && (Py_TYPE(o)->tp_flags & Py_TPFLAGS_INLINE_VALUES)
+               && ((const unsigned char *)o)[Py_TYPE(o)->tp_basicsize + 1] != 0;
+    return word;
+#else
+    if (!((uintptr_t)word & 1)) {
+        *unbuilt = 0;
+        return word;
+    }
+    *unbuilt = ((const unsigned char *)word)[-1] != 0;
+    return NULL;
+#endif
+}
+#endif
+
+/* let go of a managed dict, or of the attributes standing in for one */
+static void By_ClearManagedDict(PyObject *owner) {
+#if PY_VERSION_HEX >= 0x030D0000
+    PyObject_ClearManagedDict(owner);
+#elif PY_VERSION_HEX >= 0x030C0000
+    _PyObject_ClearManagedDict(owner);
+#else
+    (void)owner;
+#endif
+}
 
 /* the member type naming a `Py_ssize_t`, which is how a spec says where its dict is
  *
@@ -4079,6 +4115,26 @@ static inline int By_SpecTakesBases(PyObject *bases) {
     return 1;
 }
 
+/* the instance dict and the weak-reference list a class over a base from outside asks for
+ *
+ * python gives them to a class whose base lacks them, and what the base has is only known
+ * once the module runs. so the emitted side says what the source asks for, and
+ * `By_TypeFromSpec` settles what the type adds */
+typedef struct {
+    /* what the `class` statement asks for: both, unless it declares `__slots__` */
+    int asks;
+    /* the allocator writing the values that mark a field absent, where this class or one it
+     * stands on in this module emits one, or NULL */
+    allocfunc alloc;
+    /* a view over the fields a class appends past its base's instance, and the state that
+     * goes with it, or NULL for a class appending none python would keep in the dict */
+    PyGetSetDef *dict;
+    PyMethodDef *getstate;
+} By_InstanceRoom;
+
+#define BY_ADDS_DICT 1
+#define BY_ADDS_WEAKREFS 2
+
 /* whether a spec-built type's `__dict__` and weakrefs are where the type says they are
  *
  * a spec adds neither: it takes its whole instance shape from the one base python picks
@@ -4097,7 +4153,9 @@ static inline int By_SpecTakesBases(PyObject *bases) {
  * in so that asking can be told from inheriting: the class declared a word for it in its
  * own struct, so the room is there and the offset naming that word is the answer that was
  * wanted. without this a decorated class silently kept its interpreted definition while
- * every compiled function went on reading that definition's instances as its own struct */
+ * every compiled function went on reading that definition's instances as its own struct
+ *
+ * what `By_SpecWithRoom` made room for is asked for as well, and `added` names it */
 static inline Py_ssize_t By_SpecMemberOffset(PyType_Spec *spec, const char *name) {
     PyType_Slot *slot;
     if (spec == NULL || spec->slots == NULL) return 0;
@@ -4121,15 +4179,357 @@ static inline int By_OffsetHoldsUp(Py_ssize_t built, Py_ssize_t inherited, PyTyp
     return asked != 0 && built == asked;
 }
 
-static inline int By_OffsetsHoldUp(PyTypeObject *type, PyType_Spec *spec) {
+static inline int By_OffsetsHoldUp(PyTypeObject *type, PyType_Spec *spec, int added) {
     PyTypeObject *base = type->tp_base;
     if (base == NULL) {
         return 1;
     }
-    return By_OffsetHoldsUp(type->tp_weaklistoffset, base->tp_weaklistoffset, spec,
-                            "__weaklistoffset__")
-           && By_OffsetHoldsUp(type->tp_dictoffset, base->tp_dictoffset, spec,
-                               "__dictoffset__");
+    return ((added & BY_ADDS_WEAKREFS)
+            || By_OffsetHoldsUp(type->tp_weaklistoffset, base->tp_weaklistoffset, spec,
+                                "__weaklistoffset__"))
+           && ((added & BY_ADDS_DICT)
+               || By_OffsetHoldsUp(type->tp_dictoffset, base->tp_dictoffset, spec,
+                                   "__dictoffset__"));
+}
+
+/* what every class a `class` statement makes has in its slots, read off one made for it
+ *
+ * python exports none of the four. the traverse and the clear have to be python's very own
+ * rather than copies of them: each starts from `Py_TYPE(self)` and walks up past every class
+ * that carries it, so one of ours over a base written in python would be handed the instance
+ * back by the base it had just called, until the stack ran out */
+typedef struct {
+    traverseproc traverse;
+    inquiry clear;
+    PyGetSetDef *dict;
+    PyGetSetDef *weakref;
+} By_ClassStatement;
+
+static By_ClassStatement by_class_statement = {NULL, NULL, NULL, NULL};
+
+static int By_ReadClassStatement(void) {
+    PyObject *probe, *dict, *weakref;
+    if (by_class_statement.traverse != NULL) return 0;
+    probe = PyObject_CallFunction((PyObject *)&PyType_Type, "s(){}", "by_class_statement");
+    if (probe == NULL) return -1;
+    dict = PyDict_GetItemString(((PyTypeObject *)probe)->tp_dict, "__dict__");
+    weakref = PyDict_GetItemString(((PyTypeObject *)probe)->tp_dict, "__weakref__");
+    if (dict == NULL || weakref == NULL || !Py_IS_TYPE(dict, &PyGetSetDescr_Type)
+        || !Py_IS_TYPE(weakref, &PyGetSetDescr_Type)) {
+        Py_DECREF(probe);
+        PyErr_SetString(PyExc_SystemError, "a class has no `__dict__` or no `__weakref__`");
+        return -1;
+    }
+    by_class_statement.dict = ((PyGetSetDescrObject *)dict)->d_getset;
+    by_class_statement.weakref = ((PyGetSetDescrObject *)weakref)->d_getset;
+    by_class_statement.clear = ((PyTypeObject *)probe)->tp_clear;
+    by_class_statement.traverse = ((PyTypeObject *)probe)->tp_traverse;
+    Py_DECREF(probe);
+    return 0;
+}
+
+/* the furthest base of `type` whose instances are laid out as `type`'s are
+ *
+ * below 3.12 the dict and the weak-reference list a `class` statement adds can be words at the
+ * end of the instance, in either order, and python does not count those */
+static PyTypeObject *By_SolidBase(PyTypeObject *type) {
+    PyTypeObject *solid = type->tp_base == NULL ? type : By_SolidBase(type->tp_base);
+    Py_ssize_t size = type->tp_basicsize;
+#if PY_VERSION_HEX < 0x030C0000
+    if (type->tp_itemsize == 0 && solid->tp_itemsize == 0
+        && (type->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+        const Py_ssize_t word = (Py_ssize_t)sizeof(PyObject *);
+        int weakrefs = type->tp_weaklistoffset > 0 && solid->tp_weaklistoffset == 0;
+        int dict = type->tp_dictoffset > 0 && solid->tp_dictoffset == 0
+                   && !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT);
+        if (weakrefs && type->tp_weaklistoffset + word == size) size -= word;
+        if (dict && type->tp_dictoffset + word == size) size -= word;
+        if (weakrefs && type->tp_weaklistoffset + word == size) size -= word;
+    }
+#endif
+    return size != solid->tp_basicsize || type->tp_itemsize != solid->tp_itemsize ? type : solid;
+}
+
+/* the base python takes the instance layout from, borrowed, or NULL where the bases have
+ * none in common, which python refuses
+ *
+ * python's answer is on the finished type as `tp_base`, and what is built on this one is
+ * checked against that. it is needed before there is a type, because what the class adds to
+ * its instances depends on what this base has */
+static PyTypeObject *By_LayoutBase(PyObject *bases) {
+    PyTypeObject *base = NULL, *winner = NULL;
+    Py_ssize_t at;
+    for (at = 0; at < PyTuple_GET_SIZE(bases); at++) {
+        PyTypeObject *candidate = (PyTypeObject *)PyTuple_GET_ITEM(bases, at);
+        PyTypeObject *solid;
+        if (!PyType_Check(candidate)) return NULL;
+        solid = By_SolidBase(candidate);
+        if (winner == NULL || (!PyType_IsSubtype(winner, solid) && PyType_IsSubtype(solid, winner))) {
+            winner = solid;
+            base = candidate;
+        } else if (!PyType_IsSubtype(winner, solid)) {
+            return NULL;
+        }
+    }
+    return base;
+}
+
+/* what a class built from `spec` over `base` adds to its instances, out of what `room` says
+ * its `class` statement asks for
+ *
+ * python's own rule: a dict where the base has none, and a weak-reference list where it has
+ * none and its instances are all one size. so a subclass of `tuple`, `int` or `bytes` has a
+ * dict and cannot be weakly referenced */
+static int By_AddsToInstances(PyTypeObject *base, const By_InstanceRoom *room) {
+    int added = 0;
+    if (room == NULL || base == NULL) return 0;
+    if ((room->asks & BY_ADDS_DICT) && base->tp_dictoffset == 0) added |= BY_ADDS_DICT;
+    if ((room->asks & BY_ADDS_WEAKREFS) && base->tp_weaklistoffset == 0 && base->tp_itemsize == 0) {
+        added |= BY_ADDS_WEAKREFS;
+    }
+    return added;
+}
+
+/* `PyType_FromSpecWithBases`, with what `added` names in every instance
+ *
+ * a spec takes the whole of its instance from the base, and claiming a dict or a weak-reference
+ * list there is no room for is a write into whatever the base keeps at that offset. so the room
+ * is asked for here, the way a `class` statement asks for it.
+ *
+ * from 3.12 both live ahead of the object, where the collector's header is, and the type's
+ * flags are what an allocation reads to leave the room. two classes over one base then still
+ * lay an instance out alike, so a third can be derived from both. below 3.12 they are words
+ * after the base's part, whose size is only known here, and python looks past two such words
+ * when it compares layouts. an instance of a variable-size base ends where its items do, and
+ * a dict offset counted back from the end is how python spells that.
+ *
+ * the type is a collected one from then on, and is given everything a `class` statement gives
+ * one: a base may allocate or free its own instances some other way, which knows nothing of
+ * the room */
+static PyObject *By_SpecWithRoom(PyType_Spec *spec, PyObject *bases, PyTypeObject *base,
+                                 const By_InstanceRoom *room, int added) {
+    PyType_Spec roomy = *spec;
+    PyType_Slot *slot, *slots;
+    PyObject *cls;
+    size_t count = 0;
+    int walked = 0, allocates = 0;
+#if PY_VERSION_HEX < 0x030C0000
+    PyMemberDef members[3] = {{NULL, 0, 0, 0, NULL}, {NULL, 0, 0, 0, NULL}, {NULL, 0, 0, 0, NULL}};
+    PyMemberDef *member = members;
+    Py_ssize_t size = base->tp_basicsize;
+#else
+    (void)base;
+#endif
+    if (By_ReadClassStatement() < 0) return NULL;
+    for (slot = spec->slots; slot->slot != 0; slot++, count++) {
+        if (slot->slot == Py_tp_traverse) walked = 1;
+        if (slot->slot == Py_tp_alloc) allocates = 1;
+    }
+    slots = (PyType_Slot *)PyMem_Calloc(count + 6, sizeof(PyType_Slot));
+    if (slots == NULL) return PyErr_NoMemory();
+    memcpy(slots, spec->slots, count * sizeof(PyType_Slot));
+    slot = slots + count;
+    if (!walked) {
+        *slot++ = (PyType_Slot){Py_tp_traverse, (void *)by_class_statement.traverse};
+        *slot++ = (PyType_Slot){Py_tp_clear, (void *)by_class_statement.clear};
+    }
+    if (!allocates) {
+        *slot++ = (PyType_Slot){
+            Py_tp_alloc, (void *)(room->alloc == NULL ? PyType_GenericAlloc : room->alloc)};
+    }
+    *slot++ = (PyType_Slot){Py_tp_free, (void *)PyObject_GC_Del};
+    roomy.flags |= Py_TPFLAGS_HAVE_GC;
+#if PY_VERSION_HEX >= 0x030C0000
+    if (added & BY_ADDS_DICT) roomy.flags |= Py_TPFLAGS_MANAGED_DICT;
+    if (added & BY_ADDS_WEAKREFS) roomy.flags |= Py_TPFLAGS_MANAGED_WEAKREF;
+#else
+    if (added & BY_ADDS_WEAKREFS) {
+        *member++ = (PyMemberDef){"__weaklistoffset__", BY_DICT_OFFSET_MEMBER, size,
+                                  BY_DICT_OFFSET_FLAGS, NULL};
+        size += (Py_ssize_t)sizeof(PyObject *);
+    }
+    if (added & BY_ADDS_DICT) {
+        *member++ = (PyMemberDef){"__dictoffset__", BY_DICT_OFFSET_MEMBER,
+                                  base->tp_itemsize != 0 ? -(Py_ssize_t)sizeof(PyObject *) : size,
+                                  BY_DICT_OFFSET_FLAGS, NULL};
+        size += (Py_ssize_t)sizeof(PyObject *);
+    }
+    *slot++ = (PyType_Slot){Py_tp_members, (void *)members};
+    roomy.basicsize = (int)size;
+#endif
+    roomy.slots = slots;
+    cls = PyType_FromSpecWithBases(&roomy, bases);
+    PyMem_Free(slots);
+    return cls;
+}
+
+/* the allocation an emitted one hands on to, for a class standing on a base from outside the
+ * module: python's own where the instance has something ahead of it, which another allocator
+ * need not leave room for */
+static inline PyObject *By_AllocBeneath(PyTypeObject *declared, PyTypeObject *type,
+                                        Py_ssize_t items) {
+#if PY_VERSION_HEX >= 0x030C0000
+    if (type->tp_flags & (Py_TPFLAGS_MANAGED_DICT | Py_TPFLAGS_MANAGED_WEAKREF)) {
+        return PyType_GenericAlloc(type, items);
+    }
+#endif
+    return declared->tp_base->tp_alloc(type, items);
+}
+
+/* the part of an instance `By_SpecWithRoom` made room for, in the three slots of a class that
+ * frees its own instances. `declared` is the class the slot was emitted for: python's own three
+ * answer for what a class derived from it adds, and the base's for what the base had */
+static inline int By_AddedDict(PyTypeObject *declared) {
+    return declared->tp_dictoffset != 0 && declared->tp_base->tp_dictoffset == 0;
+}
+
+static inline int By_VisitRoom(PyObject *self, PyTypeObject *declared, visitproc visit, void *arg) {
+    if (!By_AddedDict(declared)) return 0;
+#if PY_VERSION_HEX >= 0x030D0000
+    return PyObject_VisitManagedDict(self, visit, arg);
+#elif PY_VERSION_HEX >= 0x030C0000
+    return _PyObject_VisitManagedDict(self, visit, arg);
+#else
+    /* never reached: no class appends storage below 3.12 */
+    (void)self; (void)visit; (void)arg;
+    return 0;
+#endif
+}
+
+static inline void By_ClearRoom(PyObject *self, PyTypeObject *declared) {
+    if (By_AddedDict(declared)) By_ClearManagedDict(self);
+}
+
+static inline void By_ClearRoomWeakrefs(PyObject *self, PyTypeObject *declared) {
+    if (declared->tp_weaklistoffset != 0 && declared->tp_base->tp_weaklistoffset == 0) {
+        PyObject_ClearWeakRefs(self);
+    }
+}
+
+/* publish a getset on `type`, which may already refuse an assignment */
+static int By_PublishGetSet(PyTypeObject *type, PyGetSetDef *def) {
+    PyObject *descriptor;
+    int failed;
+    /* a class body may write the name itself, and python leaves that standing */
+    if (PyDict_GetItemString(type->tp_dict, def->name) != NULL) return 0;
+    descriptor = PyDescr_NewGetSet(type, def);
+    failed = descriptor == NULL || PyDict_SetItemString(type->tp_dict, def->name, descriptor) < 0;
+    Py_XDECREF(descriptor);
+    return failed ? -1 : 0;
+}
+
+/* whether `type` answers `name` with `object`'s own, or -1 with an exception set */
+static inline int By_AnswersAsObject(PyObject *type, const char *name) {
+    PyObject *standing = PyObject_GetAttrString(type, name);
+    PyObject *object_s = standing == NULL
+                             ? NULL
+                             : PyObject_GetAttrString((PyObject *)&PyBaseObject_Type, name);
+    int same = standing != NULL && standing == object_s;
+    Py_XDECREF(standing);
+    Py_XDECREF(object_s);
+    if (PyErr_Occurred()) return -1;
+    return same;
+}
+
+/* whether a base from outside the module answers `__getstate__` with one of its own, or -1
+ * with an exception set. every such base of a class appending storage is a static type */
+static int By_OutsideWritesState(PyTypeObject *type) {
+    Py_ssize_t at;
+    for (at = 0; at < PyTuple_GET_SIZE(type->tp_mro); at++) {
+        PyTypeObject *base = (PyTypeObject *)PyTuple_GET_ITEM(type->tp_mro, at);
+        int same;
+        if (base->tp_flags & Py_TPFLAGS_HEAPTYPE) continue;
+        same = By_AnswersAsObject((PyObject *)base, "__getstate__");
+        if (same <= 0) return same < 0 ? -1 : 1;
+    }
+    return 0;
+}
+
+/* whether python refuses the state of an instance of `type`, a class over a base from outside
+ * the module, or -1 with an exception set
+ *
+ * `object.__reduce_ex__` takes an instance bigger than its dict, its weak references and its
+ * slots account for to hold C state nothing names, and refuses to pickle or copy one its class
+ * gives no other way to make again. it asks only where `__getstate__` is `object`'s, so one of
+ * ours would hand over the state without what the base keeps: a copy of a `property` with no
+ * getter. what a class of this module adds past the base is accounted for, so the size asked
+ * about is the base's */
+static int By_StateIsRefused(PyTypeObject *type) {
+    static const char *const reduces[] = {"__reduce_ex__", "__reduce__", NULL};
+    const char *const *name;
+    PyTypeObject *base = type;
+    Py_ssize_t expected = PyBaseObject_Type.tp_basicsize;
+    if (PyType_IsSubtype(type, &PyList_Type) || PyType_IsSubtype(type, &PyDict_Type)) return 0;
+    for (name = reduces; *name != NULL; name++) {
+        int same = By_AnswersAsObject((PyObject *)type, *name);
+        if (same <= 0) return same;
+    }
+    if (PyObject_HasAttrString((PyObject *)type, "__getnewargs_ex__")
+        || PyObject_HasAttrString((PyObject *)type, "__getnewargs__")) {
+        return 0;
+    }
+    while (base->tp_flags & Py_TPFLAGS_HEAPTYPE) base = base->tp_base;
+    if (base->tp_dictoffset > 0) expected += (Py_ssize_t)sizeof(PyObject *);
+    if (base->tp_weaklistoffset > 0) expected += (Py_ssize_t)sizeof(PyObject *);
+    return base->tp_itemsize != 0 || base->tp_basicsize > expected;
+}
+
+/* what the class answers `__dict__`, `__weakref__` and `__getstate__` with
+ *
+ * python's own two where the class added what they read. a class keeping fields answers with
+ * a view over those as well wherever this module gave the instance its dict: that is what a
+ * managed dict under a class appending storage says, since the base such a chain stands on is
+ * a static type, and only a heap type has a managed one */
+static int By_PublishRoom(PyTypeObject *type, const By_InstanceRoom *room, int added) {
+    PyGetSetDef *dict = (added & BY_ADDS_DICT) ? by_class_statement.dict : NULL;
+    PyMethodDef *getstate = NULL;
+#if PY_VERSION_HEX >= 0x030C0000
+    if (room->dict != NULL && (type->tp_flags & Py_TPFLAGS_MANAGED_DICT)) {
+        dict = room->dict;
+        if (room->getstate != NULL) {
+            int left = By_OutsideWritesState(type);
+            if (left == 0) left = By_StateIsRefused(type);
+            if (left < 0) return -1;
+            if (!left) getstate = room->getstate;
+        }
+    }
+#endif
+    if (dict != NULL && By_PublishGetSet(type, dict) < 0) return -1;
+    if ((added & BY_ADDS_WEAKREFS) && By_PublishGetSet(type, by_class_statement.weakref) < 0) {
+        return -1;
+    }
+    if (getstate != NULL) {
+        PyObject *method = PyDescr_NewMethod(type, getstate);
+        int failed = method == NULL
+                     || PyDict_SetItemString(type->tp_dict, getstate->ml_name, method) < 0;
+        Py_XDECREF(method);
+        if (failed) return -1;
+    }
+    PyType_Modified(type);
+    return 0;
+}
+
+/* the type a spec builds on `bases`, holding in each instance what `room` asks for and the
+ * base lacks: a new reference, or NULL — with an exception set where building failed, and
+ * without one where the finished type says it keeps something there is no room for (see
+ * `By_OffsetsHoldUp`) */
+static PyObject *By_TypeFromSpec(PyType_Spec *spec, PyObject *bases,
+                                 const By_InstanceRoom *room) {
+    PyTypeObject *base = room == NULL ? NULL : By_LayoutBase(bases);
+    int added = By_AddsToInstances(base, room);
+    PyObject *cls = added == 0 ? PyType_FromSpecWithBases(spec, bases)
+                               : By_SpecWithRoom(spec, bases, base, room, added);
+    if (cls == NULL) return NULL;
+    if ((added != 0 && ((PyTypeObject *)cls)->tp_base != base)
+        || !By_OffsetsHoldUp((PyTypeObject *)cls, spec, added)) {
+        Py_DECREF(cls);
+        return NULL;
+    }
+    if (room != NULL && By_PublishRoom((PyTypeObject *)cls, room, added) < 0) {
+        Py_DECREF(cls);
+        return NULL;
+    }
+    return cls;
 }
 
 /* the type for a class whose fields sit past a base's instance, or nothing at all
@@ -4164,7 +4564,7 @@ static inline int By_OffsetsHoldUp(PyTypeObject *type, PyType_Spec *spec) {
  * one without `Py_TPFLAGS_ITEMS_AT_END` — refuses in the same place, as the failure
  * `PyType_FromSpecWithBases` reports */
 static inline PyObject *By_SpecClass(PyObject *module_dict, const char *name,
-                                     PyType_Spec *spec) {
+                                     PyType_Spec *spec, const By_InstanceRoom *room) {
     PyObject *twin = By_LookupGlobalString(module_dict, name);
     PyObject *cls;
     PyTypeObject *base;
@@ -4184,16 +4584,9 @@ static inline PyObject *By_SpecClass(PyObject *module_dict, const char *name,
         Py_DECREF(twin);
         return NULL;
     }
-    cls = PyType_FromSpecWithBases(spec, ((PyTypeObject *)twin)->tp_bases);
+    cls = By_TypeFromSpec(spec, ((PyTypeObject *)twin)->tp_bases, room);
     Py_DECREF(twin);
-    if (cls == NULL) {
-        PyErr_Clear();
-        return NULL;
-    }
-    if (!By_OffsetsHoldUp((PyTypeObject *)cls, spec)) {
-        Py_DECREF(cls);
-        return NULL;
-    }
+    if (cls == NULL) PyErr_Clear();
     return cls;
 }
 
@@ -4217,8 +4610,8 @@ static inline PyObject *By_SpecClass(PyObject *module_dict, const char *name,
  * and the twin settled on exactly it, as its layout base and as its only base. anything
  * else and the emitted type would answer a shape the source never wrote */
 static inline PyObject *By_SpecSubclass(PyObject *module_dict, const char *name,
-                                        PyType_Spec *spec, const char *base_name,
-                                        PyObject *base) {
+                                        PyType_Spec *spec, const By_InstanceRoom *room,
+                                        const char *base_name, PyObject *base) {
     PyObject *twin;
     PyObject *twin_base;
     PyObject *bases;
@@ -4256,18 +4649,9 @@ static inline PyObject *By_SpecSubclass(PyObject *module_dict, const char *name,
         PyErr_Clear();
         return NULL;
     }
-    cls = PyType_FromSpecWithBases(spec, bases);
+    cls = By_TypeFromSpec(spec, bases, room);
     Py_DECREF(bases);
-    if (cls == NULL) {
-        PyErr_Clear();
-        return NULL;
-    }
-    /* the same last question `By_SpecClass` asks, and for the same reason: a spec adds
-     * neither a `__dict__` nor a weakref, so both offsets have to be the base's */
-    if (!By_OffsetsHoldUp((PyTypeObject *)cls, spec)) {
-        Py_DECREF(cls);
-        return NULL;
-    }
+    if (cls == NULL) PyErr_Clear();
     return cls;
 }
 
@@ -5237,7 +5621,8 @@ static inline PyObject *By_TypeThroughMetaclass(PyObject *module_dict, const cha
  * ahead of the call, with the value the interpreted body gave them */
 static inline PyObject *By_BuildClass(PyObject *module_dict, const char *name,
                                       PyObject *bases, PyObject *kwds, PyMethodDef *methods,
-                                      PyType_Spec *spec, int through_metaclass,
+                                      PyType_Spec *spec, const By_InstanceRoom *room,
+                                      int through_metaclass,
                                       const By_ClassConstants *constants) {
     PyObject *cls, *resolved;
     if (bases == NULL) return NULL;
@@ -5247,11 +5632,8 @@ static inline PyObject *By_BuildClass(PyObject *module_dict, const char *name,
         return NULL;
     }
     if (spec != NULL && By_SpecTakesBases(resolved)) {
-        cls = PyType_FromSpecWithBases(spec, resolved);
-        if (cls != NULL && !By_OffsetsHoldUp((PyTypeObject *)cls, spec)) {
-            Py_DECREF(cls);
-            cls = By_LookupGlobalString(module_dict, name);
-        }
+        cls = By_TypeFromSpec(spec, resolved, room);
+        if (cls == NULL && !PyErr_Occurred()) cls = By_LookupGlobalString(module_dict, name);
     } else if (through_metaclass) {
         cls = By_TypeThroughMetaclass(module_dict, name, resolved,
                                       resolved == bases ? NULL : bases, kwds, methods,
@@ -5645,6 +6027,7 @@ static int By_WriteTypeParameters(PyObject *owner, PyObject *cls) {
 static inline PyObject *By_BuildGenericClass(PyObject *module_dict, const char *name,
                                              PyObject *bases, PyObject *kwds,
                                              PyMethodDef *methods, PyType_Spec *spec,
+                                             const By_InstanceRoom *room,
                                              int through_metaclass,
                                              const By_ClassConstants *constants) {
     int generic = By_GenericAnswersFor(module_dict, name);
@@ -5652,8 +6035,8 @@ static inline PyObject *By_BuildGenericClass(PyObject *module_dict, const char *
         Py_XDECREF(bases);
         return generic < 0 ? NULL : By_LookupGlobalString(module_dict, name);
     }
-    return By_BuildClass(module_dict, name, bases, kwds, methods, spec, through_metaclass,
-                         constants);
+    return By_BuildClass(module_dict, name, bases, kwds, methods, spec, room,
+                         through_metaclass, constants);
 }
 
 static inline PyObject *By_CallPython(PyObject *fn, PyObject **args, Py_ssize_t nargs) {
@@ -5842,13 +6225,25 @@ static inline PyObject *By_CallMethod(PyObject *receiver, PyObject *name, PyObje
  * method it was **89 per cent** of the running time: the call is a barrier the C
  * compiler cannot keep the loop's values in registers across.
  *
- * every offset that reaches here is therefore non-negative. a negative one is the managed
- * dict this cannot read, and recording the offset is where such a type is refused — the
- * refusal leaves the licence's version zero and the site's method NULL, both of which are
- * tested before this is, so a refused type never reaches the load at all */
+ * so what reaches here is what `By_DictWordOf` answers, and a dict it says takes a call is
+ * refused where the offset is recorded — the refusal leaves the licence's version zero and the
+ * site's method NULL, both of which are tested before this is, so a refused type never reaches
+ * the load at all. an instance holding names no dict has been built for answers yes to any of
+ * them, which sends the call through the ordinary lookup rather than building one */
 static inline int By_DictShadowsAt(PyObject *o, Py_ssize_t offset, PyObject *name) {
-    if (offset == 0) return 0;
-    PyObject *dict = *(PyObject **)((char *)o + offset);
+    PyObject *dict;
+    if (offset > 0) {
+        dict = *(PyObject **)((char *)o + offset);
+    } else {
+#ifdef BY_MANAGED_DICT_WORD
+        int unbuilt;
+        if (offset == 0) return 0;
+        dict = By_DictAhead(o, &unbuilt);
+        if (unbuilt) return 1;
+#else
+        return 0;
+#endif
+    }
     if (dict == NULL) return 0;
     int found = PyDict_Contains(dict, name);
     if (found < 0) {
@@ -5888,8 +6283,7 @@ static inline int By_DictShadowsAt(PyObject *o, Py_ssize_t offset, PyObject *nam
 typedef struct {
     unsigned int version;
     PyObject *name;
-    /* `tp_dictoffset`, which for every type that gets this far is a word in the
-     * instance — see [`By_DictShadowsAt`] */
+    /* what `By_DictWordOf` answers — see [`By_DictShadowsAt`] */
     Py_ssize_t dict_offset;
 } ByMethodLicence;
 
@@ -5902,13 +6296,9 @@ static inline void By_ArmMethod(ByMethodLicence *licence, PyObject *type, const 
     licence->dict_offset = 0;
     if (type == NULL || !PyType_Check(type)) return;
     PyTypeObject *owner = (PyTypeObject *)type;
-    if (owner->tp_flags & BY_INLINE_VALUES_FLAG) return;
-    /* a negative offset is a *managed* dict, which lives outside the instance and can
-     * only be reached through a call. refusing one keeps the test at the call site down
-     * to loads — and no emitted class has one, because a class asking for a dict is
-     * given a word of its own for it */
-    if (owner->tp_dictoffset < 0) return;
-    licence->dict_offset = owner->tp_dictoffset;
+    /* refusing a dict only a call reaches keeps the test at the call site down to loads */
+    licence->dict_offset = By_DictWordOf(owner);
+    if (licence->dict_offset == -1) return;
     /* the lookup is also what makes the interpreter assign a version tag: a type
      * nothing has been read from yet has none at all */
     PyObject *found = PyObject_GetAttrString(type, name);
@@ -6420,11 +6810,11 @@ typedef PyObject *(*ByFastKwCall)(PyObject *, PyObject *const *, Py_ssize_t, PyO
  *
  * - a metaclass, or a `tp_getattro` of the type's own, can answer the name with
  *   something other than what is on the type
- * - a type whose instances keep their attributes inline, or in a managed dict: an
+ * - a type whose instances keep a dict only a call reaches (see `By_DictWordOf`): an
  *   instance's own value shadows the type's entry, so the answer only stands where the
- *   receiver can be asked, and neither of those two can be asked with a load. every
- *   other storage is one, made at the call rather than here — nothing about the class
- *   says whether one instance of it has been written to
+ *   receiver can be asked. every other storage is asked with a load, made at the call
+ *   rather than here — nothing about the class says whether one instance of it has been
+ *   written to
  * - anything but a builtin method descriptor has a `__get__` of its own to run
  * - a calling convention the site cannot lay the arguments out for, which is every
  *   convention that wants a tuple, and every one that wants an argument this does not
@@ -6458,9 +6848,8 @@ static void By_ArmMethodSite(ByMethodSite *site, PyTypeObject *tp, PyObject *nam
     site->dict_offset = 0;
     if (!Py_IS_TYPE(tp, &PyType_Type)) return;
     if (tp->tp_getattro != PyObject_GenericGetAttr) return;
-    if (tp->tp_flags & BY_INLINE_VALUES_FLAG) return;
-    if (tp->tp_dictoffset < 0) return;
-    site->dict_offset = tp->tp_dictoffset;
+    site->dict_offset = By_DictWordOf(tp);
+    if (site->dict_offset == -1) return;
     /* the entry an instance's lookup finds on the type, borrowed and with no descriptor
      * run to find it. reading the attribute off the class instead runs a `__get__` of
      * the entry's own, and what that hands back for the class need not be what it hands
@@ -7070,6 +7459,15 @@ static void By_SettleMembers(PyObject *value, const By_Twins *twins, int depth) 
     Py_XDECREF(mro);
 }
 
+/* whether an instance of `type` keeps the pointer to its dict in the part `tp_basicsize`
+ * counts */
+static int By_DictAddsToSize(PyTypeObject *type) {
+#ifdef Py_TPFLAGS_MANAGED_DICT
+    if (type->tp_flags & Py_TPFLAGS_MANAGED_DICT) return 0;
+#endif
+    return type->tp_dictoffset != 0;
+}
+
 /* whether an instance of `type`, a subclass of `base` — `tuple` or `frozenset` — holds nothing
  * but what `base` holds and, where it keeps one, its instance dict, so that reading those reads
  * everything it holds
@@ -7086,13 +7484,7 @@ static int By_StateIsBaseAndDict(PyTypeObject *type, PyTypeObject *base) {
         || type->tp_weaklistoffset != base->tp_weaklistoffset) {
         return 0;
     }
-#ifdef Py_TPFLAGS_MANAGED_DICT
-    if (type->tp_dictoffset != 0 && !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT)) {
-        accounted += (Py_ssize_t)sizeof(PyObject *);
-    }
-#else
-    if (type->tp_dictoffset != 0) accounted += (Py_ssize_t)sizeof(PyObject *);
-#endif
+    if (By_DictAddsToSize(type)) accounted += (Py_ssize_t)sizeof(PyObject *);
     return accounted == type->tp_basicsize;
 }
 
@@ -11414,18 +11806,44 @@ typedef struct {
      * is an ordinary dict holding the state that stood at the end: which is exactly what
      * python leaves behind for `d = r.__dict__; del r` */
     PyObject *owner;
+    /* a weak reference to the object instead, where its dict is a managed one. python lets
+     * go of that itself for an instance of a class derived in python, before any deallocator
+     * of ours runs, so nothing would be there to detach the mapping. every class with a
+     * managed dict and a field takes weak references: python gives it both on the same terms */
+    PyObject *link;
     /* static, and outlives every instance: it is the table the module emitted beside
      * the type */
     const By_DictField *fields;
 } ByInstanceDictObject;
 
-/* where an emitted instance keeps its dict, or NULL for a class whose instances keep
- * none. the word is written to as well as read: a published `__dict__` is installed here
- * and becomes the instance's own dict from then on */
-static PyObject **By_InstanceDictSlot(PyObject *owner) {
-    Py_ssize_t offset = Py_TYPE(owner)->tp_dictoffset;
-    if (offset <= 0) return NULL;
-    return (PyObject **)((char *)owner + offset);
+/* the object a mapping stands for, as a new reference, or NULL where it is detached */
+static PyObject *By_MappingOwner(ByInstanceDictObject *self) {
+    PyObject *owner = self->owner;
+    if (owner != NULL) return By_NewRef(owner);
+    if (self->link == NULL) return NULL;
+#if PY_VERSION_HEX >= 0x030D0000
+    if (PyWeakref_GetRef(self->link, &owner) < 0) PyErr_Clear();
+    return owner;
+#else
+    owner = PyWeakref_GetObject(self->link);
+    return owner == NULL || owner == Py_None ? NULL : By_NewRef(owner);
+#endif
+}
+
+static int By_MappingIsDetached(ByInstanceDictObject *self) {
+    PyObject *owner = By_MappingOwner(self);
+    Py_XDECREF(owner);
+    return owner == NULL;
+}
+
+/* have a mapping stand for `owner`, or for nothing where that is NULL */
+static int By_LinkMapping(ByInstanceDictObject *self, PyObject *owner) {
+    int weakly = owner != NULL && Py_TYPE(owner)->tp_dictoffset < 0;
+    PyObject *link = weakly ? PyWeakref_NewRef(owner, NULL) : NULL;
+    if (weakly && link == NULL) return -1;
+    self->owner = weakly ? NULL : owner;
+    Py_XSETREF(self->link, link);
+    return 0;
 }
 
 /* `By_InstanceExtras` of an instance keeping a managed dict */
@@ -11440,16 +11858,68 @@ BY_COLD PyObject *By_ManagedExtras(PyObject *owner) {
  * `PyObject_GenericGetDict` *creates* one — an instance that was only ever looked at
  * would come away carrying an empty dict it never needed
  *
- * an emitted type keeps its dict in a word of its own or in its base's, but a class python
- * derives from one with no dict word at all is given a managed dict, which only a call
- * reaches: `type("R", (D,), {})` over a `class D(dict)` keeps there what a write past a
- * value `R` holds under a field's name put in it. 3.13 answers that call for a type keeping
- * its attributes inline by building the dict first, and a type laying out a field is never
- * one of those, since its instances are bigger than an `object` */
+ * an emitted type keeps its dict in a word of its own or in its base's, or a managed one where
+ * its base is from outside the module and has none, as a class python derives from one with no
+ * dict word at all does. a managed one is asked for, which builds it, only where the instance
+ * holds a name of its own (see `By_DictAhead`) */
 BY_HOT PyObject *By_InstanceExtras(PyObject *owner) {
     Py_ssize_t offset = Py_TYPE(owner)->tp_dictoffset;
     if (BY_LIKELY(offset > 0)) return *(PyObject **)((char *)owner + offset);
-    return offset == 0 ? NULL : By_ManagedExtras(owner);
+    if (offset == 0) return NULL;
+#ifdef BY_MANAGED_DICT_WORD
+    if (Py_TYPE(owner)->tp_flags & Py_TPFLAGS_MANAGED_DICT) {
+        int unbuilt;
+        PyObject *dict = By_DictAhead(owner, &unbuilt);
+        if (BY_LIKELY(!unbuilt)) return dict;
+    }
+#endif
+    return By_ManagedExtras(owner);
+}
+
+/* make `dict`, or nothing for NULL, the dict `owner` keeps
+ *
+ * a published `__dict__` is installed here and is the instance's own dict from then on. an
+ * instance whose attributes stand beside it goes on writing them there for as long as they
+ * stand, so they go before anything takes their place */
+static int By_SetInstanceDict(PyObject *owner, PyObject *dict) {
+    Py_ssize_t offset = Py_TYPE(owner)->tp_dictoffset;
+    PyObject *previous = By_InstanceExtras(owner);
+    PyObject **slot;
+    Py_XINCREF(previous);
+    if (offset < 0) By_ClearManagedDict(owner);
+    if (offset < 0 && dict == NULL) {
+        Py_XDECREF(previous);
+        return 0;
+    }
+    slot = offset < 0 ? _PyObject_GetDictPtr(owner) : (PyObject **)((char *)owner + offset);
+    if (slot == NULL) {
+        Py_XDECREF(previous);
+        PyErr_NoMemory();
+        return -1;
+    }
+    Py_XINCREF(dict);
+    Py_XSETREF(*slot, dict);
+    Py_XDECREF(previous);
+    return 0;
+}
+
+/* whether an instance of a class taking its layout from outside the module holds a value
+ * under `name`, which stands ahead of the class's method — see [`By_DictShadowsAt`]
+ *
+ * whether it keeps a dict at all is the base's answer, and only its type can say */
+BY_HOT int By_InstanceShadows(PyObject *owner, PyObject *name) {
+    Py_ssize_t offset = By_DictWordOf(Py_TYPE(owner));
+    PyObject *extras;
+    int found;
+    if (BY_LIKELY(offset != -1)) return By_DictShadowsAt(owner, offset, name);
+    extras = By_ManagedExtras(owner);
+    if (extras == NULL) return 0;
+    found = PyDict_Contains(extras, name);
+    if (found < 0) {
+        PyErr_Clear();
+        return 1;
+    }
+    return found;
 }
 
 static PyTypeObject By_InstanceDictType;
@@ -11705,11 +12175,19 @@ static PyObject *By_InstanceMapping(PyObject *owner, const By_DictField *fields)
  *
  * asked twice it answers with the same object, exactly as python's own `__dict__` does */
 static inline PyObject *By_InstanceDict(PyObject *owner, const By_DictField *fields) {
-    PyObject **slot = By_InstanceDictSlot(owner);
-    PyObject *standing;
+    PyObject *standing = By_InstanceExtras(owner);
     ByInstanceDictObject *self;
-    if (slot != NULL && *slot != NULL && Py_IS_TYPE(*slot, &By_InstanceDictType)) {
-        return By_NewRef(*slot);
+    if (standing != NULL && Py_IS_TYPE(standing, &By_InstanceDictType)) {
+        Py_INCREF(standing);
+        self = (ByInstanceDictObject *)standing;
+        /* a collection clears every weak reference to what it is about to finalize, and a
+         * `__del__` may be asking, or have brought the object back */
+        if (self->link != NULL) {
+            PyObject *stands = By_MappingOwner(self);
+            if (stands == NULL && By_LinkMapping(self, owner) < 0) Py_CLEAR(standing);
+            Py_XDECREF(stands);
+        }
+        return standing;
     }
     if (By_InstanceDictType.tp_base == NULL) By_InstanceDictType.tp_base = &PyDict_Type;
     if (PyType_Ready(&By_InstanceDictType) < 0) return NULL;
@@ -11721,28 +12199,29 @@ static inline PyObject *By_InstanceDict(PyObject *owner, const By_DictField *fie
         Py_DECREF(standing);
         return NULL;
     }
-    self->owner = owner;
     self->fields = fields;
-    if (PyDict_Update((PyObject *)self, standing) < 0) {
+    if (By_LinkMapping(self, owner) < 0 || PyDict_Update((PyObject *)self, standing) < 0) {
         Py_DECREF(standing);
         Py_DECREF(self);
         return NULL;
     }
     Py_DECREF(standing);
-    if (slot != NULL) {
-        PyObject *previous = *slot;
-        *slot = By_NewRef((PyObject *)self);
-        Py_XDECREF(previous);
+    if (Py_TYPE(owner)->tp_dictoffset != 0) {
+        if (By_SetInstanceDict(owner, (PyObject *)self) < 0) {
+            Py_DECREF(self);
+            return NULL;
+        }
     } else {
         /* nowhere to install it, so nothing will tell it about a later write. a class
          * publishing a view always has the word, so this is the shape that never occurs */
-        self->owner = NULL;
+        (void)By_LinkMapping(self, NULL);
     }
     return (PyObject *)self;
 }
 
 static void By_InstanceDict_dealloc(PyObject *selfobj) {
     PyObject_GC_UnTrack(selfobj);
+    Py_CLEAR(((ByInstanceDictObject *)selfobj)->link);
     PyDict_Type.tp_dealloc(selfobj);
 }
 
@@ -11777,32 +12256,30 @@ static const By_DictField *By_InstanceDictFieldNamed(ByInstanceDictObject *self,
  * an attribute read finds it exactly as it finds one python stored */
 static int By_InstanceDict_assign(PyObject *selfobj, PyObject *key, PyObject *value) {
     ByInstanceDictObject *self = (ByInstanceDictObject *)selfobj;
-    const By_DictField *field;
+    PyObject *owner = By_MappingOwner(self);
     /* detached, so there is no object to write back to and this is a plain dict */
-    if (self->owner == NULL) {
-        return value == NULL ? PyDict_DelItem(selfobj, key)
-                             : PyDict_SetItem(selfobj, key, value);
-    }
-    field = By_InstanceDictFieldNamed(self, key);
+    const By_DictField *field = owner == NULL ? NULL : By_InstanceDictFieldNamed(self, key);
+    int failed = -1;
     if (field == NULL) {
+        Py_XDECREF(owner);
         return value == NULL ? PyDict_DelItem(selfobj, key)
                              : PyDict_SetItem(selfobj, key, value);
     }
     if (value == NULL) {
         /* a field the instance has no value in is a key the mapping does not hold */
         int held = PyDict_Contains(selfobj, key);
-        if (held < 0) return -1;
-        if (held == 0) {
-            By_RaiseKeyError(key);
-            return -1;
-        }
+        if (held == 0) By_RaiseKeyError(key);
+        if (held <= 0) goto done;
     }
     if (field->set == NULL) {
         PyErr_Format(PyExc_AttributeError, "attribute '%s' of '%s' objects is not writable",
-                     field->name, Py_TYPE(self->owner)->tp_name);
-        return -1;
+                     field->name, Py_TYPE(owner)->tp_name);
+        goto done;
     }
-    return field->set(self->owner, value, NULL);
+    failed = field->set(owner, value, NULL);
+done:
+    Py_DECREF(owner);
+    return failed;
 }
 
 /* one `key, value` pair of an update, as `By_InstanceDict_assign` writes it */
@@ -11825,7 +12302,7 @@ static int By_InstanceDictWritePair(PyObject *selfobj, PyObject *key, PyObject *
 static int By_InstanceDictWriteAll(ByInstanceDictObject *self, PyObject *source) {
     PyObject *selfobj = (PyObject *)self;
     PyObject *keys_attr;
-    if (self->owner == NULL) {
+    if (By_MappingIsDetached(self)) {
         PyObject *update = PyObject_GetAttrString((PyObject *)&PyDict_Type, "update");
         PyObject *done;
         if (update == NULL) return -1;
@@ -11943,7 +12420,7 @@ static PyObject *By_InstanceDict_clearmethod(PyObject *selfobj, PyObject *unused
     Py_ssize_t index;
     Py_ssize_t count;
     (void)unused;
-    if (((ByInstanceDictObject *)selfobj)->owner == NULL) {
+    if (By_MappingIsDetached((ByInstanceDictObject *)selfobj)) {
         PyDict_Clear(selfobj);
         Py_RETURN_NONE;
     }
@@ -12068,6 +12545,22 @@ static inline int By_HasPublishedDict(PyObject *dict) {
     return dict != NULL && Py_IS_TYPE(dict, &By_InstanceDictType);
 }
 
+/* the mapping handed out for an instance whose class appends its fields past a base from
+ * outside the module, borrowed, or NULL for one nobody has asked for its `__dict__`
+ *
+ * names standing beside the instance are none of a mapping's, so nothing is built here */
+BY_HOT PyObject *By_PublishedMapping(PyObject *owner) {
+    PyObject *dict;
+#ifdef BY_MANAGED_DICT_WORD
+    int unbuilt;
+    dict = Py_TYPE(owner)->tp_flags & Py_TPFLAGS_MANAGED_DICT ? By_DictAhead(owner, &unbuilt)
+                                                              : By_InstanceExtras(owner);
+#else
+    dict = By_InstanceExtras(owner);
+#endif
+    return By_HasPublishedDict(dict) ? dict : NULL;
+}
+
 /* name in a published mapping what a layout field now holds, taking the reference it is
  * handed
  *
@@ -12110,7 +12603,7 @@ static void By_ReleaseInstanceDict(PyObject **slot) {
     PyObject *dict = *slot;
     if (dict == NULL) return;
     if (Py_IS_TYPE(dict, &By_InstanceDictType)) {
-        ((ByInstanceDictObject *)dict)->owner = NULL;
+        (void)By_LinkMapping((ByInstanceDictObject *)dict, NULL);
     }
     *slot = NULL;
     Py_DECREF(dict);
@@ -12130,11 +12623,9 @@ static PyObject *By_SlottedGetState(PyObject *self, PyObject *unused) {
     PyTypeObject *type = Py_TYPE(self);
     PyObject *state = Py_None, *copyreg, *names, *held, *pair;
     Py_ssize_t index;
+    PyObject *dict = By_InstanceExtras(self);
     (void)unused;
-    if (type->tp_dictoffset > 0) {
-        PyObject *dict = *(PyObject **)((char *)self + type->tp_dictoffset);
-        if (dict != NULL && PyDict_Check(dict) && PyDict_GET_SIZE(dict) > 0) state = dict;
-    }
+    if (dict != NULL && PyDict_Check(dict) && PyDict_GET_SIZE(dict) > 0) state = dict;
     Py_INCREF(state);
     copyreg = PyImport_ImportModule("copyreg");
     names = copyreg == NULL ? NULL
@@ -12218,19 +12709,6 @@ static inline Py_ssize_t By_SlotNameCount(PyTypeObject *type) {
     return count;
 }
 
-/* whether `type` answers `name` with `object`'s own, or -1 with an exception set */
-static inline int By_AnswersAsObject(PyObject *type, const char *name) {
-    PyObject *standing = PyObject_GetAttrString(type, name);
-    PyObject *object_s = standing == NULL
-                             ? NULL
-                             : PyObject_GetAttrString((PyObject *)&PyBaseObject_Type, name);
-    int same = standing != NULL && standing == object_s;
-    Py_XDECREF(standing);
-    Py_XDECREF(object_s);
-    if (PyErr_Occurred()) return -1;
-    return same;
-}
-
 /* give `type` [`By_SlottedGetState`] where python's own `__getstate__` would refuse it
  *
  * only there. python makes the check on one path alone — `object.__reduce_ex__` asking for
@@ -12259,7 +12737,8 @@ static inline int By_PublishSlottedState(PyObject *type) {
     names = By_SlotNameCount(owner);
     if (names < 0) return -1;
     expected += (Py_ssize_t)sizeof(PyObject *) * names;
-    if (owner->tp_dictoffset != 0) expected += (Py_ssize_t)sizeof(PyObject *);
+    /* a managed one is kept ahead of the instance, where the size does not count it */
+    if (By_DictAddsToSize(owner)) expected += (Py_ssize_t)sizeof(PyObject *);
     if (owner->tp_weaklistoffset > 0) expected += (Py_ssize_t)sizeof(PyObject *);
     if (owner->tp_basicsize <= expected) return 0;
     method = PyDescr_NewMethod(owner, &By_SlottedGetStateDef);
@@ -12339,7 +12818,6 @@ failed:
  * holder of it goes on reading the state the object had. it holds every value the object
  * had, so nothing is let go of until the caller lets go of it */
 static PyObject *By_InstanceDictLetGo(PyObject *owner, const By_DictField *fields) {
-    PyObject **slot = By_InstanceDictSlot(owner);
     const By_DictField *field;
     PyObject *view;
     /* refused before anything changes, as a field the mapping cannot delete refuses */
@@ -12358,11 +12836,8 @@ static PyObject *By_InstanceDictLetGo(PyObject *owner, const By_DictField *field
     }
     view = By_InstanceDict(owner, fields);
     if (view == NULL) return NULL;
-    ((ByInstanceDictObject *)view)->owner = NULL;
-    if (slot != NULL && *slot == view) {
-        *slot = NULL;
-        Py_DECREF(view);
-    }
+    (void)By_LinkMapping((ByInstanceDictObject *)view, NULL);
+    if (By_InstanceExtras(owner) == view) (void)By_SetInstanceDict(owner, NULL);
     for (field = fields; field->name != NULL; field++) {
         if (field->set == NULL) continue;
         if (field->set(owner, NULL, NULL) < 0) {
@@ -12385,20 +12860,21 @@ static PyObject *By_InstanceDictLetGo(PyObject *owner, const By_DictField *field
  * the exception the replacement raised is the one that stands, so a failure here is reported
  * unraisably rather than in its place */
 static void By_InstanceDictRestore(PyObject *owner, const By_DictField *fields, PyObject *old) {
-    PyObject **slot = By_InstanceDictSlot(owner);
     PyObject *type, *value, *traceback;
     PyObject *partial;
     const By_DictField *field;
     PyErr_Fetch(&type, &value, &traceback);
     partial = By_InstanceDictLetGo(owner, fields);
-    if (partial == NULL || slot == NULL) {
+    if (partial == NULL || Py_TYPE(owner)->tp_dictoffset == 0) {
         if (partial == NULL) PyErr_WriteUnraisable(owner);
         Py_XDECREF(partial);
         PyErr_Restore(type, value, traceback);
         return;
     }
-    ((ByInstanceDictObject *)old)->owner = owner;
-    Py_XSETREF(*slot, By_NewRef(old));
+    if (By_LinkMapping((ByInstanceDictObject *)old, owner) < 0
+        || By_SetInstanceDict(owner, old) < 0) {
+        PyErr_WriteUnraisable(owner);
+    }
     for (field = fields; field->name != NULL; field++) {
         PyObject *key;
         PyObject *held;
@@ -12435,7 +12911,6 @@ static void By_InstanceDictRestore(PyObject *owner, const By_DictField *fields, 
  * the object, and one through the object does not reach `mapping` */
 static inline int By_InstanceDictReplace(PyObject *owner, const By_DictField *fields,
                                          PyObject *value) {
-    PyObject **slot = By_InstanceDictSlot(owner);
     PyObject *old;
     PyObject *view;
     int failed;
@@ -12445,7 +12920,7 @@ static inline int By_InstanceDictReplace(PyObject *owner, const By_DictField *fi
         return -1;
     }
     /* `obj.__dict__ = obj.__dict__`, which python leaves as it stands */
-    if (value != NULL && slot != NULL && *slot == value) return 0;
+    if (value != NULL && By_InstanceExtras(owner) == value) return 0;
     old = By_InstanceDictLetGo(owner, fields);
     if (old == NULL) return -1;
     if (value == NULL) {

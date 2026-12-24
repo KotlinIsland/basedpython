@@ -883,8 +883,10 @@ fn emit_appended_storage(module: &ModuleIr, class: &ClassIr) -> String {
          {bound_visits}\
          {visits}\
          \x20   PyTypeObject *by_base = {declared}->tp_base;\n\
+         \x20   int by_r = By_VisitRoom(self, {declared}, visit, arg);\n\
+         \x20   if (by_r) return by_r;\n\
          \x20   if (by_base->tp_traverse) {{\n\
-         \x20       int by_r = by_base->tp_traverse(self, visit, arg);\n\
+         \x20       by_r = by_base->tp_traverse(self, visit, arg);\n\
          \x20       if (by_r) return by_r;\n\
          \x20   }}\n\
          \x20   if (!(by_base->tp_flags & Py_TPFLAGS_HEAPTYPE)) Py_VISIT(Py_TYPE(self));\n\
@@ -892,6 +894,7 @@ fn emit_appended_storage(module: &ModuleIr, class: &ClassIr) -> String {
          static int {type_name}_clear(PyObject *self) {{\n\
          {bound_clears}\
          {clears}\
+         \x20   By_ClearRoom(self, {declared});\n\
          \x20   PyTypeObject *by_base = {declared}->tp_base;\n\
          \x20   if (by_base->tp_clear) return by_base->tp_clear(self);\n\
          \x20   return 0;\n}}\n\n"
@@ -930,18 +933,33 @@ fn emit_appended_storage(module: &ModuleIr, class: &ClassIr) -> String {
     // reports it from: a base that is itself a heap type has a deallocator of its own that
     // drops it, and two drops for the one reference free the type underneath everything
     // still using it
+    //
+    // an instance can hold the last reference to another of its class, which can hold the
+    // last to a third, and python's trashcan is what keeps the length of such a chain off
+    // the C stack. it queues an instance through the collector's header, so one that has no
+    // header is freed directly
     let _ = write!(
         out,
-        "static void {type_name}_dealloc(PyObject *self) {{\n\
+        "static void {type_name}_release(PyObject *self) {{\n\
          \x20   PyTypeObject *by_type = Py_TYPE(self);\n\
          \x20   PyTypeObject *by_base = {declared}->tp_base;\n\
          \x20   int by_tracked = PyType_HasFeature(by_type, Py_TPFLAGS_HAVE_GC);\n\
-         \x20   if (by_tracked) PyObject_GC_UnTrack(self);\n\
+         \x20   By_ClearRoomWeakrefs(self, {declared});\n\
          {released}\
+         \x20   By_ClearRoom(self, {declared});\n\
          \x20   if (by_tracked && PyType_IS_GC(by_base)) PyObject_GC_Track(self);\n\
          \x20   by_base->tp_dealloc(self);\n\
          \x20   if (!(by_base->tp_flags & Py_TPFLAGS_HEAPTYPE)\n\
-         \x20       && (by_type->tp_flags & Py_TPFLAGS_HEAPTYPE)) Py_DECREF(by_type);\n}}\n\n"
+         \x20       && (by_type->tp_flags & Py_TPFLAGS_HEAPTYPE)) Py_DECREF(by_type);\n}}\n\n\
+         static void {type_name}_dealloc(PyObject *self) {{\n\
+         \x20   if (!PyType_HasFeature(Py_TYPE(self), Py_TPFLAGS_HAVE_GC)) {{\n\
+         \x20       {type_name}_release(self);\n\
+         \x20       return;\n\
+         \x20   }}\n\
+         \x20   PyObject_GC_UnTrack(self);\n\
+         \x20   Py_TRASHCAN_BEGIN(self, {type_name}_dealloc)\n\
+         \x20   {type_name}_release(self);\n\
+         \x20   Py_TRASHCAN_END\n}}\n\n"
     );
     out
 }
@@ -1262,11 +1280,16 @@ fn emit_absent_values(module: &ModuleIr, class: &ClassIr) -> String {
     }
     out.push_str("}\n\n");
     if !recycles_instances(module, class) {
+        let beneath = if inherits_layout(module, class) {
+            format!("By_AllocBeneath((PyTypeObject *){type_name}_OBJ, by_type, by_items)")
+        } else {
+            format!("((PyTypeObject *){type_name}_OBJ)->tp_base->tp_alloc(by_type, by_items)")
+        };
         let _ = write!(
             out,
             "static PyObject *{type_name}_alloc(PyTypeObject *by_type, Py_ssize_t by_items) {{\n\
              \x20   PyObject *by_obj =\n\
-             \x20       ((PyTypeObject *){type_name}_OBJ)->tp_base->tp_alloc(by_type, by_items);\n\
+             \x20       {beneath};\n\
              \x20   if (by_obj != NULL) {type_name}_unset(by_obj);\n\
              \x20   return by_obj;\n}}\n\n"
         );
@@ -1717,6 +1740,7 @@ fn emit_class_type(module: &ModuleIr, class: &ClassIr) -> String {
         out.push_str(&publish_field(
             module,
             class,
+            "selfobj",
             "self",
             field,
             &format!("{storage}->{}", field.member()),
@@ -2209,9 +2233,15 @@ fn delete_field(
         // before the release, for the reason the order above is what it is: a `__del__`
         // the release runs can read this instance, and it must not find the mapping
         // still naming an attribute the object has already given up
-        unpublish = if reserves_dict_word(module, owner)
-            && !held_in_a_slot(module, owner, &field.name)
-        {
+        unpublish = if held_in_a_slot(module, owner, &field.name) {
+            String::new()
+        } else if inherits_layout(module, owner) {
+            format!(
+                "\x20       {{ PyObject *by_map = By_PublishedMapping(selfobj);\n\
+                 \x20         if (BY_UNLIKELY(by_map != NULL)) By_UnpublishedField(by_map, {}); }}\n",
+                c_string(&field.name)
+            )
+        } else if reserves_dict_word(module, owner) {
             format!(
                 "\x20       if (BY_UNLIKELY(By_HasPublishedDict({storage}->{BY_DICT_MEMBER})))\n\
                  \x20           By_UnpublishedField({storage}->{BY_DICT_MEMBER}, {});\n",
@@ -2331,6 +2361,7 @@ fn emit_initializing_setter(
         publish = publish_field(
             module,
             owner,
+            "selfobj",
             "self",
             field,
             &format!("self->{}", field.member())
@@ -2500,6 +2531,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
             publish_field(
                 module,
                 field_owner(module, class, &field.name),
+                "selfobj",
                 "self",
                 field,
                 &format!("self->{}", field.member())
@@ -2537,7 +2569,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
     // carries its own presence predicate, because reading such an attribute answers with
     // the *class's* value where the instance never wrote one and python's `__dict__` names
     // no class attribute; every other field reports its absence by raising
-    if publishes_a_dict_view(module, class) {
+    if publishes_a_dict_view(module, class) || offers_a_dict_view(module, class) {
         let _ = writeln!(
             out,
             "static const By_DictField {type_name}_dictfields[] = {{"
@@ -2575,7 +2607,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
         // python's own `__getstate__` reads the dict word directly, which on an emitted
         // instance names the extra attributes and none of the class's own — so `copy` and
         // `pickle` would be handed half an object's state, quietly
-        if publishes_a_state_method(module, class) {
+        if publishes_a_state_method(module, class) || offers_a_state_method(module, class) {
             let slots = slot_names(module, class);
             let held = if slots.is_empty() {
                 "NULL".to_string()
@@ -2599,6 +2631,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
             );
         }
     }
+    out.push_str(&emit_instance_room(module, class));
     let _ = writeln!(out, "static PyGetSetDef {type_name}_getset[] = {{");
     for field in published_fields(class) {
         // a defaulted field's entry is a descriptor of ours, written into the type's dict
@@ -3646,9 +3679,10 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
 /// eight bytes where the pre-header a managed dict needs is sixteen.
 ///
 /// only a class that owns its layout from `object`. one standing on a base outside the
-/// module takes that base's answer about a dict, and a spec claiming one anyway would be
-/// claiming room the base never allocated — which is how 24 of the `encodings` modules
-/// once segfaulted. and only an *exported* one: a closure environment and a generator
+/// module has a dict wherever python would give it one, but what it adds depends on what the
+/// base has, which only the running module knows: a spec claiming a dict here would be
+/// claiming room the base never allocated, which is how 24 of the `encodings` modules once
+/// segfaulted. see [`emit_instance_room`]. and only an *exported* one: a closure environment and a generator
 /// machine are types nothing can name, so no attribute can be written on one
 fn instance_dict(module: &ModuleIr, class: &ClassIr) -> bool {
     class.exported
@@ -3678,6 +3712,107 @@ fn publishes_offsets(module: &ModuleIr, class: &ClassIr) -> bool {
 /// promises
 fn publishes_a_dict_view(module: &ModuleIr, class: &ClassIr) -> bool {
     instance_dict(module, class) && dict_fields(module, class).next().is_some()
+}
+
+/// whether module init builds this class from its spec over a base from outside the module,
+/// which is where the class may add a dict and a weak-reference list to what the base keeps
+fn built_over_an_outside_base(module: &ModuleIr, class: &ClassIr) -> bool {
+    class.exported
+        && heap_type(class)
+        && inherits_layout(module, class)
+        && class.keywords.is_empty()
+        && !stands_on_an_emitted_base(module, class)
+}
+
+/// whether this class has a view over its appended fields to answer `__dict__` with, which
+/// module init publishes only where this module is what gave an instance its dict
+fn offers_a_dict_view(module: &ModuleIr, class: &ClassIr) -> bool {
+    built_over_an_outside_base(module, class)
+        && external_storage(module, class)
+        && !slots_declared_throughout(module, class)
+        && dict_fields(module, class).next().is_some()
+}
+
+/// whether this class has a `__getstate__` to go with [`offers_a_dict_view`]: not where the
+/// source writes one, on it or on a class of this module it stands on
+fn offers_a_state_method(module: &ModuleIr, class: &ClassIr) -> bool {
+    let mut current = Some(class);
+    // bounded by the class count, for the reason [`inherits_layout`] gives
+    for _ in 0..=module.classes.len() {
+        let Some(rung) = current else { break };
+        if dunder(rung, "__getstate__").is_some() {
+            return false;
+        }
+        current = rung
+            .base
+            .as_ref()
+            .and_then(ClassBase::in_module)
+            .and_then(|base| class_named(module, base));
+    }
+    offers_a_dict_view(module, class)
+}
+
+/// the name of what [`emit_instance_room`] writes, as an argument, or `NULL`
+fn instance_room(module: &ModuleIr, class: &ClassIr) -> String {
+    if built_over_an_outside_base(module, class) {
+        format!("&{}_room", class.type_name(module.name.dotted()))
+    } else {
+        "NULL".to_string()
+    }
+}
+
+/// what the `class` statement asks an instance to hold beside what its base keeps, for
+/// module init to settle against the base it finds — see `By_TypeFromSpec`
+///
+/// a class declaring `__slots__` asks only for what it names there, and one naming
+/// `__dict__` is not compiled
+fn emit_instance_room(module: &ModuleIr, class: &ClassIr) -> String {
+    if !built_over_an_outside_base(module, class) {
+        return String::new();
+    }
+    let type_name = class.type_name(module.name.dotted());
+    let mut out = String::new();
+    let asks = match &class.slots {
+        None => "BY_ADDS_DICT | BY_ADDS_WEAKREFS",
+        Some(names) if names.iter().any(|name| name == "__weakref__") => "BY_ADDS_WEAKREFS",
+        Some(_) => "0",
+    };
+    let alloc = match absent_values_owner(module, class) {
+        Some(owner) => {
+            let owner = owner.type_name(module.name.dotted());
+            let _ = writeln!(
+                out,
+                "static PyObject *{owner}_alloc(PyTypeObject *by_type, Py_ssize_t by_items);"
+            );
+            format!("{owner}_alloc")
+        }
+        None => "NULL".to_string(),
+    };
+    let dict = if offers_a_dict_view(module, class) {
+        let _ = writeln!(
+            out,
+            "static PyGetSetDef {type_name}_dictview =\n\
+             \x20   {{\"__dict__\", {type_name}_get___dict__, {type_name}_set___dict__, NULL, NULL}};"
+        );
+        format!("&{type_name}_dictview")
+    } else {
+        "NULL".to_string()
+    };
+    let getstate = if offers_a_state_method(module, class) {
+        let _ = writeln!(
+            out,
+            "static PyMethodDef {type_name}_getstate_def =\n\
+             \x20   {{\"__getstate__\", (PyCFunction){type_name}_getstate, METH_NOARGS, NULL}};"
+        );
+        format!("&{type_name}_getstate_def")
+    } else {
+        "NULL".to_string()
+    };
+    let _ = writeln!(
+        out,
+        "static const By_InstanceRoom {type_name}_room = {{{asks}, {alloc}, {dict}, {getstate}}};"
+    );
+    out
 }
 
 /// the fields an instance's `__dict__` names: every one but those held in a slot
@@ -3777,17 +3912,30 @@ const BY_DICT_MEMBER: &str = "by_dict";
 ///
 /// `storage` is a pointer to a struct in the receiver's chain, and every rung of a chain
 /// puts the word at the same offset — see [`reserves_dict_word`] — so any of them reaches
-/// it. `held` is the member expression the write has just filled, read back rather than
+/// it. a class taking its layout from a base outside the module has no such word, and only
+/// the type of `receiver` can say where its dict is. `held` is the member expression the write has just filled, read back rather than
 /// reused: an unboxed field keeps a representation of its own, and `x = 3` on a float
 /// field is `3.0`
 fn publish_field(
     module: &ModuleIr,
     owner: &ClassIr,
+    receiver: &str,
     storage: &str,
     field: &by_ir::function::FieldDecl,
     held: &str,
 ) -> String {
-    if !reserves_dict_word(module, owner) || held_in_a_slot(module, owner, &field.name) {
+    if held_in_a_slot(module, owner, &field.name) {
+        return String::new();
+    }
+    if inherits_layout(module, owner) {
+        return format!(
+            "    {{ PyObject *by_map = By_PublishedMapping((PyObject *){receiver});\n\
+             \x20     if (BY_UNLIKELY(by_map != NULL)) By_PublishedField(by_map, {}, {}); }}\n",
+            c_string(&field.name),
+            box_borrowed(&field.ty, held),
+        );
+    }
+    if !reserves_dict_word(module, owner) {
         return String::new();
     }
     format!(
@@ -8799,8 +8947,8 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             // a class whose instances have no dict has nowhere to hold a shadowing
             // value, so the question is settled here and the arm taking the protocol
             // call becomes unreachable
-            let Some(owner) =
-                class_named(module, class).filter(|owner| instance_dict(module, owner))
+            let Some(owner) = class_named(module, class)
+                .filter(|owner| instance_dict(module, owner) || inherits_layout(module, owner))
             else {
                 return format!("    {} = 0;\n", local(*dest));
             };
@@ -8818,6 +8966,15 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
                 "      if ({slot} == NULL) goto {};",
                 error_label(error_target)
             );
+            if inherits_layout(module, owner) {
+                let _ = writeln!(
+                    out,
+                    "      {} = (char)By_InstanceShadows((PyObject *){}, {slot}); }}",
+                    local(*dest),
+                    value_expr(src)
+                );
+                return out;
+            }
             // the receiver arrives as a pointer to the class's own struct, which begins
             // with the object header — so the cast is the whole of the conversion, and
             // no reference is taken for a test that stores nothing. the offset is written
@@ -10468,7 +10625,14 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
             if let Some(owner) = class_named(module, class)
                 && let Some(decl) = field_decl(module, class, field)
             {
-                out.push_str(&publish_field(module, owner, &fields, decl, &target));
+                out.push_str(&publish_field(
+                    module,
+                    owner,
+                    &value_expr(receiver),
+                    &fields,
+                    decl,
+                    &target,
+                ));
             }
             if let Some((_, release)) = &release {
                 let _ = writeln!(out, "    {release} }}");
@@ -12297,8 +12461,9 @@ fn external_construction(
         "By_BuildClass"
     };
     let build = format!(
-        "{builder}(dict, {}, {pack}, {keywords}, {type_name}_methods, {spec}, {}, {constants})",
+        "{builder}(dict, {}, {pack}, {keywords}, {type_name}_methods, {spec}, {}, {}, {constants})",
         c_string(&class.name),
+        instance_room(module, class),
         i32::from(metaclass_construction(class))
     );
     if class.keywords.is_empty() {
@@ -12886,14 +13051,16 @@ fn emit_module_init(module: &ModuleIr) -> String {
             // below is already built
             let construction = match appended_over_an_emitted_base(module, class) {
                 Some(base) => format!(
-                    "By_SpecSubclass(dict, {}, &{type_name}_spec, {}, {}_OBJ)",
+                    "By_SpecSubclass(dict, {}, &{type_name}_spec, {}, {}, {}_OBJ)",
                     c_string(&class.name),
+                    instance_room(module, class),
                     c_string(&base.name),
                     base.type_name(module.name.dotted())
                 ),
                 None => format!(
-                    "By_SpecClass(dict, {}, &{type_name}_spec)",
-                    c_string(&class.name)
+                    "By_SpecClass(dict, {}, &{type_name}_spec, {})",
+                    c_string(&class.name),
+                    instance_room(module, class)
                 ),
             };
             // a refusal here is a NULL with nothing raised, as each construction's own is
@@ -14470,7 +14637,7 @@ mod tests {
         let c = emit_module(&module);
         assert!(
             c.contains(
-                "By_3app_7Wrapped_Type = By_SpecClass(dict, \"Wrapped\", &By_3app_7Wrapped_Type_spec);"
+                "By_3app_7Wrapped_Type = By_SpecClass(dict, \"Wrapped\", &By_3app_7Wrapped_Type_spec, &By_3app_7Wrapped_Type_room);"
             ),
             "the spec construction is the guard's: {c}"
         );
@@ -14564,7 +14731,7 @@ mod tests {
 
         assert!(
             c.contains(
-                "By_3app_6Deeper_Type = By_SpecSubclass(dict, \"Deeper\", &By_3app_6Deeper_Type_spec, \"Wrapped\", By_3app_7Wrapped_Type_OBJ);"
+                "By_3app_6Deeper_Type = By_SpecSubclass(dict, \"Deeper\", &By_3app_6Deeper_Type_spec, &By_3app_6Deeper_Type_room, \"Wrapped\", By_3app_7Wrapped_Type_OBJ);"
             ),
             "the subclass stands on the emitted base: {c}"
         );
@@ -14654,7 +14821,7 @@ mod tests {
 
         assert!(
             c.contains(
-                "By_3app_7Wrapped_Type = By_SpecClass(dict, \"Wrapped\", &By_3app_7Wrapped_Type_spec);"
+                "By_3app_7Wrapped_Type = By_SpecClass(dict, \"Wrapped\", &By_3app_7Wrapped_Type_spec, &By_3app_7Wrapped_Type_room);"
             ),
             "the construction is unchanged: {c}"
         );
@@ -15203,7 +15370,7 @@ mod tests {
         assert!(!c.contains("By_SpecSubclass"), "{c}");
         assert!(
             c.contains(
-                "By_3app_6Deeper_Type = By_SpecClass(dict, \"Deeper\", &By_3app_6Deeper_Type_spec);"
+                "By_3app_6Deeper_Type = By_SpecClass(dict, \"Deeper\", &By_3app_6Deeper_Type_spec, &By_3app_6Deeper_Type_room);"
             ),
             "{c}"
         );
@@ -15229,13 +15396,13 @@ mod tests {
 
         assert!(
             c.contains(
-                "By_3app_7Wrapped_Type = By_SpecClass(dict, \"Wrapped\", &By_3app_7Wrapped_Type_spec);"
+                "By_3app_7Wrapped_Type = By_SpecClass(dict, \"Wrapped\", &By_3app_7Wrapped_Type_spec, &By_3app_7Wrapped_Type_room);"
             ),
             "the base is built from a spec of its own: {c}"
         );
         assert!(
             c.contains(
-                "By_3app_6Deeper_Type = By_SpecSubclass(dict, \"Deeper\", &By_3app_6Deeper_Type_spec, \"Wrapped\", By_3app_7Wrapped_Type_OBJ);"
+                "By_3app_6Deeper_Type = By_SpecSubclass(dict, \"Deeper\", &By_3app_6Deeper_Type_spec, &By_3app_6Deeper_Type_room, \"Wrapped\", By_3app_7Wrapped_Type_OBJ);"
             ),
             "and the subclass stands on the finished type: {c}"
         );
@@ -15305,7 +15472,7 @@ mod tests {
         // and the class is still built by calling the metaclass, which is the whole point
         // of putting the value where the metaclass can read it
         assert!(
-            c.contains(", by_kwds, By_3app_7Wrapped_Type_methods, NULL, 1, &by_carried);"),
+            c.contains(", by_kwds, By_3app_7Wrapped_Type_methods, NULL, NULL, 1, &by_carried);"),
             "the metaclass is what builds it, and it is handed the carry: {c}"
         );
     }

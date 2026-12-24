@@ -52,16 +52,24 @@ mod tests {
     /// that raised instead would make module init fail the import
     #[test]
     fn a_layout_that_does_not_hold_up_is_refused_rather_than_raised() {
-        for construction in ["By_SpecClass", "By_SpecSubclass"] {
+        // both build through `By_TypeFromSpec`, which is what asks the finished type
+        for (construction, asks) in [
+            (
+                "By_TypeFromSpec",
+                "|| !By_OffsetsHoldUp((PyTypeObject *)cls",
+            ),
+            ("By_SpecClass", "cls = By_TypeFromSpec("),
+            ("By_SpecSubclass", "cls = By_TypeFromSpec("),
+        ] {
             let body = BY_H
-                .split_once(&format!("static inline PyObject *{construction}("))
+                .split_once(&format!("PyObject *{construction}("))
                 .expect("the construction is defined")
                 .1
                 .split_once("\n}\n")
                 .expect("it ends")
                 .0;
             assert!(
-                body.contains("if (!By_OffsetsHoldUp((PyTypeObject *)cls"),
+                body.contains(asks),
                 "{construction} checks the finished type's offsets"
             );
             assert!(

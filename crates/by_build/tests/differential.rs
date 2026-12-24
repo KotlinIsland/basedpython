@@ -28763,11 +28763,7 @@ class C:
 
 /// an instance of a tuple subclass the module compiles is moved onto the compiled class the
 /// way an instance with fields is, its items read straight off it rather than through the
-/// `__iter__` its class wrote
-///
-/// the compiled class keeps no instance dict, so one holding a name of its own has nowhere to
-/// go and is left as the body built it, an instance of the interpreted class — a separate
-/// divergence of the compiled class itself, which `T((1,)).x = 1` already shows
+/// `__iter__` its class wrote, and a name of its own is carried over with them
 #[test]
 fn an_instance_of_a_compiled_tuple_subclass_moves_onto_it() {
     let Some(compiled) = agree_python_built(
@@ -28807,7 +28803,7 @@ def is_t(x: object) -> bool:
             "(type(m.plain) is m.T, m.is_t(m.plain), m.plain.first(), tuple.__getitem__(m.plain, 1))",
             "(type(m.held) is m.T, m.held.first() is m.Q)",
             "(m.C.__dict__['held'] is m.held, m.C.__dict__['plain'] is m.plain)",
-            "(m.tagged.owner is m.Q, list(m.tagged))",
+            "(type(m.tagged) is m.T, m.tagged.owner is m.Q, vars(m.tagged), list(m.tagged))",
         ],
     ) else {
         return;
@@ -28821,9 +28817,9 @@ def is_t(x: object) -> bool:
             &compiled,
             "import by_diff_tupletwins as m\n\
              assert m.__file__.endswith(('.so', '.pyd')), m.__file__\n\
-             print(type(m.tagged) is m.T, type(m.tagged).__name__)\n",
+             print(type(vars(m.T)['first']).__name__)\n",
         ),
-        "False T"
+        "method_descriptor"
     );
 }
 
@@ -29293,6 +29289,505 @@ class C:
              print(type(m.cl) is m.CL, type(m.cl).__name__, type(vars(m.CL)['size']).__name__)\n",
         ),
         "False CL method_descriptor"
+    );
+}
+
+/// an expression answering `answer` once `statements` have run, with the module as `m`
+fn after(statements: &str) -> String {
+    format!("(lambda by_ns: (exec('''{statements}''', by_ns), by_ns['answer'])[1])({{'m': m}})")
+}
+
+/// what a `class` statement gives an instance over a builtin: a dict wherever the builtin has
+/// none, and weak references wherever it has none and its instances are all one size, so not
+/// over `tuple`, `int` or `bytes`. an `Exception` brings a dict of its own, and a `set` weak
+/// references of its own
+///
+/// `S` stands on `Named`, whose dict and weak references it has already
+const BUILTIN_SUBCLASSES: &str = "\
+class Named(list):
+    def n(self) -> int:
+        return len(self)
+
+
+class S(Named):
+    def twice(self) -> int:
+        return self.n() * 2
+
+
+class D(dict):
+    def n(self) -> int:
+        return len(self)
+
+
+class Members(set):
+    def n(self) -> int:
+        return len(self)
+
+
+class Frozen(frozenset):
+    def n(self) -> int:
+        return len(self)
+
+
+class Raw(bytearray):
+    def n(self) -> int:
+        return len(self)
+
+
+class Text(str):
+    def n(self) -> int:
+        return len(self)
+
+
+class Pair(tuple):
+    def n(self) -> int:
+        return len(self)
+
+
+class Number(int):
+    def n(self) -> int:
+        return 1
+
+
+class Octets(bytes):
+    def n(self) -> int:
+        return len(self)
+
+
+class Failure(Exception):
+    def n(self) -> int:
+        return 1
+";
+
+/// each class of [`BUILTIN_SUBCLASSES`] and what one is made of
+const BUILTIN_SUBCLASS_ARGUMENTS: [(&str, &str); 10] = [
+    ("Named", "[1]"),
+    ("S", "[1]"),
+    ("D", "{1: 2}"),
+    ("Members", "[1]"),
+    ("Frozen", "[1]"),
+    ("Raw", "b'x'"),
+    ("Text", "'x'"),
+    ("Pair", "(1,)"),
+    ("Number", "5"),
+    ("Octets", "b'x'"),
+];
+
+/// the compiled build answers for these classes itself, rather than leaving their interpreted
+/// definitions standing, which would agree about everything below
+fn assert_compiled_methods(dir: &Path, module: &str, methods: &[&str]) {
+    let Some((python, _)) = environment() else {
+        return;
+    };
+    for method in methods {
+        let (class, name) = method.split_once('.').expect("a method is `Class.name`");
+        assert_ne!(
+            run(
+                &python,
+                dir,
+                &format!("import {module} as m\nprint(type(vars(m.{class})['{name}']).__name__)\n"),
+            ),
+            "function",
+            "{method} is left to its interpreted definition"
+        );
+    }
+}
+
+/// an instance of a compiled class over a builtin takes an attribute its class never named, is
+/// weakly referenced, copied and pickled, and is collected out of a cycle through that
+/// attribute, exactly where python's would be
+#[test]
+fn an_instance_of_a_builtin_subclass_has_the_dict_and_weak_references_python_gives_it() {
+    let mut calls = Vec::new();
+    for (class, argument) in BUILTIN_SUBCLASS_ARGUMENTS
+        .into_iter()
+        .chain([("Failure", "'x'")])
+    {
+        let made = format!("m.{class}({argument})");
+        calls.push(after(&format!(
+            "\
+o = {made}
+before = vars(o).copy()
+o.x = 1
+first = o.__dict__, o.x, o.n()
+o.__dict__ = {{'y': 2}}
+second = vars(o), hasattr(o, 'x')
+try:
+    del o.__dict__
+except TypeError as error:
+    second += (str(error),)
+answer = before, first, second, vars(o), m.{class}.__dictoffset__ != 0
+"
+        )));
+        calls.push(after(&format!(
+            "\
+import weakref
+o = {made}
+try:
+    r = weakref.ref(o)
+    answer = r() is o, getattr(o, '__weakref__', None) is r
+    del o
+    answer += (r() is None,)
+except TypeError as error:
+    answer = str(error)
+answer = answer, m.{class}.__weakrefoffset__ != 0, '__weakref__' in vars(m.{class})
+"
+        )));
+        calls.push(after(&format!(
+            "\
+import copy, pickle
+o = {made}
+o.x = [1]
+made = copy.copy(o), copy.deepcopy(o), pickle.loads(pickle.dumps(o))
+answer = [(type(c) is type(o), vars(c), c.x is o.x, c.n()) for c in made]
+"
+        )));
+        calls.push(after(&format!(
+            "\
+import gc
+class Seen:
+    pass
+def live():
+    return sum(type(o) is Seen for o in gc.get_objects())
+for _ in range(20):
+    o = {made}
+    o.me = o
+    o.seen = Seen()
+del o
+gc.collect()
+answer = live()
+"
+        )));
+        // each reference an instance holds is told to the collector once, whichever class of
+        // the chain put it there: once too often and a live object is taken for garbage
+        if class != "Failure" {
+            calls.push(after(&format!(
+                "\
+import gc
+class Sub(m.{class}):
+    pass
+class Slotted(m.{class}):
+    __slots__ = ()
+answer = []
+for made in m.{class}({argument}), Sub({argument}), Slotted({argument}):
+    made.x = 1
+    held = vars(made)
+    seen = gc.get_referents(made)
+    answer.append((sum(o is held for o in seen), sum(o is type(made) for o in seen)))
+"
+            )));
+        }
+    }
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    let Some(compiled) = agree_python_built("builtinextras", BUILTIN_SUBCLASSES, &calls) else {
+        return;
+    };
+    assert_compiled_methods(
+        &compiled,
+        "by_diff_builtinextras",
+        &["Named.n", "S.twice", "Pair.n", "Failure.n"],
+    );
+}
+
+/// `__slots__` over a builtin goes on refusing the two, a class that names `__weakref__` there
+/// takes weak references and nothing else, and one written without `__slots__` over a slotted
+/// one has both. python refuses to assign the `__class__` of two layouts that differ, and
+/// takes a class with two compiled ones among its bases
+#[test]
+fn slots_over_a_builtin_go_on_refusing_a_dict_and_weak_references() {
+    let probe = |class: &str| {
+        after(&format!(
+            "\
+import weakref
+o = m.{class}((1,))
+answer = [o.n()]
+for act in (lambda: setattr(o, 'x', 1), lambda: vars(o), lambda: weakref.ref(o)() is o):
+    try:
+        answer.append(act())
+    except (AttributeError, TypeError) as error:
+        answer.append((type(error).__name__, str(error)))
+class Sub(m.{class}):
+    pass
+s = Sub((1,))
+s.x = 1
+answer.append((vars(s), m.{class}.__dictoffset__ != 0, m.{class}.__weakrefoffset__ != 0))
+"
+        ))
+    };
+    let calls = [
+        probe("Bare"),
+        probe("Weak"),
+        probe("Open"),
+        probe("BarePair"),
+        probe("OpenPair"),
+        after(
+            "\
+class Both(m.Open, m.Other):
+    pass
+o = Both([1])
+o.x = 1
+answer = vars(o), o.n(), o.other()
+",
+        ),
+    ];
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    let Some(compiled) = agree_python_built(
+        "builtinslots",
+        "\
+class Bare(list):
+    __slots__ = ()
+
+    def n(self) -> int:
+        return len(self)
+
+
+class Weak(list):
+    __slots__ = (\"__weakref__\",)
+
+    def n(self) -> int:
+        return len(self)
+
+
+class Open(Bare):
+    def opened(self) -> int:
+        return 1
+
+
+class Other(list):
+    def other(self) -> int:
+        return 2
+
+
+class BarePair(tuple):
+    __slots__ = ()
+
+    def n(self) -> int:
+        return len(self)
+
+
+class OpenPair(BarePair):
+    def opened(self) -> int:
+        return 1
+",
+        &calls,
+    ) else {
+        return;
+    };
+    assert_compiled_methods(
+        &compiled,
+        "by_diff_builtinslots",
+        &["Bare.n", "Weak.n", "Open.opened", "BarePair.n"],
+    );
+}
+
+/// a class over a builtin that assigns attributes in its `__init__` keeps those in fields, and
+/// `__dict__`, `copy` and `pickle` name them beside whatever else the instance was given. a
+/// `__dict__` somebody holds goes on agreeing with the instance in both directions, and once
+/// the instance is gone it is a dict of what the instance held
+#[test]
+fn a_builtin_subclass_with_fields_answers_with_them_in_its_dict() {
+    let source = "\
+class Tagged(list):
+    def __init__(self, tag: str) -> None:
+        super().__init__([tag])
+        self.tag = tag
+        self.uses = 0
+
+    def used(self) -> int:
+        self.uses += 1
+        return self.uses
+
+
+class Deeper(Tagged):
+    def __init__(self, tag: str, more: object) -> None:
+        super().__init__(tag)
+        self.more = more
+
+    def held(self) -> object:
+        return self.more
+
+
+class Word(str):
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def shout(self) -> str:
+        return self.text.upper()
+
+
+def retag(o: Tagged, tag: str) -> None:
+    o.tag = tag
+";
+    let mut calls = vec![
+        after(
+            "\
+o = m.Tagged('a')
+d = vars(o)
+seen = [dict(d)]
+o.used()
+m.retag(o, 'b')
+o.x = 1
+seen.append(dict(d))
+d['uses'] = 10
+d['y'] = 2
+seen.append((o.used(), o.y, dict(d)))
+del o.tag, d['x']
+seen.append((hasattr(o, 'x'), dict(d), d is o.__dict__))
+answer = seen
+",
+        ),
+        after(
+            "\
+import gc
+class Sub(m.Deeper):
+    def __del__(self):
+        seen.append(sorted(vars(self)))
+seen = []
+for c in m.Deeper, Sub:
+    o = c('a', [1])
+    d = vars(o)
+    o.me = d
+    del o
+    gc.collect()
+    assert 'me' in d
+    d['tag'] = 5
+    del d['me']
+    seen.append(dict(d))
+answer = seen
+",
+        ),
+    ];
+    // a chain is freed without a C frame for each instance on it, whether a field or the dict
+    // holds the next one
+    for link in ["o.more = last", "o.stray = last"] {
+        calls.push(after(&format!(
+            "\
+import gc
+last = None
+for _ in range(1000000):
+    o = m.Deeper('a', None)
+    {link}
+    last = o
+del o, last
+gc.collect()
+answer = 'freed'
+"
+        )));
+    }
+    for made in ["m.Tagged('a')", "m.Deeper('a', [1])", "m.Word('a')"] {
+        calls.push(after(&format!(
+            "\
+import copy, pickle, weakref
+o = {made}
+o.x = [1]
+made = copy.copy(o), copy.deepcopy(o), pickle.loads(pickle.dumps(o))
+answer = [(type(c) is type(o), c == o, vars(c), c.x is o.x) for c in made]
+old = o.__dict__
+o.__dict__ = {{'z': 1}}
+answer += [vars(o), dict(old), hasattr(o, 'x')]
+old = o.__dict__
+del o.__dict__
+answer += [vars(o), dict(old)]
+r = weakref.ref(o)
+answer.append(r() is o)
+del o
+answer.append(r())
+"
+        )));
+        calls.push(after(&format!(
+            "\
+import gc, sys
+held = object()
+def go(times):
+    for _ in range(times):
+        o = {made}
+        o.x = held
+        o.me = o
+        vars(o)
+    o = None
+    gc.collect()
+    return sys.getrefcount(held), sys.getrefcount(type({made}))
+before = go(5)
+after = go(200)
+answer = [a - b for a, b in zip(after, before)]
+"
+        )));
+    }
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    let Some(compiled) = agree_python_built("builtinfields", source, &calls) else {
+        return;
+    };
+    // below 3.12 there is nowhere past a builtin's instance to keep a field, so a module
+    // holding such a class runs from its interpreted definitions
+    if environment().is_some_and(|(_, toolchain)| supports(&toolchain, (3, 12))) {
+        assert_compiled_methods(
+            &compiled,
+            "by_diff_builtinfields",
+            &["Tagged.used", "Deeper.held", "Word.shout"],
+        );
+    }
+}
+
+/// a value written on an instance under a method's name is what a call through the instance
+/// finds, from compiled code as from python
+#[test]
+fn a_value_on_a_builtin_subclass_instance_stands_ahead_of_its_method() {
+    let calls = [
+        after(
+            "\
+o = m.Row([1])
+before = m.size(o), m.any_size(o), o.doubled()
+o.n = lambda: 40
+answer = before, m.size(o), m.any_size(o), o.doubled()
+del o.n
+answer += (m.size(o), o.doubled())
+",
+        ),
+        after(
+            "\
+o = m.Failed('x')
+before = m.failed_size(o)
+o.n = lambda: 40
+answer = before, m.failed_size(o)
+",
+        ),
+    ];
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    let Some(compiled) = agree_python_built(
+        "builtinshadows",
+        "\
+class Row(list):
+    def n(self) -> int:
+        return len(self)
+
+    def doubled(self) -> int:
+        return self.n() * 2
+
+
+class Failed(Exception):
+    def n(self) -> int:
+        return 1
+
+
+def size(o: Row) -> int:
+    return o.n()
+
+
+def any_size(o) -> int:
+    return o.n()
+
+
+def failed_size(o: Failed) -> int:
+    return o.n()
+",
+        &calls,
+    ) else {
+        return;
+    };
+    assert_compiled_methods(
+        &compiled,
+        "by_diff_builtinshadows",
+        &["Row.n", "Row.doubled", "Failed.n"],
     );
 }
 
@@ -32063,28 +32558,47 @@ def stays() -> int:
 
 #[test]
 fn a_spec_that_cannot_place_the_dict_leaves_the_module_to_its_interpreted_definition() {
-    // `Wrapped` keeps its fields past a `complex` instance, and the spec built for it
-    // takes `complex` for the layout while `codecs.Codec` — a class statement's type,
-    // with a managed `__dict__` — is where the dict offset comes from. the type then
-    // claims a dict there is no room for, which is why the construction asks the finished
-    // type where its dict ended up.
+    // `Wrapped` keeps its fields past a `complex` instance while `codecs.Codec`, a class
+    // statement's type with a managed `__dict__`, is a base as well. with `__slots__` it
+    // asks for no dict of its own and python gives it one because `codecs.Codec` has one,
+    // so the type built for it claims a dict there is no room for, which is why the
+    // construction asks the finished type where its dict ended up.
     //
     // the refusal has to be the whole module's. answering with the interpreted definition
     // instead put a type under the name whose instances stop where `complex`'s do, while
     // `made` went on allocating from it and writing `tag` at the offset the spec-built
-    // type would have had — eight bytes past the end of the object, which a guard page
+    // type would have had: eight bytes past the end of the object, which a guard page
     // catches and an ordinary run corrupts silently.
     //
-    // `stays` is the proof: a compiled module publishes a forwarder onto the native there
+    // without `__slots__` the class asks for a dict because `complex` has none, there is
+    // room for it, and the compiled class answers
     let Some((python, toolchain)) = environment() else {
         return;
     };
-    let dir = Scratch::new("by_diff_specdictplacement");
-    let source = "\
+    for (module, slots, expected) in [
+        (
+            "by_diff_specdictrefused",
+            "    __slots__ = (\"tag\",)\n",
+            "1 2 5\n{'extra': [1]}\nfunction function\n[]",
+        ),
+        (
+            "by_diff_specdictplaced",
+            "",
+            "1 2 5\n{'tag': 5, 'extra': [1]}\nnative method_descriptor\n[]",
+        ),
+    ] {
+        // a field takes an appended layout, which 3.12 is the first to have
+        if slots.is_empty() && !supports(&toolchain, (3, 12)) {
+            continue;
+        }
+        let dir = Scratch::new(module);
+        let source = format!(
+            "\
 import codecs
 
 
 class Wrapped(complex, codecs.Codec):
+{slots}
     def __init__(self) -> None:
         self.tag = 1
 
@@ -32098,41 +32612,46 @@ def made() -> int:
 
 def stays() -> int:
     return 2
-";
-    let built = match build_source(
-        source,
-        "by_diff_specdictplacement",
-        &toolchain,
-        &dir,
-        &Options {
-            language: by_irbuild::Language::Python,
-            ..Options::default()
-        },
-    ) {
-        Ok(built) => built,
-        Err(error) => {
-            assert!(missing_toolchain(&error), "failed to build: {error:#}");
-            eprintln!("skipping: no working C toolchain ({error})");
-            return;
-        }
-    };
-    assert!(built.declined.is_empty(), "declined: {:?}", built.declined);
-    let out = run(
-        &python,
-        &dir,
-        "import by_diff_specdictplacement as m\n\
-         print(m.made(), m.stays(), m.Wrapped().get())\n\
-         print(type(m.stays).__name__, type(m.Wrapped.get).__name__)\n\
-         # the exit that leaves the module interpreted still has to unbind the\n\
-         # installer the twin defined for the forwarders it never published\n\
-         print([n for n in dir(m) if n.startswith('_by')])\n",
-    );
-    assert_eq!(
-        out,
-        "1 2 1\n\
-         function function\n\
-         []"
-    );
+"
+        );
+        let built = match build_source(
+            &source,
+            module,
+            &toolchain,
+            &dir,
+            &Options {
+                language: by_irbuild::Language::Python,
+                ..Options::default()
+            },
+        ) {
+            Ok(built) => built,
+            Err(error) => {
+                assert!(missing_toolchain(&error), "failed to build: {error:#}");
+                eprintln!("skipping: no working C toolchain ({error})");
+                return;
+            }
+        };
+        assert!(built.declined.is_empty(), "declined: {:?}", built.declined);
+        let out = run(
+            &python,
+            &dir,
+            &format!(
+                "import {module} as m\n\
+                 held = [m.Wrapped() for _ in range(100)]\n\
+                 for o in held:\n\
+                 \x20   o.tag, o.extra = 5, [1]\n\
+                 print(m.made(), m.stays(), min(o.get() for o in held))\n\
+                 print(vars(held[0]))\n\
+                 del held, o\n\
+                 _leg = lambda f: 'native' if f.__code__.co_filename == '<by native forwarder>' else type(f).__name__\n\
+                 print(_leg(m.stays), type(m.Wrapped.get).__name__)\n\
+                 # the exit that leaves the module interpreted still has to unbind the\n\
+                 # installer the twin defined for the forwarders it never published\n\
+                 print([n for n in dir(m) if n.startswith('_by')])\n"
+            ),
+        );
+        assert_eq!(out, expected, "{module}");
+    }
 }
 
 #[test]
@@ -32212,16 +32731,17 @@ class Apart:
 }
 
 #[test]
-fn a_dict_offset_from_a_base_that_does_not_own_the_layout_keeps_the_interpreted_class() {
-    // a spec adds neither a `__dict__` nor weakrefs — it takes the whole instance shape
-    // from `float`, which python picks as the layout base — but `tp_dictoffset` is
-    // inherited from whichever base *declares* one, and `codecs.Codec` declares a managed
-    // one. the type then carried the offset of a dict there was no room for, and
-    // `subtype_dealloc` released whatever stood at it: 24 of the `encodings` modules
+fn a_dict_offset_from_a_base_that_does_not_own_the_layout_is_not_taken_for_room() {
+    // `tp_dictoffset` is inherited from whichever base *declares* one, and `codecs.Codec`
+    // declares a managed one, while the instance's shape comes from `float`, which python
+    // picks as the layout base. a type carrying that offset with no room behind it had
+    // `subtype_dealloc` release whatever stood there: 24 of the `encodings` modules
     // segfaulted at the first deallocation of a codec.
     //
-    // `Plain` is the boundary: one base, so the offsets are the layout base's and the
-    // compiled type answers
+    // `Held` asks for a dict because `float` has none, so the room is its own. `Bare`
+    // declares `__slots__` and asks for nothing, and python gives it a dict because
+    // `codecs.Codec` has one, so its interpreted definition is what answers. `Plain` has
+    // one base, whose offsets are the layout's
     let Some((python, toolchain)) = environment() else {
         return;
     };
@@ -32233,6 +32753,13 @@ import codecs
 class Held(float, codecs.Codec):
     def label(self) -> str:
         return \"held\"
+
+
+class Bare(float, codecs.Codec):
+    __slots__ = ()
+
+    def label(self) -> str:
+        return \"bare\"
 
 
 class Plain(codecs.Codec):
@@ -32261,20 +32788,21 @@ class Plain(codecs.Codec):
         &python,
         &dir,
         "import by_diff_borrowedoffset as m\n\
-         held = m.Held()\n\
          # the dict the offset promised: the class python builds really has one, which is\n\
          # the whole of why the offset is there\n\
-         held.extra = 3\n\
-         print(held.label(), float(held), held.extra)\n\
-         del held\n\
+         for made in m.Held(), m.Bare():\n\
+         \x20   made.extra = 3\n\
+         \x20   print(made.label(), float(made), vars(made))\n\
+         del made\n\
          print(m.Plain().label())\n\
-         print(type(m.Held.label).__name__, type(m.Plain.label).__name__)\n",
+         print(*(type(vars(c)['label']).__name__ for c in (m.Held, m.Bare, m.Plain)))\n",
     );
     assert_eq!(
         out,
-        "held 0.0 3\n\
+        "held 0.0 {'extra': 3}\n\
+         bare 0.0 {'extra': 3}\n\
          plain\n\
-         function method_descriptor"
+         method_descriptor function method_descriptor"
     );
 }
 
