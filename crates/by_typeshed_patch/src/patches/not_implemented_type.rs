@@ -14,7 +14,7 @@ use ruff_python_ast::{ModModule, Stmt};
 use ruff_python_parser::Parsed;
 use ruff_text_size::Ranged;
 
-use crate::{Edit, Patch};
+use crate::{Edit, Expected, Patch};
 
 pub struct NotImplementedTypeStatic;
 
@@ -51,6 +51,17 @@ impl Patch for NotImplementedTypeStatic {
                     })
                 }
                 _ => None,
+            })
+            .collect()
+    }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [("types", "NotImplementedType", "class NotImplementedType:")]
+            .into_iter()
+            .map(|(module, declaration, text)| Expected {
+                module,
+                declaration,
+                text,
             })
             .collect()
     }

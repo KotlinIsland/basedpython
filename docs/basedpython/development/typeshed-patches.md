@@ -83,6 +83,17 @@ pub trait Patch {
     module at `module_path`, relative to the typeshed `stdlib/` root. an empty vec
     is a no-op for this file
 
+a patch aimed at particular declarations also implements `expected_text`, which lists text
+that a declaration in the finished stubs contains only because of the patch. `rewrite`
+returns no edits both for a stub it has already patched and for one that upstream reworded,
+so this is what tells the two apart. once a run has nothing left to rewrite,
+`by_typeshed_patch` looks for all of it and fails, naming the patch and the declaration, if
+any is not there. `return-value-markers` and `numeric-promotion` work from long tables of
+members instead, and their unit tests look every entry up in the committed stubs
+
+`by_typeshed_patch` also refuses a tree with a stub that does not parse, because a patch
+would skip whatever the parser could not read
+
 prefer driving edits off the parsed AST rather than raw text scanning — locate
 the node, then emit an edit over its range. that keeps a patch precise (exact
 identifier matches, correct scoping) and idempotent (re-running over
@@ -255,6 +266,7 @@ that class, the same way it does for the `class Any` typeshed already writes out
 1. create `crates/by_typeshed_patch/src/patches/<name>.rs` implementing `Patch`,
     and declare it in `src/patches/mod.rs`
 1. register it in `all_patches()` in `crates/by_typeshed_patch/src/lib.rs`
+1. if it targets particular declarations, list what they become in `expected_text`
 1. write unit tests exercising input → expected output on a minimal snippet,
     plus an idempotency case and a scoping case (what the patch must *not* touch)
 

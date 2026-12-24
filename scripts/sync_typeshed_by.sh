@@ -10,7 +10,8 @@
 #   2. apply rust ast patches (`by_typeshed_patch`): semantic patches plus the
 #      legacy-TypeVar → pep 695 conversion (explicit variance + nice names)
 #
-# verification happens via `cargo nextest run` after this script — the
+# phase 2 refuses a stub that does not parse, and fails if what a patch writes is
+# missing from the finished stubs. the rest of the verification happens via `cargo nextest run` after this script — the
 # basedpython parser is exercised through ty's mdtest suite and the
 # `typeshed_versions_consistent_with_vendored_stubs` integration test
 #
@@ -37,6 +38,30 @@ fi
 
 cd "$REPO_ROOT"
 
+# apply the ast patches until a pass has nothing left to do: a few post-patches only
+# see a form an earlier post-patch produced (`private type _X` needs the
+# `type _X = …` statement that `TypeAliasStatements` writes), so the first pass
+# leaves work for the second
+#
+# the binary fails on a stub that does not parse, and on a finished tree that is
+# missing what a patch writes
+patch_to_fixed_point() {
+    local pass_no out
+    for pass_no in 1 2 3 4; do
+        # the binary reports on stderr, so the fixed-point check has to read it
+        if ! out="$("$PATCH" "$TYPESHED" 2>&1)"; then
+            echo "$out" >&2
+            exit 1
+        fi
+        echo "    pass $pass_no: $out"
+        if [[ "$out" == *"patched 0"* ]]; then
+            return
+        fi
+    done
+    echo "    patches did not reach a fixed point in 4 passes" >&2
+    exit 1
+}
+
 echo "==> building by + by_typeshed_patch"
 cargo build --bin by --bin by_typeshed_patch --bin by_override_patch
 
@@ -60,22 +85,7 @@ fi
 
 if [[ "$SKIP_PATCHES" -eq 0 ]]; then
     echo "==> phase 2: ast patches + pep 695 conversion"
-    # run to a fixed point: a few post-patches only see a form an earlier
-    # post-patch produced (`private type _X` needs the `type _X = …` statement
-    # that `TypeAliasStatements` writes), so the first pass leaves work for the
-    # second
-    for pass_no in 1 2 3 4; do
-        # the binary reports on stderr, so the fixed-point check has to read it
-        out="$("$PATCH" "$TYPESHED" 2>&1)"
-        echo "    pass $pass_no: $out"
-        if [[ "$out" == *"patched 0"* ]]; then
-            break
-        fi
-        if [[ "$pass_no" -eq 4 ]]; then
-            echo "    patches did not reach a fixed point in 4 passes" >&2
-            exit 1
-        fi
-    done
+    patch_to_fixed_point
 
     # phase 3 needs the final `.byi` form: it type-checks the whole typeshed with
     # ty and marks every genuine override, so it must run after the ast patches
@@ -88,7 +98,7 @@ if [[ "$SKIP_PATCHES" -eq 0 ]]; then
     # idempotent, so replaying them here costs nothing and is a no-op on a tree
     # that already carries them
     echo "==> phase 4: replay the ast patches over the marked overrides"
-    echo "    $("$PATCH" "$TYPESHED" 2>&1)"
+    patch_to_fixed_point
 fi
 
 echo "==> done. review diff with: git diff -- $TYPESHED"

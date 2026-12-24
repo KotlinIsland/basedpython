@@ -35,7 +35,7 @@ use ruff_python_ast::{Expr, ModModule, Stmt, StmtClassDef, StmtFunctionDef};
 use ruff_python_parser::Parsed;
 use ruff_text_size::{Ranged, TextSize};
 
-use crate::{Edit, Patch};
+use crate::{Edit, Expected, Patch};
 
 pub struct GeneratorExceptions;
 
@@ -105,6 +105,57 @@ impl Patch for GeneratorExceptions {
             }
         }
         edits
+    }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [
+            (
+                "contextlib",
+                "_GeneratorContextManager",
+                "out Raised: BaseException = dynamic",
+            ),
+            (
+                "contextlib",
+                "_GeneratorContextManager",
+                "is MaySuppressed else",
+            ),
+            ("contextlib", "_GeneratorContextManager", "raises Raised"),
+            (
+                "contextlib",
+                "_AsyncGeneratorContextManager",
+                "out Raised: BaseException = dynamic",
+            ),
+            (
+                "contextlib",
+                "_AsyncGeneratorContextManager",
+                "is MaySuppressed else",
+            ),
+            (
+                "contextlib",
+                "_AsyncGeneratorContextManager",
+                "raises Raised",
+            ),
+            ("contextlib", "contextmanager", "raises (Raised | Yield["),
+            (
+                "contextlib",
+                "asynccontextmanager",
+                "raises (Raised | Yield[",
+            ),
+            (
+                "contextlib",
+                "suppress",
+                "out MaySuppressed: BaseException = dynamic",
+            ),
+            ("contextlib", "suppress", "-> suppress[Given, Given]"),
+            ("contextlib", "suppress", "is MaySuppressed else"),
+        ]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
     }
 }
 

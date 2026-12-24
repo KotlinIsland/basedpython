@@ -16,7 +16,7 @@ use ruff_python_ast::{Expr, ModModule, Stmt, StmtClassDef, StmtFunctionDef};
 use ruff_python_parser::Parsed;
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::{Edit, Patch};
+use crate::{Edit, Expected, Patch};
 
 pub struct ContextManagerAbstractEnter;
 
@@ -56,6 +56,28 @@ impl Patch for ContextManagerAbstractEnter {
             },
         );
         edits
+    }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [
+            (
+                "contextlib",
+                "AbstractContextManager",
+                "abstract def __enter__(self)",
+            ),
+            (
+                "contextlib",
+                "AbstractAsyncContextManager",
+                "abstract async def __aenter__(self)",
+            ),
+        ]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
     }
 }
 

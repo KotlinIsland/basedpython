@@ -27,24 +27,17 @@ use std::path::Path;
 use ruff_python_ast::ModModule;
 use ruff_python_parser::Parsed;
 
-use crate::{Edit, Patch};
+use crate::{Edit, Expected, Patch};
 
 pub struct FunctoolsCache;
 
-/// (exact source fragment, replacement). each fragment is unique within
-/// `functools.byi`; a missing fragment (upstream drift, or an already-converted
-/// tree) is skipped rather than erroring
-/// our own `__get__` overload marker (distinct from functools' other `__get__`s),
-/// used to skip re-inserting on an already-converted tree
-const GET_MARKER: &str =
-    "def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R]";
-
-/// the member the `__get__` overloads are inserted before (unique to `_lru_cache_wrapper`)
-const GET_ANCHOR: &str = "    def cache_info(self) -> _CacheInfo:";
-
-const REPLACEMENTS: &[(&str, &str)] = &[
+/// (declaration, exact source fragment, replacement). each fragment is unique within
+/// `functools.byi`. `rewrite` skips a fragment it does not find, as on a tree that is
+/// already converted; `expected_text` is what notices one that upstream reworded
+const REPLACEMENTS: &[(&str, &str, &str)] = &[
     // the wrapper is generic over the whole wrapped callable, not its return type
     (
+        "_lru_cache_wrapper",
         "_lru_cache_wrapper[out Element, in CacheArgT = Hashable]",
         "_lru_cache_wrapper[Fn: (...) -> object]",
     ),
@@ -52,26 +45,39 @@ const REPLACEMENTS: &[(&str, &str)] = &[
     // matched together with `__call__` because `_SingleDispatchMethodCallable` declares
     // the same `__wrapped__`
     (
+        "_lru_cache_wrapper",
         "    __wrapped__: (...) -> Element\n    def __call__(self, /, *args: CacheArgT, **kwargs: CacheArgT) -> Element:",
         "    __wrapped__: Fn\n    def __call__[Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(**Parameters) -> R], /, *args: Parameters.args, **kwargs: Parameters.kwargs) -> R:",
     ),
     (
+        "cache",
         "def cache[Element](user_function: (...) -> Element, /) -> _lru_cache_wrapper[Element]:",
         "def cache[Fn: (...) -> object](user_function: Fn, /) -> _lru_cache_wrapper[Fn]:",
     ),
     (
+        "lru_cache",
         "def lru_cache[Element](maxsize: 0 | False, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element, object]",
         "def lru_cache[Fn: (...) -> object](maxsize: 0 | False, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]",
     ),
     (
+        "lru_cache",
         "def lru_cache[Element](maxsize: int? = 128, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element]",
         "def lru_cache[Fn: (...) -> object](maxsize: int? = 128, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]",
     ),
     (
+        "lru_cache",
         "def lru_cache[Element](maxsize: (...) -> Element, typed: bool = False) -> _lru_cache_wrapper[Element]",
         "def lru_cache[Fn: (...) -> object](maxsize: Fn, typed: bool = False) -> _lru_cache_wrapper[Fn]",
     ),
 ];
+
+/// our own `__get__` overload marker (distinct from functools' other `__get__`s),
+/// used to skip re-inserting on an already-converted tree
+const GET_MARKER: &str =
+    "def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R]";
+
+/// the member the `__get__` overloads are inserted before (unique to `_lru_cache_wrapper`)
+const GET_ANCHOR: &str = "    def cache_info(self) -> _CacheInfo:";
 
 impl Patch for FunctoolsCache {
     fn name(&self) -> &'static str {
@@ -91,7 +97,7 @@ impl Patch for FunctoolsCache {
             return Vec::new();
         }
         let mut edits = Vec::new();
-        for (old, new) in REPLACEMENTS {
+        for (_, old, new) in REPLACEMENTS {
             if let Some(start) = source.find(old) {
                 edits.push(Edit {
                     start,
@@ -118,6 +124,19 @@ def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Para
         }
         edits
     }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        REPLACEMENTS
+            .iter()
+            .map(|(declaration, _, new)| (*declaration, *new))
+            .chain([("_lru_cache_wrapper", GET_MARKER)])
+            .map(|(declaration, text)| Expected {
+                module: "functools",
+                declaration,
+                text,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -132,17 +151,6 @@ mod tests {
         let parsed = parse_unchecked_source(src, PySourceType::BasedPythonStub);
         let edits = FunctoolsCache.rewrite(Path::new("functools.byi"), &parsed, src);
         apply_edits(src, edits)
-    }
-
-    /// a fragment that stops matching is skipped, which leaves the stub half converted and says
-    /// nothing, so what each one should have written is looked for in the stub itself
-    #[test]
-    fn every_replacement_reached_the_committed_stub() {
-        let stub = include_str!("../../../ty_vendored/vendor/typeshed/stdlib/functools.byi");
-        for (old, new) in REPLACEMENTS {
-            assert!(stub.contains(new), "`{old}` no longer matches the stub");
-        }
-        assert!(stub.contains(GET_MARKER));
     }
 
     #[test]

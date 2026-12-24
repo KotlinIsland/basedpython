@@ -4240,8 +4240,10 @@ impl<'src> Parser<'src> {
         }
         let checkpoint = self.checkpoint();
         let start = self.node_start();
-        let type_params = self.parse_type_params();
-        if !self.at(TokenKind::Lpar) {
+        let (type_params, is_closed) = self.parse_type_params_with_closing();
+        // the list of `Callable[[(int) -> str], str]` starts with an `(int) ->` of its own, which
+        // follows the `[` rather than a whole type-parameter list
+        if !is_closed || !self.at(TokenKind::Lpar) {
             self.rewind(checkpoint);
             return None;
         }

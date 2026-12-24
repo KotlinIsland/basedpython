@@ -11,6 +11,11 @@
 //! 1. the post-conversion [`Patch`]es (e.g. output widening), which need the
 //!    explicit variance keywords the conversion emits
 //!
+//! a stub that does not parse is refused before anything is rewritten. a run that has
+//! nothing left to rewrite also checks that every patch's text is in the finished
+//! stubs ([`missing_text`]), and fails if upstream has moved something out of a patch's
+//! reach
+//!
 //! the passes run sequentially with a re-parse between each: a pass may rewrite
 //! a reference the next pass depends on, so each must see the prior output
 //!
@@ -31,9 +36,11 @@ use std::{env, fs};
 use anyhow::{Context, Result, bail};
 use ruff_python_ast::PySourceType;
 use ruff_python_parser::parse_unchecked_source;
-use walkdir::WalkDir;
 
-use by_typeshed_patch::{Patch, all_patches, all_post_patches, apply_edits, pep695};
+use by_typeshed_patch::{
+    Patch, all_patches, all_post_patches, apply_edits, missing_text, pep695, stub_paths,
+    syntax_errors,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -75,23 +82,20 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    let stubs = stub_paths(&root).context("listing the stubs")?;
+    reject_syntax_errors(&stubs)?;
+
     // the conversion reads one module at a time, and has to know which of the names a
     // module imports are another module's typevars. read them all before any file is
     // rewritten
     let index = if skip_conversion {
         pep695::TypeVarIndex::default()
     } else {
-        typevar_index(&root)?
+        typevar_index(&root, &stubs)?
     };
 
     let mut patched = 0_usize;
-    let mut visited = 0_usize;
-    for entry in WalkDir::new(&root).into_iter().filter_map(Result::ok) {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "byi") {
-            continue;
-        }
-        visited += 1;
+    for path in &stubs {
         let rel = path.strip_prefix(&root).unwrap_or(path);
         if apply_patches_to_file(path, rel, &patches, &post_patches, skip_conversion, &index)
             .with_context(|| format!("applying patches to {}", path.display()))?
@@ -99,18 +103,46 @@ fn run() -> Result<()> {
             patched += 1;
         }
     }
-    eprintln!("visited {visited} file(s); patched {patched}");
+    eprintln!("visited {} file(s); patched {patched}", stubs.len());
+
+    // some patches only match what a later one wrote on the pass before, so nothing can be
+    // called missing until a pass has nothing left to do. without the conversion the finished
+    // form is never reached
+    if patched == 0 && !skip_conversion {
+        let mut missing = missing_text(&root, &patches);
+        missing.extend(missing_text(&root, &post_patches));
+        if !missing.is_empty() {
+            bail!(
+                "{} replacement(s) are missing from the finished stubs:\n{}",
+                missing.len(),
+                missing.join("\n")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// refuse a tree with a stub that does not parse
+fn reject_syntax_errors(stubs: &[PathBuf]) -> Result<()> {
+    let mut errors = Vec::new();
+    for path in stubs {
+        let source = fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
+        errors.extend(syntax_errors(path, &source));
+    }
+    if !errors.is_empty() {
+        bail!(
+            "{} syntax error(s) in the stubs:\n{}",
+            errors.len(),
+            errors.join("\n")
+        );
+    }
     Ok(())
 }
 
 /// the legacy typevars every module under `root` declares, keyed by its dotted name
-fn typevar_index(root: &Path) -> Result<pep695::TypeVarIndex> {
+fn typevar_index(root: &Path, stubs: &[PathBuf]) -> Result<pep695::TypeVarIndex> {
     let mut index = pep695::TypeVarIndex::default();
-    for entry in WalkDir::new(root).into_iter().filter_map(Result::ok) {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "byi") {
-            continue;
-        }
+    for path in stubs {
         let rel = path.strip_prefix(root).unwrap_or(path).with_extension("");
         let mut components: Vec<String> = rel
             .components()
@@ -137,11 +169,6 @@ fn apply_patches_to_file(
     let original = fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
 
     // pass 1: registered semantic patches over the legacy form
-    //
-    // soft errors retained on `parsed.errors()`; we don't gate on them — the
-    // basedpython parser accepts patterns (decorator + modifier chain) that
-    // the standalone parser still flags. real parse failures are caught by
-    // `cargo nextest run` downstream
     let parsed = parse_unchecked_source(&original, PySourceType::BasedPythonStub);
     let mut edits = Vec::new();
     for patch in patches {

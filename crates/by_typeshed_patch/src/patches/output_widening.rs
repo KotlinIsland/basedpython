@@ -33,7 +33,7 @@ use ruff_python_ast::{Expr, ModModule, Stmt, StmtClassDef, StmtFunctionDef, Type
 use ruff_python_parser::Parsed;
 use ruff_text_size::Ranged;
 
-use crate::{Edit, Patch, module_qualname};
+use crate::{Edit, Expected, Patch, module_qualname};
 
 /// module that owns the container definitions we widen
 const MODULE: &str = "builtins";
@@ -80,6 +80,21 @@ impl Patch for OutputWidening {
             edits.push(import);
         }
         edits
+    }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [
+            ("builtins", "list", "def copy[WidenElement = Never](self) -> list[Element | WidenElement]"),
+            ("builtins", "set", "def copy[WidenElement = Never](self) -> set[Element | WidenElement]"),
+            ("builtins", "dict", "def copy[WidenKey = Never, WidenValue = Never](self) -> dict[Key | WidenKey, Value | WidenValue]"),
+        ]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
     }
 }
 

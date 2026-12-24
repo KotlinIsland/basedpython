@@ -31,7 +31,7 @@ use ruff_python_ast::{Expr, ModModule, Parameters, Stmt, StmtClassDef};
 use ruff_python_parser::Parsed;
 use ruff_text_size::Ranged;
 
-use crate::{Edit, Patch};
+use crate::{Edit, Expected, Patch};
 
 /// stale upstream comments that describe the old (contravariant `Container[Any]`)
 /// model; the `Overlapping` rewrite makes them wrong, so they are removed
@@ -75,6 +75,65 @@ impl Patch for ContainerMembershipOverlapping {
             Some("builtins") => rewrite_builtins(parsed),
             _ => Vec::new(),
         }
+    }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [
+            ("_collections_abc", "Container", "[out Element]"),
+            ("_collections_abc", "Container", "Overlapping[Element]"),
+            ("_collections_abc", "Collection", "Container[Element]"),
+            ("_collections_abc", "Sequence", "Overlapping[Element]"),
+            ("_collections_abc", "AbstractSet", "Overlapping[Element]"),
+            ("_collections_abc", "KeysView", "Overlapping[Key]"),
+            ("_collections_abc", "ValuesView", "Overlapping[Value]"),
+            (
+                "_collections_abc",
+                "ItemsView",
+                "Overlapping[tuple[Key, Value]]",
+            ),
+            (
+                "_collections_abc",
+                "Mapping",
+                "def __contains__(self, key: Overlapping[Key], /)",
+            ),
+            (
+                "_collections_abc",
+                "Mapping",
+                "def __getitem__(self, key: Overlapping[Key], /)",
+            ),
+            (
+                "_collections_abc",
+                "Mapping",
+                "def get(self, key: Overlapping[Key], /)",
+            ),
+            ("builtins", "tuple", "Overlapping[Element]"),
+            ("builtins", "list", "Overlapping[Element]"),
+            ("builtins", "set", "Overlapping[Element]"),
+            ("builtins", "frozenset", "Overlapping[Element]"),
+            (
+                "builtins",
+                "dict",
+                "def __getitem__(self, key: Overlapping[Key], /)",
+            ),
+            ("builtins", "dict", "def get(self, key: Overlapping[Key],"),
+            (
+                "builtins",
+                "frozendict",
+                "def __getitem__(self, key: Overlapping[Key], /)",
+            ),
+            (
+                "builtins",
+                "frozendict",
+                "def get(self, key: Overlapping[Key],",
+            ),
+        ]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
     }
 }
 

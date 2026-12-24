@@ -18,7 +18,7 @@ use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, walk_expr, walk
 use ruff_python_ast::{Expr, ModModule, Stmt};
 use ruff_python_parser::Parsed;
 
-use crate::{Edit, Patch};
+use crate::{Edit, Expected, Patch};
 
 /// module that owns the canonical `Mapping` definition
 const MODULE: &str = "typing";
@@ -59,6 +59,21 @@ impl Patch for MappingKeyCovariance {
                 replacement: COVARIANT_KEY.to_string(),
             })
             .collect()
+    }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [(
+            "_collections_abc",
+            "Mapping",
+            "[out Key, out Value](Collection[Key])",
+        )]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
     }
 }
 

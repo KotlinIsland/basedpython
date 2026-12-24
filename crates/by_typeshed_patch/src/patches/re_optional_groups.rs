@@ -23,7 +23,7 @@ use ruff_python_ast::{Expr, ModModule, Stmt, StmtImportFrom};
 use ruff_python_parser::Parsed;
 use ruff_text_size::Ranged;
 
-use crate::{Edit, Patch};
+use crate::{Edit, Expected, Patch};
 
 /// the only module whose `MaybeNone`s are all capture groups
 const MODULE: &str = "re";
@@ -62,6 +62,30 @@ impl Patch for ReOptionalGroups {
             replacement: "None".to_string(),
         }));
         edits
+    }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [
+            (
+                "re",
+                "Match",
+                "def group(self, group: str | int, /) -> AnyStr | None",
+            ),
+            (
+                "re",
+                "Match",
+                "def groupdict(self) -> dict[str, AnyStr | None]",
+            ),
+            ("re", "Pattern", "-> list[AnyStr | None]"),
+            ("re", "split", "-> list[str?]"),
+        ]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
     }
 }
 

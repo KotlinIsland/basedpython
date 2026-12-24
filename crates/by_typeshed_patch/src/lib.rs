@@ -13,11 +13,13 @@
 pub mod patches;
 pub mod pep695;
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use ruff_python_ast::ModModule;
-use ruff_python_parser::Parsed;
-use ruff_text_size::TextRange;
+use ruff_python_ast::{ModModule, PySourceType, Stmt};
+use ruff_python_parser::{Parsed, parse_unchecked_source};
+use ruff_text_size::{Ranged, TextRange};
+use walkdir::WalkDir;
 
 /// a single semantic adjustment applied to one or more typeshed modules
 pub trait Patch {
@@ -33,6 +35,110 @@ pub trait Patch {
     /// `module_path` (relative to the typeshed `stdlib/` root). empty vec
     /// means no-op for this file
     fn rewrite(&self, module_path: &Path, parsed: &Parsed<ModModule>, source: &str) -> Vec<Edit>;
+
+    /// what this patch leaves in the finished stubs, which upstream does not write itself
+    ///
+    /// `rewrite` cannot tell a stub it has already patched from one upstream has reworded
+    /// out of its reach: both give no edits. a patch aimed at particular declarations lists
+    /// what they become here, and [`missing_text`] reports whatever is not there once no
+    /// patch has an edit left to make
+    ///
+    /// the `override` modifiers are written after that, so the text must not include one
+    fn expected_text(&self) -> Vec<Expected> {
+        Vec::new()
+    }
+}
+
+/// text a patch writes inside one declaration of the finished stubs
+#[derive(Debug, Clone, Copy)]
+pub struct Expected {
+    /// the dotted name of the module the declaration is in
+    module: &'static str,
+    /// the module-level class or function whose source holds the text. several classes are
+    /// patched into the same text, so each has to be looked at on its own
+    declaration: &'static str,
+    text: &'static str,
+}
+
+/// every [`Patch::expected_text`] the stubs below `root` do not contain, described for a
+/// person to act on. it is only meaningful once the patches have reached a fixed point
+pub fn missing_text(root: &Path, patches: &[Box<dyn Patch>]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for patch in patches {
+        for Expected {
+            module,
+            declaration,
+            text,
+        } in patch.expected_text()
+        {
+            let relative = module.replace('.', "/");
+            let source = [
+                format!("{relative}.byi"),
+                format!("{relative}/__init__.byi"),
+            ]
+            .iter()
+            .find_map(|candidate| fs::read_to_string(root.join(candidate)).ok());
+            let found = source.is_some_and(|source| {
+                let parsed = parse_unchecked_source(&source, PySourceType::BasedPythonStub);
+                declares_text(&parsed.syntax().body, declaration, text, &source)
+            });
+            if !found {
+                missing.push(format!(
+                    "`{}` expects `{module}.{declaration}` to contain `{text}`",
+                    patch.name()
+                ));
+            }
+        }
+    }
+    missing
+}
+
+/// whether a class or function called `name` contains `text`, looking inside the version
+/// guards of `body`
+fn declares_text(body: &[Stmt], name: &str, text: &str, source: &str) -> bool {
+    body.iter().any(|stmt| match stmt {
+        Stmt::ClassDef(class) if class.name.as_str() == name => {
+            source[class.range()].contains(text)
+        }
+        Stmt::FunctionDef(function) if function.name.as_str() == name => {
+            source[function.range()].contains(text)
+        }
+        Stmt::If(node) => {
+            declares_text(&node.body, name, text, source)
+                || node
+                    .elif_else_clauses
+                    .iter()
+                    .any(|clause| declares_text(&clause.body, name, text, source))
+        }
+        _ => false,
+    })
+}
+
+/// the path of every stub below `root`
+pub fn stub_paths(root: &Path) -> walkdir::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in WalkDir::new(root) {
+        let path = entry?.into_path();
+        if path.extension().is_some_and(|extension| extension == "byi") {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+/// every syntax error in `source`, the stub at `path`, with the line it is on. a patch reads
+/// whatever the parser recovered, so it would skip the declarations around the error, or
+/// rewrite them wrongly
+pub fn syntax_errors(path: &Path, source: &str) -> Vec<String> {
+    parse_unchecked_source(source, PySourceType::BasedPythonStub)
+        .errors()
+        .iter()
+        .map(|error| {
+            let before = &source[..error.location.start().to_usize()];
+            let line = before.matches('\n').count() + 1;
+            format!("{}:{line}: {}", path.display(), error.error)
+        })
+        .collect()
 }
 
 /// minimal text edit. (start, end, replacement). end is exclusive
@@ -251,6 +357,52 @@ mod tests {
             },
         ];
         assert_eq!(apply_edits(src, edits), "HI THERE");
+    }
+
+    #[test]
+    fn the_committed_stubs_carry_every_patch() {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ty_vendored/vendor/typeshed/stdlib");
+        for patches in [all_patches(&root), all_post_patches(&root)] {
+            let missing = missing_text(&root, &patches);
+            assert!(missing.is_empty(), "{}", missing.join("\n"));
+        }
+    }
+
+    #[test]
+    fn missing_text_looks_in_the_declaration_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let patches: Vec<Box<dyn Patch>> = vec![Box::new(patches::functools_cache::FunctoolsCache)];
+        let expected = patches[0].expected_text();
+        let missing_from = |source: &str| {
+            fs::write(root.path().join("functools.byi"), source).unwrap();
+            missing_text(root.path(), &patches)
+        };
+
+        // no stub at all, and a stub with none of the text
+        assert_eq!(missing_text(root.path(), &patches).len(), expected.len());
+        assert_eq!(missing_from("class Other: ...\n").len(), expected.len());
+
+        // `cache`'s text counts for `cache`, wherever a version guard puts it, and not when
+        // another function has it
+        let signature = "(user_function: Fn, /) -> _lru_cache_wrapper[Fn]: ...";
+        let named =
+            |name: &str| format!("if True:\n    def {name}[Fn: (...) -> object]{signature}\n");
+        assert_eq!(missing_from(&named("cache")).len(), expected.len() - 1);
+        let missing = missing_from(&named("other"));
+        assert!(
+            missing.iter().any(|line| line
+                .starts_with("`functools-cache` expects `functools.cache` to contain `def cache[")),
+            "{missing:?}"
+        );
+    }
+
+    #[test]
+    fn syntax_errors_say_where() {
+        let path = Path::new("m.byi");
+        assert!(syntax_errors(path, "x: int\ny: Callable[[(int) -> str], str]\n").is_empty());
+        let errors = syntax_errors(path, "x: int\ny: = 1\n");
+        assert!(errors[0].starts_with("m.byi:2: "), "{errors:?}");
     }
 
     #[test]

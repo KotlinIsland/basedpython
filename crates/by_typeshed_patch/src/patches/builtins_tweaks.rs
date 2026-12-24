@@ -19,7 +19,7 @@ use ruff_python_ast::{Expr, ModModule, Parameter, Stmt, StmtClassDef, TypeParam}
 use ruff_python_parser::Parsed;
 use ruff_text_size::{Ranged, TextRange};
 
-use crate::{Edit, Patch};
+use crate::{Edit, Expected, Patch};
 
 fn in_builtins(module_path: &Path) -> bool {
     crate::module_qualname(module_path).as_deref() == Some("builtins")
@@ -94,6 +94,20 @@ impl Patch for FrozendictCovariant {
         });
         edits
     }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [
+            ("builtins", "frozendict", "frozendict[out Key"),
+            ("builtins", "frozendict", ", out Value]"),
+        ]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -148,6 +162,21 @@ impl Patch for TypeDictProxyCovariant {
             }
         });
         edits
+    }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [(
+            "builtins",
+            "type",
+            "final let __dict__: types.MappingProxyType[str, out dynamic]",
+        )]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
     }
 }
 
@@ -278,6 +307,22 @@ impl Patch for HashableKeyBound {
         });
         edits
     }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [
+            ("builtins", "dict", "Key: Hashable"),
+            ("builtins", "set", "Element: Hashable"),
+            ("builtins", "frozendict", "Key: Hashable"),
+            ("builtins", "frozenset", "Element: Hashable"),
+        ]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
+    }
 }
 
 /// Mark the parameters of the builtins that provably cannot retain their
@@ -374,6 +419,17 @@ impl Patch for BorrowingBuiltins {
         });
         edits
     }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        BORROWED
+            .iter()
+            .map(|(declaration, _)| Expected {
+                module: "builtins",
+                declaration,
+                text: "(local ",
+            })
+            .collect()
+    }
 }
 
 /// whether the parameter's name is already preceded by the `local` keyword —
@@ -454,6 +510,21 @@ impl Patch for ObjectFormatSpec {
             }
         });
         edits
+    }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [(
+            "builtins",
+            "object",
+            r#"def __format__(self, format_spec: "", /) -> str"#,
+        )]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
     }
 }
 
@@ -574,6 +645,28 @@ impl Patch for GenericRange {
             }
         });
         edits
+    }
+
+    fn expected_text(&self) -> Vec<Expected> {
+        [
+            (
+                "builtins",
+                "range",
+                "range[out Element: int = int](Sequence[Element])",
+            ),
+            ("builtins", "range", "__class_getitem__: ClassVar[Never]"),
+            ("builtins", "range", "-> range[int]"),
+            ("builtins", "range", "-> Iterator[Element]"),
+            ("builtins", "range", "-> Element"),
+            ("builtins", "range", "-> range[Element]"),
+        ]
+        .into_iter()
+        .map(|(module, declaration, text)| Expected {
+            module,
+            declaration,
+            text,
+        })
+        .collect()
     }
 }
 

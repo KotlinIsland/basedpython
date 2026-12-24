@@ -8994,7 +8994,15 @@ impl<'src> Parser<'src> {
     /// If the parser isn't positioned at a `[` token.
     ///
     /// See: <https://docs.python.org/3/reference/compound_stmts.html#type-parameter-lists>
-    pub(super) fn parse_type_params(&mut self) -> ast::TypeParams {
+    fn parse_type_params(&mut self) -> ast::TypeParams {
+        self.parse_type_params_with_closing().0
+    }
+
+    /// basedpython: [`Self::parse_type_params`], with whether the list's closing `]` was there.
+    ///
+    /// Recovery ends a malformed list at the first token that can start something else, so a
+    /// caller that only suspects a type-parameter list needs to know whether it saw a whole one.
+    pub(super) fn parse_type_params_with_closing(&mut self) -> (ast::TypeParams, bool) {
         let start = self.node_start();
         self.bump(TokenKind::Lsqb);
 
@@ -9070,14 +9078,15 @@ impl<'src> Parser<'src> {
 
         self.validate_type_param_separators(&type_params, &mut separators, slash_range, star_range);
 
-        self.expect(TokenKind::Rsqb);
+        let is_closed = self.expect(TokenKind::Rsqb);
 
-        ast::TypeParams {
+        let type_params = ast::TypeParams {
             range: self.node_range(start),
             type_params,
             node_index: AtomicNodeIndex::NONE,
             separators,
-        }
+        };
+        (type_params, is_closed)
     }
 
     /// basedpython: reject separator placements a value parameter list would also reject.

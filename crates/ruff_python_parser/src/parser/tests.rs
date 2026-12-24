@@ -1573,6 +1573,52 @@ fn basedpython_list_type_argument_is_not_a_generic_callable_type() {
 }
 
 #[test]
+fn basedpython_callable_type_in_a_list_is_an_element() {
+    // the `(...) ->` is an element of the list, not what follows a type-parameter list
+    for (source, callables) in [
+        ("f: Callable[[(int) -> str], str]", &[true][..]),
+        ("f: Callable[[(...) -> int], str]", &[true]),
+        ("f: Callable[[int, (int) -> str], str]", &[false, true]),
+        (
+            "f: Callable[[list[int], (int) -> str], str]",
+            &[false, true],
+        ),
+        (
+            "f: Callable[[(int) -> str, int], (int) -> str]",
+            &[true, false],
+        ),
+        (
+            "f: Callable[[\n    int,\n    (int) -> str,\n], str]",
+            &[false, true],
+        ),
+        (
+            "f: Callable[[[T](t: T) -> T, (int) -> str], str]",
+            &[true, true],
+        ),
+    ] {
+        let parsed = parse_basedpython_module(source);
+        let [Stmt::AnnAssign(assign)] = parsed.syntax().body.as_slice() else {
+            panic!("expected a single AnnAssign for `{source}`");
+        };
+        let Expr::Subscript(subscript) = assign.annotation.as_ref() else {
+            panic!("expected a subscript for `{source}`");
+        };
+        let Expr::Tuple(arguments) = subscript.slice.as_ref() else {
+            panic!("expected two type arguments for `{source}`");
+        };
+        let [Expr::List(parameters), _] = arguments.elts.as_slice() else {
+            panic!("expected a parameter list for `{source}`");
+        };
+        let found: Vec<bool> = parameters
+            .elts
+            .iter()
+            .map(Expr::is_callable_type_expr)
+            .collect();
+        assert_eq!(found, callables, "elements of `{source}`");
+    }
+}
+
+#[test]
 fn basedpython_generic_callable_type_is_not_parsed_in_py() {
     // python has no generic callable type, so the list is a list display there
     let parsed = crate::Parser::new("f: [T](t: T) -> T", ParseOptions::from(Mode::Module))
