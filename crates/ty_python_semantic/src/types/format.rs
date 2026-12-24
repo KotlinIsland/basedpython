@@ -91,12 +91,10 @@ pub fn spec_language<'db>(
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
 ) -> Option<SpecLanguage> {
-    let owner = owner_of(
-        db,
-        env,
-        ty.erase_restriction(db).nominal_class(db, env)?,
-        "__format__",
-    )?;
+    let owner = ty
+        .erase_restriction(db)
+        .nominal_class(db, env)?
+        .defining_class(db, env, "__format__")?;
     let literal = owner.class_literal(db);
     if is_named(db, literal, STRFTIME_OWNERS) {
         return Some(SpecLanguage::Strftime);
@@ -125,19 +123,6 @@ pub fn format_target<'db>(
         SpecLanguage::MiniLanguage(target) => Some(target),
         SpecLanguage::Strftime => None,
     }
-}
-
-/// the class in `class`'s MRO that defines `name` itself
-fn owner_of<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    class: ClassType<'db>,
-    name: &str,
-) -> Option<ClassType<'db>> {
-    class
-        .iter_mro(db)
-        .filter_map(ClassBase::into_class)
-        .find(|base| !base.own_class_member(db, env, None, name).is_undefined())
 }
 
 /// the format spec written in a replacement field
@@ -418,7 +403,7 @@ fn inherits_object_format<'db>(
     ty: Type<'db>,
 ) -> bool {
     ty.nominal_class(db, env)
-        .and_then(|class| owner_of(db, env, class, "__format__"))
+        .and_then(|class| class.defining_class(db, env, "__format__"))
         .is_some_and(|owner| owner.class_literal(db).known(db) == Some(KnownClass::Object))
 }
 

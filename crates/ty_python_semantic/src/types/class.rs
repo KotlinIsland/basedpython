@@ -1629,6 +1629,18 @@ impl<'db> ClassType<'db> {
         }
     }
 
+    /// basedpython: the class in this class's MRO that defines `name` itself
+    pub(super) fn defining_class(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        name: &str,
+    ) -> Option<ClassType<'db>> {
+        self.iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .find(|base| !base.own_class_member(db, env, None, name).is_undefined())
+    }
+
     /// Iterate over the [method resolution order] ("MRO") of the class.
     ///
     /// If the MRO could not be accurately resolved, this method falls back to iterating

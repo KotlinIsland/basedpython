@@ -1182,9 +1182,13 @@ fn stage_by_typed_markers(
     // written whether or not the `.by` sources went with it: the precedence claim
     // is vacuous without them — nothing to prefer — but the export declaration is
     // not, and a python-only build still has dependencies it hands out on purpose
-    // and how the `.by` sources were lowered, which a project reading them can't otherwise
-    // know
-    let marker = ty_module_resolver::Marker::render(&exported, analysis.compatibility);
+    // and how the `.by` sources were lowered and the exit methods annotated, which a project
+    // reading them can't otherwise know
+    let marker = ty_module_resolver::Marker::render(
+        &exported,
+        analysis.compatibility,
+        analysis.truthy_exit_suppression,
+    );
 
     let packages = staged_packages(db, staging, roots, root);
     for directory in marked_directories(staging, &packages) {

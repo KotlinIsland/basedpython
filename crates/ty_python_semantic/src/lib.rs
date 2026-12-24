@@ -408,6 +408,15 @@ pub struct AnalysisSettings {
     /// file can swallow what its body raises.
     pub python_exception_tracking: bool,
 
+    /// Whether a context manager's exit method swallows an exception wherever its return type may
+    /// be truthy, as it does at runtime.
+    ///
+    /// When this is disabled, the typing specification's rule applies: only an exit method
+    /// returning exactly `bool` or `Literal[True]` can swallow, so one returning `bool | None` is
+    /// taken to swallow nothing. The setting is that of the code declaring the exit method, not
+    /// the code using the manager.
+    pub truthy_exit_suppression: bool,
+
     /// Classes whose values do not count as a distinct member of an overlapping condition.
     ///
     /// Entries are qualified class names (`decimal.Decimal`); a class in `builtins` may also be
@@ -533,6 +542,7 @@ impl AnalysisSettings {
             lexical_return_callable_typevars: false,
             lexical_return_callable_typevars_in_typeshed: false,
             python_exception_tracking: basedpython,
+            truthy_exit_suppression: basedpython,
             overlapping_condition_exempt_types: Box::default(),
             overlapping_condition_assume_truthy_instances: false,
             implicit_object_repr_exempt_types: Box::default(),

@@ -2878,8 +2878,8 @@ fn context_manager_suppresses_in<'db>(
 /// What a context manager may swallow of an exception raised in its `with` body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 enum ManagerSwallows<'db> {
-    /// whether it may swallow anything at all, read off its exit method's return type under the
-    /// typing specification's rule
+    /// whether it may swallow anything at all, read off its exit method's return type (see
+    /// [`Type::exception_suppression`])
     Anything(bool),
     /// basedpython: the exceptions it may swallow, where exceptions are tracked
     Exceptions(Type<'db>),

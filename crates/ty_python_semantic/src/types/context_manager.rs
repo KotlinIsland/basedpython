@@ -3,23 +3,156 @@ use crate::ProgramEnvironment;
 use crate::{
     FxOrderSet, Program,
     types::{
-        Bindings, CallArguments, CallDunderError, KnownClass, MemberLookupPolicy, Type,
+        Bindings, CallArguments, CallDunderError, ClassType, KnownClass, MemberLookupPolicy, Type,
         TypeContext, call::CallErrorKind, context::InferContext,
         diagnostic::INVALID_CONTEXT_MANAGER,
     },
 };
 use ruff_python_ast as ast;
-use ty_python_core::EvaluationMode;
+use ty_module_resolver::{SearchPath, built_marker, file_to_module};
+use ty_python_core::{EvaluationMode, ProgramFile, Truthiness};
+
+/// What a context manager does with an exception raised inside its suite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+pub(crate) enum ExceptionSuppression {
+    /// Every exception is suppressed.
+    Always,
+    /// An exception may be suppressed, or may escape.
+    Possible,
+    /// Every exception escapes.
+    Never,
+    /// Nothing is known about what the exit method returns.
+    Unknown,
+}
+
+impl ExceptionSuppression {
+    /// What is done with an exception that either of two exit methods may be handed.
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Always, Self::Always) => Self::Always,
+            (Self::Never, Self::Never) => Self::Never,
+            (Self::Unknown, Self::Unknown | Self::Never) | (Self::Never, Self::Unknown) => {
+                Self::Unknown
+            }
+            _ => Self::Possible,
+        }
+    }
+}
+
+/// What an exit method declared in `declared_in` and returning `result` does with the exception it
+/// is handed.
+fn exit_result_suppression<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    declared_in: Option<ProgramFile<'db>>,
+    result: Type<'db>,
+) -> ExceptionSuppression {
+    if result.is_dynamic() {
+        return ExceptionSuppression::Unknown;
+    }
+    match result.bool(db, env) {
+        Truthiness::AlwaysTrue
+            if result.is_equivalent_to(db, env, Type::bool_literal(true))
+                || reads_exits_by_truthiness(db, declared_in) =>
+        {
+            ExceptionSuppression::Always
+        }
+        Truthiness::Ambiguous
+            if result.is_equivalent_to(db, env, KnownClass::Bool.to_instance(db, env))
+                || reads_exits_by_truthiness(db, declared_in) =>
+        {
+            ExceptionSuppression::Possible
+        }
+        // an exit method that never returns raises something of its own instead, so the code
+        // after the `with` statement isn't reached
+        Truthiness::AlwaysTrue
+        | Truthiness::Ambiguous
+        | Truthiness::AlwaysFalse
+        | Truthiness::Uninhabited => ExceptionSuppression::Never,
+    }
+}
+
+/// Whether the return type of an exit method declared in `declared_in` is read by its truthiness
+/// rather than by the typing specification's rule, which `analysis.truthy-exit-suppression`
+/// decides for the code that declares it.
+///
+/// Code outside the project is written to the specification's rule unless it says otherwise: a
+/// distribution built with the setting records it in its `by.typed`.
+fn reads_exits_by_truthiness(db: &dyn Db, declared_in: Option<ProgramFile<'_>>) -> bool {
+    let Some(declared_in) = declared_in else {
+        return false;
+    };
+    let file = declared_in.file(db);
+    if file.path(db).is_vendored_path() {
+        return false;
+    }
+    let search_path =
+        file_to_module(db, declared_in.resolver_file(db)).and_then(|module| module.search_path(db));
+    // the project's own source can be reached through an editable install of the project, and can
+    // hold a `by.typed` of its own, but it is still the project's
+    let in_project = file.path(db).as_system_path().is_none_or(|path| {
+        db.project_root().is_none_or(|root| path.starts_with(root))
+            && !search_path.is_some_and(SearchPath::is_site_packages)
+    }) && db.is_project_source(file);
+    if !in_project {
+        if let Some(marker) = built_marker(db, declared_in.resolver_file(db)) {
+            return marker.truthy_exit_suppression();
+        }
+        // a file no import reaches is one the project checks itself
+        if !search_path.is_none_or(SearchPath::is_first_party) {
+            return false;
+        }
+    }
+    db.analysis_settings(file).truthy_exit_suppression
+}
+
+/// The class that declares `method` for a value of type `manager`, which may be narrowed to an
+/// intersection or known to be exactly an instance of its class.
+fn class_declaring<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    manager: Type<'db>,
+    method: &str,
+) -> Option<ClassType<'db>> {
+    match manager.erase_restriction(db).resolve_type_alias(db) {
+        Type::Intersection(intersection) => intersection
+            .positive(db)
+            .iter()
+            .find_map(|&element| class_declaring(db, env, element, method)),
+        manager => manager
+            .nominal_class(db, env)?
+            .defining_class(db, env, method),
+    }
+}
 
 impl<'db> Type<'db> {
     /// Returns whether this context manager can suppress an exception raised inside its suite.
     ///
-    /// Following the [typing specification], only exit methods returning exactly `bool` or
-    /// `Literal[True]` are considered suppressing; `bool | None` and `Any` are not. This
+    /// See [`Self::exception_suppression`]. A manager nothing is known about is taken not to.
+    pub(crate) fn can_suppress_exceptions(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        mode: EvaluationMode,
+    ) -> bool {
+        match self.exception_suppression(db, env, mode) {
+            ExceptionSuppression::Always | ExceptionSuppression::Possible => true,
+            ExceptionSuppression::Never | ExceptionSuppression::Unknown => false,
+        }
+    }
+
+    /// Returns whether this context manager suppresses an exception raised inside its suite, going
+    /// by the return type of its exit method.
+    ///
+    /// basedpython: an exit method suppresses the exception when it returns something truthy, and
+    /// that is how its return type is read where [`reads_exits_by_truthiness`] holds.
+    ///
+    /// Elsewhere this follows the [typing specification]: only exit methods returning exactly
+    /// `bool` or `Literal[True]` are considered suppressing; `bool | None` and `Any` are not. This
     /// intentionally differs from runtime truthiness: non-suppressing context managers are
     /// commonly annotated as returning `bool | None`, so treating every potentially truthy return
     /// type as suppressing would incorrectly preserve exception paths for ordinary managers.
-    /// Asynchronous exit results are awaited before applying this rule.
+    /// Asynchronous exit results are awaited before applying either rule.
     ///
     /// [typing specification]: https://typing.python.org/en/latest/spec/exceptions.html#context-managers
     ///
@@ -59,28 +192,30 @@ impl<'db> Type<'db> {
     ///     value = int("invalid")
     /// reveal_type(value)  # int | None
     /// ```
-    pub(crate) fn can_suppress_exceptions(
+    pub(crate) fn exception_suppression(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         mode: EvaluationMode,
-    ) -> bool {
+    ) -> ExceptionSuppression {
         #[salsa::tracked(
             returns(copy),
-            cycle_initial = |_, _, _, _, _, _| false,
+            cycle_initial = |_, _, _, _, _, _| ExceptionSuppression::Never,
             heap_size = ruff_memory_usage::heap_size
         )]
-        fn can_suppress_exceptions_impl<'db>(
+        fn exception_suppression_impl<'db>(
             db: &'db dyn Db,
             program: Program<'db>,
             manager: Type<'db>,
             is_async: bool,
-        ) -> bool {
+        ) -> ExceptionSuppression {
             if let Some(union) = manager.as_union_like(db) {
                 return union
                     .elements(db)
                     .iter()
-                    .any(|&element| can_suppress_exceptions_impl(db, program, element, is_async));
+                    .map(|&element| exception_suppression_impl(db, program, element, is_async))
+                    .reduce(ExceptionSuppression::join)
+                    .unwrap_or(ExceptionSuppression::Never);
             }
 
             let env = ProgramEnvironment::from_program(program);
@@ -96,11 +231,16 @@ impl<'db> Type<'db> {
                 .ignore_possibly_undefined()
                 .and_then(|exit| exit.try_upcast_to_callable(db, &env))
             else {
-                return false;
+                return ExceptionSuppression::Never;
             };
 
             let exception_type = KnownClass::BaseException.to_subclass_of(db, &env);
             let exception_instance = KnownClass::BaseException.to_instance(db, &env);
+            // the class that declares the exit method, since a callable attribute or a property
+            // has no definition of its own
+            let declaring_class = class_declaring(db, &env, manager, method);
+            let mut suppression: Option<ExceptionSuppression> = None;
+            let mut takes_every_exception = false;
             for signature in callables
                 .iter()
                 .flat_map(|callable| callable.signatures(db))
@@ -127,6 +267,18 @@ impl<'db> Type<'db> {
                     continue;
                 }
 
+                takes_every_exception |= [exception_type, exception_instance]
+                    .into_iter()
+                    .enumerate()
+                    .all(|(index, argument)| {
+                        signature
+                            .parameters()
+                            .get_positional(index)
+                            .is_none_or(|parameter| {
+                                argument.is_assignable_to(db, &env, parameter.annotated_type())
+                            })
+                    });
+
                 let return_type = if is_async {
                     let Ok(awaited) = signature.return_ty.try_await(db, &env) else {
                         continue;
@@ -138,26 +290,34 @@ impl<'db> Type<'db> {
 
                 // basedpython: a guard on the exception, `-> value is KeyError`, says what the
                 // exit method swallows in place of its return type
-                if let Some(swallows) =
+                let exit = if let Some(swallows) =
                     crate::types::exceptions::exit_guard_may_swallow(db, &env, signature)
                 {
                     if swallows {
-                        return true;
+                        ExceptionSuppression::Possible
+                    } else {
+                        ExceptionSuppression::Never
                     }
-                    continue;
-                }
-
-                if return_type.is_equivalent_to(db, &env, KnownClass::Bool.to_instance(db, &env))
-                    || return_type.is_equivalent_to(db, &env, Type::bool_literal(true))
-                {
-                    return true;
-                }
+                } else {
+                    let declared_in = declaring_class
+                        .map(|class| class.class_literal(db).program_file(db))
+                        .or_else(|| Some(signature.definition?.program_file(db)));
+                    exit_result_suppression(db, &env, declared_in, return_type)
+                };
+                suppression = Some(suppression.map_or(exit, |suppression| suppression.join(exit)));
             }
 
-            false
+            match suppression {
+                // overloads that leave some exceptions out say nothing about those
+                Some(ExceptionSuppression::Always) if !takes_every_exception => {
+                    ExceptionSuppression::Possible
+                }
+                Some(suppression) => suppression,
+                None => ExceptionSuppression::Never,
+            }
         }
 
-        can_suppress_exceptions_impl(db, env.program(db), self, mode.is_async())
+        exception_suppression_impl(db, env.program(db), self, mode.is_async())
     }
 
     /// Returns the type bound from a context manager with type `self`.

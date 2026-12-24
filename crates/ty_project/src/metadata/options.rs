@@ -3625,6 +3625,45 @@ pub struct AnalysisOptions {
     )]
     pub python_exception_tracking: Option<bool>,
 
+    /// Whether a context manager swallows an exception wherever its exit method's return type may
+    /// be truthy. This is a basedpython feature.
+    ///
+    /// Python swallows the exception in flight when `__exit__` returns something truthy, so a
+    /// return type that is always truthy always swallows, one that is always falsy never does, and
+    /// any other may:
+    ///
+    /// ```python
+    /// class Ignore:
+    ///     def __enter__(self) -> None: ...
+    ///     def __exit__(self, *args: object) -> bool | None:
+    ///         return True
+    ///
+    /// def f():
+    ///     with Ignore():
+    ///         raise ValueError
+    ///     return 1  # reachable, since the manager may swallow the `ValueError`
+    /// ```
+    ///
+    /// When set to `false`, the typing specification's rule applies: only an exit method returning
+    /// exactly `bool` or `Literal[True]` can swallow, and `bool | None` is taken to swallow nothing.
+    ///
+    /// The setting covers the exit methods declared in the project's own files. One declared in a
+    /// dependency follows what the dependency was built with, which its `by.typed` records, and the
+    /// typing specification's rule when it has no such record. The standard library follows the
+    /// typing specification's rule.
+    ///
+    /// Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"true"#,
+        value_type = "bool",
+        example = r#"
+        # Take `-> bool | None` to swallow nothing
+        truthy-exit-suppression = false
+        "#
+    )]
+    pub truthy_exit_suppression: Option<bool>,
+
     /// A list of classes whose values do not count as a distinct member of an
     /// [`overlapping-condition`](rules.md#overlapping-condition).
     ///
@@ -3895,6 +3934,7 @@ impl Combine for AnalysisOptions {
             precise_raising_literal_operations,
             qualified_class_attribute_names,
             python_exception_tracking,
+            truthy_exit_suppression,
             lexical_return_callable_typevars,
             lexical_return_callable_typevars_in_typeshed,
             overlapping_condition_exempt_types,
@@ -3943,6 +3983,8 @@ impl Combine for AnalysisOptions {
             .combine_with(qualified_class_attribute_names);
         self.python_exception_tracking
             .combine_with(python_exception_tracking);
+        self.truthy_exit_suppression
+            .combine_with(truthy_exit_suppression);
         self.lexical_return_callable_typevars
             .combine_with(lexical_return_callable_typevars);
         self.lexical_return_callable_typevars_in_typeshed
@@ -4035,6 +4077,7 @@ impl AnalysisOptions {
             lexical_return_callable_typevars,
             lexical_return_callable_typevars_in_typeshed,
             python_exception_tracking,
+            truthy_exit_suppression,
             overlapping_condition_exempt_types,
             overlapping_condition_assume_truthy_instances,
             implicit_object_repr_exempt_types,
@@ -4079,6 +4122,7 @@ impl AnalysisOptions {
             lexical_return_callable_typevars_in_typeshed:
                 lexical_return_callable_typevars_in_typeshed_default,
             python_exception_tracking: python_exception_tracking_default,
+            truthy_exit_suppression: truthy_exit_suppression_default,
             overlapping_condition_exempt_types: overlapping_condition_exempt_types_default,
             overlapping_condition_assume_truthy_instances:
                 overlapping_condition_assume_truthy_instances_default,
@@ -4163,6 +4207,8 @@ impl AnalysisOptions {
                     .unwrap_or(lexical_return_callable_typevars_in_typeshed_default),
             python_exception_tracking: python_exception_tracking
                 .unwrap_or(python_exception_tracking_default),
+            truthy_exit_suppression: truthy_exit_suppression
+                .unwrap_or(truthy_exit_suppression_default),
             overlapping_condition_exempt_types: overlapping_condition_exempt_types
                 .as_ref()
                 .map(|types| {

@@ -478,6 +478,8 @@ fn mdtest_defaults(preset: TypeCheckingPreset) -> AnalysisSettings {
         // upstream's python tests are about something else, and tracking would move what
         // they see after every `with` statement. a test asks for it in its own section
         python_exception_tracking: false,
+        // the same goes for an exit method returning `bool | None`
+        truthy_exit_suppression: false,
         ..AnalysisSettings::from_preset(preset)
     }
 }
@@ -514,6 +516,7 @@ fn mdtest_analysis_settings(
         lexical_return_callable_typevars_in_typeshed:
             lexical_return_callable_typevars_in_typeshed_default,
         python_exception_tracking: python_exception_tracking_default,
+        truthy_exit_suppression: truthy_exit_suppression_default,
         overlapping_condition_exempt_types: overlapping_condition_exempt_types_default,
         overlapping_condition_assume_truthy_instances:
             overlapping_condition_assume_truthy_instances_default,
@@ -616,6 +619,9 @@ fn mdtest_analysis_settings(
         python_exception_tracking: options
             .python_exception_tracking
             .unwrap_or(python_exception_tracking_default),
+        truthy_exit_suppression: options
+            .truthy_exit_suppression
+            .unwrap_or(truthy_exit_suppression_default),
         overlapping_condition_exempt_types: options
             .overlapping_condition_exempt_types
             .as_deref()

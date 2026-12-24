@@ -23249,7 +23249,7 @@ fn build_writes_what_the_project_exports_into_its_marker() {
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert_eq!(
         fs::read_to_string(dir.path().join("build").join("my_lib").join("by.typed")).unwrap(),
-        "exported-dependencies = [\"numpy\"]\n"
+        "exported-dependencies = [\"numpy\"]\n\n[analysis]\ntruthy-exit-suppression = true\n"
     );
 }
 
@@ -23283,7 +23283,7 @@ fn build_writes_its_lowering_into_its_marker() {
     assert!(output.status.success(), "by build failed:\n{stderr}");
     assert_eq!(
         fs::read_to_string(dir.path().join("build").join("my_lib").join("by.typed")).unwrap(),
-        "[lowering]\ncompatibility = true\n"
+        "[analysis]\ntruthy-exit-suppression = true\n\n[lowering]\ncompatibility = true\n"
     );
 }
 
@@ -23292,6 +23292,12 @@ fn build_writes_its_lowering_into_its_marker() {
 #[test]
 fn build_writes_a_marker_for_a_project_that_exports_nothing() {
     let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"my-lib\"\nversion = \"0.1.0\"\n\
+         \n[tool.basedpython]\ntype-checking-preset = \"ty-compatible\"\n",
+    )
+    .unwrap();
     let package = dir.path().join("my_lib");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("__init__.by"), "").unwrap();

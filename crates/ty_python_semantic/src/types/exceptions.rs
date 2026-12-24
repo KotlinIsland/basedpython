@@ -63,6 +63,7 @@ use crate::place::builtins_symbol;
 use crate::reified::{method_receiver, reified_class_reads, reified_type_param_names};
 use crate::types::ProgramEnvironment;
 use crate::types::context::InferContext;
+use crate::types::context_manager::ExceptionSuppression;
 use crate::types::diagnostic::{
     INVALID_RAISES_CLAUSE, OVERRIDE_RAISE, UNDECLARED_RAISE, UNHANDLED_EXCEPTION,
 };
@@ -213,6 +214,15 @@ impl<'db> ThrownFates<'db> {
         Self {
             suppresses: Type::Never,
             may_suppress: Type::Never,
+        }
+    }
+
+    /// Nothing thrown in escapes.
+    fn suppress_everything(db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Self {
+        let everything = KnownClass::BaseException.to_instance(db, env);
+        Self {
+            suppresses: everything,
+            may_suppress: everything,
         }
     }
 
@@ -391,10 +401,9 @@ fn without_fates<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, set: Type<
 /// statement it manages.
 ///
 /// That is what its exit method's guard on the exception says, when it has one
-/// (see [`exit_guard_fates`]). Otherwise the exit method's return type decides,
-/// under the typing specification's rule: an exit method that can return `True`
-/// may swallow anything, and one that cannot lets everything through. Each member
-/// of a union of managers is read on its own.
+/// (see [`exit_guard_fates`]). Otherwise the exit method's return type decides (see
+/// [`Type::exception_suppression`]). Each member of a union of managers is read on
+/// its own.
 fn manager_fates<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -422,23 +431,20 @@ fn manager_fates<'db>(
     };
     if let Some(exit) = manager_method(db, env, manager, exit)
         && let [signature] = exit.signature(db).overloads.as_slice()
+        && let Some(fates) = exit_guard_fates(db, env, signature, 1)
     {
-        if let Some(fates) = exit_guard_fates(db, env, signature, 1) {
-            // a guard written in terms of a type nothing is known about, as a context
-            // manager built from a generator nothing is known about has, is read at its
-            // safe end
-            return fates.materialized(db, env);
-        }
-        // nor of what an exit method returning something nothing is known about does
-        if signature.return_ty.is_dynamic() {
-            return ThrownFates::unknown(db, env);
-        }
+        // a guard written in terms of a type nothing is known about, as a context
+        // manager built from a generator nothing is known about has, is read at its
+        // safe end
+        return fates.materialized(db, env);
     }
 
-    if manager.can_suppress_exceptions(db, env, mode) {
-        ThrownFates::unknown(db, env)
-    } else {
-        ThrownFates::pass_through()
+    match manager.exception_suppression(db, env, mode) {
+        ExceptionSuppression::Always => ThrownFates::suppress_everything(db, env),
+        ExceptionSuppression::Possible | ExceptionSuppression::Unknown => {
+            ThrownFates::unknown(db, env)
+        }
+        ExceptionSuppression::Never => ThrownFates::pass_through(),
     }
 }
 

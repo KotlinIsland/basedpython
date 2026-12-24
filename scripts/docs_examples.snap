@@ -305,7 +305,7 @@ features/exceptions.md example 7
 features/exceptions.md example 10
   9 error[override-raise]: override def foo(self):
 
-features/exceptions.md example 18
+features/exceptions.md example 19
   1 error[invalid-syntax]: def leaf()⟨ raises TypeError⟩:
   1 error[invalid-syntax]: def leaf()⟨ raises TypeError⟩:
   1 error[invalid-syntax]: def leaf()⟨ raises TypeError⟩:
@@ -320,10 +320,10 @@ features/exceptions.md example 18
   4 error[invalid-syntax]: def caller()⟨ raises TypeError⟩:
   5 error[invalid-syntax]: leaf()
 
-features/exceptions.md example 19
+features/exceptions.md example 20
     not in the output: @_by_raises(ValueError, "f")
 
-features/exceptions.md example 20
+features/exceptions.md example 21
     not in the output: @_by_raises(OSError, "rethrow")
 
 features/export-imports.md example 1

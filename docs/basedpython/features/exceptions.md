@@ -261,8 +261,39 @@ this suppresses a `FileNotFoundError` and nothing else. with `else`, as in
 `FileNotFoundError` and may suppress another `OSError`. the guard is inferred when the method
 has no return type
 
-without a guard, an exit method that can return `True` may suppress anything, and any other
-suppresses nothing
+without a guard, the return type says what an exit method suppresses:
+
+| return type                     | what it suppresses |
+| ------------------------------- | ------------------ |
+| always true, such as `True`     | everything         |
+| always false: `None` or `False` | nothing            |
+| any other: `bool` or `bool?`    | it may, or may not |
+
+```by
+class Ignore:
+    def __enter__(self): ...
+    def __exit__(self, *_: object) -> True:
+        return True
+
+def f() raises Never:
+    with Ignore():
+        raise ValueError
+```
+
+the typing specification has a different rule, because python code often writes `-> bool | None`
+on an exit method that suppresses nothing: only `bool` and `True` can suppress. the standard
+library is read by that rule, and so is a dependency, unless it was built with
+`truthy-exit-suppression` on. so a parameter annotated `AbstractContextManager[None]` suppresses
+nothing. write `AbstractContextManager[None, bool]` when it may
+
+`truthy-exit-suppression` is on under the default
+[type checking preset](../configuration.md#the-preset), and off under `ty-compatible`. to read your
+own project by the typing specification's rule:
+
+```toml
+[tool.basedpython.analysis]
+truthy-exit-suppression = false
+```
 
 `contextlib.suppress` always suppresses the classes written in the call:
 

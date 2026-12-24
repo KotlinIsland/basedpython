@@ -1580,6 +1580,61 @@ Defaults to `true`, and to `false` under the `ty-compatible` type checking prese
 
 ---
 
+### `truthy-exit-suppression`
+
+Whether a context manager swallows an exception wherever its exit method's return type may
+be truthy. This is a basedpython feature.
+
+Python swallows the exception in flight when `__exit__` returns something truthy, so a
+return type that is always truthy always swallows, one that is always falsy never does, and
+any other may:
+
+```python
+class Ignore:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *args: object) -> bool | None:
+        return True
+
+def f():
+    with Ignore():
+        raise ValueError
+    return 1  # reachable, since the manager may swallow the `ValueError`
+```
+
+When set to `false`, the typing specification's rule applies: only an exit method returning
+exactly `bool` or `Literal[True]` can swallow, and `bool | None` is taken to swallow nothing.
+
+The setting covers the exit methods declared in the project's own files. One declared in a
+dependency follows what the dependency was built with, which its `by.typed` records, and the
+typing specification's rule when it has no such record. The standard library follows the
+typing specification's rule.
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.analysis]
+    # Take `-> bool | None` to swallow nothing
+    truthy-exit-suppression = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [analysis]
+    # Take `-> bool | None` to swallow nothing
+    truthy-exit-suppression = false
+    ```
+
+---
+
 ## `build`
 
 ### `exclude`
@@ -4183,6 +4238,67 @@ Defaults to `true`, and to `false` under the `ty-compatible` type checking prese
     [overrides.analysis]
     # Narrow an unspecialized generic class to its `Unknown` specialization
     strict-generic-narrowing = false
+    ```
+
+---
+
+#### `truthy-exit-suppression`
+
+Whether a context manager swallows an exception wherever its exit method's return type may
+be truthy. This is a basedpython feature.
+
+Python swallows the exception in flight when `__exit__` returns something truthy, so a
+return type that is always truthy always swallows, one that is always falsy never does, and
+any other may:
+
+```python
+class Ignore:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *args: object) -> bool | None:
+        return True
+
+def f():
+    with Ignore():
+        raise ValueError
+    return 1  # reachable, since the manager may swallow the `ValueError`
+```
+
+When set to `false`, the typing specification's rule applies: only an exit method returning
+exactly `bool` or `Literal[True]` can swallow, and `bool | None` is taken to swallow nothing.
+
+The setting covers the exit methods declared in the project's own files. One declared in a
+dependency follows what the dependency was built with, which its `by.typed` records, and the
+typing specification's rule when it has no such record. The standard library follows the
+typing specification's rule.
+
+Defaults to `true`, and to `false` under the `ty-compatible` type checking preset.
+
+**Default value**: `true`
+
+**Type**: `bool`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.analysis]
+    # Take `-> bool | None` to swallow nothing
+    truthy-exit-suppression = false
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.analysis]
+    # Take `-> bool | None` to swallow nothing
+    truthy-exit-suppression = false
     ```
 
 ---

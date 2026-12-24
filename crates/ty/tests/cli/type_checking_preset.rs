@@ -40,6 +40,124 @@ fn ty_compatible_disables_basedpython_rules() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A python file's `-> bool | None` exit method may swallow by default, as it may at runtime. Under
+/// `ty-compatible` it swallows nothing, as the typing specification has it
+#[test]
+fn ty_compatible_reads_exit_methods_by_the_typing_specification() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "test.py",
+        r#"
+            from typing import reveal_type
+
+            class Ignore:
+                def __enter__(self): ...
+                def __exit__(self, *_: object) -> bool | None:
+                    return True
+
+            def f():
+                x = 1
+                with Ignore():
+                    raise TypeError
+                reveal_type(x)
+            "#,
+    )?;
+
+    assert_cmd_snapshot!(case.command(), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    info[revealed-type]: Revealed type
+      --> test.py:13:17
+       |
+    13 |     reveal_type(x)
+       |                 ^ `Literal[1]`
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    assert_cmd_snapshot!(case.command().arg("--type-checking-preset").arg("ty-compatible"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    info[revealed-type]: Revealed type
+      --> test.py:13:17
+       |
+    13 |     reveal_type(x)
+       |                 ^ `Never`
+
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
+/// A project's own files follow its own setting even where only its editable install reaches them,
+/// as `py-src` is no importable name, and where they hold a `by.typed` that doesn't mention it
+#[test]
+fn an_editable_install_of_the_project_reads_exit_methods_by_its_setting() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "pyproject.toml",
+            r#"
+            [project]
+            name = "own"
+            version = "0.1.0"
+            requires-python = ">=3.13"
+
+            [tool.ty.environment]
+            python = "env"
+            "#,
+        ),
+        ("env/pyvenv.cfg", "home = ./\nversion = 3.13"),
+        ("env/bin/python", ""),
+        ("py-src/own/by.typed", ""),
+        (
+            "py-src/own/__init__.py",
+            r#"
+            class Ignore:
+                def __enter__(self): ...
+                def __exit__(self, *_: object) -> bool | None:
+                    return True
+            "#,
+        ),
+        (
+            "py-src/own/use.py",
+            r#"
+            from typing import reveal_type
+
+            from own import Ignore
+
+            def f():
+                x = 1
+                with Ignore():
+                    raise TypeError
+                reveal_type(x)
+            "#,
+        ),
+    ])?;
+    let source = case.root().join("py-src");
+    case.write_file(
+        "env/lib/python3.13/site-packages/own.pth",
+        source.to_str().expect("the test directory is utf-8"),
+    )?;
+
+    assert_cmd_snapshot!(case.command().arg("--output-format").arg("concise"), @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    py-src/own/use.py:10:17: info[revealed-type] Revealed type: `Literal[1]`
+    Found 1 diagnostic
+
+    ----- stderr -----
+    ");
+
+    Ok(())
+}
+
 /// The exceptions a python file raises are tracked by default, so a `with` statement knows
 /// what its context manager swallows. Under `ty-compatible` it follows the typing
 /// specification, where `_GeneratorContextManager.__exit__` returning `bool | None` swallows

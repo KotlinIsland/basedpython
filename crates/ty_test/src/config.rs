@@ -339,6 +339,8 @@ pub(crate) struct Analysis {
 
     pub(crate) python_exception_tracking: Option<bool>,
 
+    pub(crate) truthy_exit_suppression: Option<bool>,
+
     pub(crate) overlapping_condition_exempt_types: Option<Vec<String>>,
 
     pub(crate) overlapping_condition_assume_truthy_instances: Option<bool>,

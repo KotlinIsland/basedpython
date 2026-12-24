@@ -257,6 +257,7 @@ Settings: Settings {
         lexical_return_callable_typevars: false,
         lexical_return_callable_typevars_in_typeshed: false,
         python_exception_tracking: true,
+        truthy_exit_suppression: true,
         overlapping_condition_exempt_types: [],
         overlapping_condition_assume_truthy_instances: false,
         implicit_object_repr_exempt_types: [],

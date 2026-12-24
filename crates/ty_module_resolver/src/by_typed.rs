@@ -17,6 +17,10 @@
 //! it ships, which the `.by` a project reads can't say: `lowering.compatibility`
 //! decides whether a `protocol` is a `typing.Protocol`, and the shipped python was
 //! fixed when the distribution was built, whatever the project reading it sets.
+//!
+//! And it says how the distribution's exit methods were annotated: with
+//! `analysis.truthy-exit-suppression`, `-> bool | None` says an exit method may swallow
+//! an exception, where python code at large writes it on one that swallows nothing.
 
 use ruff_db::files::{directory_listing, system_path_to_file};
 use ruff_db::source::source_text;
@@ -43,6 +47,9 @@ pub struct Marker {
     /// whether the distribution was built with `lowering.compatibility`. a marker that doesn't
     /// say was built without it, which is the default
     lowering_compatibility: bool,
+    /// whether the distribution was checked with `analysis.truthy-exit-suppression`. a marker
+    /// that doesn't say leaves its exit methods to the typing specification's rule
+    truthy_exit_suppression: bool,
 }
 
 impl Marker {
@@ -71,18 +78,30 @@ impl Marker {
             .and_then(toml::Value::as_bool)
             .unwrap_or_default();
 
+        let truthy_exit_suppression = table
+            .get("analysis")
+            .and_then(toml::Value::as_table)
+            .and_then(|analysis| analysis.get("truthy-exit-suppression"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or_default();
+
         Self {
             exported_dependencies: exported,
             lowering_compatibility,
+            truthy_exit_suppression,
         }
     }
 
     /// The text of a marker that declares `exported`, and the build's
-    /// `lowering.compatibility` where it was set.
+    /// `lowering.compatibility` and `analysis.truthy-exit-suppression` where they were set.
     ///
     /// This is the other end of `parse`, and the only thing that writes a
     /// `by.typed`'s contents: what a build stages is what a consumer reads back.
-    pub fn render(exported: &[impl AsRef<str>], lowering_compatibility: bool) -> String {
+    pub fn render(
+        exported: &[impl AsRef<str>],
+        lowering_compatibility: bool,
+        truthy_exit_suppression: bool,
+    ) -> String {
         let mut table = toml::Table::new();
         if !exported.is_empty() {
             let names = exported
@@ -99,6 +118,14 @@ impl Marker {
             lowering.insert("compatibility".to_string(), toml::Value::Boolean(true));
             table.insert("lowering".to_string(), toml::Value::Table(lowering));
         }
+        if truthy_exit_suppression {
+            let mut analysis = toml::Table::new();
+            analysis.insert(
+                "truthy-exit-suppression".to_string(),
+                toml::Value::Boolean(true),
+            );
+            table.insert("analysis".to_string(), toml::Value::Table(analysis));
+        }
 
         table.to_string()
     }
@@ -107,6 +134,12 @@ impl Marker {
     /// `lowering.compatibility`.
     pub fn lowering_compatibility(&self) -> bool {
         self.lowering_compatibility
+    }
+
+    /// Whether the distribution's exit methods swallow wherever their return type may be
+    /// truthy, as `analysis.truthy-exit-suppression` has it.
+    pub fn truthy_exit_suppression(&self) -> bool {
+        self.truthy_exit_suppression
     }
 
     /// The dependencies this distribution declares part of its interface.
@@ -124,7 +157,9 @@ impl Marker {
     }
 
     fn is_empty(&self) -> bool {
-        self.exported_dependencies.is_empty() && !self.lowering_compatibility
+        self.exported_dependencies.is_empty()
+            && !self.lowering_compatibility
+            && !self.truthy_exit_suppression
     }
 }
 
@@ -294,7 +329,7 @@ mod tests {
 
     #[test]
     fn what_is_rendered_is_what_is_read_back() {
-        let rendered = Marker::render(&["numpy", "python-dateutil"], true);
+        let rendered = Marker::render(&["numpy", "python-dateutil"], true, true);
         let marker = Marker::parse(&rendered);
 
         assert_eq!(
@@ -305,12 +340,13 @@ mod tests {
             ]
         );
         assert!(marker.lowering_compatibility());
+        assert!(marker.truthy_exit_suppression());
     }
 
     #[test]
     fn a_marker_says_how_its_distribution_was_lowered() {
         let nothing: [&str; 0] = [];
-        assert!(Marker::parse(&Marker::render(&nothing, true)).lowering_compatibility());
+        assert!(Marker::parse(&Marker::render(&nothing, true, false)).lowering_compatibility());
         // a marker that doesn't say was built with the default lowering
         for text in ["", "exported-dependencies = [\"numpy\"]\n", "lowering = 1"] {
             assert!(
@@ -321,11 +357,23 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_says_how_its_exit_methods_are_read() {
+        let nothing: [&str; 0] = [];
+        assert!(Marker::parse(&Marker::render(&nothing, false, true)).truthy_exit_suppression());
+        for text in ["", "[lowering]\ncompatibility = true\n", "analysis = 1"] {
+            assert!(
+                !Marker::parse(text).truthy_exit_suppression(),
+                "`{text}` should leave exit methods to the typing specification",
+            );
+        }
+    }
+
+    #[test]
     fn a_marker_with_nothing_to_declare_is_still_a_marker() {
         // the file's presence is what marks the package, so it is written even
         // when there is nothing to put in it
         let nothing: [&str; 0] = [];
-        assert_eq!(Marker::render(&nothing, false), "");
+        assert_eq!(Marker::render(&nothing, false, false), "");
     }
 
     #[test]
