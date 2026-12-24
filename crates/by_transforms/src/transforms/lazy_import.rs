@@ -40,6 +40,7 @@
 
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_ast::helpers::word_token_ranges;
+use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::source_order::{
     SourceOrderVisitor, walk_interpolated_string_element, walk_t_string,
 };
@@ -48,6 +49,7 @@ use ruff_python_ast::{Stmt, StmtImport, StmtImportFrom};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::collections::{HashMap, HashSet};
 
+use super::own_line::statement_separator;
 #[cfg(doc)]
 use crate::Config;
 
@@ -70,6 +72,7 @@ pub(crate) enum Deferral {
 )]
 pub(crate) struct LazyImport<'src> {
     source: &'src str,
+    tokens: &'src Tokens,
     /// whether the walk is currently in module-level statements. PEP 810's
     /// `lazy` keyword is only valid there
     at_module_level: bool,
@@ -133,6 +136,7 @@ impl<'src> LazyImport<'src> {
     )]
     pub(crate) fn new(
         source: &'src str,
+        tokens: &'src Tokens,
         deferral: Deferral,
         defer_unmarked: bool,
         bind_ty_extensions: bool,
@@ -146,6 +150,7 @@ impl<'src> LazyImport<'src> {
             builtin_float: written.builtin("float"),
             builtin_complex: written.builtin("complex"),
             source,
+            tokens,
             at_module_level: true,
             eager: eager.to_vec(),
             eager_names: eager_names.to_vec(),
@@ -185,15 +190,6 @@ impl<'src> LazyImport<'src> {
     fn insert_lazy_keyword(&mut self, at: TextSize) {
         self.edits
             .push(Fix::safe_edit(Edit::insertion("lazy ".to_owned(), at)));
-    }
-
-    fn line_indent(&self, range: TextRange) -> &str {
-        let stmt_start = usize::from(range.start());
-        let line_start = self.source[..stmt_start]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        &self.source[line_start..stmt_start]
     }
 
     /// a module whose import must stay eager whatever the target version: its
@@ -277,8 +273,7 @@ impl<'src> LazyImport<'src> {
             // becomes `import sys` plus a `_lazy_module("math")` binding
             lines.insert(0, format!("import {}", stays_eager.join(", ")));
         }
-        let indent = self.line_indent(node.range());
-        let separator = format!("\n{indent}");
+        let separator = statement_separator(self.source, self.tokens, node.start());
         self.edits.push(Fix::safe_edit(Edit::range_replacement(
             lines.join(&separator),
             node.range(),
@@ -988,6 +983,25 @@ mod tests {
     #[test]
     fn polyfill_simple_import() {
         check_polyfill_body("import other\n", "other = _lazy_module(\"other\")\n");
+    }
+
+    /// every binding stays in the clause, and nothing ahead of the import is written twice
+    #[test]
+    fn polyfill_import_stays_on_a_line_it_shares() {
+        check_polyfill_body(
+            indoc! {"
+                import sys
+                if sys.platform: import math, json
+                else: import math, json
+                print(1); import math, sys
+            "},
+            indoc! {r#"
+                import sys
+                if sys.platform: math = _lazy_module("math"); json = _lazy_module("json")
+                else: math = _lazy_module("math"); json = _lazy_module("json")
+                print(1); import sys; math = _lazy_module("math")
+            "#},
+        );
     }
 
     #[test]

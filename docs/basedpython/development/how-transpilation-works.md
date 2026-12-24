@@ -202,8 +202,10 @@ nothing, so a module that writes one still gets `@final`
 
 ## the phase-0 database
 
-three pre-passes run before phase 0 and can rewrite the source: erased-union
-reification, context-sensitive name qualification, and enum lowering. phase 0
+four pre-passes run before phase 0 and can rewrite the source: erased-union
+reification, context-sensitive name qualification, enum lowering, and moving a
+statement that lowers to several onto a line of its own (`if c: break x`), so that
+a pass can write them in the block the statement belongs to. phase 0
 re-parses its input and binds `inferred_type` to those exact node identities, so
 its database has to hold the *rewritten* text, not the project file's
 

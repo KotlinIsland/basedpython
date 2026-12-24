@@ -110,6 +110,7 @@ impl AstPass for StatementExpressionPass<'_> {
             claimed_breaks: HashSet::new(),
             tail_statements: HashSet::new(),
             def_names: HashMap::new(),
+            branch_temps: HashMap::new(),
             raises_in_expression: false,
             class_bodies: Vec::new(),
             misplaced: Vec::new(),
@@ -163,6 +164,9 @@ struct Lower<'src> {
     /// the name each anonymous `def` written as a branch's value is defined under: the
     /// temporary of the statement expression it is the value of
     def_names: HashMap<TextRange, String>,
+    /// the temporary each branch's value that is itself restructured is assigned to, by the
+    /// range of the value: the temporary of the statement expression it is the value of
+    branch_temps: HashMap<TextRange, String>,
     /// whether a `raise` was written as a call to the runtime's helper
     raises_in_expression: bool,
     /// for each enclosing class or function body, whether it is a class body
@@ -176,9 +180,9 @@ struct Lower<'src> {
 impl<'ast> Visitor<'ast> for Lower<'_> {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         if let Some(tail) = tail_expression(stmt) {
-            let tail_statements = self.tail_statements.len();
-            self.collect_tail_statements(tail);
-            if self.tail_statements.len() != tail_statements {
+            let tail_statements = tail_statements(tail);
+            if !tail_statements.is_empty() {
+                self.tail_statements.extend(tail_statements);
                 self.lower_statement(stmt, tail);
             }
         }
@@ -211,35 +215,6 @@ impl<'ast> Visitor<'ast> for Lower<'_> {
 }
 
 impl Lower<'_> {
-    /// records the statement expressions in the positions [`Self::emit_value`] writes as
-    /// statements: the value itself, and what the operators that choose between operands choose
-    fn collect_tail_statements(&mut self, expr: &Expr) {
-        match expr {
-            // a trailing lambda block needs no temporary: its value is the call it
-            // stands for, which [`trailing_lambda`] emits in place
-            //
-            // [`trailing_lambda`]: super::trailing_lambda
-            Expr::Statement(statement) if statement.is_trailing_lambda() => {}
-            Expr::Statement(statement) => {
-                self.tail_statements.insert(statement.range);
-            }
-            Expr::BoolOp(bool_op) => {
-                for value in &bool_op.values {
-                    self.collect_tail_statements(value);
-                }
-            }
-            Expr::If(if_expr) => {
-                self.collect_tail_statements(&if_expr.body);
-                self.collect_tail_statements(&if_expr.orelse);
-            }
-            Expr::BinOp(bin_op) if matches!(bin_op.op, Operator::Coalesce) => {
-                self.collect_tail_statements(&bin_op.right);
-            }
-            Expr::Named(named) => self.collect_tail_statements(&named.value),
-            _ => {}
-        }
-    }
-
     /// rewrites a `raise` in the middle of an expression into a call of the runtime's helper,
     /// as one edit over the `raise` that keeps the source of its operands, so that whatever
     /// lowers inside them composes with it and whatever moves the `raise` moves all of it
@@ -304,7 +279,11 @@ impl Lower<'_> {
             {
                 *first = rest.to_string();
             }
-            self.push_prefix(stmt, tail, &temp, &indent, &mut fragments);
+            if let Some(branch) = self.branch_temps.remove(&tail.range()) {
+                fragments.push(Fragment::Lit(format!("\n{indent}{branch} = {temp}")));
+            } else {
+                self.push_prefix(stmt, tail, &temp, &indent, &mut fragments);
+            }
         }
         // a temporary left in a class body would be one of its members
         if self.class_bodies.last() == Some(&true) {
@@ -451,6 +430,13 @@ impl Lower<'_> {
                     if statement.anonymous_function().is_some() =>
                 {
                     self.def_names.insert(statement.range, temp.to_owned());
+                }
+                // `x ?? raise` is computed by several statements, so what is assigned is
+                // the temporary they leave it in, below them
+                StatementExpressionValue::Tail(_, value)
+                    if !value.is_statement_expr() && !tail_statements(value).is_empty() =>
+                {
+                    self.branch_temps.insert(value.range(), temp.to_owned());
                 }
                 StatementExpressionValue::Tail(tail, _) => {
                     // anchored to the statement, not the expression: an
@@ -607,6 +593,45 @@ fn tail_expression(stmt: &Stmt) -> Option<&Expr> {
         Stmt::Expr(expr) => Some(&expr.value),
         _ => None,
     }
+}
+
+/// the ranges of the statement expressions in the positions [`Lower::emit_value`] writes as
+/// statements: the value itself, and what the operators that choose between operands choose
+fn tail_statements(expr: &Expr) -> Vec<TextRange> {
+    fn collect(expr: &Expr, out: &mut Vec<TextRange>) {
+        match expr {
+            // a trailing lambda block needs no temporary: its value is the call it
+            // stands for, which [`trailing_lambda`] emits in place
+            //
+            // [`trailing_lambda`]: super::trailing_lambda
+            Expr::Statement(statement) if statement.is_trailing_lambda() => {}
+            Expr::Statement(statement) => out.push(statement.range),
+            Expr::BoolOp(bool_op) => {
+                for value in &bool_op.values {
+                    collect(value, out);
+                }
+            }
+            Expr::If(if_expr) => {
+                collect(&if_expr.body, out);
+                collect(&if_expr.orelse, out);
+            }
+            Expr::BinOp(bin_op) if matches!(bin_op.op, Operator::Coalesce) => {
+                collect(&bin_op.right, out);
+            }
+            Expr::Named(named) => collect(&named.value, out),
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    collect(expr, &mut out);
+    out
+}
+
+/// Whether this pass writes `stmt` as several statements.
+pub(crate) fn is_restructured(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Break(StmtBreak { value: Some(_), .. }))
+        || tail_expression(stmt).is_some_and(|tail| !tail_statements(tail).is_empty())
 }
 
 /// Collects every `break <value>` anywhere in `body`, including inside nested
@@ -946,6 +971,40 @@ mod tests {
                             continue
                         one = __by_stmt_expr_0__
             "}),
+            "got:\n{out}"
+        );
+    }
+
+    /// the branch's value is what the operators leave, not their first operand
+    #[test]
+    fn a_choosing_operator_as_a_branch_value() {
+        let out = transpile(
+            indoc! {"
+                def f(c: bool, x: int, y: int) -> int:
+                    a = if c:
+                        x or y or raise ValueError()
+                    else:
+                        3
+                    return a
+            "},
+            &Config::test_default(),
+        )
+        .unwrap();
+        assert!(
+            out.contains(
+                indoc! {"
+                |    if c:
+                |        __by_stmt_expr_1__ = x
+                |        if not __by_stmt_expr_1__:
+                |            __by_stmt_expr_1__ = y
+                |            if not __by_stmt_expr_1__:
+                |                raise ValueError()
+                |        __by_stmt_expr_0__ = __by_stmt_expr_1__
+                |    else:
+            "}
+                .replace('|', "")
+                .as_str()
+            ),
             "got:\n{out}"
         );
     }

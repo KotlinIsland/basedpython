@@ -1,8 +1,10 @@
 use ruff_diagnostics::{Edit, Fix};
+use ruff_python_ast::token::Tokens;
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{Stmt, StmtImportFrom};
 use ruff_text_size::Ranged;
 
+use super::own_line::statement_separator;
 use crate::config::Config;
 use ty_python_semantic::{basedpython_typing_added_in, basedpython_warnings_added_in};
 
@@ -11,14 +13,16 @@ use ty_python_semantic::{basedpython_typing_added_in, basedpython_warnings_added
 /// configured minimum Python version.
 pub(crate) struct TypingRedirect<'src> {
     source: &'src str,
+    tokens: &'src Tokens,
     config: Config,
     pub(crate) edits: Vec<Fix>,
 }
 
 impl<'src> TypingRedirect<'src> {
-    pub(crate) fn new(source: &'src str, config: Config) -> Self {
+    pub(crate) fn new(source: &'src str, tokens: &'src Tokens, config: Config) -> Self {
         Self {
             source,
+            tokens,
             config,
             edits: Vec::new(),
         }
@@ -75,16 +79,7 @@ impl<'src> TypingRedirect<'src> {
             redirect.join(", ")
         ));
 
-        // Preserve the original line's indentation so a split import keeps
-        // the indent of any enclosing block (e.g. inside `if sys.version_info`).
-        let stmt_start = usize::from(node.range().start());
-        let line_start = self.source[..stmt_start]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let indent = &self.source[line_start..stmt_start];
-        let separator = format!("\n{indent}");
-
+        let separator = statement_separator(self.source, self.tokens, node.start());
         self.edits.push(Fix::safe_edit(Edit::range_replacement(
             parts.join(&separator),
             node.range(),
@@ -207,6 +202,25 @@ mod tests {
                 if sys.version_info >= (3, 14):
                     from typing import TypeVar
                     from typing_extensions import Self
+            "},
+        );
+    }
+
+    /// both halves stay in the clause, and nothing ahead of the import is written twice
+    #[test]
+    fn split_import_stays_on_a_line_it_shares() {
+        check(
+            indoc! {"
+                import sys
+                if sys.version_info >= (3, 14): from typing import TypeVar, Self
+                else: from typing import TypeVar, Self
+                print(1); from typing import Optional, Never
+            "},
+            indoc! {"
+                import sys
+                if sys.version_info >= (3, 14): from typing import TypeVar; from typing_extensions import Self
+                else: from typing import TypeVar; from typing_extensions import Self
+                print(1); from typing import Optional; from typing_extensions import Never
             "},
         );
     }

@@ -28,6 +28,7 @@ pub mod entry_point {
 
 use columns::{Columns, Runs};
 use source_map::Replacement;
+use transforms::own_line::OwnLines;
 use transforms::quotes::WrittenQuotes;
 use transforms::repeated_underscore::{CodeNames, PrivateNames, SynthesizedClasses};
 
@@ -84,7 +85,8 @@ fn make_in_memory_db_at(source: &str, python_version: PythonVersion) -> (TestDb,
 /// A caller-supplied capability to build a *second* database over the same
 /// project as the one it hands to [`transpile_typed`].
 ///
-/// A pre-pass — erased-union reification, name qualification, enum lowering —
+/// A pre-pass — erased-union reification, name qualification, enum lowering, moving
+/// statements to lines of their own —
 /// can rewrite the source before phase 0 runs, and phase 0's type-aware passes
 /// must query a db whose contents are the source they walk. Given this
 /// capability the transpiler keeps the real project (its metadata, search paths
@@ -256,7 +258,11 @@ fn transpile_with_report(
     if let Some(first) = enum_lowered.errors.first() {
         return Err(first.clone());
     }
-    let source = enum_lowered.output.as_ref();
+
+    // --- Shared lines: a statement that lowers to several gets a line of its own, so the
+    // passes below can write them in the block it belongs to ---
+    let own_lines = OwnLines::separate(enum_lowered.output.as_ref(), config.min_version);
+    let source = OwnLines::output(own_lines.as_ref(), enum_lowered.output.as_ref());
     let working_source = source;
     let private_names = PrivateNames::decide(
         ty_python_semantic::private_symbols(&local_db, local_file)
@@ -274,6 +280,7 @@ fn transpile_with_report(
     // --- Phase 0: AST rewrite passes ---
     let unchanged = !reified_changed
         && !qualified_changed
+        && own_lines.is_none()
         && matches!(enum_lowered.output, std::borrow::Cow::Borrowed(_));
     let told = std::cell::RefCell::new(std::collections::BTreeMap::new());
     let site_origin = transforms::call_site::SiteOrigin {
@@ -283,6 +290,7 @@ fn transpile_with_report(
             source,
             as_written,
             [
+                own_lines.as_ref().map(|moved| &moved.columns),
                 enum_lowered.columns.as_ref(),
                 qualified_columns.as_ref(),
                 reified_columns.as_ref(),
@@ -361,6 +369,7 @@ fn transpile_with_report(
         original: as_written,
         working: working_source,
         before_phase0: [
+            own_lines.as_ref().map(|moved| &moved.columns),
             enum_lowered.columns.as_ref(),
             qualified_columns.as_ref(),
             reified_columns.as_ref(),
@@ -669,7 +678,10 @@ pub fn transpile_typed_with_report(
     if let Some(first) = enum_lowered.errors.first() {
         return Err(first.clone().into());
     }
-    let working_source = enum_lowered.output.as_ref();
+
+    // a statement that lowers to several gets a line of its own
+    let own_lines = OwnLines::separate(enum_lowered.output.as_ref(), config.min_version);
+    let working_source = OwnLines::output(own_lines.as_ref(), enum_lowered.output.as_ref());
     let private_names = PrivateNames::decide(
         ty_python_semantic::private_symbols(db, file)
             .iter()
@@ -689,7 +701,8 @@ pub fn transpile_typed_with_report(
     // project file, so a single-file db is needed. qualification changes the
     // second without changing the first — it only ever edits within a line
     let enum_changed = matches!(enum_lowered.output, std::borrow::Cow::Owned(_));
-    let source_changed = reified_changed || qualified_changed || enum_changed;
+    let source_changed =
+        reified_changed || qualified_changed || enum_changed || own_lines.is_some();
 
     // phase 0: AST passes. type-aware passes resolve cross-module imports from
     // the project db; when a pre-pass rewrote the source, that db is rebuilt
@@ -723,6 +736,7 @@ pub fn transpile_typed_with_report(
             working_source,
             original_source,
             [
+                own_lines.as_ref().map(|moved| &moved.columns),
                 enum_lowered.columns.as_ref(),
                 qualified_columns.as_ref(),
                 reified_columns.as_ref(),
@@ -813,6 +827,7 @@ pub fn transpile_typed_with_report(
         original: original_source,
         working: working_source,
         before_phase0: [
+            own_lines.as_ref().map(|moved| &moved.columns),
             enum_lowered.columns.as_ref(),
             qualified_columns.as_ref(),
             reified_columns.as_ref(),
@@ -830,29 +845,23 @@ pub fn transpile_typed_with_report(
     // phases 1-2c only prepend preambles at the top and edit within lines, so
     // the spliced body keeps its line correspondence: prepend one `None` per
     // generated leading line to lift `phase0_map` into final-output coordinates.
-    // when the enum phase fired, also compose `working → original .by` lines.
+    // when the enum phase fired, or a statement was moved to a line of its own, also
+    // compose `working → original .by` lines.
     //
     // both sides are counted in lines rather than `\n`s, and deliberately: a
     // phase between the two that only supplied a missing final terminator has
     // added no line, and counting terminators would read that as one more
     // prepended line and shift every entry after the preamble by one
     let prepended = line_count(&final_output).saturating_sub(spliced_lines);
-    let composed: Vec<Option<u32>> = if enum_changed {
-        phase0_map
-            .into_iter()
-            .map(|m| {
-                m.and_then(|working_line| {
-                    enum_lowered
-                        .line_map
-                        .get(working_line as usize)
-                        .copied()
-                        .flatten()
-                })
-            })
-            .collect()
-    } else {
-        phase0_map
-    };
+    let composed = own_lines
+        .iter()
+        .map(|moved| &moved.line_map)
+        .chain(enum_changed.then_some(&enum_lowered.line_map))
+        .fold(phase0_map, |map, inner| {
+            map.into_iter()
+                .map(|line| line.and_then(|line| inner.get(line as usize).copied().flatten()))
+                .collect::<Vec<Option<u32>>>()
+        });
     // the module docstring stays first, so the generated lines land after it —
     // its lines keep their own mapping ahead of the `None`s
     let kept =
@@ -911,7 +920,7 @@ struct Described<'a> {
     working: &'a str,
     /// the columns of each step before phase 0 that changed what it was given, against that,
     /// the last step first
-    before_phase0: [Option<&'a Runs>; 3],
+    before_phase0: [Option<&'a Runs>; 4],
     /// the columns of each step after phase 0, against what it was given, the first step first
     after_phase0: [&'a Runs; 5],
 }
@@ -955,7 +964,7 @@ impl Described<'_> {
 fn working_columns_against_by(
     working: &str,
     original: &str,
-    before_phase0: [Option<&Runs>; 3],
+    before_phase0: [Option<&Runs>; 4],
 ) -> Option<Runs> {
     (working != original).then(|| {
         let composed = before_phase0
@@ -1217,7 +1226,8 @@ fn run_import_redirect_phase(
     )
     .load(&db);
 
-    let mut typing_redirect = transforms::typing_redirect::TypingRedirect::new(src, config.clone());
+    let mut typing_redirect =
+        transforms::typing_redirect::TypingRedirect::new(src, module.tokens(&db), config.clone());
     for stmt in module.suite() {
         typing_redirect.visit_stmt(stmt);
     }
@@ -1323,6 +1333,7 @@ fn run_lazy_import_phase(
     eager.extend(config.runtime_module.clone());
     let mut lazy = transforms::lazy_import::LazyImport::new(
         src,
+        module.tokens(&db),
         deferral,
         config.lazy_imports,
         config.bind_ty_extensions,

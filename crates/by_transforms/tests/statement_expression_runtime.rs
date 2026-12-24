@@ -259,6 +259,82 @@ assert Box(1).map(str).v == "1", "a generic anonymous method names its class ahe
 print("ok")
 "#;
 
+/// statements that lower to several, each on the line of the clause it belongs to
+const SHARED_LINES: &str = r#"
+def first(limit: int) -> int:
+    var i = 0
+    return while i < 5:
+        i += 1
+        if i == limit: break i * 10
+    else: -1
+
+assert [first(n) for n in [1, 3, 5, 9]] == [10, 30, 50, -1], "the loop ends where the test holds"
+
+def by_clause(kind: str) -> str:
+    return for word in ["a", "b", "c", "d"]:
+        if kind == "none": pass
+        elif kind == word: break "elif " + word
+        else:
+            try:
+                if word == "d": raise ValueError(word)
+            except ValueError: word = "last"; break word
+    else: "exhausted"
+
+assert by_clause("a") == "elif a"
+assert by_clause("c") == "elif c"
+assert by_clause("z") == "last"
+assert by_clause("none") == "exhausted"
+
+def whole_loop(xs: list[int]) -> int:
+    return for x in xs: break x
+    else: 0
+
+assert whole_loop([7, 8]) == 7
+assert whole_loop([]) == 0
+
+def exits(check: bool, n: int?) -> int:
+    var value = 1
+    if check: value = n ?? return -1
+    return value
+
+assert exits(False, None) == 1, "the operand is only read where the test holds"
+assert exits(True, None) == -1
+assert exits(True, 5) == 5
+
+def branch(check: bool, a: int, b: int) -> int:
+    let value = if check:
+        a or b or raise ValueError()
+    else: 3
+    return value
+
+assert [branch(True, 0, 7), branch(True, 5, 7), branch(False, 0, 0)] == [7, 5, 3]
+
+class Reading:
+    raw: int? = 3
+    let checked: int
+        get(): return self.raw ?? raise ValueError()
+
+assert Reading().checked == 3
+
+def total(xs: list[int?]) -> int:
+    var sum = 0
+    for x in xs: n = x ?? continue; sum += n
+    return sum
+
+assert total([1, None, 2]) == 3, "both statements stay in the loop"
+
+def propagated(check: bool, n: int?) -> int?:
+    var value = 1
+    if check: value = abs(n^)
+    return value
+
+assert propagated(False, None) == 1
+assert propagated(True, None) is None
+assert propagated(True, -4) == 4
+
+print("ok")
+"#;
+
 fn run(python: &Interpreter, program: &str) {
     let config = Config {
         min_version: python.version,
@@ -306,4 +382,12 @@ fn a_generic_anonymous_def_runs() {
         return;
     };
     run(&python, GENERIC_ANONYMOUS_FUNCTION);
+}
+
+#[test]
+fn a_statement_that_lowers_to_several_stays_in_the_clause_it_shares_a_line_with() {
+    let Some(python) = python(PythonVersion::PY39) else {
+        return;
+    };
+    run(&python, SHARED_LINES);
 }
