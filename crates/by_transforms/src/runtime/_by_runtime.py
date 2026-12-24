@@ -975,6 +975,20 @@ def _bind_type_params(params, supplied, fields, owner, keyword_only=()):
     return bound
 
 
+# the names of `params` where each takes one type argument by position, and `None` where one
+# is variadic or only given by name, which leaves `_bind_type_params` to say what goes where
+def _by_positional_names(params, keyword_only):
+    from typing import ParamSpec, TypeVarTuple
+    if keyword_only or any(isinstance(p, (ParamSpec, TypeVarTuple)) for p in params):
+        return None
+    return tuple(p.__name__ for p in params)
+
+
+# what `types` calls `FunctionType` and `CellType`. a reified function is rebuilt on every
+# call, and an import there costs as much as the rebuilding
+_by_function_type = type(_by_positional_names)
+_by_cell_type = type((lambda _x: lambda: _x)(None).__closure__[0])
+
 
 class _by_static_property:
     def __init__(self, fget):
@@ -1005,6 +1019,10 @@ class _by_static_property:
 # so the slot is left alone and the cell keeps the `TypeVar` itself.
 # `keyword_only` names the parameters written after a bare `*`, which are only
 # ever given by name
+#
+# a call reached through a subscript binds nothing again: the specialization keeps what
+# `__getitem__` bound. one whose parameters `_by_positional_names` doesn't name binds per
+# call, since a `**Kwargs` binds a mapping, and each call gets one of its own
 class generic:
     # what tells another lowering's wrapper that this is a reified generic and
     # not the plain function it forwards to — the `raises` guard has to keep the
@@ -1019,6 +1037,10 @@ class generic:
         self.fields = fields
         self.optional = optional
         self.keyword_only = keyword_only
+        # the parameters `_by_positional_names` was asked of beside its answer, in a list every
+        # copy of this wrapper shares, and what the type arguments bind, where that is kept
+        self._by_names = [None]
+        self._by_bound = None
 
     @classmethod
     def declared(cls, *, optional=(), keyword_only=()):
@@ -1026,7 +1048,29 @@ class generic:
 
     # a copy of this wrapper holding `args`, `instance` and `fields`
     def _with(self, args, instance, fields):
-        return generic(self.fn, args, instance, fields, self.optional, self.keyword_only)
+        made = generic(self.fn, args, instance, fields, self.optional, self.keyword_only)
+        made._by_names = self._by_names
+        return made
+
+    # what `items` and `fields` bind, and whether it can be kept for every call
+    def _bind(self, items, fields):
+        fn = self.fn
+        params = fn.__type_params__
+        known = self._by_names[0]
+        if known is None or known[0] is not params:
+            known = (params, _by_positional_names(params, self.keyword_only))
+            self._by_names[0] = known
+        names = known[1]
+        if names is not None and not fields and len(items) == len(names):
+            bound = {}
+            for name, item in zip(names, items):
+                if item is _ByTypeDefault:
+                    break
+                bound[name] = item
+            else:
+                return bound, True
+        bound = _bind_type_params(params, items, fields, fn.__name__, self.keyword_only)
+        return bound, names is not None
 
     def __repr__(self):
         return f"<generic {self.fn!r}>"
@@ -1052,14 +1096,16 @@ class generic:
         )
 
     def __getattr__(self, name):
-        if name in ("fn", "optional", "keyword_only"):
+        if name in ("fn", "optional", "keyword_only", "_by_names", "_by_bound"):
             raise AttributeError(name)
         return getattr(self.fn, name)
 
     def __get__(self, obj, objtype=None):
         if obj is None:
             return self
-        return self._with(self.args, obj, self.fields)
+        made = self._with(self.args, obj, self.fields)
+        made._by_bound = self._by_bound
+        return made
 
     def __getitem__(self, /, *items, **fields):
         if self.args is not None or self.fields is not None:
@@ -1067,19 +1113,18 @@ class generic:
         if len(items) == 1 and isinstance(items[0], tuple):
             items = items[0]
         # reject a bad arity here, not at the call
-        _bind_type_params(
-            self.fn.__type_params__, items, fields, self.fn.__name__, self.keyword_only
-        )
-        return self._with(items, self.instance, fields)
+        bound, kept = self._bind(items, fields)
+        made = self._with(items, self.instance, fields)
+        if kept:
+            made._by_bound = bound
+        return made
 
     def __call__(self, /, *args, **kwargs):
-        from types import CellType, FunctionType
-
         fn = self.fn
         code = fn.__code__
-        values = _bind_type_params(
-            fn.__type_params__, self.args or (), self.fields or {}, fn.__name__, self.keyword_only
-        )
+        values = self._by_bound
+        if values is None:
+            values, _ = self._bind(self.args or (), self.fields or {})
         for param in fn.__type_params__:
             name = param.__name__
             if name not in values and name in code.co_freevars and name not in self.optional:
@@ -1092,13 +1137,13 @@ class generic:
                         f"runtime, and the call site did not record them"
                     )
                 raise TypeError(f"{fn.__name__}() missing a type argument for {name!r}")
-        closure = tuple(
-            CellType(values[name]) if name in values
-            else CellType(_ByNotRecorded) if name in self.optional
+        closure = tuple([
+            _by_cell_type(values[name]) if name in values
+            else _by_cell_type(_ByNotRecorded) if name in self.optional
             else cell
             for name, cell in zip(code.co_freevars, fn.__closure__ or ())
-        )
-        temp_fn = FunctionType(code, fn.__globals__, fn.__name__, fn.__defaults__, closure)
+        ])
+        temp_fn = _by_function_type(code, fn.__globals__, fn.__name__, fn.__defaults__, closure)
         temp_fn.__kwdefaults__ = fn.__kwdefaults__
         temp_fn.__qualname__ = fn.__qualname__
         if self.instance is not None:
@@ -2804,6 +2849,10 @@ def _soundness_parametric(_v, _alias, _variances):
             f"type soundness violation: expected {getattr(_origin, '__name__', _origin)}, "
             f"got {type(_v).__name__}"
         )
+    # a type is a subtype of itself however its parameters vary. the same specialization is
+    # nearly always the same object, as a class is subscripted through a cache
+    if getattr(_v, "__orig_class__", None) is _alias:
+        return _v
     if _by_recorded_alias(_v) is not None and not _parametric_is(_v, _alias, _variances):
         raise TypeError(
             f"type soundness violation: expected {_alias}, got {_v.__orig_class__}"

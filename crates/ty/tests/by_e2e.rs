@@ -25871,6 +25871,78 @@ def main():
     );
 }
 
+/// a specialization kept in a name binds its type arguments once and is called any number of
+/// times, and no call sees what another did with them
+#[test]
+fn a_kept_specialization_gives_each_call_its_own_type_arguments() {
+    let Some(python) = python_at_least(13, "a type-parameter default needs") else {
+        return;
+    };
+
+    let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("main.by"),
+        "\
+def pair[T, U = str]() -> object:
+    return (T, U)
+
+def fields[**Kwargs]() -> object:
+    let seen: dynamic = Kwargs
+    seen[\"extra\"] = None
+    return sorted(seen)
+
+def run[*Ts]() -> object:
+    return Ts
+
+class Host:
+    init(self, let name: str)
+
+    def of[T](self) -> object:
+        return (self.name, T)
+
+def main():
+    let both = pair[int, bool]
+    print(both(), both())
+    let defaulted = pair[int]
+    print(defaulted(), defaulted())
+    print(pair[bytes, bool](), both())
+    let keywords = fields[a=int]
+    print(keywords(), keywords(), fields[b=int]())
+    let several = run[int, str]
+    print(several(), several(), run[()]())
+    let first = Host(\"first\").of[int]
+    let second = Host(\"second\").of[str]
+    print(first(), second(), first())
+",
+    )
+    .unwrap();
+
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["run", "main"])
+        .env("PYTHON", &python)
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+
+    assert!(
+        output.status.success(),
+        "by run failed:\n{}",
+        output_text(&output.stderr)
+    );
+    assert_eq!(
+        output_text(&output.stdout).lines().collect::<Vec<_>>(),
+        [
+            "(<class 'int'>, <class 'bool'>) (<class 'int'>, <class 'bool'>)",
+            "(<class 'int'>, <class 'str'>) (<class 'int'>, <class 'str'>)",
+            "(<class 'bytes'>, <class 'bool'>) (<class 'int'>, <class 'bool'>)",
+            "['a', 'extra'] ['a', 'extra'] ['b', 'extra']",
+            "(<class 'int'>, <class 'str'>) (<class 'int'>, <class 'str'>) ()",
+            "('first', <class 'int'>) ('second', <class 'str'>) ('first', <class 'int'>)",
+        ]
+    );
+}
+
 /// below 3.12 python has no native type-parameter list for a reified generic to keep, so
 /// `by run` refuses the program rather than run one that cannot read its type argument. a 3.11
 /// interpreter makes 3.11 the target, as `--min-version 3.11` does here on any interpreter
