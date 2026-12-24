@@ -18,6 +18,7 @@ use ty_python_semantic::types::ide_support::unpacking_target_type;
 use ty_python_semantic::{HasType, SemanticModel, with_display_for_file};
 
 use crate::Db;
+use crate::code_layout::lay_out_code;
 use crate::hover::multiline_type;
 
 /// an expression and its type
@@ -72,6 +73,7 @@ pub fn expression_types(
                 continue;
             };
             let (pretty, pretty_language) = multiline_type(db, &env, ty, []);
+            let pretty = lay_out_code(&pretty);
             found.push(ExpressionType {
                 range: expression.range(),
                 ty: ty.display(db, &env).to_string(),

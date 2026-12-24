@@ -1955,6 +1955,20 @@ impl TestServerBuilder {
         self
     }
 
+    /// ask, with `experimental.diagnosticMarkdown`, for the message of a diagnostic that quotes a
+    /// piece of code as markdown too
+    pub(crate) fn with_diagnostic_markdown(mut self) -> Self {
+        let experimental = self
+            .client_capabilities
+            .experimental
+            .get_or_insert_with(|| serde_json::json!({}));
+        experimental
+            .as_object_mut()
+            .expect("experimental capabilities must be a JSON object")
+            .insert("diagnosticMarkdown".to_string(), serde_json::json!(true));
+        self
+    }
+
     /// ask, with `experimental.unreachableWithoutSemanticTokens`, for no semantic token inside
     /// code reported as unreachable
     pub(crate) fn with_unreachable_without_semantic_tokens(mut self) -> Self {

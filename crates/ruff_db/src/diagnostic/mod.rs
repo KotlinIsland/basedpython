@@ -180,6 +180,16 @@ impl Diagnostic {
         self.sub(SubDiagnostic::new(SubDiagnosticSeverity::Info, message));
     }
 
+    /// Adds an "info" sub-diagnostic whose message is a piece of code, such as a signature.
+    ///
+    /// A terminal shows it as it shows any other "info". An editor can highlight it and lay it out;
+    /// see [`SubDiagnostic::is_code`].
+    pub fn info_code<'a>(&mut self, code: impl IntoDiagnosticMessage + 'a) {
+        let mut sub = SubDiagnostic::new(SubDiagnosticSeverity::Info, code);
+        sub.inner.is_code = true;
+        self.sub(sub);
+    }
+
     /// Adds an "info" sub-diagnostic before any existing sub-diagnostics.
     pub fn prepend_info<'a>(
         &mut self,
@@ -720,6 +730,7 @@ impl SubDiagnostic {
         let inner = Box::new(SubDiagnosticInner {
             severity,
             message: message.into_diagnostic_message(),
+            is_code: false,
             annotations: vec![],
         });
         SubDiagnostic { inner }
@@ -805,12 +816,20 @@ impl SubDiagnostic {
     pub fn severity(&self) -> SubDiagnosticSeverity {
         self.inner.severity
     }
+
+    /// Returns whether the whole message is a piece of code, as [`Diagnostic::info_code`] adds one.
+    ///
+    /// The code may be indented, to set it off from the messages around it in a terminal.
+    pub fn is_code(&self) -> bool {
+        self.inner.is_code
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, get_size2::GetSize)]
 struct SubDiagnosticInner {
     severity: SubDiagnosticSeverity,
     message: DiagnosticMessage,
+    is_code: bool,
     annotations: Vec<Annotation>,
 }
 

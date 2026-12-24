@@ -477,7 +477,7 @@ pub(super) fn container_block_end(lines: &[ParsedLine<'_>], index: usize) -> Opt
 }
 
 /// Returns whether `line` starts a block that owns its indented contents.
-pub(super) fn starts_container_block(line: &str) -> bool {
+pub(in crate::docstring) fn starts_container_block(line: &str) -> bool {
     is_rest_directive_marker(line)
         || is_field_list_marker(line)
         || starts_with_markdown_list_item(line.trim_start())

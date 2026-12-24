@@ -58,6 +58,7 @@ bitflags::bitflags! {
         const WORKSPACE_EDIT_CHANGE_ANNOTATIONS = 1 << 38;
         const WORKSPACE_EDIT_RENAME_FILE = 1 << 39;
         const CODE_LENS_REFRESH = 1 << 40;
+        const DIAGNOSTIC_MARKDOWN = 1 << 41;
     }
 }
 
@@ -227,6 +228,12 @@ impl ResolvedClientCapabilities {
     /// Returns `true` if the client supports opening fully rendered diagnostics.
     pub(crate) const fn supports_full_diagnostic_output(self) -> bool {
         self.contains(Self::FULL_DIAGNOSTIC_OUTPUT)
+    }
+
+    /// returns `true` if the client asks, with `experimental.diagnosticMarkdown`, for the message
+    /// of a diagnostic that quotes a piece of code to come as markdown too, in its `data`
+    pub(crate) const fn supports_diagnostic_markdown(self) -> bool {
+        self.contains(Self::DIAGNOSTIC_MARKDOWN)
     }
 
     /// Returns `true` if the client supports "label details" in completion items.
@@ -498,6 +505,16 @@ impl ResolvedClientCapabilities {
             .unwrap_or_default()
         {
             flags |= Self::UNREACHABLE_SEMANTIC_TOKEN_MODIFIER;
+        }
+
+        if client_capabilities
+            .experimental
+            .as_ref()
+            .and_then(|experimental| experimental.get("diagnosticMarkdown"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_default()
+        {
+            flags |= Self::DIAGNOSTIC_MARKDOWN;
         }
 
         if text_document

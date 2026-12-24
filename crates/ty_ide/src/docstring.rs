@@ -272,6 +272,309 @@ Summary.
         "#);
     }
 
+    /// an example indented under a paragraph is code, with no `::` to say so
+    #[test]
+    fn indented_example() {
+        let _snap = bind_docstring_snapshot_filters();
+        let docstring = Docstring::new(
+            r#"@contextmanager decorator.
+
+        Typical usage:
+
+            @contextmanager
+            def some_generator(<arguments>):
+                <setup>
+
+                yield <value>
+
+        equivalent to this:
+
+            <setup>
+            <variable> = <value>
+        "#
+            .to_owned(),
+        );
+
+        assert_snapshot!(docstring.render(MarkupKind::Markdown), @"
+        @contextmanager decorator.<HB>
+        <HB>
+        Typical usage:<HB>
+        <HB>
+
+        ```````````python
+            @contextmanager
+            def some_generator(<arguments>):
+                <setup>
+
+                yield <value>
+
+        ```````````
+        equivalent to this:<HB>
+        <HB>
+
+        ```````````python
+            <setup>
+            <variable> = <value>
+        ```````````
+        ");
+    }
+
+    /// what is indented and is not python keeps its markup
+    #[test]
+    fn indented_prose() {
+        let _snap = bind_docstring_snapshot_filters();
+        let docstring = Docstring::new(
+            r#"Run a command.
+
+        The arguments:
+
+            args -- `what` to run
+            cwd  -- the [directory](https://x.org) it is for
+
+        And how it ends:
+
+            don't wait
+
+        or one of:
+
+            red, green, blue
+
+        with:
+
+            timeout: seconds
+
+        which are:
+
+            timeout (float)
+            retries (int)
+
+        ```
+        fenced
+        ```
+            under_a_fence(1)
+
+        one:
+
+            two:
+
+                three:
+
+                    four:
+
+                        five:
+
+                            too_deep(1)
+        "#
+            .to_owned(),
+        );
+
+        assert_snapshot!(docstring.render(MarkupKind::Markdown), @r"
+        Run a command.<HB>
+        <HB>
+        The arguments:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;args -- `what` to run<HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;cwd  -- the [directory](https://x.org) it is for<HB>
+        <HB>
+        And how it ends:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;don't wait<HB>
+        <HB>
+        or one of:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;red, green, blue<HB>
+        <HB>
+        with:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;timeout: seconds<HB>
+        <HB>
+        which are:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;timeout (float)<HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;retries (int)<HB>
+        <HB>
+        ```
+        fenced
+        ```<HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;under\_a\_fence(1)<HB>
+        <HB>
+        one:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;two:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;three:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;four:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;five:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;too\_deep(1)
+        ");
+    }
+
+    /// an indented block of prose keeps the examples in it
+    #[test]
+    fn indented_doctest() {
+        let _snap = bind_docstring_snapshot_filters();
+        let docstring = Docstring::new(
+            r#"Run a command.
+
+        Example:
+
+            Basic usage:
+
+            >>> run("ls")
+            0
+
+            Or by name:
+
+                run_by_name("ls")
+        "#
+            .to_owned(),
+        );
+
+        assert_snapshot!(docstring.render(MarkupKind::Markdown), @r#"
+        Run a command.<HB>
+        <HB>
+        Example:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;Basic usage:<HB>
+        <HB>
+        ```````````python
+            >>> run("ls")
+            0
+        ```````````<HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;Or by name:<HB>
+        <HB>
+
+        ```````````python
+                run_by_name("ls")
+        ```````````
+        "#);
+    }
+
+    /// what is indented under a list item, a field or a directive is its body, and not an example
+    #[test]
+    fn indented_container_body() {
+        let _snap = bind_docstring_snapshot_filters();
+        let docstring = Docstring::new(
+            r#"The modes:
+
+            - fast
+
+                which_skips(checks)
+
+        1. a first item that
+           goes on
+
+               first(1)
+
+        2. a second item that
+        goes on
+
+            second(2)
+
+        .. versionadded::
+
+            3.2
+
+        .. note:: a note that
+            goes on
+
+                noted(3)
+
+        And an example:
+
+            example(4)
+
+        The values:
+
+            - fast
+            - slow
+
+        .. _target: x
+
+            targeted(5)
+
+        ..
+            a comment
+
+                commented(6)
+
+        .. code-block:: python
+
+            block(6)
+
+        And another example, after a block:
+
+            def example(cls, ...):
+                ...
+        "#
+            .to_owned(),
+        );
+
+        assert_snapshot!(docstring.render(MarkupKind::Markdown), @r"
+        The modes:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;- fast<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;which\_skips(checks)<HB>
+        <HB>
+        1. a first item that<HB>
+        &nbsp;&nbsp;&nbsp;goes on<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;first(1)<HB>
+        <HB>
+        2. a second item that<HB>
+        goes on<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;second(2)<HB>
+        <HB>
+        **Added in version:**<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;3.2<HB>
+        <HB>
+        .. note:: a note that<HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;goes on<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;noted(3)<HB>
+        <HB>
+        And an example:<HB>
+        <HB>
+
+        ```````````python
+            example(4)
+
+        ```````````
+        The values:<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;- fast<HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;- slow<HB>
+        <HB>
+        .. \_target: x<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;targeted(5)<HB>
+        <HB>
+        ..<HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;a comment<HB>
+        <HB>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;commented(6)<HB>
+        <HB>
+          <HB>
+        ```````````python
+            block(6)
+
+        ```````````
+        And another example, after a block:<HB>
+        <HB>
+
+        ```````````python
+            def example(cls, ...):
+                ...
+        ```````````
+        ");
+    }
+
     // A literal block where the `::` is flush with the paragraph
     // and should become `:`
     #[test]

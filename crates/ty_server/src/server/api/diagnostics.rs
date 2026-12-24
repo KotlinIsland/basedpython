@@ -13,7 +13,9 @@ use lsp_types::{
 use ruff_diagnostics::Applicability;
 use ruff_text_size::Ranged;
 use rustc_hash::{FxHashMap, FxHashSet};
-use ty_ide::{Hint, django_template_diagnostics, fix_edits, hints};
+use ty_ide::{
+    Hint, code_block_markdown, django_template_diagnostics, fix_edits, hints, message_markdown,
+};
 
 use ruff_db::diagnostic::{
     Annotation, DisplayDiagnosticConfig, HyperlinkMode, ProgramIdentity, Severity, SubDiagnostic,
@@ -709,13 +711,6 @@ pub(super) fn to_lsp_diagnostic(
             None
         };
 
-    let data = DiagnosticData::try_from_diagnostic(
-        db,
-        diagnostic,
-        encoding,
-        FullDiagnosticOutput::from_client_capabilities(client_capabilities),
-    );
-
     let mut message = if supports_related_information {
         // Show both the primary and annotation messages if available,
         // because we don't create a related information for the primary message.
@@ -730,6 +725,18 @@ pub(super) fn to_lsp_diagnostic(
     } else {
         diagnostic.concise_message().to_string()
     };
+
+    let markdown = client_capabilities
+        .supports_diagnostic_markdown()
+        .then(|| diagnostic_markdown(&message, diagnostic))
+        .flatten();
+    let data = DiagnosticData::from_diagnostic(
+        db,
+        diagnostic,
+        encoding,
+        FullDiagnosticOutput::from_client_capabilities(client_capabilities),
+        markdown,
+    );
 
     // Append info sub-diagnostics that have no location (and thus
     // can't be shown as "related information") to the message.
@@ -764,6 +771,43 @@ pub(super) fn to_lsp_diagnostic(
             data: serde_json::to_value(data).ok(),
         },
     )
+}
+
+/// the message an editor shows for `diagnostic`, `headline` and the sub-diagnostics that have no
+/// location, as markdown, when one of them is a piece of code
+///
+/// the code is in blocks of its own, laid out over lines, where the plain message has each
+/// piece of it on one line
+fn diagnostic_markdown(
+    headline: &str,
+    diagnostic: &ruff_db::diagnostic::Diagnostic,
+) -> Option<String> {
+    let without_location: Vec<_> = diagnostic
+        .sub_diagnostics()
+        .iter()
+        .filter(|sub| sub.primary_annotation().is_none())
+        .collect();
+    if !without_location.iter().any(|sub| sub.is_code()) {
+        return None;
+    }
+
+    let mut blocks = vec![message_markdown(headline)];
+    for run in without_location.chunk_by(|left, right| left.is_code() == right.is_code()) {
+        if run.iter().any(|sub| sub.is_code()) {
+            let code: Vec<_> = run
+                .iter()
+                .map(|sub| sub.headline_message().trim())
+                .collect();
+            blocks.push(code_block_markdown(&code.join("\n")));
+        } else {
+            let messages: Vec<_> = run
+                .iter()
+                .map(|sub| format!("{}: {}", sub.severity(), sub.concise_message()))
+                .collect();
+            blocks.push(message_markdown(&messages.join("\n")));
+        }
+    }
+    Some(blocks.join("\n\n"))
 }
 
 /// Converts an [`Annotation`] to a [`DiagnosticRelatedInformation`].
@@ -822,8 +866,6 @@ impl FullDiagnosticOutput {
 pub(crate) struct FullDiagnosticData {
     rendered: String,
     pub(crate) diagnostic_id: String,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub(crate) fix: Option<DiagnosticFixData>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -833,24 +875,29 @@ pub(crate) struct DiagnosticFixData {
     pub(crate) preferred: bool,
 }
 
+/// What a diagnostic carries beside its message: each part is there when the client asks for it,
+/// or when the diagnostic has it.
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum DiagnosticData {
-    Full(FullDiagnosticData),
-    Fix(DiagnosticFixData),
+pub(crate) struct DiagnosticData {
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(crate) full: Option<FullDiagnosticData>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(crate) fix: Option<DiagnosticFixData>,
+    /// the message as markdown, see [`diagnostic_markdown`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    markdown: Option<String>,
 }
 
 impl DiagnosticData {
-    fn try_from_diagnostic(
+    fn from_diagnostic(
         db: &dyn Db,
         diagnostic: &ruff_db::diagnostic::Diagnostic,
         encoding: PositionEncoding,
         full_diagnostic_output: FullDiagnosticOutput,
+        markdown: Option<String>,
     ) -> Option<Self> {
-        let fix = Self::try_fix_from_diagnostic(db, diagnostic, encoding);
-
-        match full_diagnostic_output {
-            FullDiagnosticOutput::Enabled => Some(Self::Full(FullDiagnosticData {
+        let full = match full_diagnostic_output {
+            FullDiagnosticOutput::Enabled => Some(FullDiagnosticData {
                 rendered: diagnostic
                     .display(
                         &(db as &dyn ruff_db::Db),
@@ -865,10 +912,16 @@ impl DiagnosticData {
                     )
                     .to_string(),
                 diagnostic_id: diagnostic.id().to_string(),
-                fix,
-            })),
-            FullDiagnosticOutput::Disabled => fix.map(Self::Fix),
-        }
+            }),
+            FullDiagnosticOutput::Disabled => None,
+        };
+        let fix = Self::try_fix_from_diagnostic(db, diagnostic, encoding);
+
+        (full.is_some() || fix.is_some() || markdown.is_some()).then_some(Self {
+            full,
+            fix,
+            markdown,
+        })
     }
 
     fn try_fix_from_diagnostic(
@@ -908,5 +961,43 @@ impl DiagnosticData {
             edits: lsp_edits,
             preferred: fix.applies(Applicability::Safe),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::DiagnosticData;
+
+    /// an editor sends a diagnostic's data back with a code action request, so each part is read
+    /// back whichever others are beside it
+    #[test]
+    fn each_part_of_the_data_is_read_back() {
+        let full = json!({"rendered": "error: no", "diagnostic_id": "bad-thing"});
+        let fix = json!({"fix_title": "Remove it", "edits": {}, "preferred": true});
+        let markdown = json!({"markdown": "no"});
+
+        for parts in [
+            vec![],
+            vec![&full],
+            vec![&fix],
+            vec![&markdown],
+            vec![&full, &fix],
+            vec![&full, &markdown],
+            vec![&fix, &markdown],
+            vec![&full, &fix, &markdown],
+        ] {
+            let mut sent = serde_json::Map::new();
+            for part in &parts {
+                sent.extend(part.as_object().unwrap().clone());
+            }
+            let sent = Value::Object(sent);
+            let data: DiagnosticData = serde_json::from_value(sent.clone()).unwrap();
+
+            assert_eq!(data.full.is_some(), parts.contains(&&full));
+            assert_eq!(data.fix.is_some(), parts.contains(&&fix));
+            assert_eq!(serde_json::to_value(data).unwrap(), sent);
+        }
     }
 }

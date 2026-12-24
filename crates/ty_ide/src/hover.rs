@@ -1,4 +1,5 @@
 use crate::annotation_expression::is_in_annotation_expression;
+use crate::code_layout::{lay_out_code, lay_out_code_after};
 use crate::declaration::{Declaration, DeclaredKind, declared_definitions, single_declaration};
 use crate::docstring::{Docstring, DocstringFragment};
 use crate::fixture_strings::fixture_string_at;
@@ -631,7 +632,7 @@ fn parameter_hover_label(label: &str, is_keyword_variadic: bool) -> String {
         "parameter"
     };
 
-    format!("({kind}) {label}")
+    lay_out_code_after(&format!("({kind}) "), label)
 }
 
 fn documentation_for_parameter(docstring: &Docstring, name: &str) -> Option<DocstringFragment> {
@@ -973,12 +974,14 @@ impl fmt::Display for DisplayHoverContent<'_, '_> {
                 let (signature, _) = self.ty_string_and_syntax(function);
                 let mut written = decorators.join("\n");
                 written.push('\n');
-                written.push_str(&signature);
+                // a decorator is as written, so only the signature is laid out
+                written.push_str(&lay_out_code(&signature));
                 self.kind.fenced_code_block(written, "python").fmt(f)
             }
-            HoverContent::Signature(signature) => {
-                self.kind.fenced_code_block(&signature, "python").fmt(f)
-            }
+            HoverContent::Signature(signature) => self
+                .kind
+                .fenced_code_block(lay_out_code(signature), "python")
+                .fmt(f),
             HoverContent::Parameter(parameter) => {
                 self.kind.fenced_code_block(parameter, "python").fmt(f)
             }
@@ -999,7 +1002,10 @@ impl fmt::Display for DisplayHoverContent<'_, '_> {
 
                 let (ty_string, syntax) = self.ty_string_and_syntax(ty);
                 self.kind
-                    .fenced_code_block(format!("{ty_string}{variance}{qualifier_suffix}"), syntax)
+                    .fenced_code_block(
+                        format!("{}{variance}{qualifier_suffix}", lay_out_code(&ty_string)),
+                        syntax,
+                    )
                     .fmt(f)
             }
             HoverContent::TypeAlias {
@@ -1009,13 +1015,19 @@ impl fmt::Display for DisplayHoverContent<'_, '_> {
                 let qualifier_suffix = create_qualifier_suffix(*qualifiers);
 
                 self.kind
-                    .fenced_code_block(format!("{declaration}{qualifier_suffix}"), "python")
+                    .fenced_code_block(
+                        format!("{}{qualifier_suffix}", lay_out_code(declaration)),
+                        "python",
+                    )
                     .fmt(f)
             }
             HoverContent::TypedDictKey { owner, key, ty } => {
                 let (ty_string, syntax) = self.ty_string_and_syntax(ty);
                 self.kind
-                    .fenced_code_block(format!("(key of {owner}) {key}: {ty_string}"), syntax)
+                    .fenced_code_block(
+                        lay_out_code_after(&format!("(key of {owner}) {key}: "), &ty_string),
+                        syntax,
+                    )
                     .fmt(f)
             }
             HoverContent::DjangoField {
@@ -1036,7 +1048,10 @@ impl fmt::Display for DisplayHoverContent<'_, '_> {
                         let (ty_string, syntax) = self.ty_string_and_syntax(ty);
                         self.kind
                             .fenced_code_block(
-                                format!("({role} {owner}) {name}: {ty_string}"),
+                                lay_out_code_after(
+                                    &format!("({role} {owner}) {name}: "),
+                                    &ty_string,
+                                ),
                                 syntax,
                             )
                             .fmt(f)
@@ -9610,10 +9625,14 @@ Alias: TypeAlias = "int <CURSOR>& str"
         );
 
         assert_snapshot!(test.hover(), @"
-        (bound method Test.__add__(other: Other, /) -> Other) | (bound method Other.__add__(other: Other, /) -> Other)
+        (bound method Test.__add__(other: Other, /) -> Other) | (
+            bound method Other.__add__(other: Other, /) -> Other
+        )
         ---------------------------------------------
         ```python
-        (bound method Test.__add__(other: Other, /) -> Other) | (bound method Other.__add__(other: Other, /) -> Other)
+        (bound method Test.__add__(other: Other, /) -> Other) | (
+            bound method Other.__add__(other: Other, /) -> Other
+        )
         ```
         ---------------------------------------------
         info[hover]: Hovered content is

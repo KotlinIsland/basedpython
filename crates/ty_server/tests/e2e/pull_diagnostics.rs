@@ -2083,3 +2083,38 @@ mod uv_metadata {
         Ok(())
     }
 }
+
+/// a client that asks for `experimental.diagnosticMarkdown` gets a message that quotes signatures
+/// as markdown too, the signatures in a block of code, beside the message every client gets
+#[test]
+fn diagnostic_markdown() -> Result<()> {
+    let workspace_root = SystemPath::new("src");
+    let foo = SystemPath::new("src/foo.py");
+    let foo_content = "\
+from typing import overload
+
+@overload
+def f(first: dict[str, list[int]], second: dict[str, list[int]]) -> dict[str, int]: ...
+@overload
+def f(first: str) -> str: ...
+def f(*args: object, **kwargs: object) -> object: ...
+
+f(b\"\")
+1 + \"\"
+";
+
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(workspace_root, None)?
+        .with_file(foo, foo_content)?
+        .enable_pull_diagnostics(true)
+        .with_diagnostic_markdown()
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(foo, foo_content, 1);
+    let diagnostics = server.document_diagnostic_request(foo, None);
+
+    assert_compact_json_snapshot!(diagnostics);
+
+    Ok(())
+}

@@ -1378,6 +1378,37 @@ a wrapper of its own is `def wrapper(*args, **kwargs)`, it is shown first, befor
 the def as written. that holds wherever the name is hovered, a call of it included,
 except a use of a property, which reads the property's value
 
+a signature or a type too wide to read on one line is broken at its brackets, as
+the formatter breaks one:
+
+```by
+def contextmanager[**Parameters, Element, Raised, MaySuppressed, Suppressed](
+    func: (**Parameters) -> Iterator[Element] raises (
+        Raised | Yield[Suppresses=Suppressed, MaySuppress=MaySuppressed]
+    )
+) -> (
+    (**Parameters) -> _GeneratorContextManager[
+        Element, None, None, Raised, MaySuppressed, Suppressed
+    ]
+)
+```
+
+in a docstring, a block indented by four spaces or more under a paragraph, with a
+blank line between them, is shown as code when it is python: when it parses, with
+each placeholder such as `<arguments>` read as a name, and does something, as a
+call, an assignment or a `def` does. words that only happen to parse, such as
+`red, green, blue` or `timeout (float)`, stay prose, and what is indented under a
+list item or a reST directive is its body. a block inside more than three others
+that are prose stays prose too
+
+## a diagnostic's message as markdown
+
+a diagnostic's message is plain text, with each signature it quotes on one line.
+an editor that sets the client capability `experimental.diagnosticMarkdown` to
+`true` gets such a message as markdown too, as `markdown` in the diagnostic's
+`data`, with the signatures laid out in a block of code as a hover lays one out.
+a message that quotes no signature has no `markdown`
+
 ## what a name declares
 
 an editor's *copy reference* copies a declaration's dotted name, and a search

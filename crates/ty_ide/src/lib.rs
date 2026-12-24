@@ -8,6 +8,7 @@ mod all_symbols;
 mod annotation_expression;
 mod call_hierarchy;
 mod code_action;
+mod code_layout;
 mod comma_list;
 mod common_aliases;
 mod complete_statement;
@@ -132,7 +133,7 @@ pub use inlay_hints::{
     BlockPlacement, InlayHint, InlayHintKind, InlayHintLabel, InlayHintSettings, InlayHintTextEdit,
     inlay_hints,
 };
-pub use markup::MarkupKind;
+pub use markup::{MarkupKind, code_block_markdown, message_markdown};
 pub use merge::{
     ConflictLines, ImportChoice, ImportWriter, MergeEdit, MergeReader, MergeTexts, MergeVersion,
     ReconciledImports, apply_merge_edits, file_import_writer, reconcile_conflicted_merge_imports,

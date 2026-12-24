@@ -6538,7 +6538,7 @@ impl<'db> CallableBinding<'db> {
                     };
                     let possible_overload_count = possible_signatures.len();
                     for signature in possible_signatures.take(MAXIMUM_OVERLOADS) {
-                        diag.info(format_args!("  {}", signature.display(db, env)));
+                        diag.info_code(format_args!("  {}", signature.display(db, env)));
                     }
                     if possible_overload_count > MAXIMUM_OVERLOADS {
                         diag.info(format_args!(
@@ -14473,7 +14473,7 @@ impl<'db> BindingError<'db> {
                             if overload_index == matching_overload.index {
                                 continue;
                             }
-                            diag.info(format_args!(
+                            diag.info_code(format_args!(
                                 "  {}",
                                 overload.signature(db).display(db, env)
                             ));

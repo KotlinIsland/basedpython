@@ -1,0 +1,87 @@
+---
+source: crates/ty_server/tests/e2e/pull_diagnostics.rs
+expression: diagnostics
+---
+{
+  "resultId": "85dd16176be52279",
+  "items": [
+    {
+      "range": {
+        "start": {
+          "line": 8,
+          "character": 2
+        },
+        "end": {
+          "line": 8,
+          "character": 5
+        }
+      },
+      "severity": 1,
+      "code": "invalid-argument-type",
+      "codeDescription": {
+        "href": "https://ty.dev/rules#invalid-argument-type"
+      },
+      "source": "ty",
+      "message": "Argument to function `f` is incorrect: Expected `str`, found `Literal[b\"\"]`\n\ninfo: Non-matching overloads for function `f`:\ninfo:   (first: dict[str, list[int]], second: dict[str, list[int]]) -> dict[str, int]",
+      "data": {
+        "markdown": "Argument to function `f` is incorrect: Expected `str`, found `Literal[b\"\"]`\n\ninfo: Non/-matching overloads for function `f`:\n\n```python\n(first: dict[str, list[int]], second: dict[str, list[int]]) -> dict[str, int]\n```"
+      }
+    },
+    {
+      "range": {
+        "start": {
+          "line": 9,
+          "character": 0
+        },
+        "end": {
+          "line": 9,
+          "character": 6
+        }
+      },
+      "severity": 1,
+      "code": "unsupported-operator",
+      "codeDescription": {
+        "href": "https://ty.dev/rules#unsupported-operator"
+      },
+      "source": "ty",
+      "message": "Operator `+` is not supported between objects of type `Literal[1]` and `Literal[\"\"]`"
+    },
+    {
+      "range": {
+        "start": {
+          "line": 6,
+          "character": 7
+        },
+        "end": {
+          "line": 6,
+          "character": 11
+        }
+      },
+      "severity": 4,
+      "source": "ty",
+      "message": "`args` is unused",
+      "tags": [
+        1
+      ]
+    },
+    {
+      "range": {
+        "start": {
+          "line": 6,
+          "character": 23
+        },
+        "end": {
+          "line": 6,
+          "character": 29
+        }
+      },
+      "severity": 4,
+      "source": "ty",
+      "message": "`kwargs` is unused",
+      "tags": [
+        1
+      ]
+    }
+  ],
+  "kind": "full"
+}

@@ -1,9 +1,13 @@
 use std::borrow::Cow;
 use std::debug_assert_matches;
 
-use ruff_text_size::TextSize;
+use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::{Expr, Stmt};
+use ruff_python_parser::{Mode, ParseOptions, parse_unchecked};
+use ruff_text_size::{Ranged, TextSize};
 
 use super::super::document::preformatted::MarkdownFence;
+use super::super::document::syntax::starts_container_block;
 
 mod inline;
 
@@ -85,7 +89,9 @@ fn render_with_indentation_mode(
     let mut first_line = true;
     let mut renderer = Renderer::new(output);
     let mut temp_owned_line;
-    for line in source.lines() {
+    let mut paragraph = Paragraph::default();
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
         // We can assume leading whitespace has been normalized
         let trimmed_source_line = line.trim_start_matches(' ');
         let mut rendered_line = trimmed_source_line;
@@ -111,6 +117,32 @@ fn render_with_indentation_mode(
             && !rendered_line.is_empty()
         {
             renderer.start_rest_literal(language, line_indent);
+        }
+
+        // an example indented under a paragraph, after a blank line, with no `::` before it
+        if renderer.block_state.is_prose()
+            && matches!(leading_indentation, LeadingIndentation::DisplayOnly)
+        {
+            if paragraph.may_precede_example(trimmed_source_line, line_indent) {
+                let block = std::iter::once(line)
+                    .chain(lines.clone())
+                    .take_while(|line| {
+                        let text = line.trim_start_matches(' ');
+                        text.is_empty()
+                            || TextSize::of(*line) - TextSize::of(text) > paragraph.indent
+                    });
+                if is_python_example(block) {
+                    // the block goes on for as long as its lines are deeper than the paragraph
+                    renderer.start_rest_literal("python", paragraph.indent + TextSize::from(1));
+                } else {
+                    paragraph.enclosing.push(paragraph.indent);
+                }
+            }
+        }
+        if renderer.block_state.is_prose() {
+            paragraph.observe(trimmed_source_line, line_indent);
+        } else {
+            paragraph.observe_block(trimmed_source_line);
         }
 
         // If we're not in a codeblock and we see something that signals a doctest, start one
@@ -263,6 +295,154 @@ fn render_with_indentation_mode(
         );
     }
     renderer.finish_document();
+}
+
+/// the last line of prose with text on it, and what it is part of
+#[derive(Default)]
+struct Paragraph {
+    indent: TextSize,
+    /// whether a blank line, a doctest, a fence or a literal block is after it
+    ended: bool,
+    /// whether the last line read is blank
+    after_blank_line: bool,
+    /// the indentation of the list item, field or reST directive the paragraph is in the body of
+    container: Option<TextSize>,
+    /// the indentation of each paragraph the block this one is in is under, none of those blocks
+    /// being an example
+    enclosing: Vec<TextSize>,
+}
+
+impl Paragraph {
+    /// how many blocks around a block are read for an example before the block is not. each one is
+    /// read with all that is in it, so with no limit the time taken grows with the nesting
+    const MAX_ENCLOSING: usize = 4;
+
+    /// reads a line of a doctest, a fence or a literal block, any of which ends the paragraph
+    fn observe_block(&mut self, text: &str) {
+        self.ended = true;
+        self.after_blank_line = text.is_empty();
+    }
+
+    fn observe(&mut self, text: &str, indent: TextSize) {
+        self.after_blank_line = text.is_empty();
+        if text.is_empty() {
+            self.ended = true;
+            return;
+        }
+        while self
+            .enclosing
+            .pop_if(|enclosing| indent <= *enclosing)
+            .is_some()
+        {}
+        // a line right under a container's belongs to it at any indentation, and one after a
+        // blank line where it is deeper
+        if self.ended && self.container.is_some_and(|container| indent <= container) {
+            self.container = None;
+        }
+        if self.container.is_none() && Self::is_container(text) {
+            self.container = Some(indent);
+        }
+        self.indent = indent;
+        self.ended = false;
+    }
+
+    /// whether the line `text`, indented by `indent`, may start an example shown by the paragraph
+    ///
+    /// what is under a list item, a field or a directive is its body, and not an example
+    fn may_precede_example(&self, text: &str, indent: TextSize) -> bool {
+        self.after_blank_line
+            && self.container.is_none_or(|container| indent <= container)
+            && self.enclosing.len() < Self::MAX_ENCLOSING
+            && !text.is_empty()
+            && indent >= self.indent + TextSize::from(4)
+            && !Self::is_container(text)
+    }
+
+    /// whether `text` starts a list item, a field, or anything reST marks with `..`: a directive,
+    /// a footnote, a link's target or a comment
+    fn is_container(text: &str) -> bool {
+        starts_container_block(text) || text == ".." || text.starts_with(".. ")
+    }
+}
+
+/// whether `lines` are an example of python code: they parse, and at least one statement in them
+/// does something
+///
+/// prose can parse too, as `red, green, blue`, `yes or no` and `timeout: seconds` do, but it
+/// names things and does nothing with them. an example often has placeholders in it, such as
+/// `def f(<arguments>, ...):`, each of which stands for a name here
+fn is_python_example<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> bool {
+    let indentation = lines
+        .clone()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start_matches(' ').len())
+        .min()
+        .unwrap_or_default();
+    let mut code = String::new();
+    for line in lines {
+        code.push_str(&with_placeholders_as_names(
+            line.get(indentation..).unwrap_or_default(),
+        ));
+        code.push('\n');
+    }
+    let parsed = parse_unchecked(&code, ParseOptions::from(Mode::Module));
+    let Some(module) = parsed.syntax().as_module() else {
+        return false;
+    };
+    parsed.errors().is_empty()
+        && module
+            .body
+            .iter()
+            .any(|statement| does_something(statement, &code))
+}
+
+/// whether `statement`, a part of `code`, is more than names, values and operators written down:
+/// anything but an expression does something, bar a declaration and a keyword on its own, and an
+/// expression does where there is a call in it, or an `await` or a `yield`. a name with a space
+/// before its brackets, as in `timeout (float)`, is a name with a remark and not a call
+fn does_something(statement: &Stmt, code: &str) -> bool {
+    match statement {
+        Stmt::Expr(statement) => any_over_expr(&statement.value, |expression| match expression {
+            Expr::Call(call) => {
+                !code[..call.arguments.start().to_usize()].ends_with(char::is_whitespace)
+            }
+            Expr::Await(_) | Expr::Yield(_) | Expr::YieldFrom(_) => true,
+            _ => false,
+        }),
+        Stmt::AnnAssign(statement) => statement.value.is_some(),
+        Stmt::Pass(_)
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Global(_)
+        | Stmt::Nonlocal(_) => false,
+        _ => true,
+    }
+}
+
+/// `line` with the angle brackets of each `<placeholder>`, and each `...`, written as underscores
+fn with_placeholders_as_names(line: &str) -> Cow<'_, str> {
+    let mut output = Cow::Borrowed(line);
+    for (start, dots) in line.match_indices("...") {
+        output
+            .to_mut()
+            .replace_range(start..start + dots.len(), "___");
+    }
+    let mut offset = 0;
+    while let Some(start) = line[offset..].find('<').map(|start| offset + start) {
+        offset = start + 1;
+        let word = &line[offset..];
+        let length = word
+            .find(|character: char| !character.is_alphanumeric() && character != '_')
+            .unwrap_or(word.len());
+        if length > 0 && word[length..].starts_with('>') {
+            let end = offset + length;
+            let output = output.to_mut();
+            output.replace_range(start..=start, "_");
+            output.replace_range(end..=end, "_");
+            offset = end + 1;
+        }
+    }
+    output
 }
 
 /// How to emit leading indentation outside recognized code blocks.

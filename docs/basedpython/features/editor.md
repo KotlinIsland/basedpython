@@ -181,6 +181,9 @@ hovering a name shows its kind and dotted name, its type or signature, and its d
 function is shown as the source declares it, with its decorators. when the decorators change its type,
 that type is shown first
 
+a signature or a type wider than 88 columns is broken over lines at its brackets. in a docstring, python
+indented under a paragraph is shown as code
+
 *type info* (*plugin*) shows the type of each expression around the caret or selection, from the
 smallest to the whole statement
 

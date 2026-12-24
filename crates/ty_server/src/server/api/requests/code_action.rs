@@ -91,15 +91,11 @@ impl BackgroundDocumentRequestHandler for CodeActionRequestHandler {
                     }
                 };
 
-                let fix = match data {
-                    DiagnosticData::Full(full_diagnostic) => {
-                        diagnostic_id = Some(Cow::Owned(full_diagnostic.diagnostic_id));
-                        full_diagnostic.fix
-                    }
-                    DiagnosticData::Fix(fix) => Some(fix),
-                };
+                if let Some(full) = data.full {
+                    diagnostic_id = Some(Cow::Owned(full.diagnostic_id));
+                }
 
-                if let Some(fix) = fix {
+                if let Some(fix) = data.fix {
                     actions.push(CodeActionResponse::CodeAction(lsp_types::CodeAction {
                         title: fix.fix_title,
                         kind: Some(CodeActionKind::QuickFix),
