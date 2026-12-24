@@ -1003,6 +1003,27 @@ reveal_type(K.erases_on_class[int](1))  # revealed: int
 K().erases[str](1)  # error: [invalid-argument-type]
 ```
 
+a method that returns its receiver is still given only the type arguments of the parameters it
+declares
+
+```by
+from typing import Self
+
+seen: list[object] = []
+
+class Chain:
+    @ignorable_return_value
+    def add[T](self, x: T) -> Self:
+        seen.append(T)
+        return self
+
+def added(number: int, text: str):
+    Chain().add(number).add(text)
+
+added(1, "a")
+assert seen == [int, str]
+```
+
 the receiver gives `Self` its argument, including that of a method of a generic class, so a method
 with no parameter of its own is not generic
 

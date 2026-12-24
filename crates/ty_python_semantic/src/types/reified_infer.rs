@@ -1078,6 +1078,11 @@ fn resolved_parameters<'db>(
         Vec::with_capacity(generic_context.len(db));
     for (index, bound_typevar) in generic_context.variables(db).enumerate() {
         let typevar = bound_typevar.typevar(db);
+        // the receiver's type is one of the signature's type variables, and none of the type
+        // parameters the function declares
+        if typevar.is_self(db) {
+            continue;
+        }
         let kind = ParameterKind::of(typevar.kind(db));
         let solution = solved
             .get(index)
@@ -1088,7 +1093,7 @@ fn resolved_parameters<'db>(
                 (handed_on(bound_typevar) && kind.is_solution(db, env, own, cells)).then_some(own)
             });
         if solution.is_some() {
-            last_solved = Some(index);
+            last_solved = Some(resolved.len());
         }
         resolved.push(ResolvedParameter {
             name: typevar.name(db),
