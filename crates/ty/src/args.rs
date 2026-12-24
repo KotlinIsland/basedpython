@@ -288,9 +288,14 @@ pub(crate) enum Command {
         /// distribution has to carry to rebuild into the same thing —
         /// `laid-out {"destination": <path>, "source": <path>}` for every file of
         /// the tree laid out from one of them, `package <name>` for every
-        /// top-level package that came out, and
+        /// top-level package that came out,
         /// `namespace-package <name>` for every namespace package the project
-        /// declares at the top of a packaging root that came out.
+        /// declares at the top of a packaging root that came out, and
+        /// `requires <specifier>` for every distribution the lowering makes the
+        /// output import, such as `typing_extensions` for an older python.
+        ///
+        /// The packaging backend reads these lines. It also passes `--layout wheel`,
+        /// which is for it alone and lays the tree out as a wheel installs it.
         #[arg(long)]
         print_manifest: bool,
         /// How the tree lays the project out: `wheel` lays the packages and top-level modules of
@@ -1045,7 +1050,6 @@ impl clap::Args for RulesArg {
     }
 }
 
-/// The defaults that `rules` and `analysis` start from.
 /// how `by build` lays the project out in its tree
 #[derive(Copy, Clone, Hash, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub(crate) enum BuildLayout {
@@ -1056,6 +1060,7 @@ pub(crate) enum BuildLayout {
     Mirror,
 }
 
+/// The defaults that `rules` and `analysis` start from.
 #[derive(Copy, Clone, Hash, Debug, PartialEq, Eq, PartialOrd, Ord, Default, clap::ValueEnum)]
 pub enum TypeCheckingPreset {
     /// Enable every diagnostic, and every analysis option that buys soundness (default).
