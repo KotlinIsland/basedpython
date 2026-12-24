@@ -28,6 +28,7 @@ use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
 use rustc_hash::{FxHashMap, FxHashSet};
 use ty_module_resolver::{ModuleName, resolve_module};
 use ty_python_core::definition::{Definition, DefinitionKind};
@@ -125,6 +126,40 @@ pub(crate) fn extensions_in_module<'db>(
     extensions.into_boxed_slice()
 }
 
+/// whether a module's own source writes an extension at its top level, read off its syntax
+/// alone
+///
+/// [`extensions_in_module`] answers with the extensions themselves, and builds the module's
+/// semantic index to do it. a search over every module the project can import asks this
+/// first, so only the few that declare one pay for that
+#[salsa::tracked(returns(copy), heap_size = ruff_memory_usage::heap_size)]
+pub fn declares_extensions(db: &dyn Db, file: ProgramFile<'_>) -> bool {
+    struct Finder {
+        found: bool,
+    }
+    impl<'ast> StatementVisitor<'ast> for Finder {
+        fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
+            match stmt {
+                ast::Stmt::ClassDef(class) => self.found |= class.is_extension(),
+                ast::Stmt::FunctionDef(_) => {}
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+
+    let source_file = file.file(db);
+    // a module that nowhere spells the keyword needs no parse, which is nearly all of them
+    if !source_file.source_type(db).is_basedpython()
+        || !source_text(db, source_file).as_str().contains("extension")
+    {
+        return false;
+    }
+    let parsed = parsed_module(db, file.python_file(db)).load_then_clear_on_drop(db);
+    let mut finder = Finder { found: false };
+    finder.visit_body(parsed.suite());
+    finder.found
+}
+
 /// the extensions applicable in `file`: its own, then those of every module it
 /// imports (in that order — a same-module extension wins over an imported one
 /// when both apply).
@@ -159,26 +194,7 @@ pub(crate) fn applicable_extensions<'db>(
         .imported_modules()
         .iter()
         .chain(crate::types::conversions::from_imported_modules(db, file));
-    for module_name in imported {
-        let Some(module) = resolve_module(
-            db,
-            ImportingFile::File(file, program_file.resolver_environment(db)),
-            module_name,
-        ) else {
-            continue;
-        };
-        let Some(module_file) = module.file(db) else {
-            continue;
-        };
-        if module_file == file {
-            continue;
-        }
-        for &extension in extensions_in_module(db, ProgramFile::new(db, module_file, program)) {
-            if !extensions.contains(&extension) {
-                extensions.push(extension);
-            }
-        }
-    }
+    add_granted_extensions(db, program_file, imported, &mut extensions);
     // the builtin prelude applies everywhere without an import, so it is folded
     // in last — a same-module or imported extension of the same member wins
     if let Some(prelude) = prelude_file(db, file)
@@ -191,6 +207,128 @@ pub(crate) fn applicable_extensions<'db>(
         }
     }
     extensions.into_boxed_slice()
+}
+
+/// adds to `extensions` those an import of each of `modules` makes applicable in
+/// `program_file`, leaving out the ones already there
+fn add_granted_extensions<'a, 'db>(
+    db: &'db dyn Db,
+    program_file: ProgramFile<'db>,
+    modules: impl IntoIterator<Item = &'a ModuleName>,
+    extensions: &mut Vec<StaticClassLiteral<'db>>,
+) {
+    let file = program_file.file(db);
+    let importing = ImportingFile::File(file, program_file.resolver_environment(db));
+    for module_name in modules {
+        let Some(module_file) =
+            resolve_module(db, importing, module_name).and_then(|module| module.file(db))
+        else {
+            continue;
+        };
+        if module_file == file {
+            continue;
+        }
+        for &extension in extensions_in_module(
+            db,
+            ProgramFile::new(db, module_file, program_file.program(db)),
+        ) {
+            if !extensions.contains(&extension) {
+                extensions.push(extension);
+            }
+        }
+    }
+}
+
+/// the extensions a member lookup considers, and the conformances they declare
+#[derive(Clone, Copy)]
+pub(crate) enum VisibleExtensions<'a, 'db> {
+    /// those applicable in a file as it is written
+    In(ProgramFile<'db>),
+    /// those that would be applicable in a file that also imported another module
+    WithImport(&'a ExtensionsWithImport<'db>),
+}
+
+impl<'a, 'db: 'a> VisibleExtensions<'a, 'db> {
+    pub(crate) fn extensions(self, db: &'db dyn Db) -> &'a [StaticClassLiteral<'db>] {
+        match self {
+            Self::In(file) => applicable_extensions(db, file),
+            Self::WithImport(with_import) => &with_import.extensions,
+        }
+    }
+
+    pub(crate) fn conformances(
+        self,
+        db: &'db dyn Db,
+    ) -> &'a [(StaticClassLiteral<'db>, ClassType<'db>)] {
+        match self {
+            Self::In(file) => conformance::visible_conformances(db, file),
+            Self::WithImport(with_import) => &with_import.conformances,
+        }
+    }
+}
+
+/// what would be applicable in a file if it also had an `import` of one more module
+pub(crate) struct ExtensionsWithImport<'db> {
+    /// the extensions already applicable, then those the import adds from `granted` on
+    extensions: Vec<StaticClassLiteral<'db>>,
+    granted: usize,
+    conformances: Vec<(StaticClassLiteral<'db>, ClassType<'db>)>,
+}
+
+impl<'db> ExtensionsWithImport<'db> {
+    /// the extensions applicable in `file` once it has an `import` of `module`, which
+    /// grants the module's own and, as `import a.b` does, those of each package it is in
+    ///
+    /// `None` when the import would make nothing applicable that isn't already
+    pub(crate) fn new(
+        db: &'db dyn Db,
+        file: ProgramFile<'db>,
+        module: &ModuleName,
+    ) -> Option<Self> {
+        // extensions reach basedpython files alone
+        if !file.file(db).source_type(db).is_basedpython() {
+            return None;
+        }
+        let applicable = applicable_extensions(db, file);
+        let mut extensions = applicable.to_vec();
+        let modules: Vec<ModuleName> = module.ancestors().collect();
+        add_granted_extensions(db, file, &modules, &mut extensions);
+        let granted = applicable.len();
+        if extensions.len() == granted {
+            return None;
+        }
+        let mut conformances = conformance::visible_conformances(db, file).to_vec();
+        conformances.extend(conformance::conformances_of(db, &extensions[granted..]));
+        Some(Self {
+            extensions,
+            granted,
+            conformances,
+        })
+    }
+
+    /// the extensions a member `module` makes the difference to can be declared in: its own,
+    /// and those of a protocol it declares a conformance to, wherever they are
+    pub(crate) fn supplying(
+        &self,
+        db: &'db dyn Db,
+        module: File,
+    ) -> impl Iterator<Item = StaticClassLiteral<'db>> {
+        let own = || {
+            self.extensions[self.granted..]
+                .iter()
+                .copied()
+                .filter(move |extension| extension.file(db) == module)
+        };
+        let conformed: Vec<ClassLiteral<'_>> = own()
+            .flat_map(|extension| conformance::declared_conformances(db, extension))
+            .map(|protocol| protocol.class_literal(db))
+            .collect();
+        own().chain(self.extensions.iter().copied().filter(move |&extension| {
+            !conformed.is_empty()
+                && extension.file(db) != module
+                && extended_class(db, extension).is_some_and(|target| conformed.contains(&target))
+        }))
+    }
 }
 
 /// an import in a file that makes another module's extensions applicable there
@@ -700,7 +838,19 @@ pub(crate) fn resolve_extension_members<'db>(
     receiver: Type<'db>,
     name: &str,
 ) -> Vec<ExtensionMemberResolution<'db>> {
-    let candidates = applicable_extensions(db, ProgramFile::new(db, file, env.program(db)));
+    let visible = VisibleExtensions::In(ProgramFile::new(db, file, env.program(db)));
+    resolve_visible_extension_members(db, env, visible, receiver, name)
+}
+
+/// [`resolve_extension_members`] among the extensions of `visible`
+pub(crate) fn resolve_visible_extension_members<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    visible: VisibleExtensions<'_, 'db>,
+    receiver: Type<'db>,
+    name: &str,
+) -> Vec<ExtensionMemberResolution<'db>> {
+    let candidates = visible.extensions(db);
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -749,7 +899,15 @@ pub(crate) fn resolve_extension_members<'db>(
 
     let mut resolved = Vec::new();
     for &extension in candidates {
-        let Some(applicable) = applicable_member(db, env, file, extension, receiver_class, name)
+        // whether the name is declared at all is a lookup in a table, where whether the
+        // extension applies walks the receiver's bases
+        if place_table(db, extension.body_scope(db))
+            .symbol_id(name)
+            .is_none()
+        {
+            continue;
+        }
+        let Some(applicable) = applicable_member(db, env, visible, extension, receiver_class, name)
         else {
             continue;
         };
@@ -1080,7 +1238,7 @@ struct ApplicableMember<'db> {
 pub(crate) fn extension_can_apply<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
-    file: File,
+    visible: VisibleExtensions<'_, 'db>,
     extension: StaticClassLiteral<'db>,
     receiver_class: ClassType<'db>,
 ) -> bool {
@@ -1090,13 +1248,13 @@ pub(crate) fn extension_can_apply<'db>(
     let Some(target) = extended_class(db, extension) else {
         return false;
     };
-    conformance::conformance_for(db, env, file, receiver_class, target).is_some()
+    conformance::conformance_for(db, env, visible, receiver_class, target).is_some()
 }
 
 fn applicable_member<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
-    file: File,
+    visible: VisibleExtensions<'_, 'db>,
     extension: StaticClassLiteral<'db>,
     receiver_class: ClassType<'db>,
     name: &str,
@@ -1110,7 +1268,7 @@ fn applicable_member<'db>(
     }
     let target = extended_class(db, extension)?;
     let (conformance, conformed) =
-        conformance::conformance_for(db, env, file, receiver_class, target)?;
+        conformance::conformance_for(db, env, visible, receiver_class, target)?;
     let application = applied_at(db, env, extension, target, conformed)?;
     let member = own_member(db, extension, name)?;
     Some(ApplicableMember {

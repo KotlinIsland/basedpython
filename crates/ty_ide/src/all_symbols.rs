@@ -5,6 +5,7 @@ use ruff_text_size::TextRange;
 use ty_module_resolver::{Module, all_modules};
 use ty_project::{Db, parallel::ParallelIteratorExt};
 use ty_python_core::ProgramFile;
+use ty_python_semantic::declares_extensions;
 use ty_python_semantic::dependencies::{self, ImportStanding};
 
 use crate::{
@@ -107,6 +108,30 @@ pub(crate) fn modules_binding_name<'db>(
             (module.name(db).last_component() == name
                 && module.file(db).is_some()
                 && is_importable_module(db, importing_file, module))
+            .then_some(module)
+        })
+        .flat_map_iter(|module| module)
+        .collect()
+}
+
+/// basedpython: the modules an `import` could bring extensions into scope from, which only a
+/// basedpython file can use.
+pub(crate) fn modules_declaring_extensions<'db>(
+    db: &'db dyn Db,
+    importing_from: ProgramFile<'db>,
+) -> Vec<Module<'db>> {
+    let importing_file = importing_from.file(db);
+    if !importing_file.source_type(db).is_basedpython() {
+        return Vec::new();
+    }
+    let program = importing_from.program(db);
+    all_modules(db, importing_from.resolver_environment(db))
+        .into_par_iter()
+        .map_with_db(db, |db, module| {
+            (module.file(db).is_some_and(|file| {
+                file != importing_file
+                    && declares_extensions(db, ProgramFile::new(db, file, program))
+            }) && is_importable_module(db, importing_file, module))
             .then_some(module)
         })
         .flat_map_iter(|module| module)

@@ -46,8 +46,8 @@ use crate::types::class::{ClassLiteral, ClassType, StaticClassLiteral};
 use crate::types::context::InferContext;
 use crate::types::diagnostic::INVALID_CONFORMANCE;
 use crate::types::extensions::{
-    applicable_extensions, backing_function_reference, extended_class, extension_applies,
-    extensions_in_module, own_member,
+    VisibleExtensions, applicable_extensions, backing_function_reference, extended_class,
+    extension_applies, extensions_in_module, own_member,
 };
 use ty_module_resolver::ImportingFile;
 use ty_python_core::ProgramFile;
@@ -89,13 +89,23 @@ pub(crate) fn visible_conformances<'db>(
     if !file.file(db).source_type(db).is_basedpython() {
         return Box::default();
     }
-    let mut conformances = Vec::new();
-    for &extension in applicable_extensions(db, file) {
-        for protocol in declared_conformances(db, extension) {
-            conformances.push((extension, protocol));
-        }
-    }
-    conformances.into_boxed_slice()
+    conformances_of(db, applicable_extensions(db, file)).into_boxed_slice()
+}
+
+/// the conformances `extensions` declare, each as `(the extension that declares it, the
+/// protocol it conforms to)`
+pub(crate) fn conformances_of<'db>(
+    db: &'db dyn Db,
+    extensions: &[StaticClassLiteral<'db>],
+) -> Vec<(StaticClassLiteral<'db>, ClassType<'db>)> {
+    extensions
+        .iter()
+        .flat_map(|&extension| {
+            declared_conformances(db, extension)
+                .into_iter()
+                .map(move |protocol| (extension, protocol))
+        })
+        .collect()
 }
 
 /// does this module declare any conformance at all?
@@ -166,7 +176,7 @@ fn imported_module_names(db: &dyn Db, file: File) -> Vec<ModuleName> {
         .collect()
 }
 
-/// the conformance extension visible in `file` that makes `receiver_class` conform to
+/// the conformance extension among `visible` that makes `receiver_class` conform to
 /// `protocol`, with the protocol it declares.
 ///
 /// The protocol is the one *as the conformance declared it*, so a specialized
@@ -176,13 +186,11 @@ fn imported_module_names(db: &dyn Db, file: File) -> Vec<ModuleName> {
 pub(crate) fn conformance_for<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
-    file: File,
+    visible: VisibleExtensions<'_, 'db>,
     receiver_class: ClassType<'db>,
     protocol: ClassLiteral<'db>,
 ) -> Option<(StaticClassLiteral<'db>, ClassType<'db>)> {
-    for &(extension, declared) in
-        visible_conformances(db, ProgramFile::new(db, file, env.program(db)))
-    {
+    for &(extension, declared) in visible.conformances(db) {
         if declared.class_literal(db) != protocol {
             continue;
         }

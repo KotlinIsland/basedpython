@@ -503,6 +503,117 @@ BENCHMARK_CONSTANT_{index:03} = {index}
     }
 }
 
+mod extension_members {
+    //! Benchmarks completion of a member that basedpython extensions in many modules declare,
+    //! half of which the file imports and half of which it would have to.
+    //!
+    //! Each input owns a fresh project and database, and fixture generation and an initial
+    //! request are outside the timed region.
+
+    use super::*;
+
+    /// The number of modules the file imports, and the number it doesn't.
+    const MODULES: usize = 50;
+
+    /// The number of members the extension in each module declares.
+    const MEMBERS: usize = 5;
+
+    struct Case {
+        db: ProjectDatabase,
+        client: File,
+        cursor: TextSize,
+        // Keep files alive through the database's lifetime, then remove this input completely.
+        _directory: tempfile::TempDir,
+    }
+
+    impl Case {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().expect("Create fixture directory");
+            let project_root = SystemPathBuf::from_path_buf(
+                directory
+                    .path()
+                    .canonicalize()
+                    .expect("Canonicalize fixture"),
+            )
+            .expect("UTF-8 fixture path");
+            let write = |name: &str, source: &str| {
+                std::fs::write(project_root.join(name), source).expect("Write fixture file");
+            };
+            let mut main = String::new();
+            for module in 0..2 * MODULES {
+                let mut source = "extension str:\n".to_owned();
+                for member in 0..MEMBERS {
+                    writeln!(
+                        source,
+                        "    def needle_{module}_{member}(self) -> int:\n        return 1"
+                    )
+                    .expect("Append member");
+                }
+                write(&format!("module_{module}.by"), &source);
+                if module < MODULES {
+                    writeln!(main, "import module_{module}").expect("Append import");
+                }
+            }
+            main.push_str("\"\".needle");
+            let cursor = TextSize::of(main.as_str());
+            write("main.by", &main);
+
+            let system = TestSystem::new(OsSystem::new(&project_root));
+            system.clear_env_vars();
+            let metadata = ProjectMetadata::new("extension-benchmark", project_root.clone());
+            let db =
+                ProjectDatabase::fallible(metadata, system).expect("Create benchmark database");
+            let client =
+                system_path_to_file(&db, project_root.join("main.by")).expect("Find client file");
+            Self {
+                db,
+                client,
+                cursor,
+                _directory: directory,
+            }
+        }
+
+        fn completions(&self) -> Vec<Completion<'_>> {
+            let program_file = self.db.program_file(self.client);
+            ty_ide::completion(
+                &self.db,
+                &ProgramEnvironment::from_file(program_file),
+                &CompletionSettings::default(),
+                CompletionCapabilities::default(),
+                program_file,
+                self.cursor,
+            )
+        }
+
+        /// Asserts that every member is offered, half of them with an import.
+        fn validate(&self) {
+            let members: Vec<_> = self
+                .completions()
+                .into_iter()
+                .filter(|completion| completion.name.starts_with("needle_"))
+                .collect();
+            let imports = members
+                .iter()
+                .filter(|completion| completion.import.is_some())
+                .count();
+            assert_eq!(members.len(), 2 * MODULES * MEMBERS);
+            assert_eq!(imports, MODULES * MEMBERS);
+        }
+    }
+
+    #[divan::bench(name = "extension_members", sample_size = 1, sample_count = 10)]
+    fn repeated_request(bencher: Bencher) {
+        Case::new().validate();
+        bencher
+            .with_inputs(|| {
+                let case = Case::new();
+                drop(case.completions());
+                case
+            })
+            .bench_local_refs(|case| black_box(case.completions()).len());
+    }
+}
+
 fn main() {
     // The first completion request indexes the project using workers outside Rayon's pool.
     ruff_db::set_max_parallelism(NonZeroUsize::MIN).expect("parallelism already initialized");

@@ -128,6 +128,31 @@ imports from is imported the way the file does it
 | `"from"` (default) | `from inspect import walktree` | `walktree`         |
 | `"module"`         | `import inspect`               | `inspect.walktree` |
 
+in a `.by` file, a member that an [extension](extensions.md) adds is offered before its module is
+imported. with this in `helpers.by`:
+
+```by
+extension str:
+    def foo(self) -> int:
+        return len(self)
+```
+
+typing `"asdf".fo` in another file offers `foo`, and accepting it imports the module, which makes the
+extension apply:
+
+```by
+import helpers
+
+"asdf".foo()
+```
+
+these members are not offered:
+
+- one the value already has
+- one that two extensions would both add
+- a `private` one
+- one from a module whose import would replace a name the file uses, or hide a builtin
+
 an added import goes where `buff check --select I --fix` would sort it, with the project's isort
 settings. in a notebook it goes in the cell that uses the name. `ty.completions.autoImport` turns off
 the completions that add an import

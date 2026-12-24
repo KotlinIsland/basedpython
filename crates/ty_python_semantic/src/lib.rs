@@ -66,7 +66,7 @@ pub use types::conversions::{
 pub use types::dedicated::playwright::PlaywrightObject;
 pub use types::deferred_imports::DeferrableImport;
 pub use types::extensions::{
-    ExtensionAttributeInfo, ExtensionMemberKind, decides_receiver_binding,
+    ExtensionAttributeInfo, ExtensionMemberKind, decides_receiver_binding, declares_extensions,
     extension_backing_function, extension_backing_functions, extension_member_kind,
 };
 pub use types::ide_support::{

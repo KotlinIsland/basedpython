@@ -268,17 +268,21 @@ features/editor.md example 1
 features/editor.md example 2
   1 warning[unused-import]: from abc import ABC
 
-features/editor.md example 3
+features/editor.md example 4
+  1 warning[unused-import]: import helpers
+  3 error[missing-attribute]: "asdf".foo()
+
+features/editor.md example 5
  10 error[invalid-implicit-return-in-function-with-stub-body]: override def area(self) -> float:
 
-features/editor.md example 4
+features/editor.md example 6
   1 warning[unused-import]: import alpha.util
   2 warning[unused-import]: import alpha.util as util
   3 warning[unused-import]: from alpha.util import thing
   4 warning[unused-import]: from alpha import util
   5 warning[unused-import]: from .util import thing
 
-features/editor.md example 5
+features/editor.md example 7
   1 error[transpile-refused]: from typing import Optional  # error: [transpile-refused]
   1 warning[unused-import]: from typing import Optional  # error: [transpile-refused]
 

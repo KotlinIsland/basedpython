@@ -35,8 +35,9 @@ use ty_python_semantic::types::format::{SpecLanguage, spec_language};
 use ty_python_semantic::types::ide_support::{
     DjangoFieldStringAt, ValueUse, call_result_assignable_to, class_binds_member,
     context_sensitive_members, declared_assignment_type, django_field_string_completions_at,
-    django_setting_path_completions_at, expected_return_type, extension_members, is_awaitable,
-    is_known_assignable_to, overridable_members, takes_no_arguments, value_supports,
+    django_setting_path_completions_at, expected_return_type, extension_members,
+    extension_members_gained_by_import, is_awaitable, is_known_assignable_to, overridable_members,
+    takes_no_arguments, value_supports,
 };
 use ty_python_semantic::types::type_arguments::parameters_given_by_name;
 use ty_python_semantic::types::{SpecialFormType, UnionType};
@@ -48,7 +49,7 @@ use ty_python_semantic::{
     types::{CycleDetector, KnownClass, Type},
 };
 
-use crate::all_symbols::modules_binding_name;
+use crate::all_symbols::{modules_binding_name, modules_declaring_extensions};
 use crate::annotation_expression::is_in_annotation_expression;
 use crate::common_aliases;
 use crate::django_template::django_string_completions;
@@ -307,6 +308,15 @@ pub fn completion<'db>(
                         &mut completions,
                     );
                     add_unimported_attribute_completions(
+                        db,
+                        program_file,
+                        &model,
+                        &importer,
+                        &members,
+                        expr,
+                        &mut completions,
+                    );
+                    add_unimported_extension_completions(
                         db,
                         program_file,
                         &model,
@@ -5903,6 +5913,60 @@ fn add_unimported_attribute_completions<'db, 'ast>(
                     .deprecated(candidate.deprecated)
                     .module_name(module_name)
                     .import(import_action.import().cloned())
+                    .module_dependency_kind(module_dependency_kind),
+            );
+        }
+    }
+}
+
+/// basedpython: adds the members an `extension` block in a module the file has not imported
+/// declares on the receiver's type.
+///
+/// An import of the module is what makes its extensions applicable, so each carries the
+/// `import mod` that does along with whatever the user accepts. That import is always of the
+/// module: an extension has no name for a `from mod import` to take.
+fn add_unimported_extension_completions<'db, 'ast>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    model: &SemanticModel<'db>,
+    importer: &Importer<'ast>,
+    members: &MembersInScope<'ast>,
+    expr: &ast::ExprAttribute,
+    completions: &mut Completions<'db>,
+) {
+    // as for any auto-import, the name has to be one the user has begun to write
+    let Some(typed) = completions
+        .query
+        .exact
+        .clone()
+        .filter(|typed| !typed.is_empty())
+    else {
+        return;
+    };
+    // an extension declares nothing that can be assigned or deleted
+    if !expr.ctx.is_load() {
+        return;
+    }
+    let source_file = file.file(db);
+    for module in modules_declaring_extensions(db, file) {
+        let gained = extension_members_gained_by_import(model, expr, module, |name| {
+            completions.query.is_match(name) && matches_from_a_word_start(&typed, name)
+        });
+        if gained.is_empty() {
+            continue;
+        }
+        let module_name = module.name(db);
+        let action = importer.import(ImportRequest::module(module_name.as_str()), members);
+        let type_check_only = is_type_check_only_module(db, file, module);
+        let module_dependency_kind = ModuleDependencyKind::from_module(db, source_file, module);
+        for (name, ty) in gained {
+            completions.add_skip_query(
+                Completion::builder(name.as_str())
+                    .ty(ty)
+                    .detail("extension")
+                    .module_name(module_name)
+                    .import(action.import().cloned())
+                    .type_check_only(type_check_only)
                     .module_dependency_kind(module_dependency_kind),
             );
         }
@@ -16378,6 +16442,414 @@ if foo:
             .skip_auto_import()
             .build()
             .contains("second");
+    }
+
+    /// An extension in a module the file has not imported is offered too, along with the import
+    /// that makes it applicable.
+    #[test]
+    fn unimported_extension_member() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "\"asdf\".fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"foo() :: helpers :: import helpers");
+    }
+
+    /// The import is of the module that declares the extension, in full.
+    #[test]
+    fn unimported_extension_member_in_a_submodule() {
+        let builder = CursorTest::builder()
+            .source("pkg/__init__.by", "")
+            .source(
+                "pkg/helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "\"asdf\".fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"foo() :: pkg.helpers :: import pkg.helpers");
+    }
+
+    /// Either form of import makes the extension applicable, so once the file has one the member
+    /// is offered once, with no import.
+    #[test]
+    fn unimported_extension_member_needs_no_import_once_it_is_written() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n\nx = 1\n",
+            )
+            .source("main.by", "from helpers import x\n\n\"asdf\".fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"foo() :: <no import required> :: <no import edit>");
+    }
+
+    /// Two modules that each declare the member are two offers.
+    #[test]
+    fn unimported_extension_member_of_two_modules() {
+        let builder = CursorTest::builder()
+            .source(
+                "first.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source(
+                "second.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "\"asdf\".fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"
+        foo() :: first :: import first
+
+
+        foo() :: second :: import second
+        ");
+    }
+
+    /// An import that would leave two extensions supplying the member would make reading it an
+    /// error.
+    #[test]
+    fn unimported_extension_member_that_would_be_ambiguous() {
+        let builder = CursorTest::builder()
+            .source("helpers.by", "extension str:\n    def foo(self) -> int:\n        return 1\nextension str:\n    def foo(self) -> int:\n        return 1\n")
+            .source("main.by", "\"asdf\".fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+    }
+
+    /// An extension of another type has nothing for this receiver.
+    #[test]
+    fn unimported_extension_member_respects_the_receiver() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "[1].fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+    }
+
+    /// A bound on the extended type's parameter is one the receiver has to satisfy.
+    #[test]
+    fn unimported_extension_member_respects_a_bound() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension list[Element: int]:\n    def total(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "def f(xs: list[int]):\n    xs.to<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "total");
+        assert_snapshot!(builder.build().snapshot(), @"total() :: helpers :: import helpers");
+    }
+
+    /// `list[str]` is outside the bound.
+    #[test]
+    fn unimported_extension_member_outside_a_bound() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension list[Element: int]:\n    def total(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "def f(xs: list[str]):\n    xs.to<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "total");
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+    }
+
+    /// An extension never shadows a member the type declares, so importing one changes nothing
+    /// about what `upper` is.
+    #[test]
+    fn unimported_extension_member_the_type_declares() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    def upper(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "\"asdf\".upp<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "upper");
+        assert_snapshot!(builder.build().snapshot(), @"upper() :: <no import required> :: <no import edit>");
+    }
+
+    /// A `private` member is not for another module to use.
+    #[test]
+    fn unimported_extension_member_that_is_private() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    private def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "\"asdf\".fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+    }
+
+    /// A module's conformance gives the type what the protocol's extensions declare.
+    #[test]
+    fn unimported_extension_member_reached_through_a_conformance() {
+        let builder = CursorTest::builder()
+            .source("helpers.by", "protocol Show:\n    def show(self) -> str\n\nextension Show:\n    def shout(self) -> str:\n        return self.show()\n\nextension str(Show):\n    override def show(self) -> str:\n        return self\n")
+            .source("main.by", "\"asdf\".sho<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "shout");
+        assert_snapshot!(builder.build().snapshot(), @"shout() :: helpers :: import helpers");
+    }
+
+    /// That holds where the protocol's extension is already imported and only the conformance is
+    /// missing.
+    #[test]
+    fn unimported_extension_conformance_to_an_imported_protocol() {
+        let builder = CursorTest::builder()
+            .source("shows.by", "protocol Show:\n    def show(self) -> str\n\nextension Show:\n    def shout(self) -> str:\n        return self.show()\n")
+            .source("adapters.by", "from shows import Show\n\nextension str(Show):\n    override def show(self) -> str:\n        return self\n")
+            .source("main.by", "from shows import Show\n\n\"asdf\".sho<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "shout");
+        assert_snapshot!(builder.build().snapshot(), @"shout() :: adapters :: import adapters");
+    }
+
+    /// A `?.` reads the member off the receiver without its `None`.
+    #[test]
+    fn unimported_extension_member_through_an_optional_chain() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "def f(s: str?):\n    s?.fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"foo() :: helpers :: import helpers");
+    }
+
+    /// The checker applies an extension declared under a module-level `if`, so it is offered.
+    #[test]
+    fn unimported_extension_member_declared_conditionally() {
+        let builder = CursorTest::builder()
+            .source("helpers.by", "import sys\n\nif sys.version_info >= (3, 8):\n    extension str:\n        def foo(self) -> int:\n            return 1\n")
+            .source("main.by", "\"asdf\".fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"foo() :: helpers :: import helpers");
+    }
+
+    /// As with any auto-import, nothing is offered before a name is begun.
+    #[test]
+    fn unimported_extension_member_needs_a_name_to_be_begun() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "\"asdf\".<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+    }
+
+    /// A python file has no use for an extension.
+    #[test]
+    fn unimported_extension_member_in_a_python_file() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.py", "\"asdf\".fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+    }
+
+    /// An import that would take over a name the file uses for something else is not one to add.
+    #[test]
+    fn unimported_extension_member_whose_import_would_rebind_a_name() {
+        let builder = CursorTest::builder()
+            .source(
+                "text.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source(
+                "main.by",
+                "from email.mime import text\n\nprint(text.MIMEText)\n\"asdf\".fo<CURSOR>",
+            )
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+    }
+
+    /// A module named after a builtin would hide it from the whole file.
+    #[test]
+    fn unimported_extension_member_whose_import_would_hide_a_builtin() {
+        let builder = CursorTest::builder()
+            .source(
+                "print.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "print(1)\n\"asdf\".fo<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+    }
+
+    /// A second import of a submodule binds the package the first one did.
+    #[test]
+    fn unimported_extension_member_beside_an_import_of_the_package() {
+        let builder = CursorTest::builder()
+            .source("pkg/__init__.by", "")
+            .source("pkg/other.by", "x = 1\n")
+            .source(
+                "pkg/helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source(
+                "main.by",
+                "import pkg.other\n\nprint(pkg.other.x)\n\"asdf\".fo<CURSOR>",
+            )
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"foo() :: pkg.helpers :: import pkg.helpers");
+    }
+
+    /// A name in scope that is a callable taking the receiver already answers the attribute.
+    #[test]
+    fn unimported_extension_member_a_receiver_callable_answers() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source(
+                "main.by",
+                "def f(foo: str.() -> int):\n    \"asdf\".fo<CURSOR>",
+            )
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+    }
+
+    /// An extension adds nothing that can be assigned.
+    #[test]
+    fn unimported_extension_member_as_an_assignment_target() {
+        let builder = CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "class A: ...\n\nx = \"asdf\"\nx.fo<CURSOR> = 1")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name == "foo");
+        assert_snapshot!(builder.build().snapshot(), @"<No completions found after filtering out completions>");
+    }
+
+    /// Every kind of member is reached through an instance.
+    #[test]
+    fn unimported_extension_members_of_an_instance() {
+        let builder = CursorTest::builder()
+            .source("helpers.by", "extension str:\n    @property\n    def made_property(self) -> int:\n        return 1\n    class def made_class(cls) -> int:\n        return 1\n    static def made_static() -> int:\n        return 1\n    def made_method(self) -> int:\n        return 1\n")
+            .source("main.by", "\"asdf\".made<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name.starts_with("made_"));
+        assert_snapshot!(builder.build().snapshot(), @"
+        made_class() :: helpers :: import helpers
+
+
+        made_method() :: helpers :: import helpers
+
+
+        made_property :: helpers :: import helpers
+
+
+        made_static() :: helpers :: import helpers
+        ");
+    }
+
+    /// A class object reaches those that take no instance.
+    #[test]
+    fn unimported_extension_members_of_a_class() {
+        let builder = CursorTest::builder()
+            .source("helpers.by", "extension str:\n    @property\n    def made_property(self) -> int:\n        return 1\n    class def made_class(cls) -> int:\n        return 1\n    static def made_static() -> int:\n        return 1\n    def made_method(self) -> int:\n        return 1\n")
+            .source("main.by", "str.made<CURSOR>")
+            .completion_test_builder()
+            .module_names()
+            .imports()
+            .filter(|c| c.name.starts_with("made_"));
+        assert_snapshot!(builder.build().snapshot(), @"
+        made_class() :: helpers :: import helpers
+
+
+        made_static() :: helpers :: import helpers
+        ");
+    }
+
+    /// The setting that turns auto-imports off turns these off too.
+    #[test]
+    fn unimported_extension_member_without_auto_import() {
+        CursorTest::builder()
+            .source(
+                "helpers.by",
+                "extension str:\n    def foo(self) -> int:\n        return 1\n",
+            )
+            .source("main.by", "\"asdf\".fo<CURSOR>")
+            .completion_test_builder()
+            .skip_auto_import()
+            .build()
+            .not_contains("foo");
     }
 
     /// An extension only applies to the type it extends.

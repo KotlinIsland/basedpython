@@ -36,7 +36,8 @@ use crate::types::display::{
 use crate::types::enums::enum_metadata;
 use crate::types::exceptions::CallSolution;
 use crate::types::extensions::{
-    applicable_extensions, extension_can_apply, resolve_extension_member,
+    ExtensionsWithImport, VisibleExtensions, extension_can_apply, resolve_extension_member,
+    resolve_visible_extension_members,
 };
 use crate::types::function::FunctionDecorators;
 use crate::types::generics::{GenericContext, bind_typevar, enclosing_generic_contexts};
@@ -68,7 +69,7 @@ use itertools::{Either, Itertools};
 use ruff_db::files::{File, FileRange};
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
-use ruff_python_ast::helpers::TOP_PARAMETERS_FORM;
+use ruff_python_ast::helpers::{MemberVisibility, TOP_PARAMETERS_FORM};
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, walk_expr};
 use ruff_python_ast::{self as ast, AnyNodeRef, name::Name};
 use ruff_python_stdlib::identifiers::is_mangled_private;
@@ -4577,7 +4578,114 @@ pub fn extension_members<'db>(
     file: File,
     receiver: Type<'db>,
 ) -> Vec<(Name, Type<'db>)> {
-    let mut members = Vec::new();
+    let visible = VisibleExtensions::In(ProgramFile::new(db, file, env.program(db)));
+    let extensions = visible.extensions(db).iter().copied();
+    extension_member_names(db, env, visible, extensions, receiver, |_| true)
+        .into_iter()
+        .filter_map(|name| {
+            let resolution = resolve_extension_member(db, env, file, receiver, &name)?;
+            Some((name, resolution.ty))
+        })
+        .collect()
+}
+
+/// The extension members the receiver of `node` would have if the file imported `module`,
+/// and doesn't have now, each as its name and the type it has once bound to the receiver.
+///
+/// Only the names `wanted` accepts are considered. Each member is one the module itself
+/// makes the difference to: it declares the member, or the conformance the receiver reaches
+/// the member through. What the import could not make the attribute mean is left out:
+///
+/// - a name the receiver already has, since an extension never shadows a declared member
+/// - a name two extensions would then supply, which is an error to read
+/// - a member that isn't public, which is not for another module to use
+///
+/// So is every member of a module whose import would rebind a name of the file's.
+pub fn extension_members_gained_by_import<'db>(
+    model: &SemanticModel<'db>,
+    node: &ast::ExprAttribute,
+    module: Module<'db>,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<(Name, Type<'db>)> {
+    let db = model.db();
+    let env = &model.program_environment();
+    let program_file = model.program_file();
+    let file = model.file();
+    let Some(module_file) = module.file(db) else {
+        return Vec::new();
+    };
+    let (Some(receiver), Some(scope)) = (
+        model.attribute_receiver_type(node),
+        model.scope(node.into()),
+    ) else {
+        return Vec::new();
+    };
+    let Some(with_import) = ExtensionsWithImport::new(db, program_file, module.name(db)) else {
+        return Vec::new();
+    };
+    let visible = VisibleExtensions::WithImport(&with_import);
+    let supplying = with_import.supplying(db, module_file);
+    let names = extension_member_names(db, env, visible, supplying, receiver, wanted);
+    if names.is_empty() || import_would_rebind(db, program_file, module.name(db)) {
+        return Vec::new();
+    }
+    let scope = scope.to_scope_id(db, program_file);
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let resolutions = resolve_visible_extension_members(db, env, visible, receiver, &name);
+            let [resolution] = resolutions.as_slice() else {
+                return None;
+            };
+            let gained = resolution
+                .relied_on()
+                .any(|extension| extension.file(db) == module_file)
+                && resolution
+                    .extension
+                    .member_visibilities(db)
+                    .get(&name)
+                    .is_none_or(|visibility| *visibility == MemberVisibility::Public)
+                && receiver.member(db, env, &name).place.is_undefined()
+                && resolve_extension_member(db, env, file, receiver, &name).is_none()
+                && receivers::resolve_receiver_attribute_in_scope(
+                    db, env, file, scope, receiver, &name,
+                )
+                .is_none();
+            gained.then_some((name, resolution.ty))
+        })
+        .collect()
+}
+
+/// Whether an `import` of `module` at the top of `file` would take over a name that already means
+/// something else there: one the file binds, or a builtin. `import a.b` binds `a`, so another
+/// import of a module in `a` is no conflict.
+fn import_would_rebind<'db>(db: &'db dyn Db, file: ProgramFile<'db>, module: &ModuleName) -> bool {
+    let bound = module.first_component();
+    match crate::place::global_symbol(db, file, bound)
+        .place
+        .ignore_possibly_undefined()
+    {
+        None => {
+            !crate::place::implicit_builtins_symbol(db, &ProgramEnvironment::from_file(file), bound)
+                .place
+                .is_undefined()
+        }
+        Some(Type::ModuleLiteral(existing)) => existing.module(db).name(db).as_str() != bound,
+        Some(_) => true,
+    }
+}
+
+/// The names those of `extensions` that can apply to `receiver` declare, among those
+/// `wanted` accepts, each once.
+fn extension_member_names<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    visible: VisibleExtensions<'_, 'db>,
+    extensions: impl Iterator<Item = StaticClassLiteral<'db>>,
+    receiver: Type<'db>,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<Name> {
+    let mut names = Vec::new();
     let mut seen = FxHashSet::default();
     // whether an extension can supply anything for this receiver does not depend
     // on the member name, so it is asked once per extension rather than once per
@@ -4589,23 +4697,20 @@ pub fn extension_members<'db>(
         .erase_restriction(db)
         .nominal_class(db, env)
         .or_else(|| receiver.to_class_type(db));
-    for &extension in applicable_extensions(db, ProgramFile::new(db, file, env.program(db))) {
+    for extension in extensions {
         if let Some(receiver_class) = receiver_class
-            && !extension_can_apply(db, env, file, extension, receiver_class)
+            && !extension_can_apply(db, env, visible, extension, receiver_class)
         {
             continue;
         }
         for member in all_end_of_scope_members(db, extension.body_scope(db)) {
             let name = member.member.name;
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            if let Some(resolution) = resolve_extension_member(db, env, file, receiver, &name) {
-                members.push((name, resolution.ty));
+            if wanted(&name) && seen.insert(name.clone()) {
+                names.push(name);
             }
         }
     }
-    members
+    names
 }
 
 /// A superclass member a class does not define, and could override.
