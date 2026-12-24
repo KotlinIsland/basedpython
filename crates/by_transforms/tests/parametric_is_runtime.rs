@@ -2410,3 +2410,167 @@ fn a_constructor_the_source_grouped_is_specialized_whole() {
     };
     run_program(&python, CONSTRUCTED_PROGRAM);
 }
+
+/// a target that leaves arguments open, by a `*` or by the `...` of a `ParamSpec`, holds for
+/// every specialization with the arguments it does write
+const OPEN_TARGET_PROGRAM: &str = r#"
+class A[P: (*: *, **: *)]:
+    fn: ((**P) -> None)? = None
+
+class AB(A[(int, str)]): ...
+
+class C[P: (*: *, **: *), R]:
+    fn: ((**P) -> R)? = None
+
+class D[K, V]:
+    k: K? = None
+    v: V? = None
+
+class L[T]:
+    t: T? = None
+
+class Out[out T]:
+    def get(self) -> T:
+        raise ValueError
+
+def is_a(x: object) -> list[bool]:
+    return [x is A[*], x is A[...], x is A[(int,)], x is A[(int, str)]]
+
+assert is_a(A[(int,)]()) == [True, True, True, False]
+assert is_a(A[(int, str)]()) == [True, True, False, True]
+assert is_a(AB()) == [True, True, False, True]
+assert is_a(A[()]()) == [True, True, False, False]
+assert is_a(A[...]()) == [True, True, True, True]
+assert is_a(A()) == [True, True, False, False]
+assert is_a(1) == [False, False, False, False]
+
+def is_c(x: object) -> list[bool]:
+    return [x is C[*, *], x is C[*, str], x is C[..., str], x is C[(int,), *], x is C[(int,), str]]
+
+assert is_c(C[(int,), str]()) == [True, True, True, True, True]
+assert is_c(C[(str,), str]()) == [True, True, True, False, False]
+assert is_c(C[(int,), int]()) == [True, False, False, True, False]
+assert is_c(1) == [False, False, False, False, False]
+
+def is_d(x: object) -> list[bool]:
+    return [x is D[*, *], x is D[str, *], x is D[*, int], x is D[str, int]]
+
+assert is_d(D[str, int]()) == [True, True, True, True]
+assert is_d(D[str, str]()) == [True, True, False, False]
+assert is_d(D[int, int]()) == [True, False, True, False]
+
+def is_l(x: object) -> list[bool]:
+    return [x is L[*], x is list[*], x is L[*] | int, x is not L[*]]
+
+assert is_l(L[int]()) == [True, False, True, False]
+assert is_l([1]) == [False, True, False, True]
+assert is_l(1) == [False, False, True, True]
+
+# an argument is related to a `Top` as a type is, so an invariant parameter tells them apart
+def nested(x: object) -> list[bool]:
+    return [x is L[L[*]], x is Out[L[*]], x is Out[D[str, *]]]
+
+assert nested(L[L[int]]()) == [False, False, False]
+assert nested(L[L[*]]()) == [True, False, False]
+assert nested(Out[L[int]]()) == [False, True, False]
+assert nested(Out[D[str, int]]()) == [False, False, True]
+assert nested(Out[D[int, int]]()) == [False, False, False]
+
+d: object = D[str, int]()
+assert (d cast? D[str, *]) is not None
+assert (d cast? D[int, *]) is None
+assert (d cast? D[*, *]) is not None
+assert (d cast? L[*]) is None
+
+print("ok")
+"#;
+
+/// a reified type parameter's cell answers for an argument the target writes, and an open one
+/// holds whatever the cell has. reified type parameters need python 3.12
+const OPEN_TARGET_CELL_PROGRAM: &str = r#"
+class C[P: (*: *, **: *), R]:
+    fn: ((**P) -> R)? = None
+
+class D[K, V]:
+    k: K? = None
+    v: V? = None
+
+def cells[K, V](x: D[K, V]) -> list[bool]:
+    return [x is D[str, *], x is D[*, int], x is D[*, *], (x cast? D[str, *]) is not None]
+
+assert cells[str, int](D[str, int]()) == [True, True, True, True]
+assert cells[int, int](D[int, int]()) == [False, True, True, False]
+assert cells[str, str](D[str, str]()) == [True, False, True, True]
+
+def cell_beside_a_list[R](x: C[(int,), R]) -> list[bool]:
+    return [x is C[(int,), *], x is C[..., int], x is C[(int,), int]]
+
+assert cell_beside_a_list[int](C[(int,), int]()) == [True, True, True]
+assert cell_beside_a_list[str](C[(int,), str]()) == [True, False, False]
+
+def whole[T](x: T) -> list[bool]:
+    return [x is D[str, *], x is D[*, *], x is D[str, int]]
+
+assert whole[D[str, int]](D[str, int]()) == [True, True, True]
+assert whole[D[int, int]](D[int, int]()) == [False, True, False]
+assert whole[int](1) == [False, False, False]
+
+print("ok")
+"#;
+
+#[test]
+fn an_open_argument_holds_whatever_a_reified_cell_has() {
+    let Some(python) = common::python(PythonVersion::PY312) else {
+        return;
+    };
+    run_program_for(&python, OPEN_TARGET_CELL_PROGRAM, python.version);
+}
+
+/// a protocol is tested by its members, whatever its parameter list is left as
+const OPEN_PROTOCOL_PROGRAM: &str = r#"
+from typing import Protocol, runtime_checkable
+
+class Named[P: (*: *, **: *)](Protocol):
+    name: str
+
+@runtime_checkable
+class Checkable[P: (*: *, **: *)](Protocol):
+    name: str
+
+class Text:
+    name: str = "a"
+
+class Number:
+    name: int = 1
+
+def is_named(x: object) -> list[bool]:
+    return [x is Named[...], x is Checkable[...], (x cast? Named[...]) is not None]
+
+assert is_named(Text()) == [True, True, True]
+assert is_named(Number()) == [False, False, False]
+assert is_named(1) == [False, False, False]
+
+print("ok")
+"#;
+
+#[test]
+fn a_protocol_with_an_open_parameter_list_is_tested_by_its_members() {
+    let Some(python) = common::python(PythonVersion::PY39) else {
+        return;
+    };
+    run_program_for(&python, OPEN_PROTOCOL_PROGRAM, python.version);
+}
+
+#[test]
+fn a_target_that_leaves_arguments_open_holds_for_every_one_of_them() {
+    let Some(python) = common::python(PythonVersion::PY39) else {
+        return;
+    };
+    // the interpreter's own version declares the parameters natively from 3.12, and 3.11 is
+    // the newest version that still polyfills them
+    for target in [python.version, PythonVersion::PY311] {
+        if target <= python.version {
+            run_program_for(&python, OPEN_TARGET_PROGRAM, target);
+        }
+    }
+}

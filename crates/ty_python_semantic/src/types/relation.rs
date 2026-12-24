@@ -2703,8 +2703,8 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         // In a specialized generic alias, a gradual ParamSpec value (`...`) is assignable
         // to and from any fixed ParamSpec. Its bottom materialization is below every
         // ParamSpec, and its top is above every ParamSpec.
-        let gradual = |callable| {
-            self.relation.is_assignability() && Self::is_gradual_paramspec_value(db, callable)
+        let gradual = |callable: CallableType<'db>| {
+            self.relation.is_assignability() && callable.is_gradual_paramspec_value(db)
         };
         if let Some(var) = fixed(source) {
             // A TypeVarTuple specialization is represented by one tuple value. Keep inferable
@@ -4519,24 +4519,6 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             visitors: self.visitors,
             materialization_visitor: self.materialization_visitor,
         }
-    }
-
-    /// Return `true` if `callable` is the gradual `...` value for a `ParamSpec`.
-    ///
-    /// For example, in `Command[Any, ..., Any]`, the middle type argument is represented as a
-    /// callable-shaped `ParamSpec` value with gradual parameters. That value is assignability-
-    /// consistent with a concrete `ParamSpec` specialization such as the middle type argument in
-    /// `Command[int, [str], object]`.
-    ///
-    /// This intentionally does not match arbitrary gradual callables like `Callable[..., object]`
-    /// or prefixed gradual forms like `Callable[Concatenate[int, ...], object]`; it only matches
-    /// the internal value used to represent a bare `...` `ParamSpec` specialization.
-    fn is_gradual_paramspec_value(db: &'db dyn Db, callable: CallableType<'db>) -> bool {
-        callable.kind(db) == CallableTypeKind::ParamSpecValue
-            && callable
-                .signatures(db)
-                .iter()
-                .all(|signature| signature.parameters().is_fully_gradual())
     }
 }
 

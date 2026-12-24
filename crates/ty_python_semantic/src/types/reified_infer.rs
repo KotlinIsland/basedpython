@@ -3530,12 +3530,28 @@ pub(crate) fn asks_only_about_class<'db>(
     env: &ProgramEnvironment<'db>,
     alias: GenericAlias<'db>,
 ) -> bool {
+    let is_protocol = alias.origin(db).is_protocol(db);
     alias
         .specialization(db)
         .types(db)
         .iter()
-        .all(Type::is_dynamic)
+        .all(|argument| match argument {
+            // an open parameter list says nothing of a protocol's other members, which are
+            // checked one by one
+            Type::Callable(_) if is_protocol => false,
+            _ => is_open_argument(db, *argument),
+        })
         || is_its_unsubscriptable_class(db, env, alias)
+}
+
+/// whether `argument`, a type argument of a type test's target, holds for every argument a value
+/// has in its place: `*` and `dynamic`, and for a `ParamSpec` also `...`, which leaves the
+/// parameter list as open as `dynamic` leaves the type of a type variable
+fn is_open_argument<'db>(db: &'db dyn Db, argument: Type<'db>) -> bool {
+    match argument {
+        Type::Callable(callable) => callable.is_gradual_paramspec_value(db),
+        _ => argument.is_dynamic(),
+    }
 }
 
 /// whether `alias` is a specialization every instance holds of a class the runtime cannot
@@ -4005,9 +4021,16 @@ fn try_token_eq<'db>(
         // *as spelled*. that is only sound when the source evaluates to the
         // specialization itself — a direct subscript. an alias name would
         // compare against the alias object (or, for a PEP 695 alias, a
-        // `TypeAliasType` wrapper), so it falls through to the value's record
+        // `TypeAliasType` wrapper), so it falls through to the value's record. so does a target
+        // that leaves an argument open: `D[str, *]` holds a value of `T = D[str, int]`, and the
+        // two are not equal
         Type::TypeVar(bound_typevar)
             if is_reified_function_typevar(db, bound_typevar)
+                && !rhs_alias
+                    .specialization(db)
+                    .types(db)
+                    .iter()
+                    .any(|argument| is_open_argument(db, *argument))
                 && let Some(subscript @ ast::Expr::Subscript(_)) = rhs_node =>
         {
             return Some(ParametricIsPlan::TokenEq {
@@ -4239,7 +4262,8 @@ fn unify_argument<'db>(
     target_ast: Option<&ast::Expr>,
     tokens: &mut Vec<(Name, TextRange)>,
 ) -> Result<(), ()> {
-    if value == target || value.is_equivalent_to(db, env, target) {
+    // an open argument holds whatever the cell has, and no cell equals it
+    if is_open_argument(db, target) || value == target || value.is_equivalent_to(db, env, target) {
         return Ok(());
     }
     if let Type::TypeVar(bound_typevar) = value {

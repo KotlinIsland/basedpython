@@ -307,6 +307,7 @@ impl TypeAwarePass for CheckedCastPass<'_> {
             super::ast_driver::Lowering::ProtocolType,
             super::ast_driver::Lowering::SymbolicTypeOp,
             super::ast_driver::Lowering::TemplateType,
+            super::ast_driver::Lowering::TopStar,
             super::ast_driver::Lowering::TupleLiteralType,
             super::ast_driver::Lowering::TypedDictLiteral,
             super::ast_driver::Lowering::Typeof,

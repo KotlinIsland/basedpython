@@ -924,6 +924,24 @@ impl<'db> CallableType<'db> {
         signature.parameters().is_bottom()
     }
 
+    /// Return `true` if this is the gradual `...` value for a `ParamSpec`.
+    ///
+    /// For example, in `Command[Any, ..., Any]`, the middle type argument is represented as a
+    /// callable-shaped `ParamSpec` value with gradual parameters. That value is assignability-
+    /// consistent with a concrete `ParamSpec` specialization such as the middle type argument in
+    /// `Command[int, [str], object]`.
+    ///
+    /// This intentionally does not match arbitrary gradual callables like `Callable[..., object]`
+    /// or prefixed gradual forms like `Callable[Concatenate[int, ...], object]`; it only matches
+    /// the internal value used to represent a bare `...` `ParamSpec` specialization.
+    pub(super) fn is_gradual_paramspec_value(self, db: &'db dyn Db) -> bool {
+        self.kind(db) == CallableTypeKind::ParamSpecValue
+            && self
+                .signatures(db)
+                .iter()
+                .all(|signature| signature.parameters().is_fully_gradual())
+    }
+
     pub(crate) fn is_top_paramspec_value(self, db: &'db dyn Db) -> bool {
         if self.kind(db) != CallableTypeKind::ParamSpecValue {
             return false;

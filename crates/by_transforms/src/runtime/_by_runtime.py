@@ -1560,8 +1560,21 @@ def _by_generic_args(value, origin):
     found = _by_specialize(reified if reified is not None else type(value), origin)
     return [found] if found is not None else []
 
+def _by_topped(t):
+    # the `X` of a `Top[X]`, the type of every specialization `X` could be, or `None` for a type
+    # that is no `Top`
+    return t.__args__[0] if getattr(getattr(t, "__origin__", None), "__by_top__", False) else None
+
+def _by_test_target(t):
+    # what a value is tested against. an `Any` in a target fits every argument, so a value is a
+    # `Top[X]` exactly where it is an `X`. that is so of a value alone: `L[int]` is an `L[Any]` as
+    # an argument of an invariant parameter too, and is no `Top[L[Any]]` there
+    t = _by_type_normal(t)
+    topped = _by_topped(t)
+    return t if topped is None else _by_type_normal(topped)
+
 def _parametric_is(value, alias, variances):
-    alias = _by_type_normal(alias)
+    alias = _by_test_target(alias)
     origin = getattr(alias, "__origin__", alias)
     target_args = getattr(alias, "__args__", ())
     # what a class is an instance of says nothing of `type`'s argument: the class itself does
@@ -1605,7 +1618,7 @@ def _by_cell_is(value, cell):
     # `value is T`, for a reified `T`. the cell holds whatever the call supplied, and
     # `isinstance` refuses `None` and a subscripted class outright
     import typing
-    cell = _by_type_normal(cell)
+    cell = _by_test_target(cell)
     if cell is type(None):
         return value is None
     if _by_is_sentinel(cell):
@@ -1652,7 +1665,7 @@ def _parametric_is_lenient(value, alias, variances):
     # arguments to check, so the base class test is the whole guarantee. this is
     # what keeps `[1, 2] cast list[int]` legal while still rejecting a value
     # whose recorded arguments contradict the target
-    alias = _by_type_normal(alias)
+    alias = _by_test_target(alias)
     origin = getattr(alias, "__origin__", alias)
     if not isinstance(value, origin):
         return False
@@ -2551,6 +2564,13 @@ def _by_is_sub(a, b, seen=None):
         return True
     if _by_is_never(b):
         return False
+    # the parameter list of a `ParamSpec`, where `...` is any list as `Any` is any type
+    if a is Ellipsis or b is Ellipsis:
+        return True
+    topped = _by_topped(b)
+    if topped is not None:
+        a_topped = _by_topped(a)
+        return a_topped == topped if a_topped is not None else _by_is_sub(a, topped, seen)
     # coming back to a pair still being answered means a recursive alias has been followed
     # all the way round with nothing saying no
     pair = (id(a), id(b))
@@ -3329,6 +3349,8 @@ class _ByIntersection:
 # `Top[X]` is a generic alias, which keeps `X` as its argument and unpacks as an alias does:
 # `*args: *Top[tuple[int, Any]]`
 class _ByTop:
+    __by_top__ = True
+
     def __class_getitem__(cls, k):
         from types import GenericAlias
         return GenericAlias(cls, k)

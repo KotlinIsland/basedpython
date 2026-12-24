@@ -896,6 +896,7 @@ impl TypeAwarePass for ParametricIsPass<'_> {
             super::ast_driver::Lowering::LiteralType,
             super::ast_driver::Lowering::OptionalType,
             super::ast_driver::Lowering::RuntimeVariance,
+            super::ast_driver::Lowering::TopStar,
             super::ast_driver::Lowering::TupleLiteralType,
             super::ast_driver::Lowering::TypeIs,
             super::ast_driver::Lowering::Typeof,

@@ -4240,6 +4240,20 @@ mod subsumed_lowerings {
                 &[],
             ),
             case(
+                "ParametricIsPass",
+                &[Lowering::TopStar],
+                "def f(x: object):\n    return x is list[*]\n",
+                &["return isinstance(x, list)"],
+                &["[*"],
+            ),
+            case(
+                "CheckedCastPass",
+                &[Lowering::TopStar],
+                "def f(x: object):\n    return x cast? list[*]\n",
+                &["return _try_cast(x, list)"],
+                &["[*"],
+            ),
+            case(
                 "GenericPolyfillPass",
                 &[Lowering::KwSubscript],
                 "class Pair[A, B = int]: ...\nclass C[T = Pair[int, B=str]]: ...\n",
