@@ -302,6 +302,7 @@ fn transpile_with_report(
         errors: ast_errors,
         columns: phase0_columns,
         functions: phase0_functions,
+        imports_typing_extensions,
         ..
     } = transforms::ast_driver::run_against_source(
         source,
@@ -347,9 +348,12 @@ fn transpile_with_report(
     }
 
     // --- Phase 2: import-redirect, surface-syntax cleanup, lazy-import marking ---
-    let (final_output, redirect_columns, mut requirements) =
-        run_import_redirect_phase(output, config);
-    requirements.told = told.into_inner();
+    let (final_output, redirect_columns, redirected) = run_import_redirect_phase(output, config);
+    let requirements = RuntimeRequirements::new(
+        config,
+        imports_typing_extensions || redirected,
+        told.into_inner(),
+    );
     let (final_output, cleanup_columns) =
         run_anon_named_tuple_cleanup(final_output, written_names, &quotes, config)?;
     let (final_output, lazy_columns) = run_lazy_import_phase(
@@ -437,6 +441,9 @@ pub(crate) fn transpile_typed_with_map(
 /// of the built artifact, and nothing in the source says so, which is why the
 /// transpile is what reports it: a wheel that shipped without it would install
 /// cleanly and fail on the first import.
+///
+/// An import the author wrote is theirs to declare, but a name the lowering itself reads is
+/// needed whether or not the module already imports it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RuntimeRequirements {
     typing_extensions: bool,
@@ -453,10 +460,26 @@ pub struct RuntimeRequirements {
 /// an import. It has to cover every name
 /// [`ty_python_semantic::basedpython_typing_added_in`] can redirect, which is why
 /// it lives beside the pass that does the redirecting rather than beside the
-/// command that reports it.
-const TYPING_EXTENSIONS_REQUIREMENT: &str = "typing_extensions>=4.12";
+/// command that reports it. The lowerings that write an import of their own are
+/// covered too, and the newest name any of them takes is `Sentinel`, from 4.14.
+const TYPING_EXTENSIONS_REQUIREMENT: &str = "typing_extensions>=4.14";
 
 impl RuntimeRequirements {
+    /// What a module written for `config` needs, `imports_typing_extensions` saying whether the
+    /// lowering wrote an import of it.
+    fn new(
+        config: &Config,
+        imports_typing_extensions: bool,
+        told: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            // a stub is never imported, and the checker that reads it brings
+            // its own `typing_extensions`
+            typing_extensions: imports_typing_extensions && !config.is_stub,
+            told,
+        }
+    }
+
     /// Fold in what another module needed.
     pub fn merge(&mut self, other: Self) {
         self.typing_extensions |= other.typing_extensions;
@@ -749,6 +772,7 @@ pub fn transpile_typed_with_report(
         line_map: phase0_map,
         columns: phase0_columns,
         functions: phase0_functions,
+        imports_typing_extensions,
     } = transforms::ast_driver::run_against_source(
         working_source,
         written_names,
@@ -808,9 +832,12 @@ pub fn transpile_typed_with_report(
         return Err(first.clone().into());
     }
 
-    let (final_output, redirect_columns, mut requirements) =
-        run_import_redirect_phase(output, config);
-    requirements.told = told.into_inner();
+    let (final_output, redirect_columns, redirected) = run_import_redirect_phase(output, config);
+    let requirements = RuntimeRequirements::new(
+        config,
+        imports_typing_extensions || redirected,
+        told.into_inner(),
+    );
     let (final_output, cleanup_columns) =
         run_anon_named_tuple_cleanup(final_output, written_names, &quotes, config)?;
     let (final_output, lazy_columns) = run_lazy_import_phase(
@@ -1212,11 +1239,9 @@ impl SurfaceSyntax {
 }
 
 /// Rewrite stdlib imports to `typing_extensions` where the imported name is
-/// not yet available at the configured min version
-fn run_import_redirect_phase(
-    source: String,
-    config: &Config,
-) -> (String, Runs, RuntimeRequirements) {
+/// not yet available at the configured min version, answering whether an import that
+/// runs was
+fn run_import_redirect_phase(source: String, config: &Config) -> (String, Runs, bool) {
     let (db, file) = make_in_memory_db(&source);
     let source_ref = ruff_db::source::source_text(&db, file);
     let src = source_ref.as_str();
@@ -1234,21 +1259,13 @@ fn run_import_redirect_phase(
 
     if typing_redirect.edits.is_empty() {
         let columns = columns::identity(&source);
-        return (source, columns, RuntimeRequirements::default());
+        return (source, columns, false);
     }
 
+    let runs_redirected = typing_redirect.runs_redirected;
     let (output, applied) = apply_transforms_once(src, typing_redirect.edits);
     let columns = applied_columns(src, &output, &applied, &HashSet::new());
-    (
-        output,
-        columns,
-        RuntimeRequirements {
-            // a stub is never imported, and the checker that reads it brings
-            // its own `typing_extensions`
-            typing_extensions: !config.is_stub,
-            told: std::collections::BTreeMap::new(),
-        },
-    )
+    (output, columns, runs_redirected)
 }
 
 /// Lazy-import marking phase: walks the post-typing-redirect output and

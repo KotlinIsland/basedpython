@@ -28192,6 +28192,44 @@ fn build_reports_what_lowering_needs_at_run_time() {
     );
 }
 
+/// an import the lowering writes itself is a dependency as much as one it redirects:
+/// `typing`'s own `TypeVar` takes no default below 3.13, so the class is declared with
+/// `typing_extensions`'s
+#[test]
+fn build_reports_what_a_type_parameter_default_needs_at_run_time() {
+    let dir = tempdir().expect("tempdir");
+    let package = dir.path().join("src").join("app");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\n",
+    )
+    .unwrap();
+    fs::write(package.join("__init__.by"), "class Box[T = int]: ...\n").unwrap();
+
+    let requires = |min_version: &str| -> Vec<String> {
+        let output = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(["build", "--print-manifest", "--min-version", min_version])
+            .current_dir(dir.path())
+            .output()
+            .expect("failed to spawn by");
+        assert!(
+            output.status.success(),
+            "by build failed:\n{}",
+            output_text(&output.stderr)
+        );
+        output_text(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("requires "))
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+
+    assert_eq!(requires("3.12"), ["requires typing_extensions>=4.14"]);
+    assert!(requires("3.13").is_empty());
+}
+
 /// the packaging is `uv`'s, so without it there is nothing to drive — and the
 /// command has to say that rather than fail somewhere further in
 #[test]

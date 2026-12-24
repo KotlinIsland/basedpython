@@ -252,7 +252,10 @@ impl SynthesizedType {
     pub(crate) fn imports_in(&self, written: WrittenNames) -> Vec<String> {
         self.modules
             .iter()
-            .map(|module| format!("import {module}"))
+            .map(|module| {
+                written.record_import(module);
+                format!("import {module}")
+            })
             .chain(
                 self.typing_names
                     .iter()

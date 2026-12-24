@@ -776,7 +776,7 @@ pub(crate) fn holder_lines(holder: &str, names: &[String], globals: &str) -> Str
 
 /// whether `test` is the `TYPE_CHECKING` flag, spelled bare or through the module it
 /// comes from
-fn is_type_checking_test(test: &ruff_python_ast::Expr) -> bool {
+pub(crate) fn is_type_checking_test(test: &ruff_python_ast::Expr) -> bool {
     match test {
         ruff_python_ast::Expr::Name(name) => name.id.as_str() == "TYPE_CHECKING",
         ruff_python_ast::Expr::Attribute(attr) => attr.attr.as_str() == "TYPE_CHECKING",

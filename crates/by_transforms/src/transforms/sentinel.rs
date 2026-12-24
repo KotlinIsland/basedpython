@@ -23,10 +23,11 @@ use super::repeated_underscore::WrittenNames;
 pub(crate) struct Sentinel<'a> {
     /// the name the constructor is written under
     constructor: String,
-    /// the import that binds the constructor, `None` for the builtin. a module that binds
+    /// whether the constructor is the builtin, which needs no import. a module that binds
     /// `sentinel` itself reads the builtin under another name, which
     /// [`WrittenNames::builtin_imports`] imports
-    import: Option<String>,
+    builtin: bool,
+    written: WrittenNames<'a>,
     /// the name each declaration passes the constructor
     qualified_names: &'a QualifiedNames,
     changed: Cell<bool>,
@@ -36,21 +37,20 @@ pub(crate) struct Sentinel<'a> {
 impl<'a> Sentinel<'a> {
     /// the lowering for a module that runs on `min_version` and later
     pub(crate) fn new(
-        written: WrittenNames,
+        written: WrittenNames<'a>,
         qualified_names: &'a QualifiedNames,
         min_version: PythonVersion,
     ) -> Self {
-        let (constructor, import) = if min_version >= PythonVersion::PY315 {
-            (written.builtin("sentinel"), None)
+        let builtin = min_version >= PythonVersion::PY315;
+        let constructor = if builtin {
+            written.builtin("sentinel")
         } else {
-            (
-                written.imported("typing_extensions", "Sentinel"),
-                Some(written.import_from("typing_extensions", &["Sentinel"])),
-            )
+            written.imported("typing_extensions", "Sentinel")
         };
         Self {
             constructor,
-            import,
+            builtin,
+            written,
             qualified_names,
             changed: Cell::new(false),
             ever_changed: Cell::new(false),
@@ -62,8 +62,9 @@ impl<'a> Sentinel<'a> {
     }
 
     /// the import the lowered declarations need, once one has been lowered
-    pub(crate) fn import(&self) -> Option<&str> {
-        self.import.as_deref().filter(|_| self.ever_changed.get())
+    pub(crate) fn import(&self) -> Option<String> {
+        (self.ever_changed.get() && !self.builtin)
+            .then(|| self.written.import_from("typing_extensions", &["Sentinel"]))
     }
 }
 

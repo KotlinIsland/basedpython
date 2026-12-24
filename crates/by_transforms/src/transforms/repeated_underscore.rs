@@ -299,6 +299,8 @@ pub(crate) struct LoweredNames<'src> {
     imported: RefCell<HashMap<(String, Binding), String>>,
     /// the name each runtime helper the module spells the name of is read by, decided once
     helpers: RefCell<HashMap<&'static str, String>>,
+    /// whether a lowering wrote an import of `typing_extensions`
+    imports_typing_extensions: Cell<bool>,
 }
 
 impl<'src> LoweredNames<'src> {
@@ -309,7 +311,14 @@ impl<'src> LoweredNames<'src> {
             bound: RefCell::default(),
             imported: RefCell::default(),
             helpers: RefCell::default(),
+            imports_typing_extensions: Cell::new(false),
         }
+    }
+
+    /// whether a lowering wrote an import of `typing_extensions`, which the standard library
+    /// does not provide, so what the module is built into has to depend on it
+    pub(crate) fn imports_typing_extensions(&self) -> bool {
+        self.imports_typing_extensions.get()
     }
 }
 
@@ -964,8 +973,10 @@ impl<'src> WrittenNames<'src> {
     }
 
     /// the import that binds each of `names`, which `module` exports, to the name
-    /// [`Self::imported`] answers for it
+    /// [`Self::imported`] answers for it. asked only for an import the output is written with,
+    /// since asking records what the output needs installed
     pub(crate) fn import_from(self, module: &str, names: &[&str]) -> String {
+        self.record_import(module);
         let names: Vec<String> = names
             .iter()
             .map(|name| {
@@ -995,13 +1006,27 @@ impl<'src> WrittenNames<'src> {
         }
     }
 
-    /// the import that binds `module` to the name [`Self::imported_module`] answers for it
+    /// the import that binds `module` to the name [`Self::imported_module`] answers for it,
+    /// asked only for an import the output is written with, as [`Self::import_from`] is
     pub(crate) fn import_module(self, module: &str) -> String {
+        self.record_import(module);
         let local = self.imported_module(module);
         if local == module {
             format!("import {module}")
         } else {
             format!("import {module} as {local}")
+        }
+    }
+
+    /// records that a lowering writes an import of `module` which runs, for
+    /// [`LoweredNames::imports_typing_extensions`]. [`Self::import_from`] and
+    /// [`Self::import_module`] record theirs, so this is for an import spelled any other way.
+    /// nothing is recorded where the names are not the lowering's, as in a pre-pass
+    pub(crate) fn record_import(self, module: &str) {
+        if module == "typing_extensions"
+            && let Some(lowered) = self.lowered
+        {
+            lowered.imports_typing_extensions.set(true);
         }
     }
 

@@ -1650,14 +1650,15 @@ fn merge_from_imports(lines: Vec<String>) -> (Vec<String>, Vec<String>) {
 
 /// what phase 0 made of a source: the text, a borrowed `Cow` when nothing changed, the errors
 /// its passes raised, for each line of the text the source line it came from, the text's columns
-/// against the source, and what each function it marks the name of stands for, by the index of
-/// its mark
+/// against the source, what each function it marks the name of stands for, by the index of
+/// its mark, and whether a lowering wrote an import of `typing_extensions` into it
 pub(crate) struct PhaseZero<'a> {
     pub(crate) output: Cow<'a, str>,
     pub(crate) errors: Vec<String>,
     pub(crate) line_map: Vec<Option<u32>>,
     pub(crate) columns: Runs,
     pub(crate) functions: Vec<FunctionRecord>,
+    pub(crate) imports_typing_extensions: bool,
 }
 
 /// Run every registered AST pass against `source` and splice the rewritten
@@ -1730,6 +1731,7 @@ pub(crate) fn run_against_source<'a>(
             line_map: table,
             columns,
             functions: vec![FunctionRecord::Helper],
+            imports_typing_extensions: false,
         };
     }
     let parsed = parse_unchecked_source(source_ref, PySourceType::BasedPython);
@@ -1742,6 +1744,7 @@ pub(crate) fn run_against_source<'a>(
             line_map: table,
             columns,
             functions: vec![FunctionRecord::Helper],
+            imports_typing_extensions: false,
         };
     }
     semantic_model.infer_in_check_order();
@@ -2504,7 +2507,7 @@ pub(crate) fn run_against_source<'a>(
     ctx.text_edits.extend(typed_lambda_inner.take_edits());
     authorship.finished(Author::driver(typed_lambda_pass.name(), None), &mut ctx);
     if let Some(import) = sentinel_inner.import() {
-        ctx.required_imports.push(import.to_owned());
+        ctx.required_imports.push(import);
     }
 
     // collapse the padding `blank` left behind. these are ordinary edits, so a
@@ -2626,6 +2629,9 @@ pub(crate) fn run_against_source<'a>(
     if !modules.is_empty() {
         let imports = modules.iter().map(|module| format!("import {module}"));
         if config.lazy_imports || config.is_stub {
+            for module in &modules {
+                written.record_import(module);
+            }
             ctx.required_imports.extend(imports);
         } else {
             let mut block = format!(
@@ -2724,6 +2730,7 @@ pub(crate) fn run_against_source<'a>(
             line_map: table,
             columns,
             functions: vec![FunctionRecord::Helper],
+            imports_typing_extensions: false,
         };
     }
 
@@ -3085,6 +3092,7 @@ pub(crate) fn run_against_source<'a>(
         line_map: table,
         columns,
         functions: splice_env.functions.into_inner(),
+        imports_typing_extensions: lowered_names.imports_typing_extensions(),
     }
 }
 

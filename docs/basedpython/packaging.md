@@ -309,7 +309,7 @@ output for an older python can import names from `typing_extensions`, such as `S
 3.9. the build then adds the dependency to the wheel:
 
 ```text
-Requires-Dist: typing-extensions>=4.12
+Requires-Dist: typing-extensions>=4.14
 ```
 
 the dependency is added only when the output needs it, and a project that already
