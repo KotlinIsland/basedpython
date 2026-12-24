@@ -2163,7 +2163,7 @@ fn a_module_runs_against_the_basedpython_extensions_distribution() {
     for (path, contents) in [
         (
             "pyproject.toml",
-            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
+            "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.12\"\n\
              [tool.ty.rules]\nunused-return-value = \"error\"\n",
         ),
         (
@@ -2185,6 +2185,35 @@ fn a_module_runs_against_the_basedpython_extensions_distribution() {
              \n\
              print(prime.__name__, prime(\"a\"), build(\"b\"), digit(Character(\"7\")))\n\
              print(get_type_hints(digit))\n",
+        ),
+        (
+            "shapes.py",
+            "from abc import ABC\n\
+             from typing import override\n\
+             \n\
+             from basedpython_extensions import abstract\n\
+             \n\
+             @abstract\n\
+             class Shape(ABC):\n\
+             \x20   @abstract\n\
+             \x20   def area(self) -> float: ...\n\
+             \n\
+             \x20   @property\n\
+             \x20   @abstract\n\
+             \x20   def name(self) -> str: ...\n\
+             \n\
+             class Square(Shape):\n\
+             \x20   @override\n\
+             \x20   def area(self) -> float:\n\
+             \x20       return 1.0\n\
+             \n\
+             \x20   @property\n\
+             \x20   @override\n\
+             \x20   def name(self) -> str:\n\
+             \x20       return \"square\"\n\
+             \n\
+             print(sorted(Shape.__abstractmethods__), Square().area(), Square().name)\n\
+             print(\"__isabstractmethod__\" in vars(Shape))\n",
         ),
         ("characters.by", "made_here: Character = \"a\"\n"),
         (
@@ -2285,6 +2314,18 @@ fn a_module_runs_against_the_basedpython_extensions_distribution() {
         output_text(&ran.stdout),
         "prime A b! 7\n{'c': <class 'basedpython_extensions.Character'>, \
          'return': <class 'basedpython_extensions.LiteralRange[0, 10]'>}\n",
+        "{ran:?}"
+    );
+    let ran = Command::new(&python)
+        .arg("shapes.py")
+        .env_remove("PYTHONPATH")
+        .current_dir(&*dir)
+        .output()
+        .expect("failed to spawn python");
+    assert!(ran.status.success(), "the abstract class runs\n{ran:?}");
+    assert_eq!(
+        output_text(&ran.stdout),
+        "['area', 'name'] 1.0 square\nFalse\n",
         "{ran:?}"
     );
     for module in ["distribution_first", "runtime_first"] {

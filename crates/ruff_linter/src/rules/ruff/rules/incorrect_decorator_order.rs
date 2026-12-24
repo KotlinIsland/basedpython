@@ -127,7 +127,9 @@ fn classify_decorator(checker: &Checker, decorator: &Decorator) -> Option<KnownD
     // are intentionally omitted: they are themselves abstract, so wrapping
     // with `@abstractmethod` is redundant but not an error.
     match qualified_name.segments() {
-        ["abc", "abstractmethod"] => Some(KnownDecorator::AbstractMethod),
+        ["abc", "abstractmethod"] | ["basedpython_extensions", "abstract"] => {
+            Some(KnownDecorator::AbstractMethod)
+        }
         ["" | "builtins", "property"] => Some(KnownDecorator::Property),
         ["" | "builtins", "classmethod"] => Some(KnownDecorator::ClassMethod),
         ["" | "builtins", "staticmethod"] => Some(KnownDecorator::StaticMethod),

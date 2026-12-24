@@ -21,6 +21,7 @@ def score(text: str) -> LiteralRange[0, 101]: ...
 | ------------------------------------------------- | -------------------------------------------------------- |
 | `ignorable_return_value`, `must_use_return_value` | hand back what they decorate                             |
 | `required_init`                                   | hands back what it decorates                             |
+| `abstract`                                        | `abc.abstractmethod` on a method, nothing on a class     |
 | `LiteralRange[start, stop]`                       | the range, which `get_type_hints` reads an annotation as |
 | `Character`                                       | a `str` subclass, one user-perceived character           |
 | `CallSite`                                        | the class a call's site is an instance of                |

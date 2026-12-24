@@ -109,6 +109,7 @@ use crate::types::diagnostic::{
     autofix_with_notimplementederror, display_required_elements,
     hint_if_stdlib_attribute_exists_on_other_versions, refutable_unpacking_applies,
     report_attempted_instantiation_of_abstract_class,
+    report_attempted_instantiation_of_declared_abstract_class,
     report_attempted_instantiation_of_sealed_class, report_attempted_protocol_instantiation,
     report_bad_dunder_delattr_call, report_bad_dunder_delete_call, report_bool_as_int,
     report_bool_as_int_assignment, report_call_to_abstract_method,
@@ -14186,6 +14187,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if let Some(class) = class
             && class.is_typed_dict(db)
         {
+            self.check_class_call(class, callable_type, call_expression);
             return self.infer_typed_dict_constructor(
                 callable_type,
                 class,
@@ -14732,6 +14734,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         call_expression,
                         class,
                         &abstract_methods,
+                    );
+                } else if let Some(declared) = class.class_literal(db).as_static()
+                    && declared.is_declared_abstract(db)
+                {
+                    report_attempted_instantiation_of_declared_abstract_class(
+                        &self.context,
+                        call_expression,
+                        class,
                     );
                 } else if let Some(model) = class.class_literal(db).as_static()
                     && django::instantiated_abstract_model(db, model)

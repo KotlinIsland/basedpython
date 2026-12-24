@@ -51,6 +51,7 @@ whichever of the two made it
 | ------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------- |
 | `ignorable_return_value`, `must_use_return_value` | [return value markers](unused-return-value.md)  | hands back what it decorates                             |
 | `required_init`                                   | [a constructor promise](required-init.md)       | hands back what it decorates                             |
+| `abstract`                                        | [an abstract class or method](#abstract)        | `abc.abstractmethod` on a method, nothing on a class     |
 | `LiteralRange[start, stop]`                       | [a range of ints](range-types.md)               | the range, which `get_type_hints` reads an annotation as |
 | `Character`                                       | [one user-perceived character](character.md)    | a `str` subclass                                         |
 | `CallSite`                                        | [the identity of a call](call-sites.md)         | the class a call's site is an instance of                |
@@ -58,6 +59,42 @@ whichever of the two made it
 | `UnsafeUnion[A, B]`                               | [a union usable as either](unsafe-union.md)     | a marker that can be subscripted                         |
 | `Yield`                                           | [what a generator suppresses](exceptions.md)    | a class nothing is an instance of                        |
 | `Unknown`                                         | the type of a value the checker could not infer | a marker that can be subscripted                         |
+
+## `abstract`
+
+`@abstract` is how a `.py` module writes the [`abstract` modifier](modifiers.md#class-modifiers). on
+a class it says that only its subclasses have instances, and on a method it is
+`abc.abstractmethod`:
+
+```python
+from typing import override
+
+from basedpython_extensions import abstract
+
+@abstract
+class Shape:
+    @abstract
+    def area(self) -> float: ...
+
+class Square(Shape):
+    @override
+    def area(self) -> float:
+        return 1.0
+
+Shape()   # error: `Shape` is abstract
+Square()  # ok
+```
+
+a class marked with it can't be constructed even when it has no abstract method. a subclass isn't
+abstract for inheriting from it, but it can't be constructed while an abstract method is
+unimplemented
+
+the checker is what reports these. python itself only refuses to construct a class with an
+unimplemented abstract method, and only when its metaclass is `abc.ABCMeta`
+
+python looks an `@abstract` method up as it does an `@abc.abstractmethod`, so unlike an
+`abstract def` it isn't implemented by
+[a class mixed in later](modifiers.md#a-class-mixed-in-later-implements-an-abstract-method)
 
 ## `ty_extensions`
 

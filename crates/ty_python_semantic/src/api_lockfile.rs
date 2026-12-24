@@ -26,8 +26,8 @@
 //! ```
 //!
 //! `<tv>` is `<variance? name, ...>` with `+`/`-`/`*` variance prefixes
-//! `<flags>` are class flags joined by `,`: `dataclass`, `enum`, `final`,
-//!   `named_tuple`, `protocol`, `typed_dict`
+//! `<flags>` are class flags joined by `,`: `abstract`, `dataclass`, `enum`,
+//!   `final`, `named_tuple`, `protocol`, `typed_dict`
 //! `<deco>` are function decorators joined by `,`: `abstractmethod`, `async`,
 //!   `classmethod`, `deprecated`, `final`, `no_type_check`, `overload`,
 //!   `override`, `property`, `staticmethod`, `type_check_only`
@@ -1097,6 +1097,12 @@ fn render_class_typevars<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> Stri
 
 fn render_class_flags<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> String {
     let mut flags: Vec<&'static str> = Vec::new();
+    if class
+        .as_static()
+        .is_some_and(|class| class.is_declared_abstract(db))
+    {
+        flags.push("abstract");
+    }
     if is_dataclass(db, class) {
         flags.push("dataclass");
     }

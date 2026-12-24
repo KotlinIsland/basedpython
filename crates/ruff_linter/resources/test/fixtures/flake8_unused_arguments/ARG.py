@@ -268,3 +268,15 @@ def f(
 ) -> None:
     TypeVar(**kwargs)
 
+
+
+###
+# An abstract method, as basedpython's decorator declares it.
+###
+def _():
+    from basedpython_extensions import abstract
+
+    class Shape:
+        @abstract
+        def scale(self, factor):
+            print("scaled")

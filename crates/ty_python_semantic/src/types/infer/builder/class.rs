@@ -248,6 +248,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let mut decorator_types_and_nodes: Vec<(Type<'db>, &ast::Decorator)> =
             Vec::with_capacity(decorator_list.len());
         let mut is_sealed = false;
+        let mut is_abstract = false;
         let source = ruff_db::source::source_text(db, self.file());
         for decorator in decorator_list {
             let decorator_ty = self.infer_decorator(decorator);
@@ -275,6 +276,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 }
                 continue;
             }
+            is_abstract |= matches!(
+                &decorator.expression,
+                ast::Expr::Name(name) if name.is_invalid() && name.id == "abstract"
+            );
             decorator_types_and_nodes.push((decorator_ty, decorator));
         }
 
@@ -329,6 +334,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .is_some_and(|arguments| arguments.find_keyword("metaclass").is_some());
         let mut class_flags = ClassLiteralFlags::empty();
         class_flags.set(ClassLiteralFlags::SEALED, is_sealed);
+        class_flags.set(ClassLiteralFlags::ABSTRACT_KEYWORD, is_abstract);
         class_flags.set(
             ClassLiteralFlags::HAS_DECORATORS,
             !class_node.decorator_list.is_empty(),

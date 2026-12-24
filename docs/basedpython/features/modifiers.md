@@ -44,9 +44,9 @@ ORIGIN: Final = Point(0, 0)
 | `protocol Foo`          | `class Foo` with a [protocol base](#protocols)        |
 | `sealed class Foo`      | `class Foo` with a list of its subclasses             |
 
-- `abstract` marks a class as a base class. a class with an `abstract def` that is not implemented
-    cannot be instantiated (`abstract-class-instantiation`). `abstract` on a class without one does
-    not prevent it
+- `abstract` marks a class as a base class. it cannot be instantiated, and neither can a subclass
+    with an `abstract def` that is not implemented (`abstract-class-instantiation`). a `.py` file
+    writes it as [`@abstract`](basedpython-extensions.md#abstract)
 - `open` marks a class as meant to be subclassed
 - neither `abstract` nor `open` changes the class at runtime
 - a `sealed` class can only be subclassed in the same workspace. see [sealed classes](sealed-classes.md)

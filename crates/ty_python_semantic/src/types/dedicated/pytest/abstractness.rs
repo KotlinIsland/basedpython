@@ -720,6 +720,13 @@ fn class_value<'db>(
         {
             continue;
         }
+        // `basedpython_extensions.abstract` marks a function, and gives a class back as it is
+        if definition_expression_type(db, definition, &decorator.expression)
+            .as_function_literal()
+            .is_some_and(|function| function.is_known(db, KnownFunction::Abstract))
+        {
+            continue;
+        }
         value = decorated_value(
             db,
             env,
@@ -784,7 +791,10 @@ fn decorated_value<'db>(
     };
     match decorator_type {
         Type::FunctionLiteral(function)
-            if function.known(db) == Some(KnownFunction::AbstractMethod) =>
+            if matches!(
+                function.known(db),
+                Some(KnownFunction::AbstractMethod | KnownFunction::Abstract)
+            ) =>
         {
             return Value::plain(Abstractness::Abstract);
         }

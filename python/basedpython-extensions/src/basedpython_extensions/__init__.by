@@ -7,14 +7,15 @@
         ...
 
 basedpython reads each name here as the type it is, and python runs each one as written
-here: the decorators hand back what they decorate, `LiteralRange[start, stop]` is a
-class that holds the ints of the range, `Character` is a `str` subclass, `CallSite` is
-the class a call's site is an instance of, and the others are markers that can be
-subscripted
+here. the decorators return what they decorate, and `abstract` also marks a method as
+abstract, as `abc.abstractmethod` does. `LiteralRange[start, stop]` is a class that holds the ints of the range,
+`Character` is a `str` subclass, `CallSite` is the class a call's site is an instance of,
+and the others are markers that can be subscripted
 """
 
 import sys
 import typing
+from abc import abstractmethod
 from types import CodeType, ModuleType
 
 
@@ -67,6 +68,37 @@ def required_init[T](declaration: T, /) -> T:
     the class too, the way the `required` keyword does in a `.by` file
     """
     return declaration
+
+
+# --------------------
+# abstract declaration
+# --------------------
+
+
+def abstract[T: (...) -> object](declaration: T, /) -> T:
+    """the class or method this marks is abstract
+
+    on a class it says that only its subclasses have instances, so constructing the class
+    itself is reported as `abstract-class-instantiation`, whether or not it has an abstract
+    method:
+
+        @abstract
+        class Shape:
+            @abstract
+            def area(self) -> float: ...
+
+        Shape()  # error: `Shape` is abstract
+
+    a subclass isn't abstract for inheriting from it, but stays so while an abstract method
+    is unimplemented
+
+    on a method it is `abc.abstractmethod`, and goes under any other decorator as that does.
+    python itself refuses to construct a class with an unimplemented abstract method only
+    where the class's metaclass is `abc.ABCMeta`, and a class marked here is left as it is
+    """
+    if isinstance(declaration, type):
+        return declaration
+    return abstractmethod(declaration)
 
 
 # -------------

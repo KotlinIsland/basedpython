@@ -203,3 +203,13 @@ RUF074 `@abstractmethod` should be placed after `@property`
 125 |     @foo.deleter
 126 |     def foo(self): ...
     |
+
+RUF074 `@abstractmethod` should be placed after `@property`
+   --> RUF074.py:260:5
+    |
+259 | class ExtensionsAbstractAboveProperty:
+260 |     @abstract  # RUF074
+    |     ^^^^^^^^^
+261 |     @property
+262 |     def foo(self): ...
+    |

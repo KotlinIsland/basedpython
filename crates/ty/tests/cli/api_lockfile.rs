@@ -714,3 +714,36 @@ fn records_a_django_setting_as_check_reads_it() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// a class becoming abstract, or no longer being it, changes what a caller may do with it
+#[test]
+fn renders_a_class_declared_abstract() -> anyhow::Result<()> {
+    let case = CliTest::with_file(
+        "module.by",
+        "abstract class Shape:\n    name: str = \"shape\"\n\nclass Square(Shape)\n",
+    )?;
+
+    assert_cmd_snapshot!(
+        {
+            let mut cmd = api_lockfile_command(&case);
+            cmd.arg("--stdout");
+            cmd
+        },
+        @"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    #api-lock:v=1
+    #tool:by=[VERSION]
+    #python:default
+    #modules:1
+    module.Shape.name:v=builtins.str
+    module.Shape:c[]{abstract}
+    module.Square:c[module.Shape]
+
+    ----- stderr -----
+    "
+    );
+
+    Ok(())
+}

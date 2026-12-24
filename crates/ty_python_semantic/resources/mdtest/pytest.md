@@ -8766,6 +8766,41 @@ class TestUnimplemented(Contract):
         reveal_type(number)  # revealed: number
 ```
 
+`basedpython_extensions.abstract` is `abc.abstractmethod` on a method, and gives a class back as it
+is, so a test class it decorates is collected, and so is one that holds a class it decorates:
+
+`/.venv/<path-to-site-packages>/basedpython_extensions/__init__.py`:
+
+```py
+def abstract[T](declaration: T, /) -> T:
+    return declaration
+```
+
+`test_extensions.py`:
+
+```py
+import abc
+from basedpython_extensions import abstract
+
+@abstract
+class TestDeclared:
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestHolder(abc.ABC):
+    @abstract
+    class Helper: ...
+
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: int
+
+class TestUnimplemented(abc.ABC):
+    @abstract
+    def make(self) -> int: ...
+    def test_it(self, number) -> None:
+        reveal_type(number)  # revealed: number@test_it
+```
+
 ## A class that declares a fixture holds tests where it is written
 
 A class whose MRO declares a fixture is test code, whether or not pytest collects the class itself,

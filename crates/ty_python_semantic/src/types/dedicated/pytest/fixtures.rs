@@ -3969,7 +3969,10 @@ fn passes_function<'db>(
         expression => matches!(
             function_known_decorators(db, definition).expression_type(expression),
             Some(Type::FunctionLiteral(decorator))
-                if decorator.known(db) == Some(KnownFunction::AbstractMethod)
+                if matches!(
+                    decorator.known(db),
+                    Some(KnownFunction::AbstractMethod | KnownFunction::Abstract)
+                )
         ),
     }
 }

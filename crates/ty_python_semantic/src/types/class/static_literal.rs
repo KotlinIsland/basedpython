@@ -153,6 +153,8 @@ bitflags::bitflags! {
         /// module that isn't a stub and isn't written for other tools to read. that base has
         /// no metaclass, and `runtime_checkable` refuses it
         const RUNTIME_PROTOCOL_BASE = 1 << 5;
+        /// basedpython: whether this class is declared with the `abstract` keyword
+        const ABSTRACT_KEYWORD = 1 << 6;
     }
 }
 
@@ -161,6 +163,16 @@ impl get_size2::GetSize for ClassLiteralFlags {}
 impl<'db> StaticClassLiteral<'db> {
     pub(crate) fn is_sealed(self, db: &'db dyn Db) -> bool {
         self.flags(db).contains(ClassLiteralFlags::SEALED)
+    }
+
+    /// basedpython: whether this class itself is declared abstract, with the `abstract` keyword or
+    /// `@basedpython_extensions.abstract`. such a class has no instances of its own whether or not
+    /// a method of it is abstract, and a subclass is not abstract for inheriting from it
+    pub(crate) fn is_declared_abstract(self, db: &'db dyn Db) -> bool {
+        self.flags(db).contains(ClassLiteralFlags::ABSTRACT_KEYWORD)
+            || self
+                .known_function_decorators(db)
+                .contains(&KnownFunction::Abstract)
     }
 
     /// see [`ClassLiteralFlags::RUNTIME_PROTOCOL_BASE`]

@@ -9872,6 +9872,28 @@ pub(crate) fn report_attempted_instantiation_of_abstract_class<'db>(
     }
 }
 
+/// basedpython: reports a call of a class declared abstract that has no unimplemented abstract method, which
+/// python itself would construct
+pub(crate) fn report_attempted_instantiation_of_declared_abstract_class<'db>(
+    context: &InferContext<'db, '_>,
+    call: &ast::ExprCall,
+    class: ClassType<'db>,
+) {
+    let Some(builder) = context.report_lint(&ABSTRACT_CLASS_INSTANTIATION, call) else {
+        return;
+    };
+    let db = context.db();
+    let class_name = class.name(db);
+    let mut diagnostic = builder.into_diagnostic(format_args!(
+        "Cannot instantiate abstract class `{class_name}`"
+    ));
+    diagnostic.annotate(
+        Annotation::secondary(class.definition_span(db))
+            .message(format_args!("`{class_name}` declared abstract here")),
+    );
+    diagnostic.info("An abstract class is only constructed through its subclasses");
+}
+
 /// basedpython: a value of a `sealed` class is an instance of one of its subclasses, which is what
 /// lets a `match` over those subclasses be exhaustive, so the class itself cannot be instantiated.
 pub(crate) fn report_attempted_instantiation_of_sealed_class<'db>(

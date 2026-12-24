@@ -64,7 +64,7 @@ pub fn is_abstract(decorator_list: &[Decorator], semantic: &SemanticModel) -> bo
                             | "abstractclassmethod"
                             | "abstractstaticmethod"
                             | "abstractproperty"
-                    ]
+                    ] | ["basedpython_extensions", "abstract"]
                 )
             })
     })

@@ -129,7 +129,7 @@ contravariant, `*T` bivariant, and plain `T` invariant
 
 `<accessors>` joins on `,`: `getter`, `setter`, `deleter`
 
-`<flags>` joins on `,`: `dataclass`, `enum`, `final`, `named_tuple`,
+`<flags>` joins on `,`: `abstract`, `dataclass`, `enum`, `final`, `named_tuple`,
 `protocol`, `typed_dict`
 
 `<deco>` joins on `,`: `abstractmethod`, `async`, `classmethod`,

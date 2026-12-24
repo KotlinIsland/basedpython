@@ -185,7 +185,7 @@ bitflags! {
         const NO_TYPE_CHECK = 1 << 1;
         /// `@typing.overload`
         const OVERLOAD = 1 << 2;
-        /// `@abc.abstractmethod`
+        /// `@abc.abstractmethod`, or `@basedpython_extensions.abstract` on a method
         const ABSTRACT_METHOD = 1 << 3;
         /// `@typing.final`
         const FINAL = 1 << 4;
@@ -245,7 +245,9 @@ impl FunctionDecorators {
             Type::FunctionLiteral(function) => match function.known(db) {
                 Some(KnownFunction::NoTypeCheck) => FunctionDecorators::NO_TYPE_CHECK,
                 Some(KnownFunction::Overload) => FunctionDecorators::OVERLOAD,
-                Some(KnownFunction::AbstractMethod) => FunctionDecorators::ABSTRACT_METHOD,
+                Some(KnownFunction::AbstractMethod | KnownFunction::Abstract) => {
+                    FunctionDecorators::ABSTRACT_METHOD
+                }
                 Some(KnownFunction::Final) => FunctionDecorators::FINAL,
                 Some(KnownFunction::Override) => FunctionDecorators::OVERRIDE,
                 Some(KnownFunction::TypeCheckOnly) => FunctionDecorators::TYPE_CHECK_ONLY,
@@ -407,7 +409,11 @@ pub(crate) fn is_overload_or_abstractmethod<'db>(
         match decorators.expression_type(&decorator.expression) {
             Type::FunctionLiteral(decorator) => matches!(
                 decorator.known(db),
-                Some(KnownFunction::Overload | KnownFunction::AbstractMethod)
+                Some(
+                    KnownFunction::Overload
+                        | KnownFunction::AbstractMethod
+                        | KnownFunction::Abstract
+                )
             ),
             // In unreachable code, we infer `Never` for decorators like `typing.overload`. Count
             // those too, to avoid false positive `invalid-return-type` lints for `@overload`ed
@@ -4264,6 +4270,9 @@ pub enum KnownFunction {
     MustUseReturnValue,
     /// basedpython: `basedpython_extensions.required_init`
     RequiredInit,
+    /// basedpython: `basedpython_extensions.abstract`, which is `abc.abstractmethod` on a method
+    /// and the `abstract` keyword on a class
+    Abstract,
     /// `ty_extensions._internal.is_equivalent_to`
     IsEquivalentTo,
     /// `ty_extensions._internal.is_subtype_of`
@@ -4423,6 +4432,8 @@ impl KnownFunction {
             Self::IgnorableReturnValue | Self::MustUseReturnValue | Self::RequiredInit => {
                 module.is_basedpython_extensions_core() || module.is_basedpython_extensions()
             }
+            // a basedpython file has the keyword, so the bundled core has no need of the decorator
+            Self::Abstract => module.is_basedpython_extensions(),
             Self::IsAssignableTo
             | Self::IsConstraintSetAssignableTo
             | Self::IsConstraintSetSubtypeOf
@@ -4621,6 +4632,7 @@ pub(crate) mod tests {
                 | KnownFunction::RevealMro
                 | KnownFunction::AllMembers => KnownModule::TyExtensionsInternal,
 
+                KnownFunction::Abstract => KnownModule::BasedpythonExtensions,
                 KnownFunction::ImportModule => KnownModule::ImportLib,
                 KnownFunction::NamedTuple => KnownModule::Collections,
                 KnownFunction::TotalOrdering => KnownModule::Functools,

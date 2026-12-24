@@ -117,6 +117,122 @@ prime("k")  # ok
 load("k")  # error: [unused-return-value]
 ```
 
+## `@abstract` declares a class or a method abstract
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.12"
+```
+
+`/.venv/<path-to-site-packages>/basedpython_extensions/__init__.by`:
+
+```by
+from abc import abstractmethod
+
+def abstract[T: (...) -> object](declaration: T, /) -> T:
+    if isinstance(declaration, type):
+        return declaration
+    return abstractmethod(declaration)
+```
+
+On a class it is the `abstract` keyword, so the class can't be constructed though it has no abstract
+method:
+
+`classes.py`:
+
+```py
+from basedpython_extensions import abstract
+
+@abstract
+class Shape:
+    name: str = "shape"
+
+class Square(Shape): ...
+
+# error: [abstract-class-instantiation] "Cannot instantiate abstract class `Shape`"
+Shape()
+Square()  # ok
+reveal_type(Shape)  # revealed: <class 'Shape'>
+```
+
+On a method it is `abc.abstractmethod`:
+
+`methods.py`:
+
+```py
+from abc import abstractmethod
+from basedpython_extensions import abstract
+
+class Shape:
+    @abstract
+    def area(self) -> float: ...  # ok: an abstract method needs no body
+    @property
+    @abstract
+    def name(self) -> str: ...
+    @classmethod
+    @abstract
+    def make(cls) -> "Shape": ...
+
+class Named(Shape):
+    @property
+    def name(self) -> str:
+        return "named"
+
+class Square(Named):
+    def area(self) -> float:
+        return 1.0
+
+    @classmethod
+    def make(cls) -> "Square":
+        return cls()
+
+# error: [abstract-class-instantiation] "Cannot instantiate `Shape` with unimplemented abstract methods `area`, `name` and `make`"
+Shape()
+# error: [abstract-class-instantiation] "Cannot instantiate `Named` with unimplemented abstract methods `area` and `make`"
+Named()
+Square()  # ok
+# error: [abstract-method-call]
+Shape.make()
+```
+
+Python looks such a method up in the first class of the MRO that defines it, so a class mixed in
+later doesn't implement it, as it does an `abstract def`:
+
+`mixed_in.by`:
+
+```by
+from basedpython_extensions import abstract
+
+@abstract
+class D:
+    @abstract
+    def greet(self) -> str
+
+class Impl:
+    def greet(self) -> str:
+        return "hi"
+
+class E(D, Impl)
+
+# error: [abstract-class-instantiation] "Cannot instantiate `E` with unimplemented abstract method `greet`"
+E()
+```
+
+A function of the project's own with that name is an ordinary decorator:
+
+`own.py`:
+
+```py
+def abstract[T](declaration: T) -> T:
+    return declaration
+
+@abstract
+class Shape: ...
+
+Shape()  # ok
+```
+
 ## The distribution's `CallSite` and `Yield` are the checker's own
 
 The distribution's `CallSite` is the class of the site a call is filled with, and its `Yield` the

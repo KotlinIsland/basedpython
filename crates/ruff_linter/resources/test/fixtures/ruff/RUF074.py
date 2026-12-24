@@ -250,3 +250,18 @@ class CorrectPropertySetterAboveAbstractmethod:
     @foo.setter
     @abstractmethod
     def foo(self, val): ...
+
+
+# --- basedpython's `abstract` is `abstractmethod` on a method ---
+
+from basedpython_extensions import abstract
+
+class ExtensionsAbstractAboveProperty:
+    @abstract  # RUF074
+    @property
+    def foo(self): ...
+
+class ExtensionsAbstractBelowProperty:
+    @property
+    @abstract
+    def foo(self): ...

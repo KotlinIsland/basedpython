@@ -935,3 +935,120 @@ class F(D, Assigned)
 
 F()  # no diagnostic
 ```
+
+## A class declared abstract
+
+### with the `abstract` keyword
+
+An `abstract class` has no instances of its own, whether or not it has an abstract method:
+
+```by
+abstract class Shape:
+    name: str = "shape"
+
+# snapshot: abstract-class-instantiation
+Shape()
+```
+
+```snapshot
+error[abstract-class-instantiation]: Cannot instantiate abstract class `Shape`
+ --> src/mdtest_snippet.by:5:1
+  |
+5 | Shape()
+  | ^^^^^^^
+  |
+ ::: src/mdtest_snippet.by:1:16
+  |
+1 | abstract class Shape:
+  |                ----- `Shape` declared abstract here
+info: An abstract class is only constructed through its subclasses
+```
+
+### a subclass is not abstract for inheriting from it
+
+```by
+abstract class Shape:
+    name: str = "shape"
+
+class Square(Shape)
+
+Square()  # ok
+
+abstract class Rounded(Square)
+
+# error: [abstract-class-instantiation] "Cannot instantiate abstract class `Rounded`"
+Rounded()
+```
+
+### a typed dict
+
+```by
+from typing import TypedDict
+
+abstract class Named(TypedDict):
+    name: str
+
+class Person(Named):
+    age: int
+
+# error: [abstract-class-instantiation] "Cannot instantiate abstract class `Named`"
+Named(name="a")
+Person(name="a", age=1)  # ok
+```
+
+### an unimplemented abstract method is still what is reported
+
+```by
+abstract class Shape:
+    abstract def area(self) -> float
+
+# error: [abstract-class-instantiation] "Cannot instantiate `Shape` with unimplemented abstract method `area`"
+Shape()
+```
+
+### a generic class, a data class and a nested class
+
+```by
+abstract class Box[T]:
+    value: T? = None
+
+abstract data class Point:
+    x: int
+
+class Outer:
+    abstract class Inner
+
+# error: [abstract-class-instantiation]
+Box()
+# error: [abstract-class-instantiation]
+Box[int]()
+# error: [abstract-class-instantiation]
+Point(1)
+# error: [abstract-class-instantiation]
+Outer.Inner()
+```
+
+### `type[Shape]` may be a subclass
+
+```by
+abstract class Shape:
+    class def make(cls) -> Self:
+        return cls()  # ok
+
+def build(shape: type[Shape]) -> Shape:
+    return shape()  # ok
+```
+
+### `@abc.abstractmethod` on a nested class says nothing of the class
+
+It marks the member the class is bound to, which a subclass of the outer class is to replace:
+
+```py
+from abc import ABC, abstractmethod
+
+class Outer(ABC):
+    @abstractmethod
+    class Inner: ...
+
+Outer.Inner()  # ok
+```

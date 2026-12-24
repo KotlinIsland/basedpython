@@ -2016,6 +2016,7 @@ fn marked_names<'db>(
 /// whether `decorator` of the class `class` certainly passes the tests of the class no argument:
 ///
 /// - `typing.final`, which sets `__final__` on the class and gives it back
+/// - `basedpython_extensions.abstract`, which gives a class back as it is
 /// - a modifier of a `.by` class, `final class` or `data class`, which wraps none of its methods
 /// - a `unittest.mock` patch, whose mocks the signature pytest reads leaves out (see
 ///   [`arguments::fixture_argument_names`])
@@ -2037,7 +2038,10 @@ pub(super) fn class_decorator_supplies_nothing<'db>(
     }
     if let Type::FunctionLiteral(function) =
         definition_expression_type(db, class, &decorator.expression)
-        && function.is_known(db, KnownFunction::Final)
+        && matches!(
+            function.known(db),
+            Some(KnownFunction::Final | KnownFunction::Abstract)
+        )
     {
         return true;
     }

@@ -51,14 +51,17 @@ Added in <a href="https://github.com/astral-sh/ty/releases/tag/0.0.100">0.0.100<
 **What it does**
 
 
-Checks for direct instantiation of protocol classes and classes with unimplemented abstract methods.
+Checks for direct instantiation of protocol classes, classes with unimplemented abstract methods,
+and classes declared abstract with `@basedpython_extensions.abstract` or basedpython's `abstract`
+keyword.
 
 **Why is this bad?**
 
 
 Abstract methods describe behavior that a subclass must implement before it can be instantiated.
 Classes using `ABCMeta` enforce this at runtime. ty also checks classes without `ABCMeta` and
-rejects direct instantiation of protocols.
+rejects direct instantiation of protocols. A class declared abstract is meant to be constructed only
+through its subclasses, even when it has no abstract method.
 
 **Examples**
 
@@ -93,6 +96,19 @@ class HasName(Protocol):
 
 
 HasName()  # error
+```
+
+**Classes declared abstract**
+
+
+```by
+abstract class Shape:
+    name: str = "shape"
+
+class Square(Shape)
+
+Shape()  # error
+Square()  # OK
 ```
 
 <a id="call-abstract-method"></a>
