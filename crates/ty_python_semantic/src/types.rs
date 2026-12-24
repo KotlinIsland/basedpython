@@ -5793,6 +5793,26 @@ impl<'db> Type<'db> {
                     }
                     Type::Callable(callable) => {
                         for signature in callable.signatures(db) {
+                            // a bound limits what the signature can be called with, as a
+                            // parameter's type does
+                            for typevar in signature
+                                .generic_context
+                                .into_iter()
+                                .flat_map(|context| context.variables(db))
+                            {
+                                if let Some(TypeVarBoundOrConstraints::UpperBound(bound)) =
+                                    typevar.typevar(db).bound_or_constraints(db, env)
+                                    && !typevar.typevar(db).is_self(db)
+                                {
+                                    bound.visit_specialization_impl(
+                                        db,
+                                        env,
+                                        polarity.flip(),
+                                        f,
+                                        visitor,
+                                    );
+                                }
+                            }
                             for parameter in signature.parameters() {
                                 parameter.annotated_type().visit_specialization_impl(
                                     db,

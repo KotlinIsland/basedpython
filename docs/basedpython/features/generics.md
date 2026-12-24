@@ -102,7 +102,8 @@ python's `P.args` and `P.kwargs` are errors in a `.by` file (`invalid-paramspec`
 ## a bound can name another type parameter
 
 a bound can use a type parameter that comes before it in the same list, or one from an
-enclosing class or function:
+enclosing function, or from the class of an enclosing method. a nested class can't use the type
+parameters around it in a bound:
 
 ```by
 def pick[T, R: T](t: T, r: R) -> T:

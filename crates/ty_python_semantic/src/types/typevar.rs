@@ -1405,55 +1405,40 @@ pub(crate) fn bound_scope_violation_for<'db>(
     // for it by looking at the surrounding scope instead
     let in_type_param_list = index.scope(own_scope).kind() == ScopeKind::TypeParams;
 
-    // The one enclosing list a bound may name, if there is one: the class's, when this list
-    // belongs to one of that class's own methods. That is the only enclosing case anything
-    // substitutes — projecting a member from `Owner[int]` applies `Owner`'s specialization to the
-    // method's signature, and the bound is rewritten with it. Nothing does that for a list on a
-    // nested class or a nested function, so naming an enclosing parameter there would leave a
-    // variable in the bound that no specialization ever reaches, and every use of the generic
-    // would fail a bound it cannot satisfy.
+    // The enclosing lists a bound may name. A function's type and a generic callable type's,
+    // `[B: Y]` in `def f[Y]() -> [B: Y](b: B) -> None`, are specialized with whatever they are
+    // part of, and the bound is rewritten with them: projecting a member from `Owner[int]` applies
+    // `Owner`'s specialization to the method's signature, a call of a function applies its solution
+    // to the function or callable it returns, and a specialization of an alias applies to its value.
     //
-    // The chain for a method is exactly [its own list, the class body, the class's list]; anything
-    // longer has crossed something that does not carry the parameter along.
-    let method_owner_type_params = index
-        .ancestor_scopes(own_scope)
-        .skip(1)
-        .take(2)
-        .collect_tuple()
-        .filter(|((_, body), (_, type_params))| {
-            matches!(
-                index.scope(own_scope).node(),
-                NodeWithScopeKind::FunctionTypeParameters(_)
-            ) && body.kind().is_class()
-                && matches!(
-                    type_params.node(),
-                    NodeWithScopeKind::ClassTypeParameters(_)
-                )
-        })
-        .map(|(_, (type_params_scope, _))| type_params_scope);
-
-    // basedpython: a generic callable type's list, `[B: Y]` in `def f[Y]() -> [B: Y](b: B) ->
-    // None`, may name the lists the callable is written in. a callable type is a type, so where
-    // it is written something specializes it with the rest of that type: a call of `f` the
-    // return type it is part of, a call of an enclosing generic callable the callable it
-    // returns, a specialization of an alias its value, and projecting a member from a class the
-    // member's type. the walk passes through enclosing callable lists to the first other scope,
-    // whose own list is allowed: a function's, an alias's, or, from a class body, the class's
-    let callable_enclosing_type_params: SmallVec<[FileScopeId; 2]> = if matches!(
+    // So the walk goes out through every function and callable to the first class or alias, whose
+    // own list is the last one allowed. Nothing past a class body is, since an instance of a class
+    // written in a generic function does not carry that function's parameters along, and nor does
+    // a nested class: naming one there would leave a variable in the bound that no specialization
+    // ever reaches, and every use of the generic would fail a bound it cannot satisfy.
+    let enclosing_type_params: SmallVec<[FileScopeId; 2]> = if matches!(
         index.scope(own_scope).node(),
-        NodeWithScopeKind::CallableTypeParameters(_)
+        NodeWithScopeKind::FunctionTypeParameters(_) | NodeWithScopeKind::CallableTypeParameters(_)
     ) {
         let mut allowed = SmallVec::new();
         let mut ancestors = index.ancestor_scopes(own_scope).skip(1).peekable();
         while let Some((scope_id, scope)) = ancestors.next() {
             match scope.node() {
-                NodeWithScopeKind::CallableTypeParameters(_) => allowed.push(scope_id),
-                NodeWithScopeKind::FunctionTypeParameters(_)
-                | NodeWithScopeKind::TypeAliasTypeParameters(_) => {
+                NodeWithScopeKind::CallableTypeParameters(_)
+                | NodeWithScopeKind::FunctionTypeParameters(_) => allowed.push(scope_id),
+                NodeWithScopeKind::TypeAliasTypeParameters(_) => {
                     allowed.push(scope_id);
                     break;
                 }
-                NodeWithScopeKind::TypeAlias(_) => {}
+                // a call of the function doesn't specialize an alias written in it
+                NodeWithScopeKind::TypeAlias(_) => {
+                    if ancestors.peek().is_some_and(|(_, parent)| {
+                        matches!(parent.node(), NodeWithScopeKind::Function(_))
+                    }) {
+                        break;
+                    }
+                }
+                NodeWithScopeKind::Function(_) | NodeWithScopeKind::Lambda(_) => {}
                 NodeWithScopeKind::Class(_) => {
                     if let Some((class_type_params, type_params)) = ancestors.peek()
                         && matches!(
@@ -1499,8 +1484,7 @@ pub(crate) fn bound_scope_violation_for<'db>(
             Some(definition)
                 if in_type_param_list
                     && definition.file(db) == file
-                    && (method_owner_type_params == Some(definition.file_scope(db))
-                        || callable_enclosing_type_params.contains(&definition.file_scope(db))) =>
+                    && enclosing_type_params.contains(&definition.file_scope(db)) =>
             {
                 return None;
             }

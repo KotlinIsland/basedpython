@@ -257,9 +257,9 @@ def h[T: S](x: T) -> T:  # error: [invalid-type-variable-bound] "TypeVar upper b
     return x
 ```
 
-Only a method's own list may name its class's. A nested class or a nested function declares a list
-that nothing substitutes into — the enclosing parameter would still be standing there at every use
-of the generic — so those bounds are rejected where they are written and the generic stays usable.
+A nested class declares a list that nothing substitutes into: the enclosing parameter would still be
+standing there at every use of the class. So its bound is rejected where it is written, and the
+class stays usable. The same holds for a method of a class written in a generic function.
 
 ```py
 class Outer[T]:
@@ -268,15 +268,74 @@ class Outer[T]:
 
 def _(inner: Outer.Inner[int]) -> None: ...
 def outer[T](t: T) -> None:
-    # error: [invalid-type-variable-bound] "TypeVar upper bound cannot be generic"
+    class Local:
+        # error: [invalid-type-variable-bound] "TypeVar upper bound cannot be generic"
+        def method[U: T](self, u: U) -> U:
+            return u
+```
+
+## A nested function's bound
+
+A nested function may name the parameters of the functions around it, and of the class those belong
+to. In the enclosing body such a parameter stands for a type that isn't known, so only a value of
+that type satisfies the bound:
+
+```py
+def outer[T](t: T) -> None:
     def inner[U: T](u: U) -> U:
         return u
 
-    inner(1)
+    reveal_type(inner(t))  # revealed: T@outer
+    inner(1)  # error: [invalid-argument-type]
 ```
 
-Constraints are not bounds. A constrained type parameter takes its solution *from* its constraint
-set, and a type parameter does not name a type to take.
+Calling the enclosing function gives the parameter a type, in the bound too:
+
+```py
+def make[T](t: T):
+    def inner[U: T](u: U) -> U:
+        return u
+    return inner
+
+def _(n: int, b: bool) -> None:
+    f = make(n)
+    reveal_type(f(b))  # revealed: bool
+    f("a")  # error: [invalid-argument-type]
+
+make(1)(2)  # ok
+
+class Owner[T]:
+    def make(self):
+        def inner[U: T](u: U) -> U:
+            return u
+        return inner
+
+def _(owner: Owner[int], b: bool) -> None:
+    reveal_type(owner.make()(b))  # revealed: bool
+    owner.make()("a")  # error: [invalid-argument-type]
+```
+
+## A partial application written by hand
+
+The returned function's own parameter keeps the type it is called with:
+
+```by
+def partial[A, Y, Fn: (A, Y) -> object](f: Fn, a: A) -> [B: Y](b: B) -> Fn(A, B):
+    def inner[B: Y](b: B) -> Fn(A, B):
+        return f(a, b)
+    return inner
+
+def pair[X, Z](x: X, z: Z) -> (X, Z):
+    return (x, z)
+
+def _(n: int, s: str):
+    reveal_type(partial(pair, n)(s))  # revealed: (int, str)
+```
+
+## Constraints are not bounds
+
+A constrained type parameter takes its solution *from* its constraint set, and a type parameter does
+not name a type to take.
 
 ```py
 # error: [invalid-type-variable-constraints] "TypeVar constraint cannot be generic"
