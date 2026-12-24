@@ -108,6 +108,7 @@ impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
                 place: self.resolve_source(&source),
                 kind: source.kind,
                 constraint_keys: &[],
+                class_body_global_fallback: false,
             };
             visit(&mut source);
             source.place
@@ -150,6 +151,7 @@ impl<'db, 'a> PlaceLoadResolver<'db, 'a> {
             let mut resolved_source = ResolvedPlaceLoadSource {
                 place: self.resolve_source(&source),
                 constraint_keys: self.procedure.narrowing_constraints_for(&source),
+                class_body_global_fallback: source.is_class_body_global_fallback(),
                 kind: source.kind,
             };
             visit(&mut resolved_source);
@@ -216,9 +218,17 @@ pub(crate) struct ResolvedPlaceLoadSource<'a, 'db> {
     kind: PlaceLoadSourceKind<'db>,
     place: PlaceAndQualifiers<'db>,
     constraint_keys: &'a [(FileScopeId, ConstraintKey)],
+    /// basedpython: whether this is the module's binding of a name the class body binds too
+    class_body_global_fallback: bool,
 }
 
 impl<'db> ResolvedPlaceLoadSource<'_, 'db> {
+    /// basedpython: returns whether this is the module's binding of a name the class body being
+    /// read in binds too, but may not have bound yet
+    pub(crate) fn is_class_body_global_fallback(&self) -> bool {
+        self.class_body_global_fallback
+    }
+
     /// Returns how the place load obtains its value.
     pub(crate) fn kind(&self) -> &PlaceLoadSourceKind<'db> {
         &self.kind

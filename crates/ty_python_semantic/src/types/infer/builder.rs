@@ -16335,7 +16335,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 report_undefined_reveal(&self.context, name);
             }
 
-            self.record_whole_scope_read(source.kind());
+            self.record_whole_scope_read(source);
             match unnarrowed_type {
                 None => {
                     self.narrow_place_load_source(
@@ -16398,20 +16398,64 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// an annotation is evaluated lazily, one in a python file's quoted annotation among them,
     /// and a name declared `global` is read from the module. a nested scope's read of an
     /// enclosing one is not among them, as the index records that itself, unless the name is in a
-    /// quoted annotation, which the index never parsed
+    /// quoted annotation, which the index never parsed, or it is a class body's read of a name the
+    /// body declares `global`, or binds only later, which the index takes for a read of the body's
+    /// own.
+    ///
+    /// before python 3.14 a class body evaluates its annotations where they are written, so one
+    /// that names what the body binds may read the module's binding of the name as well:
+    ///
+    /// ```python
+    /// from datetime import date
+    ///
+    /// class Event:
+    ///     start: date  # the module's
+    ///     date: int | None = None
+    /// ```
     ///
     /// recorded in every file, python's too: whether an import is read is asked of any file by
     /// [`crate::unread_imports`]
-    fn record_whole_scope_read(&self, source: &PlaceLoadSourceKind<'db>) {
+    fn record_whole_scope_read(&self, source: &ResolvedPlaceLoadSource<'_, 'db>) {
         let db = self.db();
-        match source {
-            PlaceLoadSourceKind::Bindings(bindings) if self.is_deferred() => {
+        match source.kind() {
+            PlaceLoadSourceKind::Bindings(bindings) => {
+                let scope = self.scope().file_scope_id(db);
+                let in_class_body = self.index.scope(scope).kind().is_class();
+                if !self.is_deferred() && !in_class_body {
+                    return;
+                }
                 for binding in bindings.clone() {
-                    if let Some(definition) = binding.binding.definition()
-                        && let Some(symbol) = definition.place(db).as_symbol()
+                    let Some(definition) = binding.binding.definition() else {
+                        continue;
+                    };
+                    let Some(symbol) = definition.place(db).as_symbol() else {
+                        continue;
+                    };
+                    let owner = definition.file_scope(db);
+                    let name = self.index.place_table(owner).symbol(symbol).name();
+                    let declared_global = || {
+                        owner.is_global()
+                            && self
+                                .index
+                                .place_table(scope)
+                                .symbol_by_name(name)
+                                .is_some_and(ty_python_core::symbol::Symbol::is_global)
+                    };
+                    if self.is_deferred()
+                        || source.is_class_body_global_fallback()
+                        || declared_global()
                     {
-                        self.context
-                            .record_scope_read(definition.file_scope(db), symbol);
+                        self.context.record_scope_read(owner, symbol);
+                    }
+                    if self.is_deferred()
+                        && in_class_body
+                        && owner == scope
+                        && self.program_environment().python_version(db) < PythonVersion::PY314
+                    {
+                        self.context.record_scope_read_of_name(
+                            ty_python_core::global_scope(db, self.program_file()),
+                            name,
+                        );
                     }
                 }
             }

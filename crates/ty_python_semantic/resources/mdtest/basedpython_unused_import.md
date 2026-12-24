@@ -1057,6 +1057,70 @@ class Config:
     import json
 ```
 
+## a class body reads the module's import until it binds the name itself
+
+```by
+import json
+import os
+import re
+import sys  # error: [unused-import]
+
+class Config:
+    dumped = json.dumps({})
+    json = dumped
+
+    here = os.getcwd()
+    import os
+
+    if here:
+        re = here
+    pattern = re
+
+    sys = here
+    platform = sys
+```
+
+## a class body reads the module's import of a name it declares `global`
+
+```by
+import json
+
+class Config:
+    global json
+    dumped = json.dumps({})
+```
+
+## an annotation in a class body may read the import an attribute shadows
+
+before python 3.14 an annotation is evaluated where it is written, so `start` is annotated with the
+module's `date`
+
+```by
+from datetime import date
+
+class Event:
+    start: date? = None
+    date: int? = None
+```
+
+## an annotation evaluated lazily reads the attribute that shadows an import
+
+```toml
+[environment]
+python-version = "3.14"
+
+[rules]
+unused-import = "warn"
+```
+
+```by
+from datetime import date  # error: [unused-import]
+
+class Event:
+    start: date? = None
+    date: int? = None
+```
+
 ## a submodule import binds the top-level package
 
 `import os.path` binds `os`, so a read of `os` uses it
