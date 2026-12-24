@@ -1,0 +1,76 @@
+# publishes `python/basedpython-pygments` to pypi, at the version its `pyproject.toml` gives
+#
+# it is started by hand, because the lexer has a version of its own and is not part of a
+# basedpython release. pypi trusts this workflow by its file name and its environment, so
+# renaming either means changing the publisher in the project's settings there
+name: "Publish basedpython-pygments"
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish-pygments
+  cancel-in-progress: false
+
+env:
+  ACTIONS_CACHE_MODE: none
+
+jobs:
+  build:
+    name: Build and check
+    if: github.repository == 'KotlinIsland/basedpython'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Refuse any branch but main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::run this workflow from main, not from $GITHUB_REF_NAME"
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-ruff-workspace
+      - name: Check the lexer against the docs
+        run: uv run --python 3.13 --only-group basedpython-docs --locked python scripts/check_by_lexer.py
+      - name: Build the wheel and the sdist
+        # dated by the commit, so a new run of the same commit builds the same files and can
+        # finish an upload that stopped halfway
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            uv build python/basedpython-pygments --out-dir "$RUNNER_TEMP/dist"
+      - name: Check that the wheel registers the lexer
+        # `--binary` because the workspace lists this package under `no-binary-package`
+        run: |
+          uv run --binary --isolated --no-project --with "$(echo "$RUNNER_TEMP"/dist/*.whl)" \
+            python -c 'from pygments.lexers import get_lexer_by_name; print(get_lexer_by_name("by"))'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: basedpython-pygments
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+
+  publish:
+    name: Upload to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi-pygments
+    permissions:
+      # for pypi's trusted publishing
+      id-token: write
+    steps:
+      - uses: $/.github/actions/setup-ruff-workspace
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: basedpython-pygments
+          path: ${{ runner.temp }}/dist
+      - name: Publish to PyPI
+        run: |
+          uv publish -v --preview-features pypi-attestations --trusted-publishing always \
+            "$RUNNER_TEMP"/dist/*.whl "$RUNNER_TEMP"/dist/*.tar.gz

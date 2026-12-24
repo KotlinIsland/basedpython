@@ -287,7 +287,7 @@ typeshed-formatting = ">=3.10"
 
 [[package]]
 name = "basedpython-pygments"
-version = "0.0.0"
+version = "0.1.0"
 source = { directory = "python/basedpython-pygments" }
 dependencies = [
     { name = "pygments" },

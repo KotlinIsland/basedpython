@@ -1,23 +1,35 @@
 # basedpython-pygments
 
-a [pygments](https://pygments.org) lexer for basedpython, so that ```` ```by ```` code
-blocks in the documentation are syntax highlighted
+a [pygments](https://pygments.org) lexer for
+[basedpython](https://kotlinisland.github.io/basedpython/), a python-like language that transpiles
+to python
 
-pygments picks the lexer up from an entry point, so nothing needs to reference it —
-installing the package is enough. it is pulled into the `basedpython-docs` dependency group of the
-repository root, which is what the docs build installs
+```sh
+pip install basedpython-pygments
+```
+
+pygments finds the lexer once the package is installed. it answers to the names `by` and
+`basedpython`, and to files ending in `.by` and `.byi`:
+
+```sh
+pygmentize -l by main.by
+```
+
+a documentation tool that highlights with pygments, such as mkdocs or sphinx, then highlights
+code blocks marked `by`
+
+## working on the lexer
+
+the lexer is in the basedpython repository, under `python/basedpython-pygments`, and
+`scripts/check_by_lexer.py` checks it against every `by` code block in the documentation. to see
+the documentation with it, run this at the repository root:
 
 ```sh
 uv sync --group basedpython-docs --no-install-project
 uv run --no-sync zensical serve
 ```
 
-## keeping it honest
+to publish a new version:
 
-basedpython's added keywords are soft: `get`, `data` and `out` are all still ordinary
-identifiers, and the real parser tells them apart by position. the lexer approximates
-that with per-keyword lookaheads, so it can drift from the language
-
-`scripts/check_by_lexer.py` runs the lexer over every `by` block in `docs/basedpython`
-and fails if a block produces an error token, or if a keyword the docs demonstrate does
-not come out as a keyword. it runs in `prek`
+1. change `version` in `pyproject.toml`, then run `uv lock` at the repository root
+1. once that is on `main`, run the `Publish basedpython-pygments` workflow from `main`

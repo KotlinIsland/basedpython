@@ -1,10 +1,25 @@
 [project]
 name = "basedpython-pygments"
-version = "0.0.0"
-description = "a pygments lexer for basedpython, used to highlight `by` code in the docs"
+version = "0.1.0"
+description = "a pygments lexer for basedpython"
+authors = [{ name = "KotlinIsland" }]
 readme = "README.md"
 requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = ["pygments>=2.19"]
+keywords = ["basedpython", "pygments", "lexer", "syntax highlighting"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Text Processing :: Filters",
+]
+
+[project.urls]
+Repository = "https://github.com/KotlinIsland/basedpython"
+Documentation = "https://kotlinisland.github.io/basedpython/"
 
 # pygments discovers third-party lexers through this entry point group, so
 # installing the package is all it takes for ```by``` fences to highlight
