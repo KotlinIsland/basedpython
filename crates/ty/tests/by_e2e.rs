@@ -7530,7 +7530,7 @@ fn service_messages(stdout: &str) -> Vec<ServiceMessage> {
     for message in &messages {
         if matches!(
             message.kind.as_str(),
-            "enteredTheMatrix" | "testCount" | "bySession" | "byWorkers"
+            "enteredTheMatrix" | "testCount" | "bySession" | "byWorkers" | "byPlaywright"
         ) {
             continue;
         }
@@ -9851,6 +9851,199 @@ def test_parse_not_called():
             assert!(sent.contains(left), "{args:?}: {left} not in {sent}");
         }
     }
+}
+
+/// what a test records with `record_property`, and what a plugin adds to its report, are in the
+/// test's `byTestReport`, which has no `properties` for a test with none
+#[test]
+fn run_in_place_pytest_reports_the_properties_recorded_of_a_test() {
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    fs::write(
+        dir.path().join("keeps.py"),
+        "import pytest\n\n\n\
+         @pytest.hookimpl(hookwrapper=True)\n\
+         def pytest_runtest_makereport(item):\n    \
+             report = (yield).get_result()\n    \
+             if report.when == \"teardown\" and item.name == \"test_recorded\":\n        \
+                 report.user_properties.append((\"kept\", \"a.png\"))\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_recorded.py"),
+        "def test_recorded(record_property):\n    record_property(\"ticket\", 42)\n\n\n\
+         def test_none():\n    pass\n",
+    )
+    .unwrap();
+    for args in reported_runs(&python, &["-p", "keeps", "tests/test_recorded.py"]) {
+        let (code, stdout) =
+            in_place_pytest_reporting(dir.path(), cache.path(), &python, None, &args);
+        assert_eq!(code, Some(0), "{args:?}: {stdout}");
+        let sent = |test: &str| {
+            stdout
+                .lines()
+                .find(|line| line.starts_with(&format!("##teamcity[byTestReport name='{test}' ")))
+                .unwrap_or_else(|| panic!("{args:?}: no byTestReport of {test}:\n{stdout}"))
+        };
+        assert!(
+            sent("test_recorded").contains(
+                r#""properties":|[{"name":"ticket","value":"42"},{"name":"kept","value":"a.png"}|]"#
+            ),
+            "{args:?}: {stdout}"
+        );
+        assert!(
+            !sent("test_none").contains("properties"),
+            "{args:?}: {stdout}"
+        );
+    }
+}
+
+/// `BY_PLAYWRIGHT_ENDPOINT` answers the `connect_options` a plugin defines, by the name the
+/// installed playwright gives `connect`'s first parameter, and a conftest's own is still taken
+#[test]
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped test must say why it skipped, or it reads as a pass"
+)]
+fn run_pytest_connects_playwright_to_the_endpoint_it_is_given() {
+    const PLUGIN: &str = "pytest_playwright.pytest_playwright";
+
+    let dir = tempdir().expect("tempdir");
+    let cache = tempdir().expect("tempdir");
+    let Some(python) = in_place_pytest_project(dir.path()) else {
+        return;
+    };
+    // the two things by reads of playwright, as playwright 1.66 has them
+    fs::create_dir_all(dir.path().join("playwright/sync_api")).unwrap();
+    fs::write(dir.path().join("playwright/__init__.py"), "").unwrap();
+    fs::write(
+        dir.path().join("playwright/sync_api/__init__.py"),
+        "class BrowserType:\n    def connect(self, endpoint, *, timeout=None): ...\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("pytest_playwright")).unwrap();
+    fs::write(dir.path().join("pytest_playwright/__init__.py"), "").unwrap();
+    fs::write(
+        dir.path().join("pytest_playwright/pytest_playwright.py"),
+        "import pytest\n\n\n\
+         @pytest.fixture(scope=\"session\")\n\
+         def connect_options():\n    return None\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/test_browser.py"),
+        "def test_browser(connect_options):\n    print(\"options are\", connect_options)\n",
+    )
+    .unwrap();
+    let run = |endpoint: Option<&str>, test: &str| {
+        let mut command = in_place(dir.path(), cache.path());
+        match endpoint {
+            Some(endpoint) => command.env(EnvVars::BY_PLAYWRIGHT_ENDPOINT, endpoint),
+            None => command.env_remove(EnvVars::BY_PLAYWRIGHT_ENDPOINT),
+        };
+        let output = command
+            .env(EnvVars::BY_TEST_REPORTER, "teamcity")
+            .args(["--python", &python, "pytest", "-p", PLUGIN, "-s"])
+            .arg(test)
+            .output()
+            .expect("failed to spawn by");
+        let stdout = output_text(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{endpoint:?}: {stdout}");
+        assert!(!stdout.contains("Warning"), "{endpoint:?}: {stdout}");
+        stdout
+    };
+
+    // what each `byPlaywright` message says, and the file and line it names
+    let said = |stdout: &str| -> Vec<(String, Option<String>)> {
+        service_messages(stdout)
+            .iter()
+            .filter(|message| message.kind == "byPlaywright")
+            .map(|message| {
+                (
+                    message.get("connect").unwrap_or_default().to_owned(),
+                    message
+                        .get("locationHint")
+                        .and_then(|hint| hint.rsplit('/').next())
+                        .map(str::to_owned),
+                )
+            })
+            .collect()
+    };
+
+    let launched = run(None, "tests/test_browser.py");
+    assert_eq!(said(&launched), [], "{launched}");
+    assert!(launched.contains("options are None"), "{launched}");
+    let connected = run(Some("ws://127.0.0.1:1/x"), "tests/test_browser.py");
+    assert!(
+        connected.contains("options are {'endpoint': 'ws://127.0.0.1:1/x'}"),
+        "{connected}"
+    );
+
+    assert_eq!(
+        said(&connected),
+        [("endpoint".to_owned(), None)],
+        "{connected}"
+    );
+
+    fs::create_dir(dir.path().join("tests/own")).unwrap();
+    fs::copy(
+        dir.path().join("tests/test_browser.py"),
+        dir.path().join("tests/own/test_own.py"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/own/conftest.by"),
+        "import pytest\n\n\n\
+         @pytest.fixture(scope=\"session\")\n\
+         def connect_options():\n    return \"the project's\"\n",
+    )
+    .unwrap();
+    let own = run(Some("ws://127.0.0.1:1/x"), "tests/own/test_own.py");
+    assert!(own.contains("options are the project's"), "{own}");
+    assert_eq!(
+        said(&own),
+        [("project".to_owned(), Some("conftest.by:4".to_owned()))],
+        "{own}"
+    );
+
+    // a plugin the project names is its own too
+    fs::write(
+        dir.path().join("options.py"),
+        "import pytest\n\n\n\
+         @pytest.fixture(scope=\"session\")\n\
+         def connect_options():\n    return \"the plugin's\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("conftest.py"),
+        "pytest_plugins = [\"options\"]\n",
+    )
+    .unwrap();
+    let named = run(Some("ws://127.0.0.1:1/x"), "tests/test_browser.py");
+    assert!(named.contains("options are the plugin's"), "{named}");
+    fs::remove_file(dir.path().join("conftest.py")).unwrap();
+
+    // a worker, whose output pytest-xdist drops, launches a browser of its own
+    if !imports(&python, "xdist") {
+        eprintln!("skipping the worker: {python} cannot import xdist");
+        return;
+    }
+    fs::write(
+        dir.path().join("tests/test_worker.py"),
+        "def test_worker(connect_options):\n    assert connect_options is None\n",
+    )
+    .unwrap();
+    let output = in_place(dir.path(), cache.path())
+        .env(EnvVars::BY_PLAYWRIGHT_ENDPOINT, "ws://127.0.0.1:1/x")
+        .args(["--python", &python, "pytest", "-p", PLUGIN, "-n", "1"])
+        .arg("tests/test_worker.py")
+        .output()
+        .expect("failed to spawn by");
+    let stdout = output_text(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
 }
 
 /// `by run pytest` in `dir` reporting under `BY_TEST_REPORTER=teamcity`, with `CI` and

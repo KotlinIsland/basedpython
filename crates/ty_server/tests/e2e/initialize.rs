@@ -190,6 +190,7 @@ fn initialization_names_the_command_line_flags_an_editor_starts_by_with() -> Res
             "testItemsChanged": true,
             "collectTests": true,
             "sourceRoots": true,
+            "playwrightEndpoint": true,
         }))
     );
 

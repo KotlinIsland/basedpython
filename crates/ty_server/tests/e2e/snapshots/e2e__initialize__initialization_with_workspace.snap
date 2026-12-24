@@ -202,6 +202,7 @@ expression: initialization_result
       "compile": {
         "sourceRoot": true
       },
+      "playwrightEndpoint": true,
       "repl": {
         "events": true,
         "inPlace": true,

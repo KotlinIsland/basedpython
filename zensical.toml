@@ -240,6 +240,7 @@ features = [
 "framework support" = [
   "frameworks/index.md",
   { "Pydantic" = "frameworks/pydantic.md" },
+  { "Playwright" = "frameworks/playwright.md" },
   { "SQLAlchemy" = "frameworks/sqlalchemy.md" },
   { "pytest" = "frameworks/pytest.md" },
   { "Django" = "frameworks/django.md" },

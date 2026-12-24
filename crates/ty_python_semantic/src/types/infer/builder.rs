@@ -83,7 +83,7 @@ use crate::types::constraints::{ConstraintSetBuilder, Solutions};
 use crate::types::context::{InferContext, InferContextResult};
 use crate::types::context_params;
 use crate::types::context_sensitive;
-use crate::types::dedicated::{django, pydantic, pytest};
+use crate::types::dedicated::{django, playwright, pydantic, pytest};
 use crate::types::deferred::{is_integer_operand, is_symbolic_operand};
 use crate::types::definition_resolution::AttributeRead;
 use crate::types::diagnostic::{
@@ -3129,6 +3129,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     .contains(&value.range())
             {
                 let ty = self.expression_type(value);
+                playwright::check_uncalled_assertion(&self.context, value, ty);
                 if ty.is_coroutine(self.db()) {
                     // a coroutine that reaches the end of a statement is
                     // `unused-coroutine`'s to report: what went missing is the
@@ -3465,6 +3466,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         } else {
             EvaluationMode::Sync
         };
+
+        if !is_async {
+            playwright::check_sync_start(
+                &self.context,
+                context_expression_type,
+                context_expression.range(),
+            );
+        }
 
         let env = self.program_environment();
         context_expression_type
@@ -7460,6 +7469,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         } else {
             self.check_condition(test);
         }
+        playwright::check_assert(&self.context, assert, &|expression| {
+            self.try_expression_type(expression)
+        });
 
         self.infer_optional_expression(msg.as_deref(), TypeContext::default());
     }
@@ -14016,6 +14028,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             callable_type,
         )
         .unwrap_or(return_type);
+        playwright::check_call(
+            &self.context,
+            call_expression,
+            callable_type,
+            &|expression| self.try_expression_type(expression),
+        );
         self.basedpython_exact_construction(callable_type, return_type)
     }
 

@@ -53,6 +53,7 @@ mod on_type_formatting;
 mod optimize_imports;
 mod override_members;
 mod pasted_imports;
+mod playwright_locator;
 mod pytest_markers;
 #[cfg(test)]
 mod pytest_test_discovery;
@@ -151,6 +152,7 @@ pub use override_members::{
     override_members,
 };
 pub use pasted_imports::{CopiedCode, CopiedImport, PastedImports, copied_imports, pasted_imports};
+pub use playwright_locator::{PlaywrightLocator, playwright_locator};
 pub use refactor::{
     AnnotationChange, FunctionSignature, NewParameter, ParameterKind, SignatureChange,
     SignatureParameter, change_signature, function_signature,

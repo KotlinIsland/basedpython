@@ -13,6 +13,16 @@ not open the socket that makes it reachable.
 
 Equivalent to the `--no-server` command-line argument.
 
+### `BY_PLAYWRIGHT_ENDPOINT`
+
+run the browser tests of pytest-playwright under `by run pytest` in a browser that is
+already running
+
+set this to the websocket address of a playwright server, as `playwright run-server`
+prints it, and the tests connect to it where they would launch a browser. a project that
+defines pytest-playwright's `connect_options` fixture itself decides that instead, and the
+workers of pytest-xdist launch browsers of their own
+
 ### `BY_REPL_EVENTS_TOKEN`
 
 the token `by repl --events` sends first on the connection it makes to an editor

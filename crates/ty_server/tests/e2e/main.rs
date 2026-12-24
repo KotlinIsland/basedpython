@@ -72,6 +72,7 @@ mod on_type_formatting;
 mod options_schema;
 mod override_members;
 mod pasted_imports;
+mod playwright_locator;
 mod program_model;
 mod project_server;
 mod publish_diagnostics;

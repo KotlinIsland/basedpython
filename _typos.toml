@@ -13,6 +13,8 @@ extend-exclude = [
     "crates/ty_ide/src/completion.rs",
     # Same for "Did you mean...?" levenshtein tests.
     "crates/ty_python_semantic/src/diagnostic/levenshtein.rs",
+    # Selectors made at random, whose verdicts are of the exact text.
+    "crates/ty_python_semantic/src/types/dedicated/playwright/selector_cases.txt",
 ]
 
 [default.extend-words]

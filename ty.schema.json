@@ -1102,6 +1102,16 @@
             }
           ]
         },
+        "conflicting-playwright-plugins": {
+          "title": "detects both of Playwright's pytest plugins installed together",
+          "description": "## What it does\nChecks for an import of Playwright in an environment that has both `pytest-playwright` and\n`pytest-playwright-asyncio` installed.\n\n## Why is this bad?\nEach refuses to run beside the other, so pytest does not start unless one is turned off, as\n`-p no:playwright` does.\n\n## Example\n\n```console\n$ uv add --dev pytest-playwright pytest-playwright-asyncio\n```\n\n```py\nfrom playwright.sync_api import Page  # error\n```\n\nKeep the plugin of the API the tests use.",
+          "default": "warn",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "content-block-control-flow": {
           "title": "detects a `return` inside a nested `once` content block",
           "description": "## What it does\n\nChecks for a `return` inside a `once` content block that is itself written inside another\ntrailing-lambda block.\n\n## Why is this bad?\n\nA `once` block runs exactly once, inline, so a `return` inside it is allowed to leave the enclosing\nscope — but only one level: the language propagates a block's `return` to the scope the block is\nwritten in. When that scope is itself a block, the `return` leaves the inner block and stops there;\nthe enclosing function keeps running, and the returned value is silently discarded.\n\n(A `break` or `continue` inside any block is already rejected as `break` outside loop: a block is\nits own function.)\n\n## Examples\n\n```by\ndef Column(once content: () -> None):\n    content()\n\ndef Row(once content: () -> None):\n    content()\n\ndef App(done: bool) -> int:\n    Column:\n        Row:\n            if done:\n                return 1  # error: [content-block-control-flow]\n        return 2  # ok: one level, leaves `App`\n    return 0\n```",
@@ -2022,6 +2032,16 @@
             }
           ]
         },
+        "invalid-playwright-selector": {
+          "title": "detects a selector Playwright can't parse",
+          "description": "## What it does\nChecks for a literal selector passed to Playwright that Playwright can't parse.\n\n## Why is this bad?\nA selector is typed as a `str`, so one that is not valid only fails once the line runs.\n\nThe parts `>>` separates and the CSS in them are checked. The body of another engine, as\nin `xpath=...`, is not, and neither is the name of an engine, as a project can register\nits own.\n\n## Example\n\n```py\nfrom playwright.sync_api import Page\n\ndef test_save(page: Page):\n    page.locator(\"button[name=save\").click()  # error\n```",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "invalid-protocol": {
           "title": "detects invalid protocol class definitions",
           "description": "## What it does\n\nChecks for protocol classes that are invalid at runtime or do not satisfy the typing specification.\n\n## Why is this bad?\n\nAn invalidly defined protocol class may lead to the type checker inferring unexpected things or\naccepting unsafe operations. Some invalid protocol definitions also raise `TypeError` at runtime.\n\n## Examples\n\nA `Protocol` class cannot inherit from a non-`Protocol` class; this raises a `TypeError` at runtime:\n\n```pycon\n>>> from typing import Protocol\n>>> class Foo(int, Protocol): ...\nTraceback (most recent call last):\n  File \"<python-input-1>\", line 1, in <module>\n    class Foo(int, Protocol): ...\nTypeError: Protocols can only inherit from other protocols, got <class 'int'>\n```\n\nA generic protocol's declared type-variable variance must match how that variable is used by its\nprotocol members. For example, the following protocol uses `T` only as the return type of `read`, so\nit must be covariant:\n\n```py\nfrom typing import Protocol, TypeVar\n\nT = TypeVar(\"T\")\n\n\nclass Source(Protocol[T]):  # error: [invalid-protocol]\n    def read(self) -> T: ...\n```\n\nAlthough Python constructs this protocol successfully at runtime, it is invalid for static typing.\nDeclare the type variable with `TypeVar(\"T\", covariant=True)` instead.",
@@ -2802,6 +2822,16 @@
             }
           ]
         },
+        "non-retrying-assertion": {
+          "title": "detects an `assert` that reads a Playwright page once instead of waiting for it",
+          "description": "## What it does\nChecks for an `assert` of what a Playwright locator or page shows at that moment, as\n`assert locator.is_visible()`.\n\n## Why is this bad?\nA page changes after the action that changes it returns. `is_visible()`, `text_content()`,\n`count()` and their like read it once, so the test passes or fails by how fast the page\nwas. An assertion of `expect` reads it again until it holds or its timeout passes.\n\n## Example\n\n```py\nfrom playwright.sync_api import Page\n\ndef test_save(page: Page):\n    page.get_by_role(\"button\", name=\"Save\").click()\n    assert page.get_by_text(\"Saved\").is_visible()  # error\n```\n\nUse instead:\n\n```py\nfrom playwright.sync_api import Page, expect\n\ndef test_save(page: Page):\n    page.get_by_role(\"button\", name=\"Save\").click()\n    expect(page.get_by_text(\"Saved\")).to_be_visible()\n```",
+          "default": "warn",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "non-terminating-function": {
           "title": "detects a function with a return type that never returns because of a loop that never exits",
           "description": "## What it does\nChecks for a function that declares a return type but can never return, because a\n`while` loop in its body has no way out: once it is entered, it goes round until\nsomething raises.\n\n## Why is this bad?\nA call to the function never finishes, but its signature says that it hands back a\nvalue, so every caller is written as if it continues after the call. `Never` is the\nreturn type of a function that does not return: with it, the code after a call is\nknown to be unreachable, and a loop that was meant to stop is told apart from one that\nwas meant to run forever.\n\nThe loop has to be able to go round: one whose body always raises is not what keeps\nthe function from returning, and a function that never returns because it always\nraises is not reported. Neither is a generator, whose call returns before its body\nruns.\n\n## Examples\n```python\ndef f() -> int:  # warning: `f` never returns\n    while True:\n        pass\n\ndef serve() -> Never:  # ok\n    while True:\n        handle()\n\ndef first_line() -> str:  # ok — the loop can be left through `return`\n    while True:\n        if line := input():\n            return line\n```",
@@ -2916,6 +2946,16 @@
           "title": "detects multiple arguments for the same parameter",
           "description": "## What it does\n\nChecks for calls which provide more than one argument for a single parameter.\n\n## Why is this bad?\n\nProviding multiple values for a single parameter will raise a `TypeError` at runtime.\n\n## Examples\n\n```python\ndef f(x: int) -> int:\n    return x\n\n\nf(1, x=2)  # error\n```",
           "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
+        "playwright-sync-api-in-async": {
+          "title": "detects Playwright's sync API started in an `async def`",
+          "description": "## What it does\nChecks for `sync_playwright()` entered or started in the body of an `async def`.\n\n## Why is this bad?\nThe sync API runs an event loop of its own, and raises an error where asyncio is already\nrunning one, as it is in a coroutine it runs.\n\n## Example\n\n```py\nfrom playwright.sync_api import sync_playwright\n\nasync def main():\n    with sync_playwright() as playwright:  # error\n        playwright.chromium.launch()\n```\n\nUse instead:\n\n```py\nfrom playwright.async_api import async_playwright\n\nasync def main():\n    async with async_playwright() as playwright:\n        await playwright.chromium.launch()\n```",
+          "default": "warn",
           "oneOf": [
             {
               "$ref": "#/definitions/Level"
@@ -3435,6 +3475,16 @@
         "unbound-type-variable": {
           "title": "detects type variables used outside of their bound scope",
           "description": "## What it does\n\nChecks for type variables that are used in a scope where they are not bound to any enclosing generic\ncontext.\n\n## Why is this bad?\n\nUsing a type variable outside of a scope that binds it has no well-defined meaning.\n\n## Examples\n\n```python\nfrom typing import TypeVar, Generic\n\nT = TypeVar(\"T\")\nS = TypeVar(\"S\")\n\n# unbound type variable in module scope\nx: T  # error\n\n\nclass C(Generic[T]):\n    # S is not in this class's generic context\n    x: list[S] = []  # error\n```\n\n## References\n\n- [Typing spec: Scoping rules for type variables](https://typing.python.org/en/latest/spec/generics.html#scoping-rules-for-type-variables)",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
+        "uncalled-assertion": {
+          "title": "detects an assertion of Playwright's `expect` that is never called",
+          "description": "## What it does\nChecks for an assertion of Playwright's `expect` that is a statement of its own and is\nnot called.\n\n## Why is this bad?\nNothing is checked, and the test passes whatever the page shows.\n\n## Example\n\n```py\nfrom playwright.sync_api import Page, expect\n\ndef test_title(page: Page):\n    expect(page.get_by_role(\"heading\")).to_be_visible  # error\n```",
           "default": "error",
           "oneOf": [
             {

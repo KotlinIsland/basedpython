@@ -17,7 +17,7 @@ use crate::{
     reachability::evaluate_reachability_with_cache,
     types::{
         DeclaredType, ModuleLiteralType, ModuleMemberLookup, Type,
-        dedicated::EXTERNALLY_STUBBED_FRAMEWORKS,
+        dedicated::{EXTERNALLY_STUBBED_FRAMEWORKS, playwright},
         diagnostic::{
             IMPORT_NOT_FOUND, INVALID_STATIC_RESOURCE, MISPLACED_DEPENDENCY,
             MISSING_DIRECT_DEPENDENCY, MISSING_FRAMEWORK_STUBS, MISSING_MODULE_MEMBER,
@@ -755,6 +755,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if self.context.in_creation_reading() {
             return;
         }
+        playwright::check_import(&self.context, range, module_name);
         let db = self.db();
 
         let Some(framework) = EXTERNALLY_STUBBED_FRAMEWORKS

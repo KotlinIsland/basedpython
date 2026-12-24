@@ -425,6 +425,28 @@ fn flag_is_verbose<'db>(db: &'db dyn Db, ty: Type<'db>) -> Option<bool> {
         .map(|value| value & VERBOSE_FLAG_BIT != 0)
 }
 
+/// the members of `re.RegexFlag` the `flags` argument of an `re` call combines with `|`, by name,
+/// or `None` where one of them can't be told
+pub(crate) fn flag_names<'db>(
+    db: &'db dyn Db,
+    flags: Option<&ast::Expr>,
+    type_of: &mut dyn FnMut(&ast::Expr) -> Type<'db>,
+) -> Option<Vec<&'db str>> {
+    let Some(flags) = flags else {
+        return Some(Vec::new());
+    };
+    if let ast::Expr::BinOp(binop) = flags {
+        if binop.op != ast::Operator::BitOr {
+            return None;
+        }
+        let mut names = flag_names(db, Some(&binop.left), type_of)?;
+        names.extend(flag_names(db, Some(&binop.right), type_of)?);
+        return Some(names);
+    }
+    let literal = type_of(flags).as_enum_literal()?;
+    is_regex_flag_class(db, literal.enum_class(db)).then(|| vec![literal.name(db).as_str()])
+}
+
 fn is_regex_flag_class<'db>(db: &'db dyn Db, class: ClassLiteral<'db>) -> bool {
     class.name(db) == "RegexFlag"
         && file_to_module(db, class.program_file(db).resolver_file(db))

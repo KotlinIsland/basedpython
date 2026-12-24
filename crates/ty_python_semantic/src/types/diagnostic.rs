@@ -238,6 +238,11 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&INVALID_CONVERSION);
     registry.register_lint(&AMBIGUOUS_CONVERSION);
     registry.register_lint(&MISSING_FRAMEWORK_STUBS);
+    registry.register_lint(&NON_RETRYING_ASSERTION);
+    registry.register_lint(&UNCALLED_ASSERTION);
+    registry.register_lint(&INVALID_PLAYWRIGHT_SELECTOR);
+    registry.register_lint(&PLAYWRIGHT_SYNC_API_IN_ASYNC);
+    registry.register_lint(&CONFLICTING_PLAYWRIGHT_PLUGINS);
     registry.register_lint(&INVALID_FIELD_LOOKUP);
     registry.register_lint(&NEGATIVE_QUERYSET_INDEX);
     registry.register_lint(&SLICED_QUERYSET_CHANGE);
@@ -1741,6 +1746,157 @@ declare_lint! {
     pub(crate) static MISSING_FRAMEWORK_STUBS = {
         summary: "detects framework imports whose external stubs package is not installed",
         status: LintStatus::stable("0.0.1-alpha.4"),
+        default_level: Level::Warn,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for an `assert` of what a Playwright locator or page shows at that moment, as
+    /// `assert locator.is_visible()`.
+    ///
+    /// ## Why is this bad?
+    /// A page changes after the action that changes it returns. `is_visible()`, `text_content()`,
+    /// `count()` and their like read it once, so the test passes or fails by how fast the page
+    /// was. An assertion of `expect` reads it again until it holds or its timeout passes.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// from playwright.sync_api import Page
+    ///
+    /// def test_save(page: Page):
+    ///     page.get_by_role("button", name="Save").click()
+    ///     assert page.get_by_text("Saved").is_visible()  # error
+    /// ```
+    ///
+    /// Use instead:
+    ///
+    /// ```py
+    /// from playwright.sync_api import Page, expect
+    ///
+    /// def test_save(page: Page):
+    ///     page.get_by_role("button", name="Save").click()
+    ///     expect(page.get_by_text("Saved")).to_be_visible()
+    /// ```
+    pub(crate) static NON_RETRYING_ASSERTION = {
+        summary: "detects an `assert` that reads a Playwright page once instead of waiting for it",
+        status: LintStatus::stable("0.0.10"),
+        default_level: Level::Warn,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for an assertion of Playwright's `expect` that is a statement of its own and is
+    /// not called.
+    ///
+    /// ## Why is this bad?
+    /// Nothing is checked, and the test passes whatever the page shows.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// from playwright.sync_api import Page, expect
+    ///
+    /// def test_title(page: Page):
+    ///     expect(page.get_by_role("heading")).to_be_visible  # error
+    /// ```
+    pub(crate) static UNCALLED_ASSERTION = {
+        summary: "detects an assertion of Playwright's `expect` that is never called",
+        status: LintStatus::stable("0.0.10"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a literal selector passed to Playwright that Playwright can't parse.
+    ///
+    /// ## Why is this bad?
+    /// A selector is typed as a `str`, so one that is not valid only fails once the line runs.
+    ///
+    /// The parts `>>` separates and the CSS in them are checked. The body of another engine, as
+    /// in `xpath=...`, is not, and neither is the name of an engine, as a project can register
+    /// its own.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// from playwright.sync_api import Page
+    ///
+    /// def test_save(page: Page):
+    ///     page.locator("button[name=save").click()  # error
+    /// ```
+    pub(crate) static INVALID_PLAYWRIGHT_SELECTOR = {
+        summary: "detects a selector Playwright can't parse",
+        status: LintStatus::stable("0.0.10"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for `sync_playwright()` entered or started in the body of an `async def`.
+    ///
+    /// ## Why is this bad?
+    /// The sync API runs an event loop of its own, and raises an error where asyncio is already
+    /// running one, as it is in a coroutine it runs.
+    ///
+    /// ## Example
+    ///
+    /// ```py
+    /// from playwright.sync_api import sync_playwright
+    ///
+    /// async def main():
+    ///     with sync_playwright() as playwright:  # error
+    ///         playwright.chromium.launch()
+    /// ```
+    ///
+    /// Use instead:
+    ///
+    /// ```py
+    /// from playwright.async_api import async_playwright
+    ///
+    /// async def main():
+    ///     async with async_playwright() as playwright:
+    ///         await playwright.chromium.launch()
+    /// ```
+    pub(crate) static PLAYWRIGHT_SYNC_API_IN_ASYNC = {
+        summary: "detects Playwright's sync API started in an `async def`",
+        status: LintStatus::stable("0.0.10"),
+        default_level: Level::Warn,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for an import of Playwright in an environment that has both `pytest-playwright` and
+    /// `pytest-playwright-asyncio` installed.
+    ///
+    /// ## Why is this bad?
+    /// Each refuses to run beside the other, so pytest does not start unless one is turned off, as
+    /// `-p no:playwright` does.
+    ///
+    /// ## Example
+    ///
+    /// ```console
+    /// $ uv add --dev pytest-playwright pytest-playwright-asyncio
+    /// ```
+    ///
+    /// ```py
+    /// from playwright.sync_api import Page  # error
+    /// ```
+    ///
+    /// Keep the plugin of the API the tests use.
+    pub(crate) static CONFLICTING_PLAYWRIGHT_PLUGINS = {
+        summary: "detects both of Playwright's pytest plugins installed together",
+        status: LintStatus::stable("0.0.10"),
         default_level: Level::Warn,
         ty_compat: TyCompat::BasedPython,
     }

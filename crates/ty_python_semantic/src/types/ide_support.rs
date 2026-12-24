@@ -29,6 +29,7 @@ use crate::types::class::{
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::context_sensitive::for_each_candidate;
 use crate::types::dedicated::django;
+use crate::types::dedicated::playwright::PlaywrightObject;
 use crate::types::display::{
     displays_as_bounded_paramspec, displays_pack_after_prefix, reads_as_negation,
 };
@@ -3559,6 +3560,128 @@ pub fn string_literal_value(model: &SemanticModel<'_>, expr: &ast::Expr) -> Opti
         LiteralValueTypeKind::String(literal) => Some(literal.value(model.db()).to_string()),
         _ => None,
     }
+}
+
+/// which of the objects a playwright locator is written with `expression` evaluates to, if any
+pub fn playwright_object(
+    model: &SemanticModel<'_>,
+    expression: ast::ExprRef<'_>,
+) -> Option<PlaywrightObject> {
+    let ty = expression.inferred_type(model)?;
+    crate::types::dedicated::playwright::playwright_object(
+        model.db(),
+        &model.program_environment(),
+        ty,
+    )
+}
+
+/// whether the `member` of what `expression` evaluates to is playwright's own, and not one a
+/// subclass overrides it with
+pub fn is_playwrights_member(
+    model: &SemanticModel<'_>,
+    expression: ast::ExprRef<'_>,
+    member: &str,
+) -> bool {
+    expression.inferred_type(model).is_some_and(|ty| {
+        crate::types::dedicated::playwright::is_playwrights_member(
+            model.db(),
+            &model.program_environment(),
+            ty,
+            member,
+        )
+    })
+}
+
+/// a value ty knows exactly
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConstantValue {
+    String(String),
+    Int(i64),
+    Bool(bool),
+}
+
+impl ConstantValue {
+    pub fn into_string(self) -> Option<String> {
+        match self {
+            Self::String(value) => Some(value),
+            Self::Int(_) | Self::Bool(_) => None,
+        }
+    }
+
+    pub fn into_int(self) -> Option<i64> {
+        match self {
+            Self::Int(value) => Some(value),
+            Self::String(_) | Self::Bool(_) => None,
+        }
+    }
+
+    pub fn into_bool(self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(value),
+            Self::String(_) | Self::Int(_) => None,
+        }
+    }
+}
+
+/// the string, integer or `bool` `expr` evaluates to, where ty knows it exactly
+pub fn constant_value(model: &SemanticModel<'_>, expr: &ast::Expr) -> Option<ConstantValue> {
+    match expr.inferred_type(model)?.as_literal_value_kind()? {
+        LiteralValueTypeKind::String(literal) => {
+            Some(ConstantValue::String(literal.value(model.db()).to_string()))
+        }
+        LiteralValueTypeKind::Int(literal) => Some(ConstantValue::Int(literal.as_i64())),
+        LiteralValueTypeKind::Bool(value) => Some(ConstantValue::Bool(value)),
+        _ => None,
+    }
+}
+
+/// a regular expression, and the flags python and javascript share
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledPattern {
+    pub source: String,
+    pub ignore_case: bool,
+    pub multiline: bool,
+    pub dot_all: bool,
+}
+
+/// the pattern `call` compiles, where it is a call of `re.compile` whose pattern is a string ty
+/// knows and whose flags all mean the same to javascript
+pub fn compiled_pattern(
+    model: &SemanticModel<'_>,
+    call: &ast::ExprCall,
+) -> Option<CompiledPattern> {
+    let db = model.db();
+    let Type::FunctionLiteral(function) = call.func.inferred_type(model)? else {
+        return None;
+    };
+    if function.name(db) != "compile"
+        || ty_module_resolver::file_to_module(db, function.program_file(db).resolver_file(db))
+            .and_then(|module| module.known(db))
+            != Some(ty_module_resolver::KnownModule::Re)
+    {
+        return None;
+    }
+    let source = string_literal_value(model, call.arguments.find_argument_value("pattern", 0)?)?;
+    let flags = call.arguments.find_argument_value("flags", 1);
+    let names = crate::types::regex::flag_names(db, flags, &mut |operand| {
+        operand.inferred_type(model).unwrap_or(Type::unknown())
+    })?;
+    let mut pattern = CompiledPattern {
+        source,
+        ignore_case: false,
+        multiline: false,
+        dot_all: false,
+    };
+    for name in names {
+        match name {
+            "I" | "IGNORECASE" => pattern.ignore_case = true,
+            "M" | "MULTILINE" => pattern.multiline = true,
+            "S" | "DOTALL" => pattern.dot_all = true,
+            "U" | "UNICODE" => {}
+            _ => return None,
+        }
+    }
+    Some(pattern)
 }
 
 /// one of the builtin types whose operators are python's own: none of them runs code of the

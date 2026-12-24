@@ -405,6 +405,12 @@ pub(super) fn request(req: server::Request) -> Task {
                 BackgroundSchedule::LatencySensitive,
             )
         }
+        requests::PlaywrightLocatorRequestHandler::METHOD => {
+            background_document_request_task::<requests::PlaywrightLocatorRequestHandler>(
+                req,
+                BackgroundSchedule::LatencySensitive,
+            )
+        }
         requests::DocumentSuperMembersRequestHandler::METHOD => background_document_request_task::<
             requests::DocumentSuperMembersRequestHandler,
         >(

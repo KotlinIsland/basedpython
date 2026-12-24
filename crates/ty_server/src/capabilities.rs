@@ -943,8 +943,9 @@ pub(crate) fn server_capabilities(
 /// what `initialize` answers with under `experimental`: the flags of `by`'s commands, see
 /// [`command_line_capabilities`], `testItemsChanged`, that the server sends `by/testItemsChanged`
 /// when the answer to `by/testItems` changes, and takes `testCollection` in its params,
-/// `collectTests`, that it answers `by/collectTests`, and `sourceRoots`, that it takes the
-/// `sourceRoots` option
+/// `collectTests`, that it answers `by/collectTests`, `sourceRoots`, that it takes the
+/// `sourceRoots` option, and `playwrightEndpoint`, that `by run pytest` reads
+/// `BY_PLAYWRIGHT_ENDPOINT`
 fn experimental_capabilities() -> serde_json::Value {
     let mut capabilities = command_line_capabilities();
     if let Some(capabilities) = capabilities.as_object_mut() {
@@ -952,6 +953,7 @@ fn experimental_capabilities() -> serde_json::Value {
             TEST_ITEMS_CHANGED_CAPABILITY,
             COLLECT_TESTS_CAPABILITY,
             SOURCE_ROOTS_CAPABILITY,
+            PLAYWRIGHT_ENDPOINT_CAPABILITY,
         ] {
             capabilities.insert(capability.to_owned(), serde_json::Value::Bool(true));
         }
@@ -968,6 +970,10 @@ const COLLECT_TESTS_CAPABILITY: &str = "collectTests";
 /// the name of the capability the `sourceRoots` option is advertised by, which an editor checks
 /// for before sending it, as a server that does not take it warns of an unknown option
 const SOURCE_ROOTS_CAPABILITY: &str = "sourceRoots";
+
+/// the name of the capability `BY_PLAYWRIGHT_ENDPOINT` is advertised by, which an editor checks
+/// for before setting it, as a `by` that does not read it launches a browser of its own
+const PLAYWRIGHT_ENDPOINT_CAPABILITY: &str = "playwrightEndpoint";
 
 /// Which renames the client should ask about before it carries them out.
 ///

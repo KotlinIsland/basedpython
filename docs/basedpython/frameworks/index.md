@@ -24,6 +24,13 @@ synthesized constructors, model fields and injected fixtures
     types for injected fixtures and parametrized values, and errors for
     fixtures that don't exist
 
+- :material-drama-masks:{ .lg .middle } **[Playwright](playwright.md)**
+
+    ______________________________________________________________________
+
+    assertions that don't wait, selectors that don't parse, and the locator
+    under the cursor
+
 - :material-view-dashboard-outline:{ .lg .middle } **[basedpython-ui](basedpython-ui.md)**
 
     ______________________________________________________________________

@@ -81,6 +81,15 @@ impl EnvVars {
     /// started them. any other value is refused
     pub const BY_TEST_REPORTER: &'static str = "BY_TEST_REPORTER";
 
+    /// run the browser tests of pytest-playwright under `by run pytest` in a browser that is
+    /// already running
+    ///
+    /// set this to the websocket address of a playwright server, as `playwright run-server`
+    /// prints it, and the tests connect to it where they would launch a browser. a project that
+    /// defines pytest-playwright's `connect_options` fixture itself decides that instead, and the
+    /// workers of pytest-xdist launch browsers of their own
+    pub const BY_PLAYWRIGHT_ENDPOINT: &'static str = "BY_PLAYWRIGHT_ENDPOINT";
+
     /// the token `by repl --events` sends first on the connection it makes to an editor
     ///
     /// an editor listening for a session's events sets this to a value nothing else can guess,

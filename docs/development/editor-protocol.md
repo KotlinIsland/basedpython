@@ -1950,6 +1950,12 @@ there as they would anywhere else in pytest:
     after the first once. so are the `params` of a subtest given a keyword whose name holds
     a `,` or a `=`, which only `**` can give, and a message the heading does not write, as
     pytest-subtests writes none that is not a str
+- `properties`, of a test that has any: what was recorded of it, in order, each with its
+    `name` and `value`, as `[{"name": "ticket", "value": "42"}]` of
+    `record_property("ticket", 42)`. they are pytest's `user_properties`, which a plugin
+    can add to as well: pytest-playwright writes the path of each file it kept of the test
+    there, `playwright_screenshot`, `playwright_trace` and `playwright_video`, relative to
+    the directory the run was started from where the file is inside it
 - `paramReprs`, of a test that failed or errored only: the value of each name of `params`,
     a parametrized fixture's the value it was given, as pytest's `saferepr` writes it, cut at
     its length, as pytest writes them reporting the failure
@@ -2221,7 +2227,7 @@ a run of no workers sends no `byWorkers`: one without pytest-xdist, one of `-n 0
 names one test. nor does one whose workers pytest-xdist could not set up, as one given a
 `--px` without an `id`, which stops before it starts them
 
-`enteredTheMatrix`, `bySession`, `byWorkers` and `testCount` aside, each message has a
+`enteredTheMatrix`, `bySession`, `byWorkers`, `byPlaywright` and `testCount` aside, each message has a
 `nodeId`, the id of the one suite or test it is about, and the message that starts a suite or a
 test has a `parentNodeId`, the id of the suite it is in, `0` at the top level, or of its test
 for a subtest. an id is the pytest node id, followed by `#2`, `#3` and so on when an earlier
@@ -2292,6 +2298,33 @@ refuse it, and what cannot be reported is left out. what it writes:
 - what could not be loaded, a module whose import raised or skipped, or a label naming
     nothing, as a test of the project's file it is in, and of none where that is no file of
     the project's
+
+### running browser tests in a shared browser
+
+with `BY_PLAYWRIGHT_ENDPOINT` set to the websocket address of a playwright server, as
+`playwright run-server` prints it, `by run pytest` runs the tests of pytest-playwright in
+that server's browser instead of launching one. an IDE that owns the server can then show,
+highlight and pick elements in the page a test is using, also while the test is stopped at a
+breakpoint. it applies to pytest-playwright-asyncio too, and not to the workers of pytest-xdist,
+which launch browsers of their own: a server that shares one browser serves one client at a time
+
+`by`'s language server answers `initialize` with `playwrightEndpoint` set to `true` under
+`experimental` where its `by` reads the variable
+
+pytest-playwright reads where to connect from its `connect_options` fixture. a project that
+defines that fixture in a conftest, a test module or a plugin named in `pytest_plugins` still
+decides it, whatever `BY_PLAYWRIGHT_ENDPOINT` says. with `BY_TEST_REPORTER=teamcity` too, a
+`byPlaywright` message says which it was each time the fixture is set up, which is once before the
+first browser unless the project's has a narrower scope or itself asks for the `connect_options` it
+overrides. the last message before the browser starts is the one that holds:
+
+- `connect='endpoint'`: the tests were given the address of `BY_PLAYWRIGHT_ENDPOINT`. where the
+    connection fails, the test that needed the browser says why, as for a server of another
+    version of playwright
+- `connect='project'`: a fixture of the project's gave them something else, with its
+    `locationHint`
+
+a run in workers sends none, and its `bySession` has `xdist` set
 
 ### the tests pytest collects
 
@@ -3635,6 +3668,38 @@ between hovering a name and asking for an evaluation. on `compute` the answer is
 whose value comes out of a call, like `make().d`, is answered only when it may.
 reading an attribute or an item is answered either way, as every python
 debugger's value tooltip does
+
+## the locator at a position
+
+an editor that [shares its browser](#running-browser-tests-in-a-shared-browser) with a test can
+highlight in the page what a playwright locator in the source finds. it asks for the locator's
+selector with `by/playwrightLocator`:
+
+```json
+{
+  "textDocument": { "uri": "file:///tests/test_save.by" },
+  "position": { "line": 3, "character": 34 },
+  "testIdAttribute": "data-testid"
+}
+```
+
+on `click` in `page.get_by_role("button", name="Save").first.click()` the answer is
+
+```json
+{
+  "range": { "start": { "line": 3, "character": 4 }, "end": { "line": 3, "character": 49 } },
+  "selector": "internal:role=button[name=\"Save\"i] >> nth=0"
+}
+```
+
+the locator is the smallest expression at the position that is one, and on the name of a method that
+finds nothing, what the method is called on. the selector is the one playwright's own locator holds.
+a name assigned once is followed to what it is assigned, and a string, number or `re.compile` in it
+is read where its value is known
+
+`testIdAttribute` is the attribute `get_by_test_id` looks in, for a project that sets one, and is
+`data-testid` where it is left out. the answer is `null` where the position is on no locator, and
+for one only a run knows, as a parameter typed `Locator` is
 
 ## renaming what goes with a symbol
 
