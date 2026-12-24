@@ -167,7 +167,7 @@ from functools import cache
 def f(x: int) -> int:
     return x**2
 
-# revealed: _lru_cache_wrapper[def f(x: int) -> int]
+# revealed: _lru_cache_wrapper[def f(x: int) -> int, Hashable]
 reveal_type(f)
 # revealed: int
 reveal_type(f(1))
@@ -186,7 +186,7 @@ from functools import lru_cache
 def f(x: int) -> int:
     return x**2
 
-# revealed: _lru_cache_wrapper[def f(x: int) -> int]
+# revealed: _lru_cache_wrapper[def f(x: int) -> int, Hashable]
 reveal_type(f)
 # revealed: int
 reveal_type(f(1))
@@ -198,7 +198,7 @@ f(1, 2)  # error: [too-many-positional-arguments]
 def g(x: int) -> str:
     return str(x)
 
-# revealed: _lru_cache_wrapper[def g(x: int) -> str]
+# revealed: _lru_cache_wrapper[def g(x: int) -> str, Hashable]
 reveal_type(g)
 g("wrong")  # error: [invalid-argument-type]
 
@@ -246,6 +246,214 @@ class C:
 
 reveal_type(C().m(1))  # revealed: str
 C().m("wrong")  # error: [invalid-argument-type]
+```
+
+the cache hashes every argument it is passed to build its key, so each one must be `Hashable`:
+
+```py
+from functools import cache
+
+@cache
+def f(xs: list[int]) -> int:
+    return 1
+
+f([1])  # error: [invalid-argument-type] "Expected `Hashable`, found `list[int]`"
+```
+
+so a cached function is a callable of its own parameter types only when they are hashable:
+
+```py
+from collections.abc import Callable
+from functools import cache
+
+@cache
+def keyed(xs: tuple[int, ...]) -> int:
+    return 1
+
+@cache
+def unkeyed(xs: list[int]) -> int:
+    return 1
+
+ok: Callable[[tuple[int, ...]], int] = keyed
+bad: Callable[[list[int]], int] = unkeyed  # error: [invalid-assignment]
+```
+
+a default the call leaves out is never hashed, so an unhashable default is fine until it is passed:
+
+```py
+from functools import cache
+
+@cache
+def f(xs: tuple[int, ...], extra: list[int] = []) -> int:
+    return 1
+
+reveal_type(f((1,)))  # revealed: int
+f((1,), extra=[2])  # error: [invalid-argument-type] "Expected `Hashable`, found `list[int]`"
+```
+
+the instance a cached method is accessed on is part of the key too. a class that defines `__eq__`
+without `__hash__` has unhashable instances:
+
+```py
+from functools import cache
+
+class Unhashable:
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    @cache
+    def m(self, x: int) -> int:
+        return x
+
+Unhashable().m(1)  # error: [invalid-attribute-access]
+```
+
+`lru_cache(maxsize=0)` caches nothing and makes no key, so its arguments can be anything. cpython
+treats a negative `maxsize` as `0`:
+
+```py
+from functools import lru_cache
+
+@lru_cache(maxsize=0)
+def g(xs: list[int]) -> int:
+    return 1
+
+reveal_type(g)  # revealed: _lru_cache_wrapper[def g(xs: list[int]) -> int, object]
+g([1])  # ok
+
+@lru_cache(maxsize=-1)
+def h(xs: list[int]) -> int:
+    return 1
+
+h([1])  # ok
+```
+
+a cached function can be wrapped, implement overloads and take a lambda as any other can:
+
+```py
+from collections.abc import Callable
+from functools import cache, partial
+from typing import overload
+
+@cache
+def add(a: int, b: str) -> int:
+    return a
+
+reveal_type(partial(add, 1)("a"))  # revealed: int
+partial(add, 1)(2)  # error: [invalid-argument-type]
+
+@cache
+def apply(f: Callable[[int], int]) -> int:
+    return f(1)
+
+apply(lambda x: reveal_type(x))  # revealed: int
+
+class C:
+    @overload
+    @classmethod
+    def of(cls, x: int) -> int: ...
+    @overload
+    @classmethod
+    def of(cls, x: str) -> str: ...
+    @classmethod
+    @cache
+    def of(cls, x: int | str) -> int | str:
+        return x
+
+reveal_type(C.of(1))  # revealed: int
+```
+
+a decorator can return the cached function as one with the parameters of the function it is given:
+
+```py
+from collections.abc import Callable
+from functools import cache
+from typing import ParamSpec, TypeVar
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+def memo(f: Callable[P, R]) -> Callable[P, R]:
+    return cache(f)
+
+def memo_inner(f: Callable[P, R]) -> Callable[P, R]:
+    @cache
+    def inner(*args: P.args, **kwargs: P.kwargs) -> R:
+        return f(*args, **kwargs)
+    return inner
+```
+
+### `functools.cache` arguments
+
+the arguments of a cached function are converted and checked as those of the function are:
+
+```by
+from functools import cache
+
+@cache
+def total(xs: frozenset[int]) -> int:
+    return sum(xs)
+
+total({1, 2})  # ok
+# a `list` is neither a `frozenset` nor hashable
+# error: [invalid-argument-type]
+# error: [invalid-argument-type]
+total([1, 2])
+
+@cache
+def two(x: int, y: int) -> int:
+    return x
+
+def f(vals: tuple[int, ...]):
+    two(*vals)  # error: [refutable-unpacking]
+
+two(True, 1)  # error: [bool-as-int]
+```
+
+### `functools.cache` with generic parameters
+
+a parameter with no annotation, or a type variable, takes only a `Hashable` too:
+
+```py
+from functools import cache, partial
+from typing import TypeVar
+
+T = TypeVar("T")
+
+class C:
+    @cache
+    def unannotated(self, x):
+        return 1
+
+    @cache
+    def generic(self, x: T) -> T:
+        return x
+
+@cache
+def f(x):
+    return 1
+
+C().unannotated([1])  # error: [invalid-argument-type]
+C().generic([1])  # error: [invalid-argument-type]
+partial(f)([1])  # error: [invalid-argument-type]
+```
+
+a decorator can cache the function it is given, and forward whatever that takes:
+
+```py
+from collections.abc import Callable
+from functools import cache
+from typing import ParamSpec, TypeVar
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+def memo(f: Callable[P, R]) -> Callable[P, R]:
+    cached = cache(f)
+
+    def inner(*args: P.args, **kwargs: P.kwargs) -> R:
+        return cached(*args, **kwargs)
+    return inner
 ```
 
 ### `functools.singledispatch`

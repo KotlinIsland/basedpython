@@ -226,7 +226,7 @@ most likely to report errors in existing code:
 - an optional `re` capture group is `str | None`, not `Any`, so
     `m.group(1).upper()` is an error
 - a `functools.cache`d function keeps its parameter list, so a wrong-arity call
-    to it is an error
+    to it is an error, and so is an unhashable argument
 - `dict` / `set` keys are bounded by `Hashable`
 - a membership test checks that the operands
     [overlap](overlapping.md), so `"a" in [1, 2]` is an error

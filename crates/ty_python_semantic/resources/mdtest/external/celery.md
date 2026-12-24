@@ -2,10 +2,9 @@
 
 celery ships no `py.typed`, and `shared_task` is `def shared_task(*args, **kwargs)` in the source,
 so without stubs a decorated task is `Unknown` and every `.delay()` call goes unchecked. The
-`celery-types` package supplies `Task[_P, _R]` — the same whole-callable capture the vendored
-`functools.byi` uses for `_lru_cache_wrapper` — and `delay` re-exposes the task function's own
-parameters. These tests pin that recovery, because it is what makes a mistyped or miscounted
-`.delay()` argument an error rather than silence.
+`celery-types` package supplies `Task[_P, _R]` — which captures the whole signature of the task —
+and `delay` re-exposes the task function's own parameters. These tests pin that recovery, because it
+is what makes a mistyped or miscounted `.delay()` argument an error rather than silence.
 
 ```toml
 [environment]

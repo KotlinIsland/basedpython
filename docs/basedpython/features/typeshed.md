@@ -76,6 +76,26 @@ f(1, 2, 3)  # error
 
 this works for methods, and for `lru_cache` too
 
+a cache hashes the arguments of each call, so they have to be hashable. for a cached method, so
+does the instance it is called on. `lru_cache(maxsize=0)` stores nothing, so it takes any
+arguments:
+
+```by
+from functools import cache, lru_cache
+
+@cache
+def f(xs: list[int]) -> int:
+    return len(xs)
+
+f([1])  # error
+
+@lru_cache(maxsize=0)
+def g(xs: list[int]) -> int:
+    return len(xs)
+
+g([1])  # ok
+```
+
 ### hashable keys are required
 
 the key of `dict` and `frozendict`, and the element of `set` and `frozenset`, have to be `Hashable`:

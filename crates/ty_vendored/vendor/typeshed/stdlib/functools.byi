@@ -7,6 +7,7 @@ from collections.abc import Callable, Hashable, Iterable, Sized
 from types import GenericAlias
 from typing import Final, Generic, Literal, NamedTuple, ParamSpec, TypeAlias, TypedDict, TypeVar, final, type_check_only
 from typing_extensions import Self, disjoint_base
+from _basedpython_extensions import LiteralRange
 
 __all__ = [
     "update_wrapper",
@@ -75,7 +76,7 @@ class _CacheParameters(TypedDict):
     maxsize: int?
     typed: bool
 
-final class _lru_cache_wrapper[Fn: (...) -> object]:
+final class _lru_cache_wrapper[Fn: (...) -> object, in CacheArg = Hashable]:
     """Create a cached callable that wraps another function.
 
     user_function:      the function being cached
@@ -92,11 +93,11 @@ final class _lru_cache_wrapper[Fn: (...) -> object]:
     """
 
     __wrapped__: Fn
-    def __call__[Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(**Parameters) -> R], /, *args: Parameters.args, **kwargs: Parameters.kwargs) -> R:
-        """Call self as a function."""
+    __call__: Fn | ((*: CacheArg, **: CacheArg) -> Never)
+    """Call self as a function."""
 
     def __get__(self, instance: None, owner: type? = None) -> Self
-    def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R], instance: S, owner: type? = None) -> _lru_cache_wrapper[(**Parameters) -> R]
+    def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R, CacheArg], instance: S & CacheArg, owner: type? = None) -> _lru_cache_wrapper[(**Parameters) -> R, CacheArg]
 
     def cache_info(self) -> _CacheInfo:
         """Report cache statistics"""
@@ -112,7 +113,7 @@ final class _lru_cache_wrapper[Fn: (...) -> object]:
     __name__: str
     __qualname__: str
 
-def lru_cache[Fn: (...) -> object](maxsize: 0 | False, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]:
+def lru_cache[Fn: (...) -> object](maxsize: LiteralRange[None, 1] | False, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn, object]:
     """Least-recently-used cache decorator.
 
     If *maxsize* is set to None, the LRU features are disabled and the cache

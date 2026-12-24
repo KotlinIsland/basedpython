@@ -80,7 +80,12 @@ impl Patch for GeneratorExceptions {
         }
         let body = &parsed.syntax().body;
         let mut edits = Vec::new();
-        import_yield(body, source, &mut edits);
+        edits.extend(crate::import_from(
+            body,
+            source,
+            "_basedpython_extensions",
+            "Yield",
+        ));
         for stmt in body {
             match stmt {
                 Stmt::ClassDef(class) => {
@@ -157,34 +162,6 @@ impl Patch for GeneratorExceptions {
         })
         .collect()
     }
-}
-
-/// `from _basedpython_extensions import Yield`, after the last top-level import
-fn import_yield(body: &[Stmt], source: &str, edits: &mut Vec<Edit>) {
-    let already = body.iter().any(|stmt| {
-        matches!(stmt, Stmt::ImportFrom(import)
-            if import.module.as_deref() == Some("_basedpython_extensions")
-                && import.names.iter().any(|alias| alias.name.as_str() == "Yield"))
-    });
-    if already {
-        return;
-    }
-    let after_docstring = match body.first() {
-        Some(Stmt::Expr(expr)) if expr.value.is_string_literal_expr() => &body[1..],
-        _ => body,
-    };
-    let Some(last_import) = after_docstring
-        .iter()
-        .take_while(|stmt| matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_)))
-        .last()
-    else {
-        return;
-    };
-    let end = line_end(source, last_import.end());
-    edits.push(insertion(
-        end,
-        "from _basedpython_extensions import Yield\n",
-    ));
 }
 
 /// `class _GeneratorContextManager[..., out Raised = ..., out MaySuppressed = ..., in Suppressed: MaySuppressed = ...]`,
@@ -355,15 +332,6 @@ fn insertion(at: TextSize, text: &str) -> Edit {
         end: at.to_usize(),
         replacement: text.to_string(),
     }
-}
-
-/// the offset just past the newline ending the line `offset` is on
-fn line_end(source: &str, offset: TextSize) -> TextSize {
-    let start = offset.to_usize();
-    let end = source[start..]
-        .find('\n')
-        .map_or(source.len(), |newline| start + newline + 1);
-    TextSize::try_from(end).unwrap_or(offset)
 }
 
 #[cfg(test)]

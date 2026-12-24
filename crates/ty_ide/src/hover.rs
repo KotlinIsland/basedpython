@@ -6720,7 +6720,7 @@ def function():
         assert_snapshot!(test.hover(), @"
         function main.computed
         ---------------------------------------------
-        _lru_cache_wrapper[def computed(x: int) -> str]
+        _lru_cache_wrapper[def computed(x: int) -> str, Hashable]
         ---------------------------------------------
         @functools.cache
         def computed(x: int) -> str
@@ -6728,7 +6728,7 @@ def function():
         function `main.computed`
         ---
         ```python
-        _lru_cache_wrapper[def computed(x: int) -> str]
+        _lru_cache_wrapper[def computed(x: int) -> str, Hashable]
         ```
         ---
         ```python

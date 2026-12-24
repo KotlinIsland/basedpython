@@ -3,24 +3,25 @@
 //! upstream parametrizes `_lru_cache_wrapper` by the return type only, so the
 //! cached callable loses its parameter list — `@cache def f(x: int)` accepts
 //! `f(1, 2, 3)`. this rewrites the wrapper to capture the *whole* wrapped
-//! callable (`_lru_cache_wrapper[Fn]`) and recover the signature via generic
-//! self-binding:
+//! callable (`_lru_cache_wrapper[Fn]`):
 //!
-//! - `__call__` becomes a generic method whose `self` decomposes `Fn` into a
-//!   `**Parameters` / `R` and forwards the arguments, so calls are checked against the
-//!   real signature
+//! - `__call__` is an attribute of type `Fn | ((*: CacheArg, **: CacheArg) -> Never)`.
+//!   a call to a union is checked against every member, so the arguments are checked
+//!   against the real signature and every one passed must also be a `CacheArg`, the
+//!   requirement upstream's `CacheArgT` makes: the wrapper hashes each argument to
+//!   build its cache key. the `Never` member drops out of the call's result
 //! - a `__get__` overload strips the leading `self` when the wrapper decorates a
-//!   method, so `a.m(...)` is checked too
+//!   method, by generic self-binding. the instance is part of the key, so it must
+//!   be a `CacheArg` too
+//!
+//! `CacheArg` is `Hashable`, except under `maxsize=0` (or a negative `maxsize`, which
+//! cpython treats as 0), where the wrapper caches nothing and makes no key, so it is
+//! `object`
 //!
 //! this needs no `ParamSpec` or `Concatenate` spelling — a callable-type bound
 //! (`Fn: (...) -> object`) plus generic-self decomposition is enough. the edits
 //! are literal, unique fragments that vanish after substitution, so the patch is
 //! idempotent and scoped to `functools`
-//!
-//! upstream's second parameter, the contravariant `CacheArgT` every argument must be
-//! assignable to (`Hashable`, or `object` under `maxsize=0`), is dropped: the arguments
-//! are checked against the wrapped callable's own parameters instead, and a parameter
-//! specification's arguments cannot also be bounded by a type
 
 use std::path::Path;
 
@@ -39,15 +40,14 @@ const REPLACEMENTS: &[(&str, &str, &str)] = &[
     (
         "_lru_cache_wrapper",
         "_lru_cache_wrapper[out Element, in CacheArgT = Hashable]",
-        "_lru_cache_wrapper[Fn: (...) -> object]",
+        "_lru_cache_wrapper[Fn: (...) -> object, in CacheArg = Hashable]",
     ),
-    // decompose `Fn` back into params + return via a generic `self`. `__wrapped__` is
-    // matched together with `__call__` because `_SingleDispatchMethodCallable` declares
-    // the same `__wrapped__`
+    // `__wrapped__` is matched together with `__call__` because
+    // `_SingleDispatchMethodCallable` declares the same `__wrapped__`
     (
         "_lru_cache_wrapper",
-        "    __wrapped__: (...) -> Element\n    def __call__(self, /, *args: CacheArgT, **kwargs: CacheArgT) -> Element:",
-        "    __wrapped__: Fn\n    def __call__[Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(**Parameters) -> R], /, *args: Parameters.args, **kwargs: Parameters.kwargs) -> R:",
+        "    __wrapped__: (...) -> Element\n    def __call__(self, /, *args: CacheArgT, **kwargs: CacheArgT) -> Element:\n        \"\"\"Call self as a function.\"\"\"\n",
+        "    __wrapped__: Fn\n    __call__: Fn | ((*: CacheArg, **: CacheArg) -> Never)\n    \"\"\"Call self as a function.\"\"\"\n",
     ),
     (
         "cache",
@@ -57,7 +57,7 @@ const REPLACEMENTS: &[(&str, &str, &str)] = &[
     (
         "lru_cache",
         "def lru_cache[Element](maxsize: 0 | False, typed: bool = False) -> ((...) -> Element) -> _lru_cache_wrapper[Element, object]",
-        "def lru_cache[Fn: (...) -> object](maxsize: 0 | False, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]",
+        "def lru_cache[Fn: (...) -> object](maxsize: LiteralRange[None, 1] | False, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn, object]",
     ),
     (
         "lru_cache",
@@ -73,8 +73,7 @@ const REPLACEMENTS: &[(&str, &str, &str)] = &[
 
 /// our own `__get__` overload marker (distinct from functools' other `__get__`s),
 /// used to skip re-inserting on an already-converted tree
-const GET_MARKER: &str =
-    "def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R]";
+const GET_MARKER: &str = "def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R, CacheArg]";
 
 /// the member the `__get__` overloads are inserted before (unique to `_lru_cache_wrapper`)
 const GET_ANCHOR: &str = "    def cache_info(self) -> _CacheInfo:";
@@ -92,11 +91,18 @@ impl Patch for FunctoolsCache {
         ]
     }
 
-    fn rewrite(&self, module_path: &Path, _parsed: &Parsed<ModModule>, source: &str) -> Vec<Edit> {
+    fn rewrite(&self, module_path: &Path, parsed: &Parsed<ModModule>, source: &str) -> Vec<Edit> {
         if crate::module_qualname(module_path).as_deref() != Some("functools") {
             return Vec::new();
         }
         let mut edits = Vec::new();
+        // the `maxsize` overload that makes no key reads `LiteralRange`
+        edits.extend(crate::import_from(
+            &parsed.syntax().body,
+            source,
+            "_basedpython_extensions",
+            "LiteralRange",
+        ));
         for (_, old, new) in REPLACEMENTS {
             if let Some(start) = source.find(old) {
                 edits.push(Edit {
@@ -117,7 +123,7 @@ impl Patch for FunctoolsCache {
                     start,
                     end: start,
                     replacement: "    def __get__(self, instance: None, owner: type | None = None) -> Self\n    \
-def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R], instance: S, owner: type | None = None) -> _lru_cache_wrapper[(**Parameters) -> R]\n\n"
+def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R, CacheArg], instance: S & CacheArg, owner: type | None = None) -> _lru_cache_wrapper[(**Parameters) -> R, CacheArg]\n\n"
                         .to_string(),
                 });
             }
@@ -156,6 +162,11 @@ mod tests {
     #[test]
     fn rewrites_wrapper_cache_and_lru_cache() {
         let src = "\
+\"\"\"doc\"\"\"
+
+from collections.abc import Hashable
+from typing_extensions import Self
+
 final class _lru_cache_wrapper[out Element, in CacheArgT = Hashable]:
     __wrapped__: (...) -> Element
     def __call__(self, /, *args: CacheArgT, **kwargs: CacheArgT) -> Element:
@@ -181,13 +192,19 @@ class _SingleDispatchMethodCallable[in out Element]:
     __wrapped__: (...) -> Element
 ";
         let expected = "\
-final class _lru_cache_wrapper[Fn: (...) -> object]:
+\"\"\"doc\"\"\"
+
+from collections.abc import Hashable
+from typing_extensions import Self
+from _basedpython_extensions import LiteralRange
+
+final class _lru_cache_wrapper[Fn: (...) -> object, in CacheArg = Hashable]:
     __wrapped__: Fn
-    def __call__[Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(**Parameters) -> R], /, *args: Parameters.args, **kwargs: Parameters.kwargs) -> R:
-        \"\"\"Call self as a function.\"\"\"
+    __call__: Fn | ((*: CacheArg, **: CacheArg) -> Never)
+    \"\"\"Call self as a function.\"\"\"
 
     def __get__(self, instance: None, owner: type | None = None) -> Self
-    def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R], instance: S, owner: type | None = None) -> _lru_cache_wrapper[(**Parameters) -> R]
+    def __get__[S, Parameters: (*: *, **: *), R](self: _lru_cache_wrapper[(S, **Parameters) -> R, CacheArg], instance: S & CacheArg, owner: type | None = None) -> _lru_cache_wrapper[(**Parameters) -> R, CacheArg]
 
     def cache_info(self) -> _CacheInfo:
         \"\"\"Report cache statistics\"\"\"
@@ -198,7 +215,7 @@ final class _lru_cache_wrapper[Fn: (...) -> object]:
 class cached_property[out Element]:
     def __get__(self, instance: object, owner: type | None = None) -> Element
 
-def lru_cache[Fn: (...) -> object](maxsize: 0 | False, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]:
+def lru_cache[Fn: (...) -> object](maxsize: LiteralRange[None, 1] | False, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn, object]:
     \"\"\"doc\"\"\"
 def lru_cache[Fn: (...) -> object](maxsize: int? = 128, typed: bool = False) -> (Fn) -> _lru_cache_wrapper[Fn]
 def lru_cache[Fn: (...) -> object](maxsize: Fn, typed: bool = False) -> _lru_cache_wrapper[Fn]

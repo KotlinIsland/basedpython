@@ -320,6 +320,37 @@ pub(crate) fn delete_with_leading_comments(range: TextRange, source: &str) -> Ed
     }
 }
 
+/// an insertion of `from {module} import {name}` on the line after the last import of the run
+/// that opens the module, after its docstring. `None` when the module already imports `name`
+/// from `module`, or doesn't open with an import to follow
+fn import_from(body: &[Stmt], source: &str, module: &str, name: &str) -> Option<Edit> {
+    let already = body.iter().any(|stmt| {
+        matches!(stmt, Stmt::ImportFrom(import)
+            if import.module.as_deref() == Some(module)
+                && import.names.iter().any(|alias| alias.name.as_str() == name))
+    });
+    if already {
+        return None;
+    }
+    let after_docstring = match body.first() {
+        Some(Stmt::Expr(expr)) if expr.value.is_string_literal_expr() => &body[1..],
+        _ => body,
+    };
+    let last_import = after_docstring
+        .iter()
+        .take_while(|stmt| matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_)))
+        .last()?;
+    let import_end = last_import.end().to_usize();
+    let line_end = source[import_end..]
+        .find('\n')
+        .map_or(source.len(), |newline| import_end + newline + 1);
+    Some(Edit {
+        start: line_end,
+        end: line_end,
+        replacement: format!("from {module} import {name}\n"),
+    })
+}
+
 /// apply `edits` to `source`, returning the new text. edits must be disjoint;
 /// applied in reverse start order so earlier offsets remain valid
 pub fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {

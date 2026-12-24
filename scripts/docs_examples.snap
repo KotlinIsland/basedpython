@@ -1317,6 +1317,11 @@ features/typeshed.md example 5
   7 warning[unused-return-value]: f(1, 2, 3)  # error
 
 features/typeshed.md example 6
+  7 error[invalid-argument-type]: f([1])  # error
+  7 warning[unused-return-value]: f([1])  # error
+ 13 warning[unused-return-value]: g([1])  # ok
+
+features/typeshed.md example 7
   1 error[invalid-type-arguments]: def f(a: dict[list[int], int]): ...  # error
 
 features/unpack-syntax.md example 1
