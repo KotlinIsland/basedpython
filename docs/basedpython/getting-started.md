@@ -10,12 +10,31 @@ and formatter
 !!! warning "pypi is behind"
 
     new releases are not reaching pypi for now, so the `basedpython` package there is older than
-    the latest release. install from github, or from basedpython's own package index, to get it
+    the latest release. install from basedpython's own package index, or from github, to get it
+
+### with uv
+
+[uv](https://docs.astral.sh/uv/) installs both executables from basedpython's package index, which
+lists the wheels of every github release:
+
+```sh
+uv tool install basedpython --index basedpython=https://kotlinisland.github.io/basedpython/simple/
+```
+
+verify it works:
+
+```sh
+by --help
+```
+
+if `by` is not found, `uv tool update-shell` puts uv's tool directory on your `PATH`
+
+to move to a newer release, run `uv tool upgrade basedpython`. uv remembers the index
 
 ### from github
 
-each [github release](https://github.com/KotlinIsland/basedpython/releases) has an installer that
-puts `by` and `buff` in `~/.local/bin`
+if you don't use uv, each [github release](https://github.com/KotlinIsland/basedpython/releases)
+has an installer that puts `by` and `buff` in `~/.local/bin`
 
 on macos and linux:
 
@@ -29,11 +48,7 @@ on windows:
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.ps1 | iex"
 ```
 
-verify it works:
-
-```sh
-by --help
-```
+to move to a newer release, run the installer again
 
 ### as a python package
 
@@ -41,8 +56,7 @@ the `basedpython` package installs the same two executables into a project's env
 carries what python itself imports: the [build backend](packaging.md) and
 [`basedpython.markers`](features/unused-return-value.md)
 
-basedpython's package index lists the wheels of every github release. name it in the project's
-`pyproject.toml`:
+name basedpython's package index in the project's `pyproject.toml`:
 
 ```toml
 [[tool.uv.index]]

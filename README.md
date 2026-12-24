@@ -41,7 +41,15 @@ def main():
 
 ## installation
 
-new releases are not reaching pypi for now, so install the latest release from github:
+install `by` and `buff` with [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv tool install basedpython --index basedpython=https://kotlinisland.github.io/basedpython/simple/
+```
+
+new releases are not reaching pypi for now, so the command names basedpython's own package index
+
+without uv, install the latest release from github:
 
 ```sh
 # macos and linux
@@ -53,13 +61,14 @@ curl -LsSf https://github.com/KotlinIsland/basedpython/releases/latest/download/
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.ps1 | iex"
 ```
 
+then write a `.by` file and run it:
+
 ```sh
 echo 'print("hello")' > main.by
 by run main
 ```
 
-as a python package, with the build backend, basedpython installs from its own package index:
-see [installation](https://kotlinisland.github.io/basedpython/getting-started/#as-a-python-package)
+to add basedpython to a project, with the build backend, see [installation](https://kotlinisland.github.io/basedpython/getting-started/#as-a-python-package)
 
 ## documentation
 
