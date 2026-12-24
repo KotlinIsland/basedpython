@@ -4773,12 +4773,29 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let env = self.env;
         let signature_context =
             |signature: &Signature<'db>| signature.local_generic_context(self.typevar_evaluation);
+        // One type is redundant with another only if whatever is done with the second can be done
+        // with the first, so a generic target has to be covered for every specialization of it:
+        // in `((int) -> int) | ([T](T) -> int)`, the first member still rejects a `str`.
+        //
+        // TODO: This holds in two more cases, where the target's type variables stay inferable for
+        // now. One is a `ParamSpec` that captures the target, whose parameters are solved through
+        // them. The other is a target whose receiver restricts them, as in `def m[T](self: T)`,
+        // which has to be covered only for the specializations that take the receiver.
+        let covers_every_specialization = matches!(self.relation, TypeRelation::Redundancy { .. })
+            && !self.compares_parameter_lists
+            && target.receiver_constraints().is_none()
+            && source
+                .parameters
+                .as_paramspec_with_prefix_and_suffix()
+                .is_none();
+
         // If either signature is generic, freshen that signature's typevars before considering
         // them inferable for this relation. The relation only needs to find one specialization of
         // each generic callable that causes the check to succeed, but those callable-local
         // specializations must not collide with any same-source typevars in the other signature.
         let freshened_source;
-        let source = if signature_context(source) != signature_context(target)
+        let source = if (covers_every_specialization
+            || signature_context(source) != signature_context(target))
             && let Some(generic_context) = signature_context(source)
             && let Some(delta) =
                 freshening_delta(db, target.types_for_freshening(db), generic_context)
@@ -4811,26 +4828,38 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 .map_or(TypeVarSet::None, |context| context.inferable_typevars(db))
         };
         let source_inferable = signature_typevars(source);
-        let target_inferable = signature_typevars(target);
+        let target_inferable = if covers_every_specialization {
+            TypeVarSet::None
+        } else {
+            signature_typevars(target)
+        };
         let signature_inferable = source_inferable.merge(db, target_inferable);
 
         let inferable = self.inferable.merge(db, signature_inferable);
 
         // `inner` will create a constraint set that references these newly inferable typevars.
         let mut checker = self.with_inferable_typevars(inferable);
+        // Only the parameter lists themselves are being compared as such, not the signatures
+        // nested in them.
+        checker.compares_parameter_lists = false;
         // Preserve receiver typevar constraints until the complete signature relation is solved.
         if [source, target].iter().any(|signature| {
             signature
                 .receiver_constraints()
                 .is_some_and(|constraints| constraints.requires_lazy_evaluation(db, &checker))
         }) {
-            checker.typevar_evaluation = if self.is_eager_assignability()
+            checker.typevar_evaluation = if covers_every_specialization
+                || self.is_eager_assignability()
                 || self.typevar_evaluation == TypeVarEvaluation::LazyWithEagerBounds
             {
                 TypeVarEvaluation::LazyWithEagerBounds
             } else {
                 TypeVarEvaluation::Lazy
             };
+        } else if covers_every_specialization && source_inferable != TypeVarSet::None {
+            // `[T](T) -> T` covers `[U](U) -> U` by solving `T` to the fixed `U`, which takes both
+            // ends of `T`. `[T: int](T) -> T` does not, as `U` need not be an `int`.
+            checker.typevar_evaluation = TypeVarEvaluation::LazyWithEagerBounds;
         }
         let check_parameters_and_return = || {
             let result = checker.check_signature_pair_inner(db, source, target);
@@ -6057,6 +6086,27 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                 }
                 _ => {}
             }
+
+            // `*args: P.args` and `**kwargs: P.kwargs` hold whatever `P` takes, so each argument
+            // passed through them could be anything. The types of the variadics themselves are
+            // those of the tuple and the dictionary the arguments are gathered in.
+            let holds_any_argument = |ty: Type<'db>| {
+                ty.as_typevar().is_some_and(|typevar| {
+                    typevar.paramspec_attr(db).is_some()
+                        && !typevar
+                            .without_paramspec_attr(db)
+                            .is_inferable(db, self.inferable)
+                })
+            };
+            let is_paramspec_component = |ty: Type<'db>| {
+                ty.as_typevar()
+                    .is_some_and(|typevar| typevar.paramspec_attr(db).is_some())
+            };
+            let target_ty = if holds_any_argument(target_ty) && !is_paramspec_component(source_ty) {
+                Type::object()
+            } else {
+                target_ty
+            };
 
             let constraint_set = self.check_type_pair(db, target_ty, source_ty);
             if let Some(context) = self.report_context()

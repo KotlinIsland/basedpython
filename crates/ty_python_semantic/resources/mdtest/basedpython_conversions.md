@@ -1125,10 +1125,10 @@ def set_global():
     g = 1
 ```
 
-## a union of callees is not promoted
+## a union of callees converts to a type all its members take
 
-Each arm of a union callee could declare a different parameter, and the conversion is written once
-at the argument, so none is accepted, as for every other conversion.
+the conversion is written once, at the argument, and runs whichever member is called. so the
+argument converts to what one member takes, when every other member takes that too:
 
 ```by
 def flag() -> bool:
@@ -1141,8 +1141,134 @@ def two(t: int??) -> int??:
     return t
 
 either = one if flag() else two
-# error: [invalid-argument-type]
-# error: [invalid-argument-type]
 either(1)
 either(Some(1))
+```
+
+a member can take something wider than the type converted to:
+
+```by
+def narrow(xs: frozenset[int]) -> int:
+    return 1
+
+def wide(xs: object) -> int:
+    return 1
+
+def call(f: (typeof narrow) | (typeof wide)):
+    f({1, 2})
+```
+
+where no member's type suits the others, there is nothing to convert to:
+
+```by
+class Celsius:
+    @classmethod
+    def __from__(cls, value: int) -> Self:
+        return cls()
+
+class Kelvin:
+    @classmethod
+    def __from__(cls, value: int) -> Self:
+        return cls()
+
+def call(f: ((Celsius) -> int) | ((Kelvin) -> int), value: int):
+    # error: [invalid-argument-type]
+    # error: [invalid-argument-type]
+    f(value)
+```
+
+## a class converts to a type all its constructor methods take
+
+a call of a class passes its arguments to `__new__` and to `__init__`, so an argument converts to
+what both take:
+
+```by
+class Tags:
+    def __new__(cls, xs: object) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, xs: frozenset[int]):
+        self.xs = xs
+
+Tags({1, 2})  # ok
+```
+
+and so it does when `__new__` rejects the argument as written:
+
+```by
+class Both:
+    def __new__(cls, xs: frozenset[int]) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, xs: frozenset[int]):
+        self.xs = xs
+
+Both({1, 2})  # ok
+```
+
+an `__init__` that is never run doesn't have to take it:
+
+```by
+class NotConstructed:
+    def __new__(cls, xs: frozenset[int]) -> int:
+        return 1
+
+    def __init__(self, xs: set[int]):
+        xs.add(1)
+
+reveal_type(NotConstructed({1, 2}))  # revealed: int
+
+class MaybeConstructed:
+    def __new__(cls, xs: frozenset[int]) -> Self | int:
+        return 1
+
+    def __init__(self, xs: set[int]):
+        xs.add(1)
+
+MaybeConstructed({1, 2})  # ok
+```
+
+in a union, that holds for every class in it:
+
+```by
+class MutableTags:
+    def __new__(cls, xs: object) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, xs: set[int]):
+        xs.add(1)
+
+def make(cls: type[Tags] | type[MutableTags]):
+    cls({1, 2})  # error: [invalid-argument-type]
+```
+
+where `__new__` rejects the argument as written, it is converted to what `__new__` takes, and
+`__init__` isn't checked:
+
+```by
+class Frozen:
+    def __new__(cls, xs: frozenset[int]) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, xs: set[int]):
+        pass
+
+# TODO: this should be an error, as `__init__` is passed the `frozenset[int]`
+Frozen({1, 2})
+```
+
+## a conversion several members of a union need is reported once
+
+```by
+class Celsius:
+    def __into__(self) -> Fahrenheit:
+        return Fahrenheit()
+
+class Fahrenheit:
+    @classmethod
+    def __from__(cls, value: Celsius) -> Self:
+        return cls()
+
+def f(show: ((Fahrenheit) -> int) | ((Fahrenheit) -> str), c: Celsius):
+    show(c)  # error: [ambiguous-conversion]
 ```

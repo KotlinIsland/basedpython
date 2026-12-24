@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::ProgramEnvironment;
 use ruff_python_ast::name::Name;
 use rustc_hash::FxHashSet;
@@ -1334,7 +1336,14 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         {
             return Ok(self.never());
         }
-        self.query_callable_signatures(
+        let compares_parameter_lists = source.kind(db) == CallableTypeKind::ParamSpecValue
+            && target.kind(db) == CallableTypeKind::ParamSpecValue;
+        let checker = if compares_parameter_lists == self.compares_parameter_lists {
+            Cow::Borrowed(self)
+        } else {
+            Cow::Owned(self.with_parameter_list_comparison(compares_parameter_lists))
+        };
+        checker.query_callable_signatures(
             db,
             &source.signatures(db).overloads,
             &target.signatures(db).overloads,

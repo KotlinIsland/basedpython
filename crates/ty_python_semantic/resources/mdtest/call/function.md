@@ -1295,7 +1295,7 @@ def f15(profile: bool, line: str) -> None:
     if profile:
         matcher = f14
         timings = [[0.0], [1.0], [2.0], [3.0]]
-    matcher(1, 2, line, *timings[:2])
+    matcher(1, 2, line, *timings[:2])  # error: [refutable-unpacking]
 
 def f9(x: int = 0, y: str = "") -> None: ...
 def f10(args: tuple[int, ...] | tuple[int, str]) -> None:

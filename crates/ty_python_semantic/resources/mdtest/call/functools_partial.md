@@ -587,16 +587,12 @@ class Box(Generic[T]):
         self.value = value
 
 list_factory = partial(list, [1])
-# TODO: should reveal `partial[() -> list[int]]` once constructor partials are modeled.
-reveal_type(list_factory)  # revealed: partial[Unknown]
-# TODO: should reveal `list[int]` once constructor partials are modeled.
-reveal_type(list_factory())  # revealed: Unknown
+reveal_type(list_factory)  # revealed: partial[() -> list[int]]
+reveal_type(list_factory())  # revealed: list[int]
 
 box_factory = partial(Box, "hi")
-# TODO: should reveal `partial[() -> Box[str]]` once constructor partials are modeled.
-reveal_type(box_factory)  # revealed: partial[Unknown]
-# TODO: should reveal `Box[str]` once constructor partials are modeled.
-reveal_type(box_factory())  # revealed: Unknown
+reveal_type(box_factory)  # revealed: partial[() -> Box[str]]
+reveal_type(box_factory())  # revealed: Box[str]
 ```
 
 ### Stored partials specialize through generic instances
@@ -975,8 +971,7 @@ xs = [1]
 ys = ["a"]
 pairs = list(zips(xs, ys))
 
-# TODO: should reveal `list[tuple[int, str]]` once keyword-only constructor bindings are preserved.
-reveal_type(pairs)  # revealed: list[Unknown]
+reveal_type(pairs)  # revealed: list[tuple[int, str]]
 ```
 
 ### Keyword argument with literal sequence annotation
@@ -1475,8 +1470,7 @@ class MyClass:
         pass
 
 p = partial(MyClass, 1)
-# TODO: should reveal `partial[(y: str) -> MyClass]` once constructor partials are modeled.
-reveal_type(p)  # revealed: partial[Unknown]
+reveal_type(p)  # revealed: partial[(y: str) -> MyClass]
 ```
 
 ### Class constructor with both `__new__` and `__init__`
@@ -1490,10 +1484,9 @@ class MyClass:
     def __init__(self, x: int) -> None: ...
 
 p = partial(MyClass, 1)
-reveal_type(p)  # revealed: partial[Unknown]
+reveal_type(p)  # revealed: partial[() -> MyClass]
 p()
-# TODO: should reveal `partial[() -> MyClass]` once constructor signatures are merged.
-# TODO: should error: [too-many-positional-arguments] once constructor signatures are merged.
+# error: [too-many-positional-arguments]
 p("extra")
 ```
 
@@ -1507,12 +1500,11 @@ class MyClass:
         return super().__new__(cls)
     def __init__(self) -> None: ...
 
+# error: [too-many-positional-arguments]
 p = partial(MyClass, 1)
-# TODO: should reveal `partial[(x: Never) -> MyClass]` once constructor signatures are merged.
-reveal_type(p)  # revealed: partial[Unknown]
-# TODO: should error: [missing-argument] once constructor signatures are merged.
+reveal_type(p)  # revealed: partial[() -> MyClass]
 p()
-# TODO: should error: [invalid-argument-type] once constructor signatures are merged.
+# error: [too-many-positional-arguments]
 p(1)
 ```
 
@@ -1526,12 +1518,11 @@ class MyClass:
         return super().__new__(cls)
     def __init__(self) -> None: ...
 
+# error: [unknown-argument]
 p = partial(MyClass, x=1)
-# TODO: should reveal `partial[(*, x: Never) -> MyClass]` once constructor signatures are merged.
-reveal_type(p)  # revealed: partial[Unknown]
-# TODO: should error: [missing-argument] once constructor signatures are merged.
+reveal_type(p)  # revealed: partial[() -> MyClass]
 p()
-# TODO: should error: [invalid-argument-type] once constructor signatures are merged.
+# error: [unknown-argument]
 p(x=1)
 ```
 
@@ -1546,11 +1537,10 @@ class MyClass:
     def __init__(self, x: int, y: str) -> None: ...
 
 p = partial(MyClass, 1)
-# TODO: should reveal `partial[(y: Never) -> MyClass]` once constructor signatures are merged.
-reveal_type(p)  # revealed: partial[Unknown]
-# TODO: should error: [missing-argument] once constructor signatures are merged.
+reveal_type(p)  # revealed: partial[() -> MyClass] | partial[(y: str) -> MyClass]
+# error: [missing-argument]
 p()
-# TODO: should error: [invalid-argument-type] once constructor signatures are merged.
+# error: [too-many-positional-arguments]
 p("extra")
 ```
 
@@ -1565,11 +1555,10 @@ class MyClass:
     def __init__(self, x: int) -> None: ...
 
 p = partial(MyClass)
-# TODO: should reveal `partial[(x: Never) -> MyClass]` once constructor signatures are merged.
-reveal_type(p)  # revealed: partial[Unknown]
-# TODO: should error: [missing-argument] once constructor signatures are merged.
+reveal_type(p)  # revealed: partial[() -> MyClass] | partial[(x: int) -> MyClass]
+# error: [missing-argument]
 p()
-# TODO: should error: [invalid-argument-type] once constructor signatures are merged.
+# error: [too-many-positional-arguments]
 p(1)
 ```
 
@@ -1583,12 +1572,12 @@ class MyClass:
         return super().__new__(cls)
     def __init__(self, *, y: str) -> None: ...
 
+# error: [too-many-positional-arguments]
 p = partial(MyClass, 1)
-# TODO: should reveal `partial[(x: Never, *, y: Never) -> MyClass]` once constructor signatures are merged.
-reveal_type(p)  # revealed: partial[Unknown]
-# TODO: should error: [missing-argument] once constructor signatures are merged.
+reveal_type(p)  # revealed: partial[() -> MyClass] | partial[(*, y: str) -> MyClass]
+# error: [missing-argument]
 p()
-# TODO: should error: [missing-argument] and [invalid-argument-type] once constructor signatures are merged.
+# error: [unknown-argument]
 p(y="extra")
 ```
 
@@ -1603,11 +1592,9 @@ class MyClass:
     def __init__(self, x: object) -> None: ...
 
 p = partial(MyClass)
-# TODO: should reveal `partial[(x: int) -> MyClass]` once constructor signatures are merged.
-reveal_type(p)  # revealed: partial[Unknown]
-# TODO: should reveal `MyClass` once constructor signatures are merged.
-reveal_type(p(1))  # revealed: Unknown
-# TODO: should error: [invalid-argument-type] once constructor signatures are merged.
+reveal_type(p)  # revealed: partial[(x: int) -> MyClass]
+reveal_type(p(1))  # revealed: MyClass
+# error: [invalid-argument-type]
 p("s")
 ```
 
@@ -1622,11 +1609,9 @@ class MyClass:
     def __init__(self, *, y: str, x: int) -> None: ...
 
 p = partial(MyClass)
-# TODO: should reveal `partial[(*, x: int, y: str) -> MyClass]` once constructor signatures are merged.
-reveal_type(p)  # revealed: partial[Unknown]
-# TODO: should reveal `MyClass` once constructor signatures are merged.
-reveal_type(p(x=1, y="s"))  # revealed: Unknown
-# TODO: should error: [missing-argument] once constructor signatures are merged.
+reveal_type(p)  # revealed: partial[(*, y: str, x: int) -> MyClass]
+reveal_type(p(x=1, y="s"))  # revealed: MyClass
+# error: [missing-argument]
 p(y="s")
 ```
 
@@ -1641,11 +1626,10 @@ class MyClass:
     def __init__(self, y: str, x: int) -> None: ...
 
 p = partial(MyClass)
-# TODO: should reveal `partial[(*, x: int, y: str) -> MyClass]` once constructor signatures are merged.
-reveal_type(p)  # revealed: partial[Unknown]
-# TODO: should reveal `MyClass` once constructor signatures are merged.
-reveal_type(p(x=1, y="s"))  # revealed: Unknown
-# TODO: should error: [missing-argument] and [too-many-positional-arguments] once constructor signatures are merged.
+reveal_type(p)  # revealed: partial[(x: int, y: str) -> MyClass] | partial[(y: str, x: int) -> MyClass]
+reveal_type(p(x=1, y="s"))  # revealed: MyClass
+# error: [invalid-argument-type]
+# error: [invalid-argument-type]
 p(1, "s")
 ```
 
@@ -1660,10 +1644,9 @@ class MyClass:
     def __init__(self, x: int) -> None: ...
 
 p = partial(MyClass)
-# TODO: should reveal `partial[(x: int) -> MyClass]` once constructor signatures are merged.
-reveal_type(p)  # revealed: partial[Unknown]
+reveal_type(p)  # revealed: partial[(x: int) -> MyClass]
 p(1)
-# TODO: should error: [invalid-argument-type] once constructor signatures are merged.
+# error: [invalid-argument-type]
 p("s")
 ```
 
@@ -1681,8 +1664,171 @@ class MyClass:
     def __init__(self, x: int, y: str) -> None: ...
 
 p = partial(MyClass)
-# TODO: should error twice with [invalid-argument-type] once constructor signatures are merged.
-p(1, "s")
+p(1, "s")  # ok
+```
+
+### Class constructor partial takes the type arguments `__init__` solves
+
+a `__new__` that takes any arguments says nothing about the type arguments:
+
+```py
+from functools import partial
+from typing import Any
+
+from typing_extensions import Generic, Self, TypeVar
+
+T = TypeVar("T")
+
+class Base(Generic[T]):
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, x: T) -> None: ...
+
+def f(n: int):
+    reveal_type(partial(Base, n)())  # revealed: Base[int]
+    reveal_type(partial(dict, a=n)())  # revealed: dict[str, int]
+```
+
+so the partial can be passed to a generic function:
+
+```py
+from collections.abc import Callable
+
+A = TypeVar("A")
+R = TypeVar("R")
+
+def apply(f: Callable[[A], R], a: A) -> R:
+    return f(a)
+
+def g(row: list[tuple[str, int]]) -> int:
+    apply(partial(dict), row)  # ok
+    return "a"  # error: [invalid-explicit-return]
+```
+
+the same goes for an `__init__` that says nothing about the type parameters:
+
+```py
+class Made(Generic[T]):
+    def __new__(cls, x: T) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, x: object) -> None: ...
+
+def made(n: int):
+    reveal_type(partial(Made)(n))  # revealed: Made[int]
+    reveal_type(partial(Made, n)())  # revealed: Made[int]
+```
+
+### Class constructor partial with type parameters in several methods
+
+a call solves a type parameter from the arguments of `__new__` and `__init__` together, which no one
+signature says:
+
+```py
+from functools import partial
+from typing import Any, Generic, TypeVar
+
+from typing_extensions import Self
+
+K = TypeVar("K")
+V = TypeVar("V")
+
+class Pair(Generic[K, V]):
+    def __new__(cls, k: K, v: object) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, k: object, v: V) -> None: ...
+
+class Two(Generic[K]):
+    def __new__(cls, x: K, y: object) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, x: object, y: K) -> None: ...
+
+def f(n: int, s: str):
+    reveal_type(Pair(n, s))  # revealed: Pair[int, str]
+    reveal_type(partial(Pair, n))  # revealed: partial[Unknown]
+    reveal_type(Two(n, s))  # revealed: Two[int | str]
+    reveal_type(partial(Two, n))  # revealed: partial[Unknown]
+```
+
+an `__init__` that gives its receiver a type argument says what it is too:
+
+```py
+W = TypeVar("W")
+
+class Text(Generic[K, V]):
+    def __new__(cls, x: K, y: V) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self: "Text[str, W]", x: object, y: object) -> None: ...
+
+reveal_type(partial(Text))  # revealed: partial[Unknown]
+```
+
+### Class constructor partial with a declared return type
+
+no one signature says what a `__new__` that declares its own return type and an `__init__` make
+together:
+
+```py
+from __future__ import annotations
+
+from functools import partial
+from typing import Any
+
+from typing_extensions import Generic, TypeVar
+
+T = TypeVar("T", default=str)
+
+class Fixed(Generic[T]):
+    def __new__(cls, *args: Any) -> Fixed[int]:
+        raise NotImplementedError
+
+    def __init__(self, x: object) -> None: ...
+
+reveal_type(Fixed(1))  # revealed: Fixed[int]
+reveal_type(partial(Fixed, 1))  # revealed: partial[Unknown]
+```
+
+### Partial of a `type[T]`
+
+```py
+from functools import partial
+from typing import TypeVar
+
+T = TypeVar("T")
+
+def make(cls: type[T]) -> T:
+    return partial(cls)()
+```
+
+### Partial of a union with a class that has no reduced signature
+
+the partial's signature is unknown when one member's is, since a call has to suit that member too:
+
+```py
+from __future__ import annotations
+
+from functools import partial
+from typing import overload
+
+class Mixed:
+    @overload
+    def __new__(cls, x: int) -> Mixed: ...
+    @overload
+    def __new__(cls, x: str) -> str: ...
+    def __new__(cls, x: int | str) -> Mixed | str:
+        return super().__new__(cls)
+
+    def __init__(self, x: int) -> None: ...
+
+def other(x: object) -> int:
+    return 1
+
+def f(flag: bool):
+    reveal_type(partial(Mixed if flag else other))  # revealed: partial[Unknown]
 ```
 
 ### Class constructor partial keeps non-instance `__new__` overloads

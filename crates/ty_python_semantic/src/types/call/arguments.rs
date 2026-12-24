@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 use crate::ProgramEnvironment;
 use crate::subscript::PyIndex;
 use crate::types::generics::AliasPolicy;
+use crate::types::signatures::Parameter;
 use crate::types::tuple::{TupleLength, TupleSpec};
 use crate::types::type_expansion::expand_elements;
 use crate::types::typed_dict::{
@@ -537,12 +538,14 @@ impl<'db> KeywordArgument<'db> {
         })
     }
 
+    /// The type `parameter` is passed out of the unpacked keywords.
     pub(crate) fn value_type(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        name: Option<&str>,
+        parameter: &Parameter<'db>,
     ) -> Type<'db> {
+        let name = parameter.keyword_name().map(Name::as_str);
         if let Self::Known { keywords, .. } = self {
             return keywords
                 .keys
@@ -553,8 +556,20 @@ impl<'db> KeywordArgument<'db> {
         let Some(ty) = self.source_type() else {
             return Type::unknown();
         };
-        ty.as_paramspec_typevar(db)
-            .unwrap_or_else(|| ty.unpacked_value_type(db, env, name))
+        let Some(paramspec) = ty.as_paramspec_typevar(db) else {
+            return ty.unpacked_value_type(db, env, name);
+        };
+        // basedpython: a `**kwargs: P.kwargs` parameter takes the keywords `P` does as a whole. any
+        // other parameter takes the value of one, which could be anything
+        if parameter
+            .annotated_type()
+            .as_paramspec_typevar(db)
+            .is_some()
+        {
+            paramspec
+        } else {
+            Type::object()
+        }
     }
 }
 

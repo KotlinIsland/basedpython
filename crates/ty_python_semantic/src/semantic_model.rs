@@ -1095,10 +1095,9 @@ impl<'db> SemanticModel<'db> {
     /// an `__into__` on the argument's own type all make an argument acceptable
     /// where it otherwise is not; the transpiler wraps it in
     /// the call the checker resolved. The checker accepts exactly the same set —
-    /// both sides ask `repair_conversion` with the argument's type and the
-    /// parameter type of the single matching overload, and both decline when the
-    /// callee is overloaded or a union, where no single parameter type is
-    /// well-defined.
+    /// both sides ask `repair_conversion` with the argument's type and the type
+    /// `Bindings::conversion_targets` gives, and both decline where it gives none,
+    /// as for an overloaded callee.
     ///
     /// Unlike a conformance, a conversion dunder travels with the type rather
     /// than with imports, so there is no registry of applicable ones to check

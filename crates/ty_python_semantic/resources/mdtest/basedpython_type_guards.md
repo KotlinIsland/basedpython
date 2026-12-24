@@ -1481,3 +1481,20 @@ def check(x: int) -> asserts 1 + 1:  # error: [invalid-type-form] "`asserts` mus
 def check(x: int | None) -> asserts x:  # error: [invalid-syntax] "`asserts` return annotations are not valid in .py files"
     assert x
 ```
+
+## an assertion guard beside a callable that never returns
+
+once the call has returned, it was the assertion guard that was called:
+
+```by
+def check(x: object) -> asserts x is int:
+    assert isinstance(x, int)
+
+def fail(x: object) -> Never:
+    raise ValueError
+
+def f(flag: bool, x: int | str):
+    run = check if flag else fail
+    run(x)
+    reveal_type(x)  # revealed: int
+```

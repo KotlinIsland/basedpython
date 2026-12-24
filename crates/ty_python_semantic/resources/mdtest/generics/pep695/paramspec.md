@@ -4150,3 +4150,49 @@ def f[T](s: Scope[T]):
     # `other` rejects `int`, and `left` need not accept `bytes`.
     choose(s.left, s.other)  # error: [invalid-argument-type]
 ```
+
+## Forwarding `P.kwargs` to other keyword parameters
+
+`P.kwargs` holds keywords whose values can be anything, so each is an `object` to a function that
+does not take `P`:
+
+```py
+from typing import Callable
+
+def takes_objects(*args: object, **kwargs: object) -> None: ...
+def takes_ints(*args: int, **kwargs: int) -> None: ...
+def f[**P](func: Callable[P, None], *args: P.args, **kwargs: P.kwargs) -> None:
+    func(*args, **kwargs)  # ok
+    takes_objects(*args, **kwargs)  # ok
+    # error: [invalid-argument-type]
+    # error: [invalid-argument-type]
+    takes_ints(*args, **kwargs)
+```
+
+a type variable in such a parameter is solved to `object` too:
+
+```py
+def collect[T](**kwargs: T) -> list[T]:
+    raise NotImplementedError
+
+def g[**P](func: Callable[P, None], *args: P.args, **kwargs: P.kwargs) -> None:
+    reveal_type(collect(**kwargs))  # revealed: list[object]
+    reveal_type(dict(**kwargs))  # revealed: dict[str, object]
+```
+
+so a function that takes any arguments can stand in for one that takes `P`:
+
+```py
+def returns_int(*args: object, **kwargs: object) -> int:
+    return 1
+
+def replaced[**P](func: Callable[P, None]) -> Callable[P, int]:
+    return returns_int
+
+def not_replaced[**P](func: Callable[P, None]) -> Callable[P, None]:
+    return takes_ints  # error: [invalid-explicit-return]
+
+def takes_tuples(*args: tuple[object, ...], **kwargs: object) -> None: ...
+def nor_replaced[**P](func: Callable[P, None]) -> Callable[P, None]:
+    return takes_tuples  # error: [invalid-explicit-return]
+```

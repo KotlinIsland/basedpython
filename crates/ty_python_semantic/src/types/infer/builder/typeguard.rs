@@ -21,7 +21,7 @@ pub(super) fn bind_type_guard_return_type<'db>(
     // basedpython: the annotation names the place it narrows, which is not always an
     // argument — see [`crate::types::narrowing_guards`]
     let guard = || {
-        let binding = bindings.single_element()?;
+        let binding = bindings.single_returning_element()?;
         let (_, overload) = binding.matching_overloads().next()?;
         overload.signature.all_narrowing_guards(db).first().cloned()
     };
@@ -42,7 +42,7 @@ pub(super) fn bind_type_guard_return_type<'db>(
 
     let find_narrowed_place = || {
         if let Some(guard) = guard() {
-            let binding = bindings.single_element()?;
+            let binding = bindings.single_returning_element()?;
             let (_, overload) = binding.matching_overloads().next()?;
             let bound_argument_offset = usize::from(binding.bound_type.is_some());
             match guard_root(&guard, overload.signature.parameters(), call) {
@@ -99,7 +99,7 @@ pub(super) fn narrowed_argument<'a, 'db>(
 
     let narrowed_argument_index = || {
         bindings
-            .single_element()
+            .single_returning_element()
             .and_then(|binding| {
                 binding
                     .signature_type
@@ -117,7 +117,7 @@ pub(super) fn narrowed_argument<'a, 'db>(
     // Use the call binding to find the argument that maps to the parameter the guard
     // narrows. This supports keyword arguments without falling back to a later
     // parameter when the target is defaulted.
-    let matched_narrowed_argument_index = bindings.single_element().and_then(|binding| {
+    let matched_narrowed_argument_index = bindings.single_returning_element().and_then(|binding| {
         let has_implicit_receiver = binding
             .signature_type
             .as_function_literal()

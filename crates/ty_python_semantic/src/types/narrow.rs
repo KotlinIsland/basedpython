@@ -371,9 +371,20 @@ fn asserts_guard_targets_with<'db>(
     if matches!(callee_ty, Type::Dynamic(_)) {
         return Box::default();
     }
-    let Some(callable_ty) = callee_ty
-        .try_upcast_to_callable(db, env)
-        .and_then(|callables| callables.exactly_one())
+    let Some(callables) = callee_ty.try_upcast_to_callable(db, env) else {
+        return Box::default();
+    };
+    // a member of a union that returns `Never` doesn't return, so once the call has, it was made to
+    // the other member
+    let Ok(callable_ty) = callables
+        .iter()
+        .filter(|callable| {
+            !callable
+                .signatures(db)
+                .iter()
+                .all(|signature| signature.return_ty.is_never())
+        })
+        .exactly_one()
     else {
         return Box::default();
     };

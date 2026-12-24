@@ -128,7 +128,7 @@ use crate::types::diagnostic::{
     report_too_many_positional_patterns_for_class_pattern, report_undefined_reveal,
     report_unfilled_decoration_context_parameters, report_unplaceable_starred_class_pattern,
     report_unsound_assignment, report_unsound_yield, report_unsupported_augmented_assignment,
-    report_unsupported_comparison,
+    report_unsupported_comparison, target_admits_bool_via_int,
 };
 use crate::types::dict::dict_literal_key_value_types;
 use crate::types::display::scope_name_components;
@@ -12567,10 +12567,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
         let db = self.db();
         let arguments: Vec<ast::ArgOrKeyword> = call.arguments.iter_source_order().collect();
-        let Some(parameter_types) = bindings.single_overload_parameter_types(arguments.len())
-        else {
-            return;
-        };
+        let members = bindings.required_parameter_types(arguments.len());
         // a call that tests the type of an argument reads the optional rather than discarding
         // it: its result says whether the value was `None`, and narrows it when the call is a
         // condition. `isinstance(x, int)` and a function returning `TypeIs` both take `object`
@@ -12580,18 +12577,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 typeguard::narrowed_argument(db, bindings, call).map(ast::ArgOrKeyword::value)
             }
             _ => bindings
-                .single_element()
+                .single_returning_element()
                 .and_then(|binding| binding.callable_type.as_function_literal())
                 .and_then(|function| function.known(db))
                 .and_then(|function| argument_tested_by_known_function(function, call)),
         };
-        for (argument, parameter_type) in arguments.iter().zip(parameter_types) {
-            let Some(parameter_type) = parameter_type else {
+        for (index, argument) in arguments.iter().enumerate() {
+            let Some(parameter_type) = members
+                .iter()
+                .filter_map(|parameter_types| parameter_types[index])
+                .find(|parameter_type| target_swallows_optional(db, env, *parameter_type))
+            else {
                 continue;
             };
-            if !target_swallows_optional(db, env, parameter_type) {
-                continue;
-            }
             let value = argument.value();
             if tested.is_some_and(|tested| std::ptr::eq(tested, value)) {
                 continue;
@@ -12619,21 +12617,22 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// what we want: those are uses of a boolean *as* a boolean.
     fn report_bool_as_int_arguments(&mut self, call: &ast::ExprCall, bindings: &Bindings<'db>) {
         let arguments: Vec<ast::ArgOrKeyword> = call.arguments.iter_source_order().collect();
-        let Some(parameter_types) = bindings.single_overload_parameter_types(arguments.len())
-        else {
-            return;
-        };
-        for (argument, parameter_type) in arguments.iter().zip(parameter_types) {
-            let Some(parameter_type) = parameter_type else {
-                continue;
-            };
+        let members = bindings.required_parameter_types(arguments.len());
+        for (index, argument) in arguments.iter().enumerate() {
             let value = argument.value();
-            report_bool_as_int(
-                &self.context,
-                value,
-                self.expression_type(value),
-                parameter_type,
-            );
+            // one report says it, however many members take the argument as a number
+            if let Some(parameter_type) = members
+                .iter()
+                .filter_map(|parameter_types| parameter_types[index])
+                .find(|parameter_type| target_admits_bool_via_int(self.db(), *parameter_type))
+            {
+                report_bool_as_int(
+                    &self.context,
+                    value,
+                    self.expression_type(value),
+                    parameter_type,
+                );
+            }
         }
     }
 
@@ -15291,7 +15290,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return;
         }
         let asserts = bindings
-            .single_element()
+            .single_returning_element()
             .and_then(|binding| binding.matching_overloads().next())
             .is_some_and(|(_, overload)| overload.signature.carries_written_assertion(self.db()));
         if !asserts {

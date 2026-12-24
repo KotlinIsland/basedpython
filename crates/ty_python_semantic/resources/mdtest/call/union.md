@@ -1070,6 +1070,77 @@ def g(x: object) -> object:
 g(lambda x: x)
 ```
 
+## A generic callable does not absorb a narrower one
+
+every member of a union has to accept the call, so a member that takes only an `int` is not
+redundant beside a generic one that takes anything:
+
+```py
+from typing import Protocol, TypeVar
+
+T = TypeVar("T")
+
+class TakesInt(Protocol):
+    def __call__(self, x: int, /) -> int: ...
+
+class Generic(Protocol):
+    def __call__(self, x: T, /) -> T: ...
+
+class Unannotated(Protocol):
+    def __call__(self, x, /) -> int: ...
+
+def f(generic: TakesInt | Generic, unannotated: TakesInt | Unannotated):
+    generic(1)  # ok
+    generic("a")  # error: [invalid-argument-type]
+    unannotated(1)  # ok
+    unannotated("a")  # error: [invalid-argument-type]
+```
+
+the narrower member is the only one left, as the generic one can do everything it does:
+
+```py
+def g(either: TakesInt | Generic):
+    reveal_type(either(1))  # revealed: int
+```
+
+a type variable with constraints takes only its choices, so a generic member that takes anything
+isn't redundant beside it, whichever is written first:
+
+```py
+from typing import AnyStr
+
+class TakesList(Protocol):
+    def __call__(self, x: list[T], /) -> list[T]: ...
+
+class TakesStr(Protocol):
+    def __call__(self, x: AnyStr, /) -> AnyStr: ...
+
+def h(lists: TakesList | TakesStr, first: Generic | TakesStr, last: TakesStr | Generic):
+    lists([1])  # error: [invalid-argument-type]
+    first("a")  # ok
+    first(1)  # error: [invalid-argument-type]
+    last("a")  # ok
+    last(1)  # error: [invalid-argument-type]
+```
+
+## An unpacked argument passed to a union of callables
+
+the number of elements has to suit every member:
+
+```py
+from typing import Callable
+
+def f(u: Callable[[int, int], int] | Callable[..., str], vals: tuple[int, ...]):
+    u(*vals)  # error: [refutable-unpacking]
+```
+
+no number of elements suits members that take different numbers of them:
+
+```py
+def g(u: Callable[[int, int, int], int] | Callable[[int, int], str], vals: tuple[int, ...]):
+    u(*vals)  # error: [refutable-unpacking]
+```
+
 ## Union of intersections with failing bindings
 
 When calling a union where one element is an intersection of callables, and all bindings in that

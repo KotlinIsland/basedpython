@@ -142,6 +142,18 @@ struct CallDiagnosticContext<'context, 'overrides, 'db, 'ast> {
     context: &'context InferContext<'db, 'ast>,
     overrides: Option<&'context CallDiagnosticOverride<'overrides>>,
     argument_index_offset: usize,
+    /// basedpython: the conversions that can make up for an argument the callee rejects, for a
+    /// call the transpiler converts the arguments of.
+    conversions: Option<&'context ArgumentConversions<'db>>,
+}
+
+/// basedpython: what the arguments of a call can be converted to.
+struct ArgumentConversions<'db> {
+    /// See [`Bindings::conversion_targets`].
+    targets: Vec<Option<Type<'db>>>,
+    /// The arguments whose conversion was accepted. An argument is converted once, however many
+    /// of the callables that have to accept it reject it as written.
+    accepted: RefCell<FxHashSet<usize>>,
 }
 
 impl<'db> CallDiagnosticContext<'_, '_, 'db, '_> {
@@ -478,7 +490,8 @@ impl<'db> CallableItem<'db> {
         self.callable().is_callable()
     }
 
-    /// Returns the possible reduced callables for this item, one per distinct stored argument case.
+    /// Returns the reduced callables that all have to accept a call of the partial: one per
+    /// distinct stored argument case, and one per constructor method the call runs.
     fn functools_partial_callables<'a>(
         &self,
         db: &'db dyn Db,
@@ -490,7 +503,12 @@ impl<'db> CallableItem<'db> {
             CallableItem::Regular(binding) => {
                 binding.partially_applied_callables(db, env, partial_overload, bound_call_arguments)
             }
-            CallableItem::Constructor(_) => None,
+            CallableItem::Constructor(constructor) => constructor.functools_partial_callables(
+                db,
+                env,
+                partial_overload,
+                bound_call_arguments,
+            ),
         }
     }
 
@@ -1511,14 +1529,18 @@ impl<'db> Bindings<'db> {
             .any(|constructor| constructor.init_argument_matches_keyword_variadic(argument_index))
     }
 
-    fn clear_deferred_constructor_errors_for_partial_application(&mut self) {
+    /// Marks every callable of this call, and every constructor method after the first, as given
+    /// only some of its arguments.
+    fn mark_as_partial_application(&mut self) {
         for binding in self.iter_flat_mut() {
-            binding.clear_deferred_constructor_errors_for_partial_application();
+            for overload in &mut binding.overloads {
+                overload.is_partial_application = true;
+            }
         }
 
         for constructor in self.iter_constructor_items_mut() {
             if let Some(downstream) = constructor.downstream_constructor_mut() {
-                downstream.clear_deferred_constructor_errors_for_partial_application();
+                downstream.mark_as_partial_application();
             }
         }
     }
@@ -1673,34 +1695,6 @@ impl<'db> Bindings<'db> {
         UnionType::from_elements(db, env, element_types)
     }
 
-    /// Maps each `CallableItem` to a type and combines results while preserving
-    /// the union-of-intersections structure:
-    ///
-    /// - callable items inside an element are recombined as the element combines them
-    /// - elements are unioned
-    fn map_item_types(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        mut map: impl FnMut(&CallableItem<'db>) -> Option<Type<'db>>,
-    ) -> Type<'db> {
-        let mut element_types = Vec::with_capacity(self.elements.len());
-        for element in &self.elements {
-            let mut item_types = Vec::new();
-            for item in element.items() {
-                if let Some(ty) = map(item) {
-                    item_types.push(ty);
-                }
-            }
-
-            if !item_types.is_empty() {
-                element_types.push(element.combination.combine(db, env, item_types));
-            }
-        }
-
-        UnionType::from_elements(db, env, element_types)
-    }
-
     /// Builds matched bindings for the callable wrapped by `functools.partial(...)`.
     ///
     /// This handles the shared partial-specific preprocessing (callable validation and argument
@@ -1718,17 +1712,8 @@ impl<'db> Bindings<'db> {
             call_arguments.functools_partial_bound_arguments(db, env)?;
 
         let mut partial_bindings = wrapped_callable_ty.bindings(db, env);
-        for binding in partial_bindings.iter_flat_mut() {
-            for overload in &mut binding.overloads {
-                overload.is_partial_application = true;
-            }
-        }
+        partial_bindings.mark_as_partial_application();
         partial_bindings = partial_bindings.match_parameters(db, env, &bound_call_arguments);
-        for constructor in partial_bindings.iter_constructor_items_mut() {
-            if let Some(downstream) = constructor.downstream_constructor_mut() {
-                downstream.clear_deferred_constructor_errors_for_partial_application();
-            }
-        }
         Some((
             bound_call_arguments,
             partial_bindings,
@@ -1759,16 +1744,35 @@ impl<'db> Bindings<'db> {
             || self
                 .iter_flat()
                 .any(|binding| binding.partial_keyword_cases().is_some())
+            || self
+                .iter_constructor_items()
+                .any(|constructor| constructor.downstream_constructor().is_some())
         {
-            return self.map_item_types(db, env, |item| {
-                Some(UnionType::from_elements(
-                    db,
-                    env,
-                    reduce(item)?.into_iter().map(|callable| {
-                        callable.into_precise_functools_partial_instance(db, wrapped_callable_ty)
-                    }),
-                ))
-            });
+            // A call of the partial has to be accepted by every element, so leaving out one with no
+            // reduced signature would accept calls it rejects
+            let mut element_types = Vec::with_capacity(self.elements.len());
+            for element in &self.elements {
+                let item_types: Vec<_> = element
+                    .items()
+                    .filter_map(|item| {
+                        Some(UnionType::from_elements(
+                            db,
+                            env,
+                            reduce(item)?.into_iter().map(|callable| {
+                                callable.into_precise_functools_partial_instance(
+                                    db,
+                                    wrapped_callable_ty,
+                                )
+                            }),
+                        ))
+                    })
+                    .collect();
+                if item_types.is_empty() {
+                    return Type::Never;
+                }
+                element_types.push(element.combination.combine(db, env, item_types));
+            }
+            return UnionType::from_elements(db, env, element_types);
         }
 
         let partial_callables: SmallVec<[CallableType<'db>; 1]> = self
@@ -2167,6 +2171,52 @@ impl<'db> Bindings<'db> {
         }
     }
 
+    /// basedpython: the callables that all have to accept this call: the members of a union, or
+    /// the only callable. a class is each of the constructor methods a call of it was found to
+    /// run, since every one of them is passed the arguments. one that rejects the arguments is the
+    /// last of them.
+    ///
+    /// `None` when a member is itself several callables, of which any one may accept the call.
+    fn required_callables(&self) -> Option<SmallVec<[&CallableBinding<'db>; 1]>> {
+        let mut callables = SmallVec::new();
+        for element in &self.elements {
+            let [item] = element.items.as_slice() else {
+                return None;
+            };
+            callables.push(item.callable());
+            if let Some(constructor) = item.as_constructor() {
+                if let Some(downstream) = constructor.downstream_constructor() {
+                    callables.extend(downstream.required_callables()?);
+                }
+            }
+        }
+        Some(callables)
+    }
+
+    /// basedpython: the only callable a call that returned can have been made to. a member of a
+    /// union that returns `Never` doesn't return, so what the call did to its arguments is what
+    /// the other member does to them.
+    pub(crate) fn single_returning_element(&self) -> Option<&CallableBinding<'db>> {
+        if let Some(binding) = self.single_element() {
+            return Some(binding);
+        }
+        let mut returning = None;
+        for element in &self.elements {
+            let [item] = element.items.as_slice() else {
+                return None;
+            };
+            let binding = item.callable();
+            let never_returns = binding
+                .overloads
+                .iter()
+                .all(|overload| overload.signature.return_ty.is_never());
+            if !never_returns && returning.replace(binding).is_some() {
+                return None;
+            }
+        }
+        returning
+    }
+
     fn single_item(&self) -> Option<&CallableItem<'db>> {
         if self.is_single() {
             self.elements.first().and_then(|e| e.items.first())
@@ -2232,20 +2282,26 @@ impl<'db> Bindings<'db> {
         argument_types.get_default().unwrap_or(Type::unknown())
     }
 
-    /// For a plain call — a single callable with a single matching overload — the
-    /// annotated parameter type each source-order argument was matched to, as a
-    /// vector of `argument_count` entries in source order. An entry is `None`
-    /// when the argument matched zero or several parameters (unpacking). Returns
-    /// `None` for union, overloaded, or errored callees, where no single
-    /// parameter type per argument is well-defined. Used by basedpython's
-    /// optional→object widening check.
-    pub(crate) fn single_overload_parameter_types(
+    /// The annotated parameter type each source-order argument was matched to, as a vector of
+    /// `argument_count` entries in source order, for each callable that has to accept the call:
+    /// the members of a union, or the only callable. An entry is `None` when the argument matched
+    /// zero or several parameters (unpacking).
+    ///
+    /// A callable the arguments match no single overload of is left out, as no single parameter
+    /// type per argument is well-defined for it. Used by basedpython's checks of what an argument
+    /// is passed as.
+    pub(crate) fn required_parameter_types(
         &self,
         argument_count: usize,
-    ) -> Option<Vec<Option<Type<'db>>>> {
-        let binding = self.single_element()?;
-        let (_, overload) = binding.matching_overloads().exactly_one().ok()?;
-        Some(overload_parameter_types(binding, overload, argument_count))
+    ) -> Vec<Vec<Option<Type<'db>>>> {
+        self.required_callables()
+            .into_iter()
+            .flatten()
+            .filter_map(|binding| {
+                let (_, overload) = binding.matching_overloads().exactly_one().ok()?;
+                Some(overload_parameter_types(binding, overload, argument_count))
+            })
+            .collect()
     }
 
     /// basedpython: what the splatted argument at `argument_index` has to yield for the call
@@ -2257,40 +2313,25 @@ impl<'db> Bindings<'db> {
     /// remaining positional parameter, which is what keeps `f(*args)` quiet here and a
     /// `TypeError` at runtime when the length turns out to be wrong.
     ///
-    /// Returns `None` for union, overloaded, or errored callees, where there is no single
-    /// parameter list to demand anything of.
+    /// Every member of a union is called with the same splat, so it has to suit all of them. An
+    /// overloaded or errored callable has no single parameter list to demand anything of. `None`
+    /// when no callable demands anything.
     pub(crate) fn splat_parameter_demand(
         &self,
         argument_index: usize,
     ) -> Option<SplatParameterDemand> {
-        let binding = self.single_element()?;
-        let (_, overload) = binding.matching_overloads().exactly_one().ok()?;
-        let parameters = overload.signature.parameters();
-        let matched = overload.matched_argument_for_call_argument(binding, argument_index)?;
-
-        let mut demand = SplatParameterDemand {
-            required: 0,
-            maximum: Some(0),
-        };
-        for matched_parameter in &matched.parameters {
-            let parameter = parameters.get(matched_parameter.index)?;
-            // an `*args` or `**kwargs` parameter takes however many are left, so nothing
-            // this splat yields beyond the parameters before it can be too many
-            if parameter.is_variadic() || parameter.is_keyword_variadic() {
-                demand.maximum = None;
-                continue;
-            }
-            if let Some(maximum) = &mut demand.maximum {
-                *maximum += 1;
-            }
-            if !parameter.has_default() {
-                demand.required += 1;
-            }
-        }
-        Some(demand)
+        let demands = self
+            .required_callables()?
+            .into_iter()
+            .filter_map(|binding| {
+                let (_, overload) = binding.matching_overloads().exactly_one().ok()?;
+                overload_splat_demand(binding, overload, argument_index)
+            })
+            .collect::<SmallVec<[_; 1]>>();
+        demands.into_iter().reduce(SplatParameterDemand::and)
     }
 
-    /// Like [`Self::single_overload_parameter_types`], but for a *non-overloaded*
+    /// Like [`Self::required_parameter_types`], but for a single *non-overloaded*
     /// callee it reads the parameter types even when the binding has argument
     /// errors.
     ///
@@ -2309,28 +2350,57 @@ impl<'db> Bindings<'db> {
         Some(overload_parameter_types(binding, overload, argument_count))
     }
 
-    /// Like [`Self::plain_callee_parameter_types`], with each parameter type specialized by the
-    /// type arguments the call inferred. That is the type an argument is checked against, and
-    /// so the type a conversion at the argument has to produce: `take(1)` for
-    /// `def take[T](t: T?)` converts `1` to `1??`, not to `T??`
-    pub(crate) fn plain_callee_specialized_parameter_types(
+    /// basedpython: the type a conversion at each of the call's source-order arguments has to
+    /// produce. an entry is `None` where there is no one such type, and the whole is `None` for an
+    /// overloaded callee
+    ///
+    /// that is the type the argument is checked against, the parameter type specialized by the type
+    /// arguments the call inferred: `take(1)` for `def take[T](t: T?)` converts `1` to `1??`, not to
+    /// `T??`
+    ///
+    /// every member of a union has to accept the argument, so it is converted to what one member
+    /// takes that all the others take too: a `frozenset[int]` for
+    /// `(frozenset[int]) -> int | (Hashable) -> str`
+    pub(crate) fn conversion_targets(
         &self,
         db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
         argument_count: usize,
     ) -> Option<Vec<Option<Type<'db>>>> {
-        let binding = self.single_element()?;
-        let overload = binding.overloads.iter().exactly_one().ok()?;
-        let parameter_types = overload_parameter_types(binding, overload, argument_count);
-        let Some(specialization) = overload
-            .inference
-            .map(|inference| inference.merged_specialization(db))
-        else {
-            return Some(parameter_types);
-        };
+        let members = self
+            .required_callables()?
+            .into_iter()
+            .map(|binding| {
+                let overload = binding.overloads.iter().exactly_one().ok()?;
+                let mut parameter_types =
+                    overload_parameter_types(binding, overload, argument_count);
+                if let Some(inference) = overload.inference {
+                    let specialization = inference.merged_specialization(db);
+                    for ty in parameter_types.iter_mut().flatten() {
+                        *ty = ty.apply_specialization(db, specialization);
+                    }
+                }
+                Some(parameter_types)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if let [parameter_types] = members.as_slice() {
+            return Some(parameter_types.clone());
+        }
         Some(
-            parameter_types
-                .into_iter()
-                .map(|ty| ty.map(|ty| ty.apply_specialization(db, specialization)))
+            (0..argument_count)
+                .map(|index| {
+                    let taken = members
+                        .iter()
+                        .map(|member| member[index])
+                        .collect::<Option<Vec<_>>>()?;
+                    taken.iter().copied().find(|target| {
+                        // nothing is converted to a gradual type, which any value already fits
+                        !target.is_dynamic()
+                            && taken
+                                .iter()
+                                .all(|other| target.is_assignable_to(db, env, *other))
+                    })
+                })
                 .collect(),
         )
     }
@@ -2338,7 +2408,7 @@ impl<'db> Bindings<'db> {
     /// basedpython: whether some overload of the callee declares a type variable as its return
     /// type, which [`Self::forwarded_result_source`] needs of one before it can forward
     pub(crate) fn may_forward_result(&self) -> bool {
-        self.single_element().is_some_and(|binding| {
+        self.single_returning_element().is_some_and(|binding| {
             binding
                 .overloads
                 .iter()
@@ -2362,14 +2432,15 @@ impl<'db> Bindings<'db> {
     /// fresh one comes from, nor one whose forwarding parameter is left to its default, which
     /// hands back what the callee made
     ///
-    /// `None` when the call is not one such call: a union callee, an overload the call matched
-    /// that does not forward, or matched overloads that forward different arguments
+    /// `None` when the call is not one such call: a union callee several members of which return,
+    /// an overload the call matched that does not forward, or matched overloads that forward
+    /// different arguments
     pub(crate) fn forwarded_result_source(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> Option<ForwardedSource> {
-        let binding = self.single_element()?;
+        let binding = self.single_returning_element()?;
         let mut source = None;
         for (_, overload) in binding.matching_overloads() {
             let forwarded = overload_forwarded_source(db, env, binding, overload)?;
@@ -2454,11 +2525,23 @@ impl<'db> Bindings<'db> {
         context: &InferContext<'db, '_>,
         node: ast::AnyNodeRef,
     ) {
+        let db = context.db();
+        let conversions = node
+            .as_expr_call()
+            .filter(|_| context.file().source_type(db).is_basedpython())
+            .and_then(|call| {
+                self.conversion_targets(db, context.program_environment(), call.arguments.len())
+            })
+            .map(|targets| ArgumentConversions {
+                targets,
+                accepted: RefCell::default(),
+            });
         self.report_diagnostics_impl(
             &CallDiagnosticContext {
                 context,
                 overrides: None,
                 argument_index_offset: 0,
+                conversions: conversions.as_ref(),
             },
             node,
         );
@@ -2475,6 +2558,7 @@ impl<'db> Bindings<'db> {
                 context,
                 overrides: Some(overrides),
                 argument_index_offset: 0,
+                conversions: None,
             },
             node,
         );
@@ -5051,18 +5135,6 @@ impl<'db> CallableBinding<'db> {
         }
     }
 
-    /// Ignore downstream constructor call-shape errors when constructing
-    /// `functools.partial(...)`.
-    ///
-    /// The merged partial signature decides which parameters remain callable, so downstream
-    /// arity/name mismatches caused by as-yet-unbound constructor parameters should not reject
-    /// partial construction. Explicit bound-argument type errors are still preserved.
-    fn clear_deferred_constructor_errors_for_partial_application(&mut self) {
-        for overload in &mut self.overloads {
-            overload.clear_deferred_constructor_errors_for_partial_application();
-        }
-    }
-
     /// Chooses which overload to use as the source for diagnostics when no overload fully matches.
     ///
     /// If step 1 of overload resolution identified a single arity match, we keep using that
@@ -7217,7 +7289,7 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
             // basedpython: `**kwargs: P.kwargs` holds the keywords `P` takes, which a callee's own
             // `**kwargs: P.kwargs` takes, and none of the keyword-only parameters added to `P`
             // in `(**P, k: K) -> R`, which have to be passed by name
-            let value_type = keywords.value_type(db, env, None);
+            let value_type = keywords.value_type(db, env, parameter);
             self.assign_argument(
                 argument_index,
                 Argument::Keywords,
@@ -7245,11 +7317,7 @@ impl<'a, 'db> ArgumentMatcher<'a, 'db> {
                     continue;
                 }
 
-                let parameter_name = self.parameters[parameter_index]
-                    .keyword_name()
-                    .map(Name::as_str);
-
-                let value_type = keywords.value_type(db, env, parameter_name);
+                let value_type = keywords.value_type(db, env, parameter);
 
                 self.assign_argument(
                     argument_index,
@@ -11011,9 +11079,7 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
         }
 
         let argument_type = keywords.source_type().unwrap_or(Type::unknown());
-        let value_type_paramspec = if let Some(paramspec) = argument_type.as_paramspec_typevar(db) {
-            Some(paramspec)
-        } else {
+        if argument_type.as_paramspec_typevar(db).is_none() {
             match validate_keyword_unpack_key_type(
                 db,
                 self.env,
@@ -11030,9 +11096,7 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                     });
                 }
             }
-
-            None
-        };
+        }
 
         for matched_parameter in self.argument_matches[argument_index].iter() {
             let parameter_index = matched_parameter.index;
@@ -11040,22 +11104,13 @@ impl<'a, 'db> ArgumentTypeChecker<'a, 'db> {
                 continue;
             }
 
-            let value_type = if let Some(value_type) = value_type_paramspec {
-                value_type
-            } else {
-                let parameter_name = self.signature.parameters()[parameter_index]
-                    .keyword_name()
-                    .map(Name::as_str);
-
-                keywords.value_type(db, self.env, parameter_name)
-            };
-
+            let parameter = &self.signature.parameters()[parameter_index];
             let relation = ArgumentRelation::new(
                 argument_index,
                 adjusted_argument_index,
-                &self.signature.parameters()[parameter_index],
+                parameter,
                 matched_parameter,
-                value_type,
+                keywords.value_type(db, self.env, parameter),
             );
 
             self.check_argument_type(Argument::Keywords, relation);
@@ -11107,6 +11162,25 @@ pub(crate) struct SplatParameterDemand {
     /// Positional parameters the splat can fill at all, or `None` when an `*args` parameter
     /// absorbs whatever is left over.
     pub(crate) maximum: Option<usize>,
+}
+
+impl SplatParameterDemand {
+    /// What a splat has to yield to satisfy both demands. When no number of elements does, this is
+    /// the one that asks for fewer, which a value of unknown length can always fail.
+    fn and(self, other: Self) -> Self {
+        let required = self.required.max(other.required);
+        let maximum = match (self.maximum, other.maximum) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (maximum, None) | (None, maximum) => maximum,
+        };
+        if maximum.is_none_or(|maximum| required <= maximum) {
+            Self { required, maximum }
+        } else if self.maximum == maximum {
+            self
+        } else {
+            other
+        }
+    }
 }
 
 /// One parameter matched to an argument.
@@ -13131,22 +13205,6 @@ impl<'db> Binding<'db> {
         self.errors.extend(context_errors);
     }
 
-    /// Downstream constructor validation is deferred until after partial signatures are merged.
-    fn clear_deferred_constructor_errors_for_partial_application(&mut self) {
-        self.is_partial_application = true;
-        self.errors.retain(|error| {
-            !matches!(
-                error,
-                BindingError::MissingArguments { .. }
-                    | BindingError::UnknownArgument { .. }
-                    | BindingError::UnknownKeywordVariadicArgument { .. }
-                    | BindingError::PositionalOnlyParameterAsKwarg { .. }
-                    | BindingError::TooManyPositionalArguments { .. }
-                    | BindingError::ParameterAlreadyAssigned { .. }
-            )
-        });
-    }
-
     /// Collects the parameter-level effects of a `functools.partial(...)` application.
     fn partial_application(&self, arguments: &CallArguments<'_, 'db>) -> PartialApplication<'db> {
         let parameters = self.signature.parameters().as_slice();
@@ -14341,25 +14399,28 @@ impl<'db> BindingError<'db> {
                 // resolved. None of them is a subtype relation, so only the positions
                 // that ask this question accept it (see the `conversions` module)
                 //
-                // accept only what the transpiler can actually wrap: a plain callee
-                // (it reads the parameter type from the single matching overload, and
-                // declines for an overloaded callee and for each arm of a union or
-                // element of an intersection, whose `compound_diag` names it) and an argument whose
+                // accept only what the transpiler can actually wrap: a callee with one type to
+                // convert the argument to (see `Bindings::conversion_targets`, which it reads
+                // too, and which declines for an overloaded callee) and an argument whose
                 // whole expression is addressable at the call site. accepting more
                 // here would emit python that type-checks and never converts
-                if matching_overload.is_none()
-                    && compound_diag.is_none()
-                    && Self::argument_is_wrappable(node, *argument_index)
+                if let Some(conversions) = context.conversions
+                    && let Some(argument_index) = argument_index
+                    && let Some(Some(conversion_target)) = conversions.targets.get(*argument_index)
+                    && Self::argument_is_wrappable(node, Some(*argument_index))
                     && let Some(repair) = crate::types::conversions::repair_conversion(
                         context.db(),
                         env,
                         context.file(),
                         *provided_ty,
-                        *expected_ty,
-                        Self::get_argument_node(node, *argument_index).map(ArgOrKeyword::value),
+                        *conversion_target,
+                        Self::get_argument_node(node, Some(*argument_index))
+                            .map(ArgOrKeyword::value),
                     )
                 {
-                    crate::types::conversions::accept_conversion(context, range, &repair);
+                    if conversions.accepted.borrow_mut().insert(*argument_index) {
+                        crate::types::conversions::accept_conversion(context, range, &repair);
+                    }
                     return;
                 }
 
@@ -15159,6 +15220,7 @@ impl<'db> BindingError<'db> {
                     context: context.context,
                     overrides: context.overrides,
                     argument_index_offset: error.argument_index_offset,
+                    conversions: None,
                 };
                 error.bindings.report_diagnostics_impl(&context, node);
             }
@@ -15537,6 +15599,37 @@ fn all_arguments_range(node: AnyNodeRef) -> TextRange {
             )
         })
         .unwrap_or(node.range())
+}
+
+/// See [`Bindings::splat_parameter_demand`].
+fn overload_splat_demand<'db>(
+    binding: &CallableBinding<'db>,
+    overload: &Binding<'db>,
+    argument_index: usize,
+) -> Option<SplatParameterDemand> {
+    let parameters = overload.signature.parameters();
+    let matched = overload.matched_argument_for_call_argument(binding, argument_index)?;
+
+    let mut demand = SplatParameterDemand {
+        required: 0,
+        maximum: Some(0),
+    };
+    for matched_parameter in &matched.parameters {
+        let parameter = parameters.get(matched_parameter.index)?;
+        // an `*args` or `**kwargs` parameter takes however many are left, so nothing
+        // this splat yields beyond the parameters before it can be too many
+        if parameter.is_variadic() || parameter.is_keyword_variadic() {
+            demand.maximum = None;
+            continue;
+        }
+        if let Some(maximum) = &mut demand.maximum {
+            *maximum += 1;
+        }
+        if !parameter.has_default() {
+            demand.required += 1;
+        }
+    }
+    Some(demand)
 }
 
 /// The annotated parameter type each source-order argument of `overload` was

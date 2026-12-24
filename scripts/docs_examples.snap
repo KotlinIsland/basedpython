@@ -185,10 +185,10 @@ features/conversions.md example 15
   2 error[invalid-explicit-return]: return d.get("k")         # error
   5 error[invalid-explicit-return]: return v                  # error
 
-features/conversions.md example 20
+features/conversions.md example 21
  12 error[ambiguous-conversion]: takes_a(B())    # error: `A.__from__` and `B.__into__` both apply
 
-features/conversions.md example 21
+features/conversions.md example 22
   1 warning[redundant-return-annotation]: def use(c: Celsius) -> None:
 
 features/decorate-anything.md example 6

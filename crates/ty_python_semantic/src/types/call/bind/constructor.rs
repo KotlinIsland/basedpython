@@ -1,7 +1,9 @@
 use super::{
-    Binding, Bindings, CallableBinding, CallableItem, CheckTypesMode,
+    Binding, BindingError, Bindings, CallableBinding, CallableItem, CheckTypesMode,
     generic_context_has_parameter_pack,
 };
+use smallvec::SmallVec;
+
 use crate::Db;
 use crate::ProgramEnvironment;
 use crate::types::call::arguments::CallArguments;
@@ -10,9 +12,10 @@ use crate::types::dedicated::django;
 use crate::types::generics::{GenericContext, Specialization};
 use crate::types::signatures::Parameter;
 use crate::types::typevar::{TypeVarFreshening, TypeVarNonceGenerator};
+use crate::types::visitor::any_over_type;
 use crate::types::{
-    ApplyTypeMappingVisitor, BoundTypeVarInstance, ClassLiteral, DynamicType, Type, TypeContext,
-    TypeMapping, UnionType, UnsafeUnionType,
+    ApplyTypeMappingVisitor, BoundTypeVarInstance, CallableType, ClassLiteral, DynamicType, Type,
+    TypeContext, TypeMapping, UnionType, UnsafeUnionType,
 };
 
 impl<'db> CallableBinding<'db> {
@@ -62,6 +65,63 @@ pub(super) struct ConstructorBinding<'db> {
     /// `C[list[T]]()` the arguments are fixed, and a `T` in them is the caller's even inside `C`,
     /// where it is the same type parameter, so nothing may be substituted into them
     pub(super) solves_class_parameters: bool,
+}
+
+/// The constructor methods of a class, reduced by `functools.partial`.
+struct ReducedMethods<'db> {
+    callables: SmallVec<[CallableType<'db>; 1]>,
+    /// Whether the methods say anything about the type parameters of the class.
+    mention_class_parameters: bool,
+}
+
+impl<'db> ReducedMethods<'db> {
+    /// Combines the methods of `self` and `other`, all of which the same call is passed to.
+    ///
+    /// A call solves the type parameters of the class from all of its methods together, which
+    /// callables checked one by one can't express. So when one side mentions them, the other has to
+    /// add nothing to it, and is left out.
+    fn merge(
+        mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        other: Self,
+    ) -> Option<Self> {
+        match (
+            self.mention_class_parameters,
+            other.mention_class_parameters,
+        ) {
+            (false, false) => {
+                self.callables.extend(other.callables);
+                Some(self)
+            }
+            (false, true) => self.accepts_calls_of(db, env, &other).then_some(other),
+            (true, false) => other.accepts_calls_of(db, env, &self).then_some(self),
+            (true, true) => None,
+        }
+    }
+
+    /// Whether every call that `other` accepts is one `self` accepts too, as
+    /// `__new__(cls, *args: Any, **kwargs: Any)` does beside any `__init__`.
+    fn accepts_calls_of(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        other: &Self,
+    ) -> bool {
+        // a parameter annotated with `Any` takes every argument
+        let accepting = |callable: &CallableType<'db>, return_ty: Type<'db>| {
+            Type::Callable(callable.with_return_type(db, return_ty)).bottom_materialization(db, env)
+        };
+        self.callables.iter().all(|own| {
+            other.callables.iter().any(|others| {
+                accepting(own, Type::Never).is_redundant_with(
+                    db,
+                    env,
+                    accepting(others, Type::object()),
+                )
+            })
+        })
+    }
 }
 
 impl<'db> ConstructorBinding<'db> {
@@ -286,15 +346,140 @@ impl<'db> ConstructorBinding<'db> {
             return false;
         }
 
-        let constructed_instance_type = self.constructed_instance_type();
-        let constructor_class_literal = self.constructed_class_literal(db, env);
+        callable
+            .matching_overloads()
+            .any(|(_, overload)| self.overload_continues_downstream(db, env, overload))
+    }
 
-        // If any matching overload returns the constructed instance type itself, or an instance of
-        // the constructed class, we need to check downstream constructors.
-        callable.matching_overloads().any(|(_, overload)| {
-            overload.return_ty == constructed_instance_type
-                || constructor_class_literal.is_some_and(|class_literal| {
+    /// Whether a call that selects `overload` goes on to the next constructor method, which it does
+    /// when the overload returns the constructed instance type itself, or an instance of the
+    /// constructed class.
+    fn overload_continues_downstream(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        overload: &Binding<'db>,
+    ) -> bool {
+        overload.return_ty == self.constructed_instance_type()
+            || self
+                .constructed_class_literal(db, env)
+                .is_some_and(|class_literal| {
                     constructor_returns_instance(db, env, class_literal, overload.return_ty)
+                })
+    }
+
+    /// Returns the reduced callables of `functools.partial(C, ...)`. a call of the partial has to be
+    /// accepted by all of them, as every constructor method is passed the whole call.
+    ///
+    /// `None` when no signature says what a call of the partial does.
+    pub(super) fn functools_partial_callables(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        partial_overload: &mut Binding<'db>,
+        bound_call_arguments: &CallArguments<'_, 'db>,
+    ) -> Option<SmallVec<[CallableType<'db>; 1]>> {
+        self.reduced_methods(db, env, partial_overload, bound_call_arguments)
+            .map(|reduced| reduced.callables)
+    }
+
+    /// Reduces this constructor method and those after it.
+    ///
+    /// `None` when they can't be combined, when a method declares another return type than the
+    /// constructed instance, or when only some of the overloads the call could still select go on to
+    /// the next method.
+    fn reduced_methods(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        partial_overload: &mut Binding<'db>,
+        bound_call_arguments: &CallArguments<'_, 'db>,
+    ) -> Option<ReducedMethods<'db>> {
+        let mut callables = self.entry.partially_applied_callables(
+            db,
+            env,
+            partial_overload,
+            bound_call_arguments,
+        )?;
+        // Without a class to say which instance a method makes, as for `type[T]`, every method that
+        // returns makes the constructed instance
+        if self.constructed_class_literal(db, env).is_none() {
+            for callable in &mut callables {
+                *callable = callable.with_return_type(db, self.constructed_instance_type());
+            }
+        }
+        let mut reduced = ReducedMethods {
+            callables,
+            mention_class_parameters: self.entry_mentions_class_parameters(db, env),
+        };
+        let Some(downstream) = self.downstream_constructor() else {
+            return Some(reduced);
+        };
+
+        let all_construct_the_instance = self.partial_candidates().all(|overload| {
+            self.overload_continues_downstream(db, env, overload)
+                && overload.returns_constructed_instance(db)
+        });
+        if !all_construct_the_instance {
+            return None;
+        }
+
+        for element in &downstream.elements {
+            let [CallableItem::Constructor(constructor)] = element.items.as_slice() else {
+                return None;
+            };
+            let next =
+                constructor.reduced_methods(db, env, partial_overload, bound_call_arguments)?;
+            reduced = reduced.merge(db, env, next)?;
+        }
+        Some(reduced)
+    }
+
+    /// The overloads of this method that a call of the partial could still select.
+    fn partial_candidates(&self) -> impl Iterator<Item = &Binding<'db>> {
+        self.entry.overloads().iter().filter(|overload| {
+            !overload
+                .errors
+                .iter()
+                .any(BindingError::is_relevant_for_partial_application)
+        })
+    }
+
+    /// Whether this method says anything about the type parameters of the constructed class that a
+    /// call solves, in an annotation of a parameter or of its receiver (`self: C[int]`).
+    fn entry_mentions_class_parameters(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> bool {
+        if !self.solves_class_parameters {
+            return false;
+        }
+        let receivers = usize::from(self.entry.bound_type.is_some());
+        self.partial_candidates().any(|overload| {
+            let Some((_, specialization)) = overload
+                .constructor_context
+                .and_then(|context| context.instance_type().class_specialization(db, env))
+            else {
+                return false;
+            };
+            overload
+                .signature
+                .parameters()
+                .iter()
+                .enumerate()
+                .any(|(index, parameter)| {
+                    let annotated = parameter.annotated_type();
+                    if index < receivers {
+                        // `Self`, whether written or not, is bound to the instance the call makes,
+                        // whose type arguments are the parameters themselves
+                        return annotated
+                            .class_specialization(db, env)
+                            .is_some_and(|(_, receiver)| receiver != specialization);
+                    }
+                    any_over_type(db, env, annotated, false, |ty| {
+                        specialization.types(db).contains(&ty)
+                    })
                 })
         })
     }
@@ -950,6 +1135,17 @@ impl<'db> Binding<'db> {
         };
 
         cls_typevar.typevar(db).identity(db) == return_typevar.typevar(db).identity(db)
+    }
+
+    /// Whether this constructor method declares that it returns the constructed instance itself,
+    /// rather than a type of its own, such as a subclass or a fixed specialization.
+    fn returns_constructed_instance(&self, db: &'db dyn Db) -> bool {
+        let return_ty = self.unspecialized_return_type(db);
+        self.constructor_context
+            .is_some_and(|context| return_ty == context.instance_type())
+            || return_ty
+                .as_typevar()
+                .is_some_and(|typevar| self.is_self_like_constructor_return_typevar(db, typevar))
     }
 
     pub(super) fn set_constructor_context(

@@ -7579,7 +7579,7 @@ fn is_boolean_type<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
 /// not something this function could still observe. The one shape that does keep
 /// its `bool` arm — `Literal[1] | bool` — has no `int` arm to widen through, and
 /// goes unreported for that reason instead.
-fn target_admits_bool_via_int<'db>(db: &'db dyn Db, target: Type<'db>) -> bool {
+pub(super) fn target_admits_bool_via_int<'db>(db: &'db dyn Db, target: Type<'db>) -> bool {
     let components = match &target {
         Type::Union(union) => union.elements(db),
         other => std::slice::from_ref(other),

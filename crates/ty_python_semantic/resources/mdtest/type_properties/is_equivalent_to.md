@@ -638,6 +638,61 @@ type X = TypeOf[A.method]
 static_assert(is_equivalent_to(X, X))
 ```
 
+### Generic functions
+
+Two generic functions are equivalent when they differ only in the names of their type parameters:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from typing import Callable, Protocol
+from ty_extensions import static_assert
+from ty_extensions._internal import CallableTypeOf, is_equivalent_to
+
+def identity_t[T](x: T, /) -> T:
+    return x
+
+def identity_u[U](y: U, /) -> U:
+    return y
+
+def bounded[T: int](x: T, /) -> T:
+    return x
+
+def constrained[T: (int, str)](x: T, /) -> T:
+    return x
+
+def constrained_u[U: (int, str)](x: U, /) -> U:
+    return x
+
+def other_choices[T: (int, bytes)](x: T, /) -> T:
+    return x
+
+def apply_p[**P, R](x: Callable[P, R], /) -> Callable[P, R]:
+    return x
+
+def apply_q[**Q, S](y: Callable[Q, S], /) -> Callable[Q, S]:
+    return y
+
+static_assert(is_equivalent_to(CallableTypeOf[identity_t], CallableTypeOf[identity_u]))
+static_assert(is_equivalent_to(CallableTypeOf[apply_p], CallableTypeOf[apply_q]))
+static_assert(not is_equivalent_to(CallableTypeOf[identity_t], CallableTypeOf[bounded]))
+static_assert(is_equivalent_to(CallableTypeOf[constrained], CallableTypeOf[constrained_u]))
+static_assert(not is_equivalent_to(CallableTypeOf[identity_t], CallableTypeOf[constrained]))
+static_assert(not is_equivalent_to(CallableTypeOf[constrained], CallableTypeOf[other_choices]))
+static_assert(not is_equivalent_to(CallableTypeOf[identity_t], Callable[[int], int]))
+
+class MethodT(Protocol):
+    def method[T](self: T) -> T: ...
+
+class MethodU(Protocol):
+    def method[U](self: U) -> U: ...
+
+static_assert(is_equivalent_to(MethodT, MethodU))
+```
+
 ### Non-fully-static callable types
 
 The examples provided below are only a subset of the possible cases and only include the ones with

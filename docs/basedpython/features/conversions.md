@@ -303,8 +303,16 @@ these are not converted either:
 - an argument unpacked with `*` or `**`, or an element unpacked into a literal, `[c, *cs]`
 - the targets of an unpacking, `x, y = ...`
 - the value of a chained assignment, `x = y = c`
-- an argument of an overloaded function or a union of functions
+- an argument of an overloaded function
 - an argument whose parameter's type is a type variable that is solved from it
+
+an argument of a union of functions is converted when one of them takes a type that all the
+others take too:
+
+```by
+def report(f: ((Fahrenheit) -> None) | ((object) -> None), c: Celsius):
+    f(c)  # converted to `Fahrenheit`
+```
 
 a union target is converted through any member, so `x: Fahrenheit? = c` works. a value whose
 type is a union is converted only when every member declares `__into__`

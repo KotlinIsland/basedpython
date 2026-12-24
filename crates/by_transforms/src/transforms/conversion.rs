@@ -676,6 +676,24 @@ class Meters:
     }
 
     #[test]
+    fn a_union_callee_converts_to_what_every_member_takes() {
+        let out = check(indoc! {"
+            from functools import cache
+
+            @cache
+            def total(xs: frozenset[int]) -> int:
+                return sum(xs)
+
+            def call(f: ((frozenset[int]) -> int) | ((object) -> int)) -> None:
+                f({1, 2})
+
+            total({1, 2})
+        "});
+        assert!(out.contains("f(frozenset({1, 2}))"), "got:\n{out}");
+        assert!(out.contains("total(frozenset({1, 2}))"), "got:\n{out}");
+    }
+
+    #[test]
     fn into_converts_a_union_source() {
         let out = check(indoc! {"
             class Kelvin:

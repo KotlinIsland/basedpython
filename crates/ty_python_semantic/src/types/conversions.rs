@@ -1027,13 +1027,13 @@ fn declared_element_type<'db>(
     (!element.is_unknown() && !element.is_never()).then_some(element)
 }
 
-/// the parameter type each of `call`'s source-order arguments was matched to,
-/// specialized by the type arguments the call inferred, binding the call outside
-/// inference.
+/// the type a conversion at each of `call`'s source-order arguments has to
+/// produce, binding the call outside inference.
 ///
-/// `None` when the callee is a union or overloaded — where no single parameter
-/// type per argument is well-defined. The checker declines to repair in exactly
-/// that case too, so the two answers cannot drift apart
+/// `None` when the callee is overloaded, and an entry is `None` where the members
+/// of a union have no one type to convert to. The checker reads the same
+/// [`Bindings::conversion_targets`](crate::types::call::Bindings::conversion_targets),
+/// so the two answers cannot drift apart
 pub(crate) fn call_parameter_types<'db>(
     model: &crate::semantic_model::SemanticModel<'db>,
     callable_ty: Type<'db>,
@@ -1064,7 +1064,7 @@ pub(crate) fn call_parameter_types<'db>(
         Ok(bindings) => bindings,
         Err(error) => error.into_bindings(),
     };
-    bindings.plain_callee_specialized_parameter_types(db, arguments.len())
+    bindings.conversion_targets(db, env, arguments.len())
 }
 
 /// accept a conversion site's repair: record the extensions it relies on, and report

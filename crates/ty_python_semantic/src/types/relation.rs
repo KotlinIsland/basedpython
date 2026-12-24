@@ -1208,6 +1208,7 @@ impl<'db> Type<'db> {
             provenance,
             context_tree: None,
             perform_expensive_checks: true,
+            compares_parameter_lists: false,
             visitors: &visitors,
             materialization_visitor: &materialization_visitor,
         };
@@ -1572,6 +1573,9 @@ pub(super) struct TypeRelationChecker<'a, 'c, 'db> {
     pub(super) provenance: ConstraintProvenance,
     context_tree: Option<ErrorContextTree<'db>>,
     perform_expensive_checks: bool,
+    /// Whether the signatures being compared are the values of two `ParamSpec`s, which stand for
+    /// parameter lists rather than for types.
+    pub(super) compares_parameter_lists: bool,
     pub(super) visitors: &'a RelationVisitors<'a, 'c, 'db>,
     pub(super) materialization_visitor: &'a ApplyTypeMappingVisitor<'a, 'db>,
 }
@@ -1593,6 +1597,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             provenance: ConstraintProvenance::INFERRED,
             context_tree: None,
             perform_expensive_checks: true,
+            compares_parameter_lists: false,
             visitors,
             materialization_visitor,
         }
@@ -1622,6 +1627,13 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
     pub(super) fn with_inferable_typevars(&self, inferable: TypeVarSet<'db>) -> Self {
         Self {
             inferable,
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn with_parameter_list_comparison(&self, compares_parameter_lists: bool) -> Self {
+        Self {
+            compares_parameter_lists,
             ..self.clone()
         }
     }
@@ -1662,6 +1674,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             provenance: self.provenance,
             context_tree: None,
             perform_expensive_checks: true,
+            compares_parameter_lists: false,
             visitors: self.visitors,
             materialization_visitor: self.materialization_visitor,
         };
@@ -1731,6 +1744,32 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         {
             let mut eager = self.clone();
             eager.typevar_evaluation = TypeVarEvaluation::Eager;
+            // A type variable that isn't being solved stands for every type its declaration allows,
+            // so for one signature to cover every specialization of another, each of those has to
+            // be allowed here too.
+            if matches!(self.relation, TypeRelation::Redundancy { .. })
+                && let Type::TypeVar(source_typevar) = source
+                && !source_typevar.is_inferable(db, self.inferable)
+            {
+                let source_domain = source_typevar.typevar(db).bound_or_constraints(db, env);
+                if source_domain == Some(domain) {
+                    return inferred;
+                }
+                if let TypeVarBoundOrConstraints::Constraints(choices) = domain {
+                    let Some(TypeVarBoundOrConstraints::Constraints(source_choices)) =
+                        source_domain
+                    else {
+                        return self.never();
+                    };
+                    let allowed = source_choices.elements(db).iter().all(|source_choice| {
+                        choices
+                            .elements(db)
+                            .iter()
+                            .any(|choice| source_choice.is_equivalent_to(db, env, *choice))
+                    });
+                    return if allowed { inferred } else { self.never() };
+                }
+            }
             return inferred.and(db, self.constraints, || match domain {
                 TypeVarBoundOrConstraints::UpperBound(bound) => {
                     eager.check_type_pair(db, source, bound)
@@ -1738,7 +1777,10 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 // A receiver restriction can narrow a class type variable to a different
                 // choice for each specialization. TODO: Preserve the declared choices
                 // through projection so we can check them together with the receiver.
-                TypeVarBoundOrConstraints::Constraints(_) if source.has_typevar(db, env) => {
+                TypeVarBoundOrConstraints::Constraints(_)
+                    if !matches!(self.relation, TypeRelation::Redundancy { .. })
+                        && source.has_typevar(db, env) =>
+                {
                     self.always()
                 }
                 TypeVarBoundOrConstraints::Constraints(choices) => choices
@@ -4546,6 +4588,7 @@ impl<'c, 'db> EquivalenceChecker<'_, 'c, 'db> {
             provenance: self.provenance,
             context_tree: None,
             perform_expensive_checks: self.perform_expensive_checks,
+            compares_parameter_lists: false,
             visitors: self.visitors,
             materialization_visitor,
         }
@@ -4627,6 +4670,7 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
             provenance: self.provenance,
             context_tree: None,
             perform_expensive_checks: self.perform_expensive_checks,
+            compares_parameter_lists: false,
             visitors: self.visitors,
             materialization_visitor: self.materialization_visitor,
         }
