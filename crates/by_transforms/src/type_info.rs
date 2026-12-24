@@ -1009,7 +1009,7 @@ pub(crate) trait TypeInfo {
     /// whether the trailing-lambda callee's callback declares an implicit
     /// receiver, which the block binds as a leading parameter — the body reads
     /// the receiver's members off it unqualified, and spells it `self`
-    fn trailing_lambda_callback_has_receiver(&self, callee: &Expr) -> bool;
+    fn trailing_lambda_callback_has_receiver(&self, block: &StmtFunctionDef) -> bool;
 
     /// whether the trailing-lambda callee's callback parameter is `once` — the
     /// block runs exactly once, so its `return` propagates to the enclosing
@@ -2064,8 +2064,8 @@ impl TypeInfo for LoweringModel<'_> {
         SemanticModel::trailing_lambda_keyword(self, callee)
     }
 
-    fn trailing_lambda_callback_has_receiver(&self, callee: &Expr) -> bool {
-        SemanticModel::trailing_lambda_callback_has_receiver(self, callee)
+    fn trailing_lambda_callback_has_receiver(&self, block: &StmtFunctionDef) -> bool {
+        SemanticModel::trailing_lambda_callback_has_receiver(self, block)
     }
 
     fn trailing_lambda_callee_is_once(&self, callee: &Expr) -> bool {

@@ -42,11 +42,12 @@
 
 use ruff_python_ast::helpers::{trailing_block_assignments, trailing_block_definitely_assigns};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{ArgOrKeyword, Expr, Stmt, StmtFunctionDef, StmtReturn};
+use ruff_python_ast::{ArgOrKeyword, Expr, ExprCall, Stmt, StmtFunctionDef, StmtReturn};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::extension::{BlockArgument, called_extension_method, extension_call_fragments};
 use super::source_util::line_indent;
 use crate::WrittenNames;
 use crate::functions::FunctionRecord;
@@ -59,6 +60,23 @@ use ty_python_semantic::ImplicitReceiverReference;
 ///
 /// [`implicit_receiver`]: super::implicit_receiver
 pub(crate) const RECEIVER_PARAMETER: &str = "_by_self";
+
+/// the call the block of `function` is an argument of, `None` where the callee is written without
+/// parentheses. a `cast` and a string tag are calls with none in the source either, whose
+/// arguments can't be extended in place, which `trailing_lambda_callee` tells apart too
+pub(super) fn block_call(function: &StmtFunctionDef) -> Option<&ExprCall> {
+    let signature_callee = function.trailing_lambda_callee()?;
+    let [decorator] = function.decorator_list.as_slice() else {
+        return None;
+    };
+    let callee = match &decorator.expression {
+        Expr::Await(await_expr) => await_expr.value.as_ref(),
+        expression => expression,
+    };
+    callee
+        .as_call_expr()
+        .filter(|call| std::ptr::eq(signature_callee, call.func.as_ref()))
+}
 
 struct TrailingLambdaLower<'a, 'src> {
     source: &'src str,
@@ -227,17 +245,12 @@ impl TrailingLambdaLower<'_, '_> {
         let name = self.fresh_name(callee);
         let indent = line_indent(self.source, stmt_range.start());
 
-        // a `cast` / string-tag call has no parentheses in the source, so its
-        // arguments can't be extended in place — treat it like a plain
-        // expression and wrap it instead. `trailing_lambda_callee` makes the
-        // same distinction; the pointer identity check keeps the two in sync
+        // a call with no parentheses in the source is treated like a plain
+        // expression and wrapped instead
         let Some(signature_callee) = function.trailing_lambda_callee() else {
             return;
         };
-        let plain_call = match callee {
-            Expr::Call(call) if std::ptr::eq(signature_callee, call.func.as_ref()) => Some(call),
-            _ => None,
-        };
+        let plain_call = block_call(function);
         let keyword = self.types.trailing_lambda_keyword(signature_callee);
         let mut trailing_argument = match &keyword {
             Some(keyword) => format!("{keyword}={name}"),
@@ -286,10 +299,7 @@ impl TrailingLambdaLower<'_, '_> {
         // declares a parameter for it ahead of `it`. both default to `None` so a
         // callback whose type takes fewer arguments (`() -> None`, invoked as
         // `fn()`) can still call the block, which always declares them
-        let parameters = if self
-            .types
-            .trailing_lambda_callback_has_receiver(signature_callee)
-        {
+        let parameters = if self.types.trailing_lambda_callback_has_receiver(function) {
             format!("{RECEIVER_PARAMETER}=None, it=None")
         } else {
             "it=None".to_owned()
@@ -331,6 +341,31 @@ impl TrailingLambdaLower<'_, '_> {
         }
         fragments.push(Fragment::Lit(format!("\n{indent}")));
         match plain_call {
+            // the call of an extension method is written anew around its receiver and arguments,
+            // so the block goes in as it is
+            Some(call)
+                if let Some((attribute, info)) = called_extension_method(self.types, call) =>
+            {
+                fragments.push(Fragment::Src(TextRange::new(
+                    stmt_range.start(),
+                    call.range().start(),
+                )));
+                let block = match &keyword {
+                    Some(_) => BlockArgument::Keyword(trailing_argument.clone()),
+                    None => BlockArgument::Positional(trailing_argument.clone()),
+                };
+                fragments.extend(extension_call_fragments(
+                    self.source,
+                    self.types,
+                    self.written,
+                    self.sites,
+                    &info,
+                    &[Fragment::argument(&attribute.value)],
+                    call,
+                    Some(&block),
+                    &mut self.errors,
+                ));
+            }
             Some(call) => {
                 let arguments = &call.arguments;
                 let rparen = arguments.range().end() - TextSize::from(1);
@@ -607,6 +642,69 @@ mod tests {
                 print(it)
         "});
         assert!(out.contains("\nf(a=_trailing_lambda_0)"), "got:\n{out}");
+    }
+
+    /// the callee's parameters and the block's place among them come from the extension's method,
+    /// whose backing function takes the receiver first
+    #[test]
+    fn an_extension_method_with_arguments() {
+        let out = check(
+            "extension str:\n    def each(self, times: int, f: (str) -> None) -> None:\n        f(self)\n\n\"ab\".upper().each(2):\n    print(it)\n\"ab\".each(f=print, times=1)\n",
+        );
+        assert!(
+            out.contains(
+                "def _trailing_lambda_0(it=None):\n    print(it)\n_by_ext__str__each(\"ab\".upper(), 2, f=_trailing_lambda_0)\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("_by_ext__str__each(\"ab\", f=print, times=1)\n"),
+            "{out}"
+        );
+    }
+
+    /// whether the block takes a receiver is up to the overload the call selects
+    #[test]
+    fn an_overloaded_callee_with_a_receiver() {
+        let out = check(
+            "from typing import overload\n\n@overload\ndef build(n: int, f: str.() -> object) -> None: ...\n@overload\ndef build(n: str, f: (str) -> object) -> None: ...\ndef build(n, f):\n    f(\"a\")\n\nbuild(1):\n    upper()\nbuild(\"b\"):\n    it.upper()\n",
+        );
+        assert!(
+            out.contains("def _trailing_lambda_0(_by_self=None, it=None):\n    _by_self.upper()\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("def _trailing_lambda_1(it=None):\n    it.upper()\n"),
+            "{out}"
+        );
+    }
+
+    /// a parameter after which the callee takes more is filled by position, ahead of the keywords
+    #[test]
+    fn an_extension_method_with_a_positional_block_and_keywords() {
+        let out = check(
+            "extension str:\n    def each(self, f: (str) -> None, **opts: int) -> None:\n        f(self)\n\n\"ab\".each(times=2, more=(3)):\n    print(it)\n",
+        );
+        assert!(
+            out.contains("_by_ext__str__each(\"ab\", _trailing_lambda_0, times=2, more=(3))\n"),
+            "{out}"
+        );
+    }
+
+    /// a block inside the block of an extension method's call, and one as a value
+    #[test]
+    fn extension_method_blocks_nest() {
+        let out = check(
+            "extension str:\n    def each(self, times: int, f: (str) -> None) -> int:\n        f(self)\n        return times\n\nn = \"a\".each(1):\n    \"b\".each(times=2):\n        print(it)\n",
+        );
+        assert!(
+            out.contains("n = _by_ext__str__each(\"a\", 1, f=_trailing_lambda_0)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    _by_ext__str__each(\"b\", times=2, f=_trailing_lambda_1)\n"),
+            "{out}"
+        );
     }
 
     #[test]

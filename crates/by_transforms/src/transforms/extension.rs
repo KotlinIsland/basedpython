@@ -41,6 +41,7 @@ use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::properties::AccessorBodies;
 use super::repeated_underscore::{WrittenNames, positional_only_count};
 use super::source_util::{is_synthetic_decorator, line_start, parenthesized_value_range};
+use super::trailing_lambda::block_call;
 use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 
@@ -312,7 +313,8 @@ impl<'a> ExtensionBlockPass<'a> {
                     name: func.name.range(),
                 }
             };
-            fragments.push(Fragment::Lit("def ".to_owned()));
+            let async_prefix = if func.is_async { "async " } else { "" };
+            fragments.push(Fragment::Lit(format!("{async_prefix}def ")));
             fragments.push(Fragment::Function(name.clone(), record));
             fragments.push(Fragment::Lit("(".to_owned()));
             ctx.extension_backing_functions.insert(name);
@@ -543,14 +545,24 @@ pub(crate) fn hoist_backing_functions<T: Clone>(
 /// a call's arguments (positional and keyword), passed through without the parentheses of the
 /// call. `None` when the call has no arguments
 pub(super) fn arguments_fragment(source: &str, arguments: &ast::Arguments) -> Option<Fragment> {
-    if let ([argument], []) = (&*arguments.args, &*arguments.keywords) {
+    let written = arguments.iter_source_order().collect::<Vec<_>>();
+    written_arguments_fragment(source, arguments, &written)
+}
+
+/// `written`, neighbouring arguments of the call whose `arguments` hold them, passed through
+fn written_arguments_fragment(
+    source: &str,
+    arguments: &ast::Arguments,
+    written: &[ArgOrKeyword],
+) -> Option<Fragment> {
+    if let [ArgOrKeyword::Arg(argument)] = written {
         return Some(Fragment::argument(argument));
     }
     // an argument's range stops inside its own parentheses. what is written ahead of it, back
     // to the argument before it or the parenthesis of the call, ends in those
     let mut before = arguments.range().start() + TextSize::of('(');
     let mut span: Option<TextRange> = None;
-    for argument in arguments.iter_source_order() {
+    for argument in written {
         let written = match argument {
             ArgOrKeyword::Arg(arg) => parenthesized_value_range(source, arg.range(), before),
             ArgOrKeyword::Keyword(keyword) => keyword.range(),
@@ -567,12 +579,21 @@ fn is_chain_access(attribute: &ast::ExprAttribute) -> bool {
     attribute.optional || is_optional_chain_link(&attribute.value)
 }
 
+/// the argument a block is passed as, as it is written in the call
+pub(super) enum BlockArgument {
+    Positional(String),
+    /// `name=function`, for a callee whose last parameter takes a keyword
+    Keyword(String),
+}
+
 /// The fragments a call of an extension method lowers to, given the fragments that produce its
 /// receiver: the backing function called with the receiver and the call's arguments, and the
 /// `context` parameters the call fills implicitly.
 ///
 /// A `class def` is handed the class object, through `type(…)` when the receiver is an
 /// instance, and a `static def` no receiver at all.
+///
+/// `block` is the argument a block after the call is passed as.
 #[expect(
     clippy::too_many_arguments,
     reason = "the call is written whole here, so everything spelling its parts is passed in"
@@ -585,6 +606,7 @@ pub(super) fn extension_call_fragments(
     info: &ty_python_semantic::ExtensionAttributeInfo,
     receiver: &[Fragment],
     call: &ast::ExprCall,
+    block: Option<&BlockArgument>,
     errors: &mut Vec<String>,
 ) -> Vec<Fragment> {
     let mut fragments = vec![Fragment::Lit(format!("{}(", info.function))];
@@ -602,11 +624,34 @@ pub(super) fn extension_call_fragments(
             written_any = true;
         }
     }
-    if let Some(arguments) = arguments_fragment(source, &call.arguments) {
+    // a block passed by position goes ahead of the first keyword argument
+    let (positional_block, keyword_block) = match block {
+        Some(BlockArgument::Positional(block)) => (Some(block), None),
+        Some(BlockArgument::Keyword(block)) => (None, Some(block)),
+        None => (None, None),
+    };
+    let arguments = call.arguments.iter_source_order().collect::<Vec<_>>();
+    let (before_block, after_block) = match positional_block {
+        Some(_) => arguments.split_at(
+            arguments
+                .iter()
+                .position(|argument| matches!(argument, ArgOrKeyword::Keyword(_)))
+                .unwrap_or(arguments.len()),
+        ),
+        None => (&*arguments, &[][..]),
+    };
+    for argument in [
+        written_arguments_fragment(source, &call.arguments, before_block),
+        positional_block.map(|block| Fragment::Lit(block.clone())),
+        written_arguments_fragment(source, &call.arguments, after_block),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if written_any {
             fragments.push(Fragment::Lit(", ".to_owned()));
         }
-        fragments.push(arguments);
+        fragments.push(argument);
         written_any = true;
     }
     // this template replaces the whole call, so `context` parameters have to be filled here —
@@ -626,8 +671,35 @@ pub(super) fn extension_call_fragments(
         fragments.push(Fragment::Lit(argument.keyword(written, sites)));
         written_any = true;
     }
+    if let Some(block) = keyword_block {
+        if written_any {
+            fragments.push(Fragment::Lit(", ".to_owned()));
+        }
+        fragments.push(Fragment::Lit(block.clone()));
+    }
     fragments.push(Fragment::Lit(")".to_owned()));
     fragments
+}
+
+/// the extension method `call` calls, where the call is rewritten whole. a call through an
+/// optional chain is written by the chain's lowering, which reads the receiver that is present
+pub(super) fn called_extension_method<'ast>(
+    types: &dyn TypeInfo,
+    call: &'ast ast::ExprCall,
+) -> Option<(
+    &'ast ast::ExprAttribute,
+    ty_python_semantic::ExtensionAttributeInfo,
+)> {
+    let attribute = call.func.as_attribute_expr()?;
+    if !attribute.ctx.is_load() || is_chain_access(attribute) {
+        return None;
+    }
+    let info = types.extension_attribute_info(attribute)?;
+    (!matches!(
+        info.kind,
+        ExtensionMemberKind::Property | ExtensionMemberKind::StaticProperty
+    ))
+    .then_some((attribute, info))
 }
 
 /// The fragments an extension member *reference* lowers to, given the fragments
@@ -705,6 +777,8 @@ struct ExtensionCallLower<'a> {
     /// attribute nodes consumed by a whole-call rewrite, so the attribute
     /// visit doesn't rewrite them a second time
     handled: Vec<TextRange>,
+    /// calls a block follows, which the block's lowering writes with the block as an argument
+    block_calls: Vec<TextRange>,
 }
 
 impl<'a> ExtensionCallLower<'a> {
@@ -725,6 +799,7 @@ impl<'a> ExtensionCallLower<'a> {
             needs_functools: false,
             errors: Vec::new(),
             handled: Vec::new(),
+            block_calls: Vec::new(),
         }
     }
 
@@ -737,25 +812,25 @@ impl<'a> ExtensionCallLower<'a> {
 
 impl<'ast> Visitor<'ast> for ExtensionCallLower<'_> {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        if let Stmt::FunctionDef(function) = stmt
+            && let Some(call) = block_call(function)
+        {
+            self.block_calls.push(call.range());
+        }
         walk_stmt(self, stmt);
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
         match expr {
-            // an access through an optional chain is written by the chain's lowering, which
-            // reads the receiver that is present
             Expr::Call(call)
-                if let Expr::Attribute(attr) = call.func.as_ref()
-                    && attr.ctx.is_load()
-                    && !is_chain_access(attr)
-                    && let Some(info) = self.types.extension_attribute_info(attr)
-                    && !matches!(
-                        info.kind,
-                        ExtensionMemberKind::Property | ExtensionMemberKind::StaticProperty
-                    ) =>
+                if let Some((attr, info)) = called_extension_method(self.types, call) =>
             {
                 self.handled.push(attr.range());
                 self.note_import(&info);
+                if self.block_calls.contains(&call.range()) {
+                    walk_expr(self, expr);
+                    return;
+                }
                 let receiver = [Fragment::argument(&attr.value)];
                 let fragments = extension_call_fragments(
                     self.source,
@@ -765,6 +840,7 @@ impl<'ast> Visitor<'ast> for ExtensionCallLower<'_> {
                     &info,
                     &receiver,
                     call,
+                    None,
                     &mut self.errors,
                 );
                 self.edits.push((call.range(), fragments));
@@ -912,6 +988,21 @@ mod tests {
         assert!(
             out.contains("def _by_ext__list__pick(self, _, _2, /, i):"),
             "got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn an_async_method_lowers_to_an_async_backing_function() {
+        let out = check(
+            "async def main() -> None:\n    print(await \"a\".later())\n\nextension str:\n    async def later(self) -> str:\n        return self.upper()\n",
+        );
+        assert!(
+            out.contains("async def _by_ext__str__later(self):"),
+            "{out}"
+        );
+        assert!(
+            out.contains("print(await _by_ext__str__later(\"a\"))"),
+            "{out}"
         );
     }
 

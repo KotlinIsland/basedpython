@@ -53,6 +53,24 @@ none:
 
 the type of `it` comes from the callback. for `dynamic` or `(...) -> None` it is not known
 
+for an overloaded function or method, the other arguments of the call decide which overload `it` comes from:
+
+```by
+from typing import overload
+
+@overload
+def on(event: "close", f: (int) -> None): ...
+@overload
+def on(event: "error", f: (str) -> None): ...
+def on(event: str, f: (...) -> None): ...
+
+on("error"):
+    reveal_type(it)  # str
+```
+
+if an argument has type `Any`, more than one overload can match. `it` then has a type only if all of them
+give it the same one
+
 ## implicit receivers
 
 when the callback has an [implicit receiver](implicit-receivers.md), as in `str.(int) -> None`, the

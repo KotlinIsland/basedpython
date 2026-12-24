@@ -7,6 +7,7 @@
 //! are defaulted. the implicit `it` parameter takes its type from that
 //! parameter's declared callable type
 
+use itertools::Itertools;
 use ruff_db::parsed::parsed_module;
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{self as ast, ParameterBorrow};
@@ -14,11 +15,14 @@ use ty_python_core::scope::{ScopeId, ScopeKind};
 use ty_python_core::{SemanticIndex, semantic_index};
 
 use crate::Db;
-use crate::types::call::{Argument, CallArguments};
+use crate::types::call::bind::ArgumentContextCache;
+use crate::types::call::{Argument, Binding, CallArguments};
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::generics::Specialization;
-use crate::types::signatures::{Parameter, Parameters, Signature};
+use crate::types::infer::ExpectedTypeUse;
+use crate::types::signatures::{CallableSignature, Parameter, Parameters, Signature};
 use crate::types::soundness::single_signature;
+use crate::types::visitor::any_over_type;
 use crate::types::{ProgramEnvironment, Type, TypeContext, infer_expression_types};
 
 /// a trailing lambda block's callee, together with what the block's call
@@ -38,15 +42,21 @@ pub(crate) struct BlockCallee<'db> {
     /// the specialization the call's written arguments solve for a generic
     /// callee. `None` for a non-generic one, and when the call cannot be bound
     /// from what is written (an unpacked argument, an uninspectable callee)
-    pub(crate) specialization: Option<Specialization<'db>>,
+    specialization: Option<Specialization<'db>>,
+    /// what the block fills when the callee is overloaded: the parameter of the
+    /// overload the written arguments select, specialized by the call. `None` for
+    /// a callee with one signature, whose last parameter answers, and when the
+    /// arguments leave open which overload is called
+    overload_callback: Option<Type<'db>>,
 }
 
 impl<'db> BlockCallee<'db> {
     /// a callee with nothing solved — all a callee reached without its call is
-    pub(crate) fn unspecialized(ty: Type<'db>) -> Self {
+    fn unspecialized(ty: Type<'db>) -> Self {
         Self {
             ty,
             specialization: None,
+            overload_callback: None,
         }
     }
 }
@@ -77,28 +87,44 @@ pub(crate) fn block_callee<'db>(
     let ty = infer_expression_types(db, expression, TypeContext::default())
         .try_expression_type(callee)?;
     let env = ProgramEnvironment::from_program(expression.program(db));
-    let specialization = block_call_specialization(db, &env, index, function, ty);
-    Some(BlockCallee { ty, specialization })
+    Some(solve_block_call(db, &env, index, function, ty).unwrap_or(BlockCallee::unspecialized(ty)))
 }
 
-/// what the written arguments of `function`'s call solve for a generic `callee`:
-/// the call is bound exactly as the checker binds it in the enclosing scope —
-/// the written arguments, then the block as a gradual callable in the callback's
-/// position — and the single binding's specialization is read back. Binding
-/// errors are not reported here (the enclosing scope does that); a partial
-/// solution is still a solution for the parameters it covers
-fn block_call_specialization<'db>(
+/// what the written arguments of `function`'s call say about a generic or
+/// overloaded `callee`: the call is bound exactly as the checker binds it in the
+/// enclosing scope — the written arguments, then the block as a gradual callable
+/// in the callback's position — and the specialization, or the overload it
+/// selects, is read back. Binding errors are not reported here (the enclosing
+/// scope does that); a partial solution is still a solution for the parameters it
+/// covers
+fn solve_block_call<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     index: &SemanticIndex<'db>,
     function: &ast::StmtFunctionDef,
     callee: Type<'db>,
-) -> Option<Specialization<'db>> {
-    // only a callee with type variables of its own has anything to solve
-    single_signature(db, callee)?.generic_context?;
-    let call = function.trailing_lambda_call()?;
+) -> Option<BlockCallee<'db>> {
+    let overloaded = match callee_signatures(db, callee)?.overloads.as_slice() {
+        // a callee with one signature has something to solve only when it has type
+        // variables of its own
+        [_] => {
+            single_signature(db, callee)?.generic_context?;
+            false
+        }
+        _ => true,
+    };
+    let call = function.trailing_lambda_call();
+    // a callee written without parentheses has no arguments to solve a type variable
+    // from. an overloaded one is still called, with the block alone
+    if call.is_none() && !overloaded {
+        return None;
+    }
     let mut items: Vec<(Argument<'_>, Option<Type<'db>>)> = Vec::new();
-    for argument in call.arguments.iter_source_order() {
+    let mut written = Vec::new();
+    for argument in call
+        .into_iter()
+        .flat_map(|call| call.arguments.iter_source_order())
+    {
         let (argument, value) = match argument {
             ast::ArgOrKeyword::Arg(value) => {
                 if value.is_starred_expr() {
@@ -114,7 +140,15 @@ fn block_call_specialization<'db>(
         let ty = infer_expression_types(db, expression, TypeContext::default())
             .try_expression_type(value)?;
         items.push((argument, Some(ty)));
+        written.push((expression, value));
     }
+    let gradual_arguments: Vec<usize> = items
+        .iter()
+        .positions(|(_, ty)| {
+            ty.is_some_and(|ty| any_over_type(db, env, ty, false, |ty| ty.is_dynamic()))
+        })
+        .collect();
+    let block_index = items.len();
     let keyword = trailing_lambda_keyword(db, callee);
     let block_ty = Type::single_callable(
         db,
@@ -127,26 +161,113 @@ fn block_call_specialization<'db>(
         },
         Some(block_ty),
     ));
-    let arguments: CallArguments<'_, 'db> = items.into_iter().collect();
+    let mut arguments: CallArguments<'_, 'db> = items.into_iter().collect();
     let constraints = ConstraintSetBuilder::new();
-    let bindings = match callee
+    let matched = callee
         .bindings(db, env)
-        .match_parameters(db, env, &arguments)
-        .check_types(
-            db,
-            env,
-            &constraints,
-            &arguments,
-            TypeContext::default(),
-            &[],
-        ) {
+        .match_parameters(db, env, &arguments);
+    // an argument is inferred against the parameter each overload gives it, as the call itself
+    // infers it: `[1]` is a `list[object]` for the overload that takes one
+    if overloaded && let Some(binding) = matched.single_element() {
+        for (_, overload) in binding.matching_overloads() {
+            let cache = ArgumentContextCache::default();
+            for (index, (expression, value)) in written.iter().enumerate() {
+                let context = overload.argument_type_context(
+                    db,
+                    expression.file(db),
+                    env,
+                    &constraints,
+                    binding,
+                    &arguments,
+                    index,
+                    ExpectedTypeUse::InferExpression,
+                    TypeContext::default(),
+                    false,
+                    &cache,
+                );
+                if let Some(context) = context
+                    && let Some(ty) =
+                        infer_expression_types(db, *expression, context.type_context())
+                            .try_expression_type(*value)
+                {
+                    context.insert_inferred_type_into(&mut arguments, index, ty);
+                }
+            }
+        }
+    }
+    let bindings = match matched.check_types(
+        db,
+        env,
+        &constraints,
+        &arguments,
+        TypeContext::default(),
+        &[],
+    ) {
         Ok(bindings) => bindings,
         Err(error) => error.into_bindings(),
     };
-    let [binding] = bindings.single_element()?.overloads() else {
+    let binding = bindings.single_element()?;
+    if overloaded {
+        // the block is a gradual callable, so it fits every overload's callback and
+        // says nothing about which is called. a written argument that is gradual
+        // leaves it open too where the overloads take it as different types, and then
+        // the overloads it may be have to agree
+        //
+        // the arguments a method is matched by start with the object it is bound to
+        let bound = usize::from(binding.bound_type.is_some());
+        let declared = |overload: &Binding<'db>, argument: usize| {
+            let matched = overload.argument_matches().get(argument + bound)?;
+            let [parameter] = matched.parameters.as_slice() else {
+                return None;
+            };
+            Some(overload.signature.parameters()[parameter.index].annotated_type())
+        };
+        let possible = binding.possible_overloads(true);
+        let open = gradual_arguments.iter().any(|&argument| {
+            !possible
+                .iter()
+                .map(|&overload| declared(overload, argument))
+                .all_equal()
+        });
+        let mut callbacks = binding
+            .possible_overloads(open)
+            .into_iter()
+            .map(|overload| {
+                let declared = declared(overload, block_index)?;
+                Some(match overload.merged_specialization(db, env) {
+                    Some(specialization) => declared.apply_specialization(db, specialization),
+                    None => declared,
+                })
+            });
+        let callback = callbacks.next()??;
+        if !callbacks.all(|other| other == Some(callback)) {
+            return None;
+        }
+        return Some(BlockCallee {
+            ty: callee,
+            specialization: None,
+            overload_callback: Some(callback),
+        });
+    }
+    let [overload] = binding.overloads() else {
         return None;
     };
-    binding.merged_specialization(db, env)
+    Some(BlockCallee {
+        ty: callee,
+        specialization: overload.merged_specialization(db, env),
+        overload_callback: None,
+    })
+}
+
+/// the signatures `callee` declares, one per overload, when it is a function, a
+/// bound method or a callable
+fn callee_signatures<'db>(db: &'db dyn Db, callee: Type<'db>) -> Option<CallableSignature<'db>> {
+    match callee {
+        Type::FunctionLiteral(function) => Some(function.signature(db).clone()),
+        Type::BoundMethod(method) => method.bound_signatures(db).cloned(),
+        Type::Callable(callable) => Some(callable.signatures(db).clone()),
+        _ => None,
+    }
 }
 
 /// the callee of the trailing lambda block whose body `scope` is in
@@ -302,6 +423,9 @@ pub(crate) fn trailing_lambda_keyword<'db>(db: &'db dyn Db, callee: Type<'db>) -
 /// last parameter, with what the block's call solved applied to it — so a
 /// generic callee's `(T) -> None` is `(str) -> None` for the call it is used in
 fn callback_type<'db>(db: &'db dyn Db, callee: BlockCallee<'db>) -> Option<Type<'db>> {
+    if callee.overload_callback.is_some() {
+        return callee.overload_callback;
+    }
     let declared = last_parameter(db, callee.ty)?.annotated_type();
     Some(match callee.specialization {
         Some(specialization) => declared.apply_specialization(db, specialization),

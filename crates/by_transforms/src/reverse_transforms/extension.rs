@@ -248,11 +248,24 @@ impl<'src> ExtensionReverse<'src> {
             1,
         );
 
+        let keyword = if func.is_async { "async def " } else { "def " };
         match kind {
             ExtensionMemberKind::Method => result,
             ExtensionMemberKind::Property => format!("    @property\n{result}"),
-            ExtensionMemberKind::StaticMethod => result.replacen("    def ", "    static def ", 1),
-            ExtensionMemberKind::ClassMethod => result.replacen("    def ", "    class def ", 1),
+            ExtensionMemberKind::StaticMethod => result.replacen(
+                &format!("    {keyword}"),
+                &format!("    static {keyword}"),
+                1,
+            ),
+            // `class` is no modifier of an `async def`
+            ExtensionMemberKind::ClassMethod if func.is_async => {
+                format!("    @classmethod\n{result}")
+            }
+            ExtensionMemberKind::ClassMethod => result.replacen(
+                &format!("    {keyword}"),
+                &format!("    class {keyword}"),
+                1,
+            ),
             // a class-level property has no decorated spelling to go back to — it
             // only exists as an accessor block, so rebuild one around the backing
             // function's body. the declaration carries no type: the lowering drops
@@ -423,6 +436,18 @@ mod tests {
         assert_eq!(out.matches("extension list:").count(), 1, "got:\n{out}");
         assert!(out.contains("    def second(self):"), "got:\n{out}");
         assert!(out.contains("    def third(self):"), "got:\n{out}");
+    }
+
+    #[test]
+    fn an_async_member_stays_async() {
+        let src = "async def _by_ext__list__first(self):  # basedpython: extension method list\n    return self[0]\n\nasync def _by_ext__list__make():  # basedpython: extension static list\n    return [1]\n\nasync def _by_ext__list__kind(cls):  # basedpython: extension classmethod list\n    return cls\n";
+        let out = rev(src);
+        assert!(out.contains("    async def first(self):"), "got:\n{out}");
+        assert!(out.contains("    static async def make():"), "got:\n{out}");
+        assert!(
+            out.contains("    @classmethod\n    async def kind(cls):"),
+            "got:\n{out}"
+        );
     }
 
     #[test]

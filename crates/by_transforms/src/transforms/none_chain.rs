@@ -364,6 +364,7 @@ impl NoneChain<'_> {
                 info,
                 receiver,
                 call,
+                None,
                 &mut self.errors,
             ),
             _ => {

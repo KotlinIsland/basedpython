@@ -6155,6 +6155,27 @@ impl<'db> CallableBinding<'db> {
             .filter(|(_, overload)| !overload.has_errors_affecting_overload_resolution())
     }
 
+    /// basedpython: the overloads this call may resolve to. That is the first match of each
+    /// argument list, or with `any_match` every one, for a caller that knows an argument to be
+    /// gradual and so can't rely on the first.
+    pub(crate) fn possible_overloads(&self, any_match: bool) -> Vec<&Binding<'db>> {
+        let limit = if any_match { usize::MAX } else { 1 };
+        match &self.overload_call_result {
+            Some(OverloadCallResult::ArgumentTypeExpansion(expanded)) => expanded
+                .cases
+                .iter()
+                .flat_map(|case| case.matching_overloads.iter().take(limit))
+                .filter_map(|index| self.overloads.get(*index))
+                .collect(),
+            Some(OverloadCallResult::ArgumentTypeExpansionLimitReached(_)) => Vec::new(),
+            Some(OverloadCallResult::Ambiguous(_)) | None => self
+                .matching_overloads()
+                .take(limit)
+                .map(|(_, overload)| overload)
+                .collect(),
+        }
+    }
+
     /// Returns the overloads selected without argument expansion. After expansion, use
     /// [`ExpandedCallEvaluation::selected_overloads`] for each argument list instead.
     fn directly_selected_overloads(&self) -> impl Iterator<Item = (usize, &Binding<'db>)> {

@@ -1018,26 +1018,29 @@ features/trailing-lambdas.md example 2
   4 error[trailing-lambda-parameters]: two:  # error: this callback takes 2 arguments
   8 error[trailing-lambda-parameters]: print(it)  # error: `it` is never given a value
 
-features/trailing-lambdas.md example 4
-  8 Revealed type: `str`: reveal_type(result)  # str
+features/trailing-lambdas.md example 3
+ 10 Revealed type: `str`: reveal_type(it)  # str
 
 features/trailing-lambdas.md example 5
+  8 Revealed type: `str`: reveal_type(result)  # str
+
+features/trailing-lambdas.md example 6
   4 error[missing-argument]: g:  # error: no argument provided for `x`
   9 error[invalid-argument-type]: br:  # error: expected `dict[str, str] | None`
 
-features/trailing-lambdas.md example 6
+features/trailing-lambdas.md example 7
     not in the output: f(a=_trailing_lambda_0)
 
-features/trailing-lambdas.md example 7
+features/trailing-lambdas.md example 8
   8 Revealed type: `1 | 2`: reveal_type(a)  # 1 | 2
 
-features/trailing-lambdas.md example 8
+features/trailing-lambdas.md example 9
   9 Revealed type: `2`: reveal_type(a)  # 2
 
-features/trailing-lambdas.md example 10
+features/trailing-lambdas.md example 11
   8 error[escaping-local]: kept = it   # error: [escaping-local]
 
-features/trailing-lambdas.md example 11
+features/trailing-lambdas.md example 12
   1 error[invalid-syntax]: apply:⟨it: int⟩
   1 error[invalid-syntax]: apply:⟨it: int⟩
   1 error[invalid-syntax]: apply:⟨it: int⟩

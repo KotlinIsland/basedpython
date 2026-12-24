@@ -278,6 +278,169 @@ Runner().run:
     reveal_type(it)  # revealed: int
 ```
 
+## an overloaded callee types `it` from the overload the call selects
+
+The written arguments select the overload, and `it` is what that overload hands its callback.
+
+```by
+from typing import Literal, overload
+
+class Page:
+    @overload
+    def on(self, event: Literal["dialog"], f: (int) -> None) -> None: ...
+    @overload
+    def on(self, event: Literal["close"], f: (str) -> None) -> None: ...
+    def on(self, event: str, f: (...) -> None) -> None: ...
+
+def _(page: Page):
+    page.on("dialog"):
+        reveal_type(it)  # revealed: int
+
+    page.on("close"):
+        reveal_type(it)  # revealed: str
+```
+
+## a generic overload is solved by the block's call
+
+```by
+from typing import overload
+
+@overload
+def each[T](items: list[T], f: (T) -> None) -> None: ...
+@overload
+def each(items: int, f: (bytes) -> None) -> None: ...
+def each(items: object, f: (...) -> None) -> None: ...
+
+def _(names: list[str]):
+    each(names):
+        reveal_type(it)  # revealed: str
+
+    each(1):
+        reveal_type(it)  # revealed: bytes
+```
+
+## an argument is read against the parameter of each overload
+
+A list or dict display takes the type its parameter asks for, as it does without a block, so the
+block is typed from the overload the call runs.
+
+```by
+from typing import TypedDict, overload
+
+class Movie(TypedDict):
+    year: int
+
+@overload
+def f(xs: list[object], g: (int) -> None) -> int: ...
+@overload
+def f(xs: Movie, g: (bytes) -> None) -> bytes: ...
+@overload
+def f(xs: object, g: (str) -> None) -> str: ...
+def f(xs: object, g: (...) -> None) -> object: ...
+
+reveal_type(f([1, 2], print))  # revealed: int
+
+f([1, 2]):
+    reveal_type(it)  # revealed: int
+
+reveal_type(f({"year": 1}, print))  # revealed: bytes
+
+f({"year": 1}):
+    reveal_type(it)  # revealed: bytes
+
+f({"year": "a"}):
+    reveal_type(it)  # revealed: str
+```
+
+## overloads the block's call doesn't tell apart
+
+The block fits the callback of each overload, so it doesn't select one. As in any call, the first
+overload that matches is the one called.
+
+```by
+from typing import overload
+
+@overload
+def run(f: (int) -> None) -> None: ...
+@overload
+def run(f: (str) -> None) -> None: ...
+def run(f: (...) -> None) -> None: ...
+
+run:
+    reveal_type(it)  # revealed: int
+```
+
+## a gradual argument leaves the block's overload open
+
+`it` has a type only when each overload the call may be agrees on it.
+
+```by
+from typing import Any, Literal, overload
+
+@overload
+def on(event: Literal["a"], f: (int) -> None) -> None: ...
+@overload
+def on(event: Literal["b"], f: (str) -> None) -> None: ...
+def on(event: str, f: (...) -> None) -> None: ...
+
+@overload
+def same(event: Literal["a"], f: (int) -> None) -> None: ...
+@overload
+def same(event: Literal["b"], f: (int) -> None) -> None: ...
+def same(event: str, f: (...) -> None) -> None: ...
+
+def _(event: Any, either: Literal["a", "b"]):
+    on(event):
+        reveal_type(it)  # revealed: Unknown
+
+    on(either):
+        reveal_type(it)  # revealed: Unknown
+
+    same(event):
+        reveal_type(it)  # revealed: int
+
+    same(either):
+        reveal_type(it)  # revealed: int
+```
+
+An argument each overload takes as the same type tells them apart no better when it is gradual, so
+the others still select the overload:
+
+```by
+from typing import Any, Literal, overload
+
+@overload
+def tagged(event: Literal["a"], tag: object, f: (int) -> None) -> None: ...
+@overload
+def tagged(event: str, tag: object, f: (str) -> None) -> None: ...
+def tagged(event: str, tag: object, f: (...) -> None) -> None: ...
+
+def _(tag: Any):
+    tagged("a", tag):
+        reveal_type(it)  # revealed: int
+```
+
+## an overload's callback may declare a receiver
+
+```by
+from typing import Literal, overload
+
+class Tag:
+    name: str = "div"
+
+@overload
+def build(kind: Literal["tag"], f: Tag.() -> None) -> None: ...
+@overload
+def build(kind: Literal["text"], f: (str) -> None) -> None: ...
+def build(kind: str, f: (...) -> None) -> None: ...
+
+build("tag"):
+    reveal_type(name)  # revealed: str
+
+build("text"):
+    reveal_type(it)  # revealed: str
+```
+
 ## callable-typed values
 
 A value of callable type can take a trailing block too; its last parameter's callable type gives
