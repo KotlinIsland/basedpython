@@ -17,6 +17,10 @@ sources beside them, and a `by.typed` marker saying the `.by` are the
 authoritative surface. A python consumer sees a python library; a basedpython
 consumer sees the declarations that have no python spelling.
 
+A project with a `[tool.maturin]` table has a rust extension, so its tree is handed to
+`maturin` instead, which compiles the crate the table names and packages the module with
+the rest, as a wheel for one platform.
+
 The source distribution keeps the `.by` untranspiled — it is the source — and is
 written here rather than delegated, because no python backend knows that a `.by`
 file is a source file.
@@ -44,13 +48,16 @@ from typing import TYPE_CHECKING, Any
 from . import _editable
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping, Sequence
+    from collections.abc import Generator, Iterable, Mapping, Sequence
 
 # the backend `uv_build` version this was written against. it is requested at
 # build time rather than depended on outright: `by check` and `by run` are the
 # overwhelming majority of what this distribution is used for, and neither of
 # them packages anything
 UV_BUILD_REQUIREMENT = "uv_build>=0.9,<10"
+
+# the `maturin` a project with a rust extension is packaged with
+MATURIN_REQUIREMENT = "maturin>=1.15,<2"
 
 # the config setting that asks for a wheel lowered to one python rather than to
 # the floor of what the project supports
@@ -63,6 +70,12 @@ TARGET_VERSION_SETTING = "python-version"
 # writes goes stale with nothing said about it
 EDITABLE_STAGING_DIRECTORY = "build"
 
+# lists the files of an extension module `build_editable` compiled into its tree, one path a
+# line, relative to the tree and `/`-separated. `by build` reads it from the tree it writes, by
+# this name (`crates/by_stage/src/staging.rs`): it neither deletes those files nor puts another
+# build of the module beside them
+COMPILED_EXTENSION_RECORD = ".by-extension"
+
 
 class BuildError(Exception):
     """A build that cannot proceed, reported without a traceback into it."""
@@ -74,31 +87,31 @@ class BuildError(Exception):
 def get_requires_for_build_wheel(
     config_settings: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    return _requirements()
+    return _packaging_requirements(Path.cwd())
 
 
 def get_requires_for_build_sdist(
     config_settings: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    return _requirements()
+    # a source distribution compiles nothing, so it needs no `maturin`, nor the rust
+    # toolchain `maturin` reads a project's metadata with
+    return [UV_BUILD_REQUIREMENT]
 
 
 def get_requires_for_build_editable(
     config_settings: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    return _requirements()
+    return _packaging_requirements(Path.cwd())
 
 
 def prepare_metadata_for_build_wheel(
     metadata_directory: str,
     config_settings: Mapping[str, Any] | None = None,
 ) -> str:
-    with _staged() as staging:
-        return _delegate(
-            "prepare_metadata_for_build_wheel",
-            staging,
-            metadata_directory,
-            config_settings,
+    packager = _packager(Path.cwd(), config_settings)
+    with packager.staged() as staging:
+        return packager.run(
+            "prepare_metadata_for_build_wheel", staging, metadata_directory
         )
 
 
@@ -106,12 +119,10 @@ def prepare_metadata_for_build_editable(
     metadata_directory: str,
     config_settings: Mapping[str, Any] | None = None,
 ) -> str:
-    with _staged() as staging:
-        return _delegate(
-            "prepare_metadata_for_build_editable",
-            staging,
-            metadata_directory,
-            config_settings,
+    packager = _packager(Path.cwd(), config_settings, editable=True)
+    with packager.staged() as staging:
+        return packager.run(
+            "prepare_metadata_for_build_editable", staging, metadata_directory
         )
 
 
@@ -120,14 +131,15 @@ def build_wheel(
     config_settings: Mapping[str, Any] | None = None,
     metadata_directory: str | None = None,
 ) -> str:
-    target = _target_version(config_settings)
-    with _staged(target) as staging:
-        built = _delegate("build_wheel", staging, wheel_directory, config_settings)
-    if target is None:
-        return built
-    # a wheel lowered for one python says so, so that a newer interpreter can be
-    # given a better one. see `_retag`
-    return _retag(Path(wheel_directory) / built, target)
+    packager = _packager(Path.cwd(), config_settings)
+    with packager.staged() as staging:
+        built = packager.run("build_wheel", staging, wheel_directory)
+        try:
+            packager.verify(Path(wheel_directory) / built, staging)
+        except BuildError:
+            (Path(wheel_directory) / built).unlink()
+            raise
+    return packager.tagged(Path(wheel_directory) / built)
 
 
 def build_editable(
@@ -144,21 +156,22 @@ def build_editable(
     # installs it (see `_editable.py`). the editable wheel itself, all but that,
     # is packaged from a tree laid out as a wheel installs the project
     tree = Path.cwd() / EDITABLE_STAGING_DIRECTORY
-    target = _target_version(config_settings)
+    packager = _packager(Path.cwd(), config_settings, editable=True)
     arguments = ["build", "--out", str(tree)]
-    if target:
-        arguments += ["--min-version", target]
-    _run_by(*arguments)
-    with _staged(target) as staging:
-        editable = _delegate(
-            "build_editable", staging, wheel_directory, config_settings
-        )
+    if packager.lowered_for:
+        arguments += ["--min-version", packager.lowered_for]
+    with _restored_on_failure(tree, _recorded_compiled(tree)):
+        if not packager.compiles:
+            # a module compiled for an extension the project no longer has would be
+            # imported before a python module of its name
+            _discard_compiled(tree)
+        _run_by(*arguments)
+        with packager.staged(editable_tree=tree) as staging:
+            editable = packager.run("build_editable", staging, wheel_directory)
     _point_at_tree(Path(wheel_directory) / editable, tree)
-    if target is None:
-        return editable
     # an editable wheel is a pointer, but it is still selected on its tag, so it
     # is tagged for the python it was lowered for like any other
-    return _retag(Path(wheel_directory) / editable, target)
+    return packager.tagged(Path(wheel_directory) / editable)
 
 
 def _point_at_tree(wheel: Path, tree: Path) -> None:
@@ -216,21 +229,32 @@ def build_sdist(
         # project is made of, and — through the metadata the wheel would carry —
         # what to say about it
         built = _stage(staging)
-        _write_staged_pyproject(staging, built)
+        _write_staged_pyproject(staging, built, _uv_build_tables(built))
         metadata_directory = Path(scratch) / "metadata"
         metadata_directory.mkdir()
         dist_info = _delegate(
-            "prepare_metadata_for_build_wheel", staging, str(metadata_directory), None
+            _uv_build(),
+            "prepare_metadata_for_build_wheel",
+            staging,
+            str(metadata_directory),
+            None,
         )
         pkg_info = (metadata_directory / dist_info / "METADATA").read_bytes()
+        sources = [
+            source for source in built.sources if (project_root / source).is_file()
+        ]
+        maturin = _maturin_table(_read_document(project_root))
+        if maturin is not None:
+            prebuilt = _prebuilt_extensions(maturin, built)
+            _say_left_out(prebuilt.values())
+            sources = [source for source in sources if source not in prebuilt.values()]
+            _check_crate_is_carried(project_root, maturin, sources)
 
         sdist = Path(sdist_directory)
         sdist.mkdir(parents=True, exist_ok=True)
         target = sdist / f"{directory_name}.tar.gz"
         with tarfile.open(target, "w:gz", format=tarfile.PAX_FORMAT) as archive:
-            for source in built.sources:
-                if not (project_root / source).is_file():
-                    continue
+            for source in sources:
                 archive.add(
                     project_root / source,
                     arcname=f"{directory_name}/{source}",
@@ -244,16 +268,6 @@ def build_sdist(
 
 
 # ── staging ──────────────────────────────────────────────────────────────────
-
-
-@contextmanager
-def _staged(python_version: str | None = None) -> Generator[Path, None, None]:
-    """The project, built as python, in a directory that lasts for one hook."""
-    with tempfile.TemporaryDirectory() as directory:
-        staging = Path(directory) / "build"
-        built = _stage(staging, python_version)
-        _write_staged_pyproject(staging, built)
-        yield staging
 
 
 def _target_version(config_settings: Mapping[str, Any] | None) -> str | None:
@@ -350,13 +364,16 @@ def _stage(staging: Path, python_version: str | None = None) -> Staged:
     )
 
 
-def _write_staged_pyproject(staging: Path, built: Staged) -> None:
+def _write_staged_pyproject(
+    staging: Path, built: Staged, packaging: Mapping[str, Any]
+) -> None:
     """Describe the staged tree to the backend that packages it.
 
     The project's own `pyproject.toml` names *this* backend — handing it back
     would build the project again, forever. So the staged tree gets one
     describing what it actually is: plain python, packages at the top level, and
-    a version that is settled rather than dynamic. The files that metadata names
+    a version that is settled rather than dynamic, and `packaging`, the tables
+    naming the backend and configuring it. The files that metadata names
     are carried in beside it (see `_named_files`).
     """
     project_root = Path.cwd()
@@ -377,28 +394,35 @@ def _write_staged_pyproject(staging: Path, built: Staged) -> None:
             spelling for spelling, _ in carried.license_files
         )
 
+    document = {"project": metadata, **packaging}
+    (staging / "pyproject.toml").write_text(_toml(document), encoding="utf-8")
+    _carry(staging, project_root, carried, built)
+
+
+def _uv_build_tables(built: Staged) -> dict[str, Any]:
+    """The tables of a staged `pyproject.toml` that have `uv_build` package it."""
     backend: dict[str, Any] = {
         # the staged tree *is* the module root: `by build` already
         # resolved the project's layout, so `src/pkg` arrives as `pkg`
         "module-root": "",
-        "module-name": sorted([*built.packages, *built.namespace_packages]),
+        "module-name": _shipped_packages(built),
     }
     if built.namespace_packages:
         # `uv_build` refuses a module without an `__init__.py` unless told the
         # project ships namespace packages, and then ships each named directory
         # whole, initializer or not
         backend["namespace"] = True
-
-    document = {
+    return {
         "build-system": {
             "requires": [UV_BUILD_REQUIREMENT],
             "build-backend": "uv_build",
         },
-        "project": metadata,
         "tool": {"uv": {"build-backend": backend}},
     }
-    (staging / "pyproject.toml").write_text(_toml(document), encoding="utf-8")
-    _carry(staging, project_root, carried, built)
+
+
+def _shipped_packages(built: Staged) -> list[str]:
+    return sorted([*built.packages, *built.namespace_packages])
 
 
 class NamedFiles:
@@ -763,25 +787,339 @@ def _record_added(record: bytes, path: str, payload: bytes) -> bytes:
 # ── delegation ───────────────────────────────────────────────────────────────
 
 
+class _UvBuildPackager:
+    """Packages a project that is all python, as a wheel for every platform."""
+
+    # whether packaging the project compiles an extension module
+    compiles = False
+
+    def __init__(self, target: str | None) -> None:
+        # the python the wheel is lowered for and tagged with, or `None` for the
+        # floor of what the project supports
+        self.lowered_for = target
+
+    @contextmanager
+    def staged(self, editable_tree: Path | None = None) -> Generator[Path, None, None]:
+        """The project, built as python, in a directory that lasts for one hook."""
+        with tempfile.TemporaryDirectory() as directory:
+            staging = Path(directory) / "build"
+            built = _stage(staging, self.lowered_for)
+            _write_staged_pyproject(staging, built, _uv_build_tables(built))
+            yield staging
+
+    def run(self, hook_name: str, staging: Path, out_directory: str) -> str:
+        # the settings are this backend's, not the one it delegates to: `uv_build`
+        # supports none of its own and warns about every one it is handed
+        return _delegate(_uv_build(), hook_name, staging, out_directory, None)
+
+    def verify(self, wheel: Path, staging: Path) -> None:
+        """Nothing to ask of a wheel `uv_build` made."""
+
+    def tagged(self, wheel: Path) -> str:
+        """`wheel`, tagged for the python it was lowered for, by its new name."""
+        if self.lowered_for is None:
+            return wheel.name
+        return _retag(wheel, self.lowered_for)
+
+
+class _MaturinPackager:
+    """Packages a project with a rust extension through `maturin`, as a wheel for
+    one platform.
+
+    `maturin` settles the wheel's tag, from the interpreter it builds for and the
+    features of the crate, and the `.by` sources are lowered to go with it. So it
+    is asked for the tag first, which compiles nothing. A wheel for one python,
+    `cp314-cp314-<platform>`, is lowered for that python. Any other, an `abi3` one
+    or one tagged for its platform alone, installs on more than one, and is
+    lowered for the floor of what the project supports, or, where the tag names no
+    python, for the one the `python-version` setting does.
+
+    An `editable` wheel points at a tree that each python with such an install imports
+    from, and that a plain `by build` writes, so that tree is lowered for the floor
+    whatever the tag.
+    """
+
+    compiles = True
+
+    def __init__(
+        self,
+        project_root: Path,
+        table: Mapping[str, Any],
+        target: str | None,
+        settings: Mapping[str, Any] | None,
+        editable: bool = False,
+    ) -> None:
+        self.project_root = project_root
+        self.table = table
+        self.settings = {
+            key: value
+            for key, value in (settings or {}).items()
+            if key != TARGET_VERSION_SETTING
+        }
+        self.tag = self._ask_tag()
+        python, abi, _ = self.tag
+        # whether the python field is this backend's to write, the tag naming none
+        self.retags = target is not None and python == "py3"
+        tagged_for = re.fullmatch(r"cp3(\d+)", python)
+        if self.retags:
+            self.lowered_for = target
+        elif tagged_for is not None and abi.startswith("cp3"):
+            self.lowered_for = f"3.{tagged_for[1]}"
+        else:
+            self.lowered_for = None
+        if target is not None and self.lowered_for != target:
+            advice = (
+                "one wheel serves every python from that one on, so leave "
+                f"`{TARGET_VERSION_SETTING}` out"
+                if self.lowered_for is None
+                else "run the build with the python the wheel is for, as "
+                "`uv build --python` does"
+            )
+            raise BuildError(
+                f"`{TARGET_VERSION_SETTING}` asks for a wheel for python {target}, and the "
+                f"extension is compiled for `{'-'.join(self.tag)}` — {advice}"
+            )
+        if editable:
+            self.lowered_for = target
+
+    def _ask_tag(self) -> tuple[str, str, str]:
+        """The tag of the wheel `maturin` makes of the project, as the metadata it
+        writes without compiling anything says it."""
+        metadata = _read_project_metadata(self.project_root)
+        package = str(self.table["module-name"]).split(".")[0]
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe"
+            (probe / package).mkdir(parents=True)
+            (probe / package / "__init__.py").touch()
+            document = {
+                "project": {
+                    key: metadata[key]
+                    for key in ("name", "version", "requires-python")
+                    if key in metadata
+                },
+                # where the module goes in the wheel has no part in its tag, and a
+                # layout can refuse the package the probe stands in for the project with
+                **_maturin_tables(
+                    self.project_root,
+                    {k: v for k, v in self.table.items() if k != "extension-layout"},
+                    [package],
+                    ".",
+                ),
+            }
+            (probe / "pyproject.toml").write_text(_toml(document), encoding="utf-8")
+            _carry_toolchain(self.project_root, probe)
+            out = Path(directory) / "metadata"
+            dist_info = self.run("prepare_metadata_for_build_wheel", probe, str(out))
+            wheel = (out / dist_info / "WHEEL").read_text(encoding="utf-8")
+        tags = [
+            line.partition(":")[2].strip().split("-")
+            for line in wheel.splitlines()
+            if line.startswith("Tag:")
+        ]
+        if not tags or len({(tag[0], tag[1]) for tag in tags}) != 1:
+            raise BuildError(
+                "`maturin` names no one python and abi for the wheel, so there is no "
+                f"python to lower the project for: {['-'.join(tag) for tag in tags]}"
+            )
+        python, abi, platform = tags[0]
+        return python, abi, platform
+
+    @contextmanager
+    def staged(self, editable_tree: Path | None = None) -> Generator[Path, None, None]:
+        """The project, built as python, in a directory that lasts for one hook,
+        for `maturin` to package with the extension it compiles.
+
+        With an `editable_tree`, the build an editable install imports from, the
+        extension is compiled into that tree."""
+        with tempfile.TemporaryDirectory() as directory:
+            staging = Path(directory) / "build"
+            built = _stage(staging, self.lowered_for)
+            prebuilt = _prebuilt_extensions(self.table, built)
+            for destination in prebuilt:
+                (staging / destination).unlink()
+            _say_left_out(prebuilt.values())
+            _carry_toolchain(self.project_root, staging)
+
+            def configure(packages: list[str], source: str) -> None:
+                tables = _maturin_tables(
+                    self.project_root, self.table, packages, source
+                )
+                _write_staged_pyproject(staging, built, tables)
+
+            packages = _shipped_packages(built)
+            if editable_tree is None:
+                configure(packages, ".")
+                yield staging
+                return
+            holding = self._package_directory(editable_tree)
+            if holding is None:
+                configure(packages, ".")
+            else:
+                # the wheel is a pointer at the tree, which holds the packages
+                configure([], str(holding.resolve()))
+            with self._compiling_into(editable_tree, holding):
+                yield staging
+
+    def _package_directory(self, tree: Path) -> Path | None:
+        """The directory of the mirror `tree` that python imports the package
+        holding the extension from, or `None` for a module of no package, which the
+        editable wheel holds itself."""
+        module = str(self.table["module-name"])
+        package = module.split(".", maxsplit=1)[0]
+        record = json.loads((tree / _editable.RECORD_NAME).read_text(encoding="utf-8"))
+        holding = [
+            tree / directory for directory in record["installs"].get(package, [])
+        ]
+        if "." not in module and (
+            not holding or self.table.get("extension-layout") == "top-level"
+        ):
+            return None
+        if not holding:
+            raise BuildError(
+                f"`[tool.maturin] module-name` is `{module}`, and the project installs "
+                f"no package `{package}` to hold it"
+            )
+        parent = module.rpartition(".")[0].replace(".", "/")
+        return next((path for path in holding if (path / parent).is_dir()), holding[0])
+
+    def _compiled(self, holding: Path) -> list[Path]:
+        """Each build of the extension module in `holding`, the directory of a tree
+        python imports its package from."""
+        return [
+            path
+            for directory in _extension_directories(self.table)
+            if (holding / directory).is_dir()
+            for path in sorted((holding / directory).iterdir())
+            if path.is_file()
+            and _is_extension_artifact(path.relative_to(holding).as_posix(), self.table)
+        ]
+
+    @contextmanager
+    def _compiling_into(
+        self, tree: Path, holding: Path | None
+    ) -> Generator[None, None, None]:
+        """Have the module compiled below `holding`, a directory of `tree`, or outside
+        the tree where there is none, with no other build of it there: neither one an earlier install compiled, nor one the
+        project keeps in its sources, which `by build` carried across.
+
+        A build that fails leaves the tree as it was, for the install that imports
+        from it. One that succeeds keeps the module an install for another python
+        compiled."""
+        earlier = {path: _File(path) for path in _recorded_compiled(tree)}
+
+        def built() -> set[Path]:
+            if holding is None:
+                return set()
+            # the package of a module `cffi` or `uniffi` binds holds python `maturin` writes
+            generated = holding / _extension_directories(self.table)[-1]
+            beside = generated.iterdir() if generated.is_dir() else ()
+            return {
+                *self._compiled(holding),
+                *(path for path in beside if path.is_file()),
+            }
+
+        before = {*earlier, *(self._compiled(holding) if holding is not None else ())}
+        with _restored_on_failure(tree, before):
+            for path in before:
+                path.unlink()
+            kept = built()
+            try:
+                yield
+            except BaseException:
+                for path in built() - kept:
+                    path.unlink()
+                raise
+            compiled = sorted(built() - kept)
+            for path, file in earlier.items():
+                if path not in compiled and _is_beside(path, compiled):
+                    file.restore()
+                    compiled.append(path)
+            record = tree / COMPILED_EXTENSION_RECORD
+            lines = [f"{path.relative_to(tree).as_posix()}\n" for path in compiled]
+            if lines:
+                record.write_text("".join(lines), encoding="utf-8")
+            elif record.is_file():
+                record.unlink()
+
+    def run(self, hook_name: str, staging: Path, out_directory: str) -> str:
+        return _delegate(
+            _maturin(), hook_name, staging, out_directory, self.settings or None
+        )
+
+    def verify(self, wheel: Path, staging: Path) -> None:
+        """Refuse a `wheel` that is not the one `staging` was laid out for: tagged
+        for another python than it was lowered for, or without one of its files."""
+        python, abi, _ = wheel.name.rpartition(".")[0].split("-")[-3:]
+        if (python, abi) != self.tag[:2]:
+            raise BuildError(
+                f"`maturin` said the wheel would be tagged `{'-'.join(self.tag)}`, and "
+                f"built `{wheel.name}`, which the project was not lowered for"
+            )
+        with zipfile.ZipFile(wheel) as archive:
+            held = set(archive.namelist())
+        tables = _parse_toml((staging / "pyproject.toml").read_bytes())
+        for package in tables["tool"]["maturin"]["python-packages"]:
+            for path in sorted((staging / package).rglob("*")):
+                name = path.relative_to(staging).as_posix()
+                if path.is_file() and name not in held:
+                    raise BuildError(
+                        f"`maturin` left `{name}` out of the wheel: it leaves out what an "
+                        "`.ignore` file names, and any file named as a build of the "
+                        "extension is"
+                    )
+
+    def tagged(self, wheel: Path) -> str:
+        if self.retags and self.lowered_for is not None:
+            return _retag(wheel, self.lowered_for)
+        return wheel.name
+
+
+def _packager(
+    project_root: Path,
+    config_settings: Mapping[str, Any] | None,
+    editable: bool = False,
+) -> _UvBuildPackager | _MaturinPackager:
+    """What packages the project: `maturin` for one with a `[tool.maturin]` table,
+    and `uv_build` for any other."""
+    target = _target_version(config_settings)
+    table = _maturin_table(_read_document(project_root))
+    if table is None:
+        return _UvBuildPackager(target)
+    return _MaturinPackager(project_root, table, target, config_settings, editable)
+
+
+def _uv_build() -> Any:
+    try:
+        import uv_build
+    except ImportError as error:  # pragma: no cover - only without build isolation
+        raise _missing_backend(UV_BUILD_REQUIREMENT) from error
+    return uv_build
+
+
+def _maturin() -> Any:
+    try:
+        import maturin
+    except ImportError as error:  # pragma: no cover - only without build isolation
+        raise _missing_backend(MATURIN_REQUIREMENT) from error
+    return maturin
+
+
+def _missing_backend(requirement: str) -> BuildError:
+    return BuildError(
+        f"packaging a basedpython project needs `{requirement}`, which "
+        "is normally installed into the build environment automatically. it is "
+        "missing, which usually means the build was run with isolation disabled"
+    )
+
+
 def _delegate(
+    backend: Any,
     hook_name: str,
     staging: Path,
     out_directory: str,
     config_settings: Mapping[str, Any] | None,
 ) -> str:
-    try:
-        import uv_build
-    except ImportError as error:  # pragma: no cover - only without build isolation
-        raise BuildError(
-            f"packaging a basedpython project needs `{UV_BUILD_REQUIREMENT}`, which "
-            "is normally installed into the build environment automatically. it is "
-            "missing, which usually means the build was run with isolation disabled"
-        ) from error
-
-    hook = getattr(uv_build, hook_name)
-    # the settings are this backend's, not the one it delegates to: `uv_build`
-    # supports none of its own and warns about every one it is handed
-    config_settings = None
+    hook = getattr(backend, hook_name)
     out = os.path.abspath(out_directory)
     Path(out).mkdir(parents=True, exist_ok=True)
     previous = Path.cwd()
@@ -810,11 +1148,313 @@ def _scripts_on_path() -> Generator[None, None, None]:
         os.environ["PATH"] = previous
 
 
-def _requirements() -> list[str]:
-    requirements = [UV_BUILD_REQUIREMENT]
-    if sys.version_info < (3, 11):
-        requirements.append("tomli>=2")
+def _packaging_requirements(project_root: Path) -> list[str]:
+    """What packaging the project into a wheel needs installed."""
+    table = _maturin_table(_read_document(project_root))
+    if table is None:
+        return [UV_BUILD_REQUIREMENT]
+    requirements = [MATURIN_REQUIREMENT, *_rust_requirement()]
+    if table.get("bindings") == "cffi":
+        requirements.append("cffi")
     return requirements
+
+
+def _rust_requirement() -> list[str]:
+    """What `maturin` installs a rust toolchain with where there is none, asked for
+    as `maturin`'s own `get_requires_for_build_wheel` does."""
+    declined = os.environ.get("MATURIN_NO_INSTALL_RUST", "").strip().lower()
+    if declined not in {"", "0", "false", "no", "off"} or shutil.which("cargo"):
+        return []
+    return ["puccinialin"]
+
+
+# ── a rust extension ─────────────────────────────────────────────────────────
+
+# the keys of `[tool.maturin]` that say which python files a wheel holds, which
+# is `by build`'s to say
+_CONTENTS_KEYS = ("exclude", "include", "python-packages")
+
+# the keys that have `maturin` run a command of the project, which it does where it is
+# run, a directory holding none of the project's own files
+_PROFILING_KEYS = ("pgo-command", "pgo-dependency-group")
+
+
+def _maturin_table(document: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The `[tool.maturin]` table of a project with a rust extension."""
+    table = document.get("tool", {}).get("maturin")
+    if table is None:
+        return None
+    if "module-name" not in table:
+        raise BuildError(
+            "`[tool.maturin]` has no `module-name` — name the module the crate "
+            'compiles to, as in `module-name = "package._native"`'
+        )
+    for key in _CONTENTS_KEYS:
+        if key in table:
+            raise BuildError(
+                f"`[tool.maturin] {key}` has no effect on a basedpython project: a wheel "
+                "holds what `by build` lays out, which `include` and `exclude` of "
+                "`[tool.basedpython.build]` choose"
+            )
+    for key in _PROFILING_KEYS:
+        if key in table:
+            raise BuildError(
+                f"`[tool.maturin] {key}` is not supported: a basedpython project can't be "
+                "built with profile-guided optimization"
+            )
+    return dict(table)
+
+
+def _maturin_tables(
+    project_root: Path, table: Mapping[str, Any], packages: list[str], source: str
+) -> dict[str, Any]:
+    """The tables of a staged `pyproject.toml` that have `maturin` package it: the
+    project's own `table`, reading `packages` from the directory `source`.
+
+    `maturin` runs in the staged tree, so each path of the table is made absolute."""
+    settled = dict(table)
+    settled["manifest-path"] = str(_crate_manifest(project_root, table))
+    settled["python-source"] = source
+    settled["python-packages"] = packages
+    if "config" in table:
+        # an entry is a file, or a `key = value` of its own
+        settled["config"] = [
+            str(project_root / entry) if (project_root / entry).is_file() else entry
+            for entry in table["config"]
+        ]
+    data = table.get("data", f"{table['module-name']}.data")
+    if "data" in table or (project_root / data).is_dir():
+        settled["data"] = str(project_root / data)
+    sbom = table.get("sbom")
+    if isinstance(sbom, dict) and "include" in sbom:
+        settled["sbom"] = {
+            **sbom,
+            "include": [str(project_root / path) for path in sbom["include"]],
+        }
+    return {
+        "build-system": {
+            "requires": [MATURIN_REQUIREMENT],
+            "build-backend": "maturin",
+        },
+        "tool": {"maturin": settled},
+    }
+
+
+def _carry_toolchain(project_root: Path, staging: Path) -> None:
+    """Have rustup choose the toolchain in `staging` that it does in the project."""
+    for directory in (project_root, *project_root.parents):
+        for name in ("rust-toolchain", "rust-toolchain.toml"):
+            if (directory / name).is_file():
+                shutil.copyfile(directory / name, staging / name)
+                return
+
+
+def _crate_manifest(project_root: Path, table: Mapping[str, Any]) -> Path:
+    """The `Cargo.toml` of the extension: the one `manifest-path` names, or the one
+    `maturin` looks for where there is none, which is in `rust/` first for a project
+    whose packages are in a directory of their own."""
+    if "manifest-path" in table:
+        candidates = [project_root / table["manifest-path"]]
+    else:
+        candidates = [
+            project_root / "Cargo.toml",
+            project_root / "rust" / "Cargo.toml",
+        ]
+        if "python-source" in table or any(project_root.glob("src/*/__init__.*")):
+            candidates.reverse()
+    for candidate in candidates:
+        if candidate.is_file():
+            return _normal(candidate)
+    raise BuildError(
+        f"there is no `{candidates[0]}` to compile the extension from — "
+        "`[tool.maturin] manifest-path` names the crate's `Cargo.toml`"
+    )
+
+
+def _normal(path: Path) -> Path:
+    """`path` without its `..`, and with its symbolic links as they are written."""
+    return Path(os.path.normpath(path))
+
+
+def _extension_directories(table: Mapping[str, Any]) -> list[str]:
+    """The directories a build of the extension module is kept in, relative to where
+    packages are, `/`-separated: the package a dotted `module-name` names, and for a
+    bare one, the package of its name, or beside the packages. A module `cffi` or
+    `uniffi` binds is kept in a package of its own name there."""
+    module = str(table["module-name"])
+    package, _, name = module.rpartition(".")
+    if package:
+        parent = package.replace(".", "/")
+        return [parent, f"{parent}/{name}"]
+    return [name, ".", f"{name}/{name}"]
+
+
+def _is_extension_artifact(path: str, table: Mapping[str, Any]) -> bool:
+    """Whether `path`, relative to where packages are, is a build of the extension
+    module, or its debug information: what `maturin develop` leaves in a source tree,
+    by the names `maturin` leaves out of a wheel."""
+    name = str(table["module-name"]).rpartition(".")[2]
+    parts = PurePosixPath(path)
+    bundle = next((part for part in parts.parts if part.endswith(".dSYM")), None)
+    if bundle is not None:
+        parts = PurePosixPath(*parts.parts[: parts.parts.index(bundle) + 1])
+        file = bundle[: -len(".dSYM")]
+    else:
+        file = parts.name
+        if not file.endswith(
+            (".so", ".pyd", ".dll", ".dylib", ".dll.lib", ".dll.a", ".pdb", ".dwp")
+        ):
+            return False
+    if parts.parent.as_posix() not in _extension_directories(table):
+        return False
+    return any(
+        stem == name or stem.startswith((f"{name}.", f"{name}_d."))
+        for stem in (file, file[len("lib") :] if file.startswith("lib") else file)
+    )
+
+
+def _recorded_compiled(tree: Path) -> list[Path]:
+    """The files of the build `tree` an editable install compiled an extension into."""
+    record = tree / COMPILED_EXTENSION_RECORD
+    if not record.is_file():
+        return []
+    lines = record.read_text(encoding="utf-8").splitlines()
+    return [tree / line for line in lines if (tree / line).is_file()]
+
+
+class _File:
+    """A file as it is now, to put back."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.contents = path.read_bytes()
+        self.mode = path.stat().st_mode
+
+    def restore(self) -> None:
+        self.path.write_bytes(self.contents)
+        self.path.chmod(self.mode)
+
+
+@contextmanager
+def _restored_on_failure(
+    tree: Path, compiled: Iterable[Path]
+) -> Generator[None, None, None]:
+    """Put `compiled`, files of the build `tree`, back as they are now, and the record
+    of them, if what is done meanwhile fails: an install imports from the tree."""
+    record = tree / COMPILED_EXTENSION_RECORD
+    files = [_File(path) for path in {*compiled, record} if path.is_file()]
+    try:
+        yield
+    except BaseException:
+        for file in files:
+            file.restore()
+        raise
+
+
+def _discard_compiled(tree: Path) -> None:
+    for path in _recorded_compiled(tree):
+        path.unlink()
+    if (tree / COMPILED_EXTENSION_RECORD).is_file():
+        (tree / COMPILED_EXTENSION_RECORD).unlink()
+
+
+def _is_beside(path: Path, compiled: Sequence[Path]) -> bool:
+    """Whether `path` is a build of the module `compiled` is, for another python than
+    it, which goes on importing `path` with `compiled` beside it."""
+
+    def described(file: Path) -> tuple[Path, str, str]:
+        # `_native.cpython-314-darwin.so` is for one python, where `_native.abi3.so`,
+        # `_native.so` and `_native.pyd` are for each that can load them
+        module, *tags, _ = file.name.split(".")
+        return file.parent, module, "abi3" if not tags else tags[0]
+
+    def is_free_threaded(tag: str) -> bool:
+        return re.match(r"(cpython-|cp)\d+t\b", tag) is not None
+
+    modules = {".so", ".pyd"}
+    built = [described(file) for file in compiled if file.suffix in modules]
+    if path.suffix not in modules or not built:
+        return False
+    directory, module, tag = described(path)
+    return all(
+        (directory, module) == (other_directory, other_module)
+        and tag != other
+        # no free-threaded python loads an `abi3` module, and any other prefers its own
+        # to one, so it would import what the crate no longer compiles
+        and (
+            "abi3" not in (tag, other)
+            or is_free_threaded(tag)
+            or is_free_threaded(other)
+        )
+        for other_directory, other_module, other in built
+    )
+
+
+def _prebuilt_extensions(table: Mapping[str, Any], built: Staged) -> dict[str, str]:
+    """Each build of the extension module the project keeps in its sources, by its
+    path in the staged tree, with its path in the project.
+
+    It was compiled on one machine for one python, so nothing built from the project
+    holds it."""
+    return {
+        destination: source
+        for destination, source in built.laid_out.items()
+        if _is_extension_artifact(destination, table)
+    }
+
+
+def _say_left_out(prebuilt: Iterable[str]) -> None:
+    for source in sorted(prebuilt):
+        print(
+            f"leaving out `{source}`: the extension is compiled from its crate",
+            file=sys.stderr,
+        )
+
+
+def _check_crate_is_carried(
+    project_root: Path, table: Mapping[str, Any], sources: Sequence[str]
+) -> None:
+    """Refuse a source distribution of `sources` without the crate of the extension, a
+    crate that one takes by path, or a file configuring the build.
+
+    Cargo needs each of them whatever else is so. It can need more, such as a workspace
+    the crate is in, which building a wheel from the source distribution tells."""
+    carried = {source.replace("\\", "/") for source in sources}
+
+    def require(path: Path) -> None:
+        if project_root not in path.parents:
+            raise BuildError(
+                f"the extension is compiled from `{path}`, which is outside the "
+                "project, so a source distribution can't hold it"
+            )
+        name = path.relative_to(project_root).as_posix()
+        if name not in carried:
+            raise BuildError(
+                f"the extension is compiled from `{name}`, which the source distribution "
+                "would not hold: it is missing, or is left out by an `exclude` setting or "
+                "for being in a directory that is never a source, as one named `target` or "
+                "`env`, or a hidden one, is"
+            )
+
+    for entry in table.get("config", []):
+        if (project_root / entry).is_file():
+            require(_normal(project_root / entry))
+    pending = [_crate_manifest(project_root, table)]
+    seen: set[Path] = set()
+    while pending:
+        manifest = pending.pop()
+        if manifest in seen:
+            continue
+        seen.add(manifest)
+        require(manifest)
+        crate = _parse_toml(manifest.read_bytes())
+        pending += [
+            _normal(manifest.parent / dependency["path"] / "Cargo.toml")
+            for platform in (crate, *crate.get("target", {}).values())
+            for kind in ("dependencies", "build-dependencies")
+            for dependency in platform.get(kind, {}).values()
+            if isinstance(dependency, dict) and "path" in dependency
+        ]
 
 
 # ── the project's own metadata ───────────────────────────────────────────────
@@ -848,6 +1488,14 @@ def _requirement_name(requirement: str) -> str:
     return _normalized_name(name)
 
 
+def _read_document(project_root: Path) -> dict[str, Any]:
+    """The project's `pyproject.toml`."""
+    pyproject = project_root / "pyproject.toml"
+    if not pyproject.is_file():
+        raise BuildError("a basedpython project needs a `pyproject.toml`")
+    return _parse_toml(pyproject.read_bytes())
+
+
 def _read_project_metadata(project_root: Path) -> dict[str, Any]:
     """The `[project]` table, with anything dynamic settled.
 
@@ -857,11 +1505,7 @@ def _read_project_metadata(project_root: Path) -> dict[str, Any]:
     version actually lives — a `.by` module — is not something it can read. So it
     is resolved here, from the python that module was transpiled into.
     """
-    pyproject = project_root / "pyproject.toml"
-    if not pyproject.is_file():
-        raise BuildError("a basedpython project needs a `pyproject.toml`")
-
-    document = _parse_toml(pyproject.read_bytes())
+    document = _read_document(project_root)
     metadata = dict(document.get("project", {}))
     if not metadata:
         raise BuildError("`pyproject.toml` has no `[project]` table to build from")

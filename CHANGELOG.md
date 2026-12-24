@@ -109,6 +109,9 @@ and not on pypi. uv and pip pass over it unless a pre-release is asked for, as t
 
 ### transpiling and building
 
+- a project with a `[tool.maturin]` table has its
+    [rust extension](https://kotlinisland.github.io/basedpython/packaging/#a-rust-extension) compiled
+    by `uv build`, into a wheel for the platform and python it was built with
 - a cast that checks nothing is lowered to its value, where it was a call of `typing.cast`
 - `uv build` of a src-layout project that has a `.DS_Store` or a `.gitignore` both beside `src/` and
     in it no longer fails

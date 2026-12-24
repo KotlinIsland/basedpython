@@ -108,8 +108,26 @@ pub(crate) fn cmd_build_wheels(
     // older one and no one is told
     let staging = tempfile::TempDir::new().context("failed to create temp directory")?;
 
+    let compiles = compiles_an_extension(&cwd)?;
     run_uv(&uv, &cwd, &["build", "--sdist"], staging.path(), &settled)?;
     for version in &versions {
+        if compiles {
+            // an extension is compiled for the interpreter that runs the build, which is what
+            // the wheel is tagged and lowered for. an `abi3` one serves every later python too,
+            // so one wheel can cover several versions
+            if !serving(&artifacts(staging.path())?, version) {
+                run_uv(
+                    &uv,
+                    &cwd,
+                    // a free-threaded python the project's environment has is not what
+                    // `version` asks a wheel for
+                    &["build", "--wheel", "--python", &format!("{version}+gil")],
+                    staging.path(),
+                    &settled,
+                )?;
+            }
+            continue;
+        }
         run_uv(
             &uv,
             &cwd,
@@ -171,15 +189,77 @@ fn is_artifact(path: &Path) -> bool {
     name.ends_with(".whl") || name.ends_with(".tar.gz")
 }
 
-/// Check that what was built is a release rather than a pile of wheels.
-fn verify(staging: &Path, versions: &[String]) -> anyhow::Result<Vec<PathBuf>> {
-    let mut artifacts: Vec<PathBuf> = fs::read_dir(staging)
-        .with_context(|| format!("could not read {}", staging.display()))?
+/// what `directory` holds of a release, in order
+fn artifacts(directory: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut artifacts: Vec<PathBuf> = fs::read_dir(directory)
+        .with_context(|| format!("could not read {}", directory.display()))?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.is_file() && is_artifact(path))
         .collect();
     artifacts.sort();
+    Ok(artifacts)
+}
+
+/// whether the project at `cwd` has a rust extension, which the packaging backend compiles as it
+/// builds each wheel: a `[tool.maturin]` table, as `python/basedpython/build.py` reads it
+fn compiles_an_extension(cwd: &Path) -> anyhow::Result<bool> {
+    let path = cwd.join("pyproject.toml");
+    let contents =
+        fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
+    let pyproject: toml_edit::DocumentMut = contents
+        .parse()
+        .with_context(|| format!("could not parse {}", path.display()))?;
+    Ok(pyproject
+        .get("tool")
+        .and_then(|tool| tool.get("maturin"))
+        .is_some())
+}
+
+/// whether one of `artifacts` is a wheel python `version` installs in preference to one lowered
+/// for an earlier python: one built for it, one compiled against the stable abi of an earlier one,
+/// or one of an extension that calls into no python, which is for every version alike
+fn serving(artifacts: &[PathBuf], version: &str) -> bool {
+    let Ok(wanted) = version.parse::<AstPythonVersion>() else {
+        return false;
+    };
+    artifacts.iter().any(|artifact| {
+        let Some(stem) = artifact
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|name| name.strip_suffix(".whl"))
+        else {
+            return false;
+        };
+        let mut fields = stem.rsplit('-');
+        let (Some(platform), Some(abi), Some(python)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        if python == "py3" {
+            return platform != "any";
+        }
+        let Some(built) = python
+            .strip_prefix("cp3")
+            .or_else(|| python.strip_prefix("py3"))
+            .and_then(|minor| minor.parse().ok())
+            .map(|minor| AstPythonVersion { major: 3, minor })
+        else {
+            return false;
+        };
+        match abi {
+            "none" => built == wanted,
+            // a free-threaded python has an abi of its own, `cp314t`, which no other python loads
+            _ if abi == python => built == wanted,
+            _ => abi.split('.').any(|abi| abi == "abi3") && built <= wanted,
+        }
+    })
+}
+
+/// Check that what was built is a release rather than a pile of wheels.
+fn verify(staging: &Path, versions: &[String]) -> anyhow::Result<Vec<PathBuf>> {
+    let artifacts = artifacts(staging)?;
 
     let names: BTreeSet<String> = artifacts
         .iter()
@@ -200,8 +280,7 @@ fn verify(staging: &Path, versions: &[String]) -> anyhow::Result<Vec<PathBuf>> {
     }
 
     for version in versions {
-        let tag = format!("-py{}-", version.replace('.', ""));
-        if !names.iter().any(|name| name.contains(&tag)) {
+        if !serving(&artifacts, version) {
             anyhow::bail!(
                 "nothing was built for python {version}, so an interpreter of that \
                  version would fall back to an older wheel without being told"
@@ -439,6 +518,23 @@ mod tests {
         let error =
             verify(directory.path(), &["3.9".to_owned(), "3.13".to_owned()]).expect_err("refused");
         assert!(error.to_string().contains("python 3.13"), "{error}");
+    }
+
+    /// a wheel of a compiled extension is tagged for the interpreter it was compiled for, and one
+    /// compiled against the stable abi serves that python and every later one
+    #[test]
+    fn a_compiled_wheel_serves_the_pythons_it_is_tagged_for() {
+        let wheels = |tag: &str| vec![PathBuf::from(format!("thing-1.0-{tag}.whl"))];
+        let exact = wheels("cp313-cp313-macosx_11_0_arm64");
+        assert!(serving(&exact, "3.13"));
+        assert!(!serving(&exact, "3.14"));
+        let stable = wheels("cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64");
+        assert!(serving(&stable, "3.10"));
+        assert!(serving(&stable, "3.14"));
+        assert!(!serving(&stable, "3.9"));
+        assert!(!serving(&wheels("cp314-cp314t-macosx_11_0_arm64"), "3.14"));
+        assert!(serving(&wheels("py3-none-macosx_11_0_arm64"), "3.14"));
+        assert!(!serving(&wheels("py3-none-any"), "3.14"));
     }
 
     #[test]

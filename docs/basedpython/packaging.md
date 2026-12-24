@@ -245,6 +245,84 @@ from an earlier `uv build`, or a version no longer built — is refused, because
 `uv publish` takes the directory as it finds it and an untagged wheel outranks
 every wheel that is tagged. remove them and build again
 
+## a rust extension
+
+a package can hold a module written in rust. put the crate in the project, and name it in
+a [`[tool.maturin]`](https://www.maturin.rs/config) table:
+
+```toml
+[tool.maturin]
+manifest-path = "native/Cargo.toml"
+module-name = "app._native"
+```
+
+```text
+native/Cargo.toml
+native/src/lib.rs
+src/app/__init__.by
+src/app/_native.byi
+```
+
+`uv build` then compiles the crate with [maturin](https://www.maturin.rs), and the wheel
+holds the module beside the transpiled python. the build needs a rust toolchain. it uses
+the one on `PATH`, or installs one for the build where there is none
+
+the wheel is for the python and the platform it was built on:
+
+```text
+app-1.0-cp314-cp314-macosx_11_0_arm64.whl
+```
+
+the python in it is lowered for that python version. a crate built against python's stable
+abi gives a wheel for that version and every later one, such as `cp310-abi3`, so its
+python is lowered to the oldest version the project supports
+
+`by build --wheels` builds a wheel with each python version, or just one where a stable
+abi wheel covers them all. they are all for the platform it runs on. to build for other
+platforms, use a tool such as [cibuildwheel](https://cibuildwheel.pypa.io), which also makes
+the linux wheels pypi accepts: `uv build` on linux tags a wheel `linux_x86_64`, which pypi
+refuses
+
+the other keys of `[tool.maturin]` work as maturin documents them, apart from these:
+
+- `python-source` is ignored, as `by build` already knows where the packages are
+- `include`, `exclude` and `python-packages` are refused. use
+    [`[tool.basedpython.build]`](#choosing-what-goes-in) to choose what ships
+- `pgo-command` and `pgo-dependency-group` are refused, as profile-guided optimization isn't
+    supported
+- `module-name` is required
+
+a compiled `_native.abi3.so` left in the sources by `maturin develop` never ships. the
+source distribution holds the crate instead, and is refused if the crate, or another crate
+it depends on by path, is outside the project or excluded from it. a directory named `target`, `build`, `out` or `env` is
+never part of a project, so don't give a rust module one of those names in a directory of
+its own
+
+don't rely on a `.cargo/config.toml` in the project. cargo runs outside the project, so most
+of the file's settings don't apply, and a source distribution doesn't hold it. put them in
+`Cargo.toml` or `build.rs`, or in a file that `[tool.maturin] config` names:
+
+```toml
+[tool.maturin]
+config = ["native/release.toml"]
+```
+
+if the crate is at the root of the project, its `src/` holds rust, so tell `by` where the
+packages are:
+
+```toml
+[tool.ty.environment]
+root = ["."]
+```
+
+an editable install compiles the module into `build/`. `by build` refreshes the
+basedpython sources and leaves the module alone, so install the project again after
+changing the rust code
+
+`by run` runs the sources, and doesn't use the module in `build/`. to run a program that
+imports the module, keep a compiled copy of it in the package, such as
+`src/app/_native.abi3.so`
+
 ## dependencies lowering adds
 
 Building for an older python can put a name in the output that only

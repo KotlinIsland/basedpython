@@ -23995,6 +23995,169 @@ const PACKAGED: &str = "[build-system]\nrequires = [\"basedpython\"]\n\
                         build-backend = \"basedpython.build\"\n\n[project]\nname = \"s\"\n\
                         version = \"0\"\nrequires-python = \">=3.11\"\n";
 
+/// a project with a rust extension is packaged by `maturin`, which compiles the crate: the wheel is
+/// tagged for the interpreter, and holds the module compiled for it beside the transpiled python. a
+/// build of the module the project keeps in its sources is in neither the wheel nor the source
+/// distribution, which builds into the same wheel. an editable install compiles the module into the
+/// build it imports from, where a later `by build` leaves it, whatever the sources keep
+#[test]
+fn a_project_with_a_rust_extension_is_packaged_with_the_module_compiled() {
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    if !imports(&python, "maturin") {
+        return;
+    }
+    let ask = |python: &Path, expression: &str| {
+        let answer = without_user_configuration(&mut Command::new(python))
+            .args([
+                "-c",
+                &format!("import importlib.machinery, sys, sysconfig; print({expression})"),
+            ])
+            .output()
+            .expect("python runs");
+        output_text(&answer.stdout).trim().to_owned()
+    };
+    // pyo3 refuses the free-threaded build of python 3.13
+    if ask(
+        Path::new(&python),
+        "sys.version_info[:2] == (3, 13) and bool(sysconfig.get_config_var('Py_GIL_DISABLED'))",
+    ) == "True"
+    {
+        return;
+    }
+    let scratch = Scratch::new("by_cli_rust_extension");
+    let Some(install) = Packaging::new(&scratch.join("environment")) else {
+        return;
+    };
+    // the environment the backend runs in finds the `maturin` of the interpreter it was made from
+    fs::write(
+        install.site_packages.join("maturin_of_the_interpreter.pth"),
+        ask(Path::new(&python), "sysconfig.get_paths()['purelib']"),
+    )
+    .unwrap();
+    let command = format!("maturin{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(
+        Path::new(&ask(Path::new(&python), "sysconfig.get_path('scripts')")).join(&command),
+        install.python.with_file_name(&command),
+    )
+    .unwrap();
+    let suffix = ask(&install.python, "importlib.machinery.EXTENSION_SUFFIXES[0]");
+
+    let project = scratch.join("project");
+    let pyproject = format!(
+        "{PACKAGED}\n[tool.maturin]\nmanifest-path = \"native/Cargo.toml\"\n\
+         module-name = \"app._native\"\nprofile = \"dev\"\n\
+         config = ['build.target-dir = \"{}\"']\n",
+        // the project and the one its source distribution holds compile the dependencies once
+        scratch
+            .join("target")
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    );
+    let stale = [
+        format!("src/app/_native{suffix}"),
+        "src/app/_native.abi3.so".to_owned(),
+    ];
+    write_project(
+        &project,
+        &[
+            ("pyproject.toml", pyproject.as_str()),
+            (
+                "src/app/__init__.by",
+                "from ._native import ANSWER\n\ndef answer() -> int:\n    return ANSWER\n",
+            ),
+            ("src/app/_native.byi", "let ANSWER: int\n"),
+            ("src/other/__init__.by", "A: int = 1\n"),
+            (stale[0].as_str(), "stale"),
+            (stale[1].as_str(), "stale"),
+            (
+                "native/Cargo.toml",
+                "[package]\nname = \"native\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [lib]\nname = \"_native\"\ncrate-type = [\"cdylib\"]\n\n\
+                 [dependencies]\npyo3 = \"=0.29.3\"\n\n[workspace]\n",
+            ),
+            (
+                "native/src/lib.rs",
+                r#"use pyo3::prelude::*;
+
+#[pymodule]
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("ANSWER", 42)
+}
+"#,
+            ),
+        ],
+    );
+
+    let wheel = install.built(&project, "build_wheel");
+    assert!(
+        !wheel.to_str().unwrap().ends_with("-any.whl"),
+        "{}",
+        wheel.display()
+    );
+    let names = install.names(&wheel);
+    let module = format!("app/_native{suffix}");
+    for name in [
+        "app/__init__.by",
+        "app/__init__.py",
+        "app/by.typed",
+        "other/__init__.py",
+        module.as_str(),
+    ] {
+        assert!(names.contains(name), "{name}: {names:?}");
+    }
+    assert!(!names.contains("app/_native.abi3.so"), "{names:?}");
+    let program = "import app; print(app.answer())";
+    let unpacked = scratch.join("unpacked");
+    install.extract(&wheel, &unpacked);
+    assert_eq!(
+        install.run(&format!(
+            "import sys; sys.path.insert(0, {:?}); {program}",
+            unpacked.to_str().unwrap()
+        )),
+        "42\n"
+    );
+
+    let sdist = install.built(&project, "build_sdist");
+    let sources = install.names(&sdist);
+    assert!(sources.contains("s-0/native/src/lib.rs"), "{sources:?}");
+    for path in &stale {
+        assert!(!sources.contains(&format!("s-0/{path}")), "{sources:?}");
+    }
+    let rebuilt = scratch.join("rebuilt");
+    install.extract(&sdist, &rebuilt);
+    let again = install.built(&rebuilt.join("s-0"), "build_wheel");
+    assert_eq!(again.file_name(), wheel.file_name());
+    assert_eq!(install.names(&again), names);
+
+    install.install(&project, "build_editable");
+    assert_eq!(install.run(program), "42\n", "installed");
+    let build = || {
+        let built = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .arg("build")
+            .current_dir(&project)
+            .output()
+            .expect("failed to spawn by");
+        assert!(built.status.success(), "{built:?}");
+    };
+    build();
+    assert_eq!(install.run(program), "42\n", "built again");
+    for path in &stale {
+        fs::remove_file(project.join(path)).unwrap();
+    }
+    build();
+    assert_eq!(install.run(program), "42\n", "without the stale builds");
+
+    // a crate that no longer compiles leaves the install as it was
+    let library = project.join("native/src/lib.rs");
+    let source = fs::read_to_string(&library).unwrap();
+    fs::write(&library, format!("{source}\nnot rust\n")).unwrap();
+    let failed = install.build(&project, "build_editable", &scratch.join("failed"));
+    assert!(!failed.status.success(), "{failed:?}");
+    assert_eq!(install.run(program), "42\n", "after a failed install");
+}
+
 /// a basedpython source or stub an ignore file hides is no part of the project: the build carries
 /// none over, where a project depending on this one would read it, and neither the wheel nor the
 /// source distribution holds one, nor does what is rebuilt from that, away from the repository
@@ -28227,6 +28390,68 @@ fn a_release_hands_each_build_the_stamps_and_the_lowering() {
         handed.contains(r#"STAMPS={"#) && handed.contains("BUILT_AT"),
         "the stamps must not have been displaced:\n{handed}"
     );
+}
+
+/// each wheel of a project with a rust extension is built with the python it is for, and a version
+/// an earlier wheel serves, as one compiled against the stable abi does every later one, has none
+/// of its own
+#[cfg(unix)]
+#[test]
+fn a_release_of_a_rust_extension_builds_with_each_python_it_is_for() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (tag, expected) in [
+        ("cp3$minor-cp3$minor", ["3.12+gil", "3.13+gil"].as_slice()),
+        ("cp312-abi3", ["3.12+gil"].as_slice()),
+        ("py3-none", ["3.12+gil"].as_slice()),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\n\n\
+             [tool.maturin]\nmodule-name = \"demo._native\"\n\n\
+             [tool.basedpython.build]\nwheel-versions = [\"3.12\", \"3.13\"]\n",
+        )
+        .unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let uv = bin.join("uv");
+        // `uv build --sdist` or `uv build --wheel --python 3.X+gil`, writing what the backend would
+        // where `--out-dir` says
+        fs::write(
+            &uv,
+            format!(
+                "#!/bin/sh\n\
+                 kind=$2\n\
+                 while [ $# -gt 0 ]; do\n\
+                 case $1 in\n\
+                 --python) version=$2 ;;\n\
+                 --out-dir) out=$2 ;;\n\
+                 esac\n\
+                 shift\n\
+                 done\n\
+                 if [ $kind = --sdist ]; then : > \"$out/demo-0.1.0.tar.gz\"; exit; fi\n\
+                 echo $version >> \"$BY_TEST_REPORT\"\n\
+                 minor=${{version#3.}}; minor=${{minor%+gil}}\n\
+                 : > \"$out/demo-0.1.0-{tag}-macosx_11_0_arm64.whl\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+        let report = dir.path().join("handed.txt");
+        let output = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(["build", "--wheels"])
+            .current_dir(dir.path())
+            .env("PATH", &bin)
+            .env_remove("VIRTUAL_ENV")
+            .env("BY_TEST_REPORT", &report)
+            .output()
+            .expect("failed to spawn by");
+        assert!(output.status.success(), "{tag}: {output:?}");
+        let handed = fs::read_to_string(&report).unwrap();
+        assert_eq!(handed.lines().collect::<Vec<_>>(), expected, "{tag}");
+    }
 }
 
 /// the versions a release builds for are the user's configuration's to choose too: the ones it

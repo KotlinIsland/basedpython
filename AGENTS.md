@@ -114,7 +114,8 @@ PYTHON=$(which python3.13) CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_PROFILE_DEV_LTO=o
 CI pins it in a dedicated step, so it never sees this.
 
 The end-to-end tests of a `pytest` or `--coverage` run skip when `$PYTHON` cannot import `pytest`,
-pytest-xdist's `xdist` or `coverage`. Setting `BY_TEST_PYTHON_PROVIDES="pytest xdist coverage"`, the
+pytest-xdist's `xdist` or `coverage`, and the one that packages a rust extension when it cannot
+import `maturin`. Setting `BY_TEST_PYTHON_PROVIDES="pytest xdist coverage maturin"`, the
 modules the interpreter was given, makes them fail instead when it cannot import one. CI sets it.
 
 ### Fallback without nextest

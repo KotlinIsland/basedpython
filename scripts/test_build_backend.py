@@ -48,10 +48,12 @@ neither is tested here.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import sys
 import tomllib
+import zipfile
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -61,10 +63,22 @@ from typing import Any
 # tells the checker the same thing
 sys.path.insert(0, str(Path(__file__).parent.parent / "python"))
 
+import basedpython.build
+import pytest
 from basedpython.build import (
     BuildError,
     Staged,
+    _check_crate_is_carried,
+    _crate_manifest,
+    _discard_compiled,
+    _is_beside,
+    _is_extension_artifact,
+    _maturin_table,
+    _maturin_tables,
+    _MaturinPackager,
     _merged_dependencies,
+    _packaging_requirements,
+    _prebuilt_extensions,
     _python_tag,
     _read_project_metadata,
     _replace_tag,
@@ -73,6 +87,7 @@ from basedpython.build import (
     _retagged_name,
     _target_version,
     _toml,
+    _uv_build_tables,
     _write_staged_pyproject,
 )
 
@@ -295,7 +310,7 @@ def staged_pyproject(tmp_path: Path, pyproject: str, built: Staged) -> dict[str,
     previous = Path.cwd()
     os.chdir(root)
     try:
-        _write_staged_pyproject(staging, built)
+        _write_staged_pyproject(staging, built, _uv_build_tables(built))
     finally:
         os.chdir(previous)
     return tomllib.loads((staging / "pyproject.toml").read_text(encoding="utf-8"))
@@ -360,10 +375,8 @@ def staged_beside(
     previous = Path.cwd()
     os.chdir(root)
     try:
-        _write_staged_pyproject(
-            staging,
-            Staged(sources=sources, packages=["thing"], laid_out=laid_out),
-        )
+        built = Staged(sources=sources, packages=["thing"], laid_out=laid_out)
+        _write_staged_pyproject(staging, built, _uv_build_tables(built))
     finally:
         os.chdir(previous)
     carried = {
@@ -677,10 +690,402 @@ def test_a_record_that_does_not_mention_the_file_is_reported():
         _ = _rerecord(b"thing/__init__.py,sha256=AAA,0\n", "missing/WHEEL", b"")
 
 
+# ── a rust extension ─────────────────────────────────────────────────────────
+
+CRATE = '[package]\nname = "native"\nversion = "0.1.0"\n'
+
+EXTENSION: dict[str, Any] = {
+    "manifest-path": "native/Cargo.toml",
+    "module-name": "thing._native",
+}
+
+
+def test_a_project_with_a_rust_extension_needs_maturin(tmp_path: Path):
+    plain = write_project(tmp_path / "plain", PROJECT)
+    assert _packaging_requirements(plain)[0].startswith("uv_build")
+    extension = write_project(
+        tmp_path / "extension",
+        f'{PROJECT}[tool.maturin]\nmodule-name = "thing._native"\n',
+    )
+    requirements = _packaging_requirements(extension)
+    assert requirements[0].startswith("maturin")
+    assert not any(needed.startswith("uv_build") for needed in requirements)
+
+
+def test_the_paths_of_the_maturin_table_are_made_absolute(tmp_path: Path):
+    """`maturin` reads the table from the staged tree, which holds none of them."""
+    root = tmp_path.resolve()
+    crate = root / "native" / "Cargo.toml"
+    crate.parent.mkdir()
+    _ = crate.write_text(CRATE)
+    _ = (root / "release.toml").write_text("")
+    table = {
+        **EXTENSION,
+        "strip": True,
+        "data": "extra",
+        "sbom": {"include": ["a"]},
+        "config": ["release.toml", "build.jobs = 1"],
+    }
+    settled = _maturin_tables(root, table, ["other", "thing"], ".")["tool"]["maturin"]
+    assert settled == {
+        "manifest-path": str(crate),
+        "module-name": "thing._native",
+        "strip": True,
+        "python-source": ".",
+        "python-packages": ["other", "thing"],
+        "data": str(root / "extra"),
+        "config": [str(root / "release.toml"), "build.jobs = 1"],
+        "sbom": {"include": [str(root / "a")]},
+    }
+
+
+def test_a_maturin_table_that_chooses_what_ships_is_reported():
+    for key in ("include", "exclude", "python-packages"):
+        with reports(re.escape(f"`[tool.maturin] {key}`")):
+            _ = _maturin_table({"tool": {"maturin": {**EXTENSION, key: ["x"]}}})
+
+
+def test_a_maturin_table_that_profiles_is_reported():
+    for key in ("pgo-command", "pgo-dependency-group"):
+        with reports("profile-guided"):
+            _ = _maturin_table({"tool": {"maturin": {**EXTENSION, key: "bench"}}})
+
+
+def test_a_rust_extension_asks_for_what_compiles_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = write_project(
+        tmp_path,
+        f'{PROJECT}[tool.maturin]\nmodule-name = "thing._native"\nbindings = "cffi"\n',
+    )
+    monkeypatch.delenv("MATURIN_NO_INSTALL_RUST", raising=False)
+    monkeypatch.setattr("shutil.which", lambda _: None)
+    assert _packaging_requirements(root)[1:] == ["puccinialin", "cffi"]
+    monkeypatch.setenv("MATURIN_NO_INSTALL_RUST", "1")
+    assert _packaging_requirements(root)[1:] == ["cffi"]
+
+
+def test_the_crate_is_looked_for_where_maturin_does(tmp_path: Path):
+    root = tmp_path.resolve()
+    with reports("Cargo.toml` to compile the extension from"):
+        _ = _crate_manifest(root, {})
+    (root / "rust").mkdir()
+    (root / "rust" / "Cargo.toml").touch()
+    assert _crate_manifest(root, {}) == root / "rust" / "Cargo.toml"
+    (root / "Cargo.toml").touch()
+    assert _crate_manifest(root, {}) == root / "Cargo.toml"
+    (root / "src" / "thing").mkdir(parents=True)
+    (root / "src" / "thing" / "__init__.by").touch()
+    assert _crate_manifest(root, {}) == root / "rust" / "Cargo.toml"
+
+
+def test_the_module_of_another_python_is_kept_beside_the_one_compiled():
+    tree = Path("tree")
+    this = tree / "_native.cpython-314-darwin.so"
+    assert _is_beside(tree / "_native.cpython-313-darwin.so", [this])
+    assert _is_beside(tree / "_native.cp313-win_amd64.pyd", [this])
+    for other in (
+        # the same python would import one of the two
+        "_native.cpython-314-darwin.so",
+        "_native.abi3.so",
+        "_native.so",
+        # the module was renamed, or moved
+        "_other.cpython-313-darwin.so",
+        "sub/_native.cpython-313-darwin.so",
+    ):
+        assert not _is_beside(tree / other, [this]), other
+    stable = tree / "_native.abi3.so"
+    assert not _is_beside(this, [stable])
+    # a free-threaded python loads no `abi3` module
+    threaded = tree / "_native.cpython-314t-darwin.so"
+    assert _is_beside(threaded, [stable])
+    assert _is_beside(stable, [threaded])
+
+
+@pytest.fixture
+def tree(tmp_path: Path) -> Path:
+    """A build tree an install compiled `thing._native` into."""
+    tree = tmp_path / "build"
+    package = tree / "src" / "thing"
+    package.mkdir(parents=True)
+    _ = (package / "__init__.py").write_text("")
+    _ = (package / "_native.cpython-313-darwin.so").write_text("3.13")
+    record = {"installs": {"thing": ["src"]}}
+    _ = (tree / "_by_build.json").write_text(json.dumps(record))
+    _ = (tree / ".by-extension").write_text("src/thing/_native.cpython-313-darwin.so\n")
+    return tree
+
+
+def compile_into(
+    tree: Path, monkeypatch: pytest.MonkeyPatch, module: str, *files: str
+) -> None:
+    """Compile `module` into `tree` as an install does, writing `files` of `src`."""
+    tag = "cp314-cp314-macosx_11_0_arm64"
+    monkeypatch.setitem(sys.modules, "maturin", StandInMaturin(tag))
+    root = write_project(tree.parent / module, PROJECT)
+    (root / "Cargo.toml").touch()
+    packager = _MaturinPackager(root, {"module-name": module}, None, None, True)
+    # python before 3.14 imports from the tree too
+    assert packager.lowered_for is None
+    holding = packager._package_directory(tree)
+    assert (holding is None) == ("." not in module)
+    with packager._compiling_into(tree, holding):
+        for file in files:
+            path = tree / "src" / file
+            path.parent.mkdir(exist_ok=True)
+            _ = path.write_text("3.14")
+        if not files:
+            _ = (tree / "src" / "thing" / "_native.cpython-314-darwin.so").touch()
+            raise KeyError
+
+
+def compiled_files(tree: Path) -> list[str]:
+    """What `tree` holds beside the package, which has to be what it records."""
+    held = {
+        path.relative_to(tree).as_posix()
+        for path in (tree / "src").rglob("*")
+        if path.is_file() and path != tree / "src" / "thing" / "__init__.py"
+    }
+    record = tree / ".by-extension"
+    assert held == set(record.read_text().splitlines() if record.is_file() else [])
+    return sorted(name[len("src/thing/") :] for name in held)
+
+
+def test_a_tree_holds_the_module_each_install_compiled(
+    tree: Path, monkeypatch: pytest.MonkeyPatch
+):
+    earlier = "_native.cpython-313-darwin.so"
+    with contextlib.suppress(KeyError):
+        compile_into(tree, monkeypatch, "thing._native")
+    assert compiled_files(tree) == [earlier]
+    compile_into(
+        tree, monkeypatch, "thing._native", "thing/_native.cpython-314-darwin.so"
+    )
+    assert compiled_files(tree) == [earlier, "_native.cpython-314-darwin.so"]
+    # renamed, to one `cffi` binds, and back
+    files = ("thing/_core/__init__.py", "thing/_core/lib_core.so")
+    compile_into(tree, monkeypatch, "thing._core", *files)
+    assert compiled_files(tree) == ["_core/__init__.py", "_core/lib_core.so"]
+    compile_into(tree, monkeypatch, "thing._native", "thing/_native.abi3.so")
+    assert compiled_files(tree) == ["_native.abi3.so"]
+    # a module of no package is in the editable wheel
+    compile_into(tree, monkeypatch, "_native", "../_native.so")
+    assert compiled_files(tree) == []
+
+
+def test_a_tree_holds_no_module_of_an_extension_the_project_dropped(tree: Path):
+    _discard_compiled(tree)
+    assert compiled_files(tree) == []
+
+
+class StandInMaturin:
+    """A `maturin` that tags each wheel `tag`, but `built_tag` the ones it builds."""
+
+    def __init__(self, tag: str, built_tag: str | None = None) -> None:
+        self.tag = tag
+        self.built_tag = built_tag or tag
+        self.settings: list[Any] = []
+        self.toolchains: list[bool] = []
+
+    def prepare_metadata_for_build_wheel(self, out: str, settings: Any) -> str:
+        self.settings.append(settings)
+        self.toolchains.append(Path("rust-toolchain.toml").is_file())
+        info = Path(out) / "thing-1.0.0.dist-info"
+        info.mkdir()
+        _ = (info / "WHEEL").write_text(f"Wheel-Version: 1.0\nTag: {self.tag}\n")
+        return info.name
+
+    def build_wheel(self, out: str, settings: Any) -> str:
+        self.settings.append(settings)
+        wheel = Path(out) / f"thing-1.0.0-{self.built_tag}.whl"
+        with zipfile.ZipFile(wheel, "w") as archive:
+            for path in sorted(Path("thing").rglob("*")):
+                if path.name != "dropped.txt":
+                    archive.write(path)
+        return wheel.name
+
+
+@pytest.fixture
+def extension_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A project with an extension, whose build lays out a package holding a build of
+    it, and records the python it was asked to lower for."""
+    root = write_project(
+        tmp_path / "project",
+        f'{PROJECT}[tool.maturin]\nmodule-name = "thing._native"\n',
+    )
+    _ = (root / "Cargo.toml").write_text(CRATE)
+    _ = (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "stable"\n')
+
+    def stage(staging: Path, python_version: str | None = None) -> Staged:
+        package = staging / "thing"
+        package.mkdir(parents=True)
+        _ = (package / "__init__.py").write_text(f"LOWERED = {python_version!r}\n")
+        _ = (package / "_native.abi3.so").write_text("stale")
+        laid_out = {"thing/_native.abi3.so": "src/thing/_native.abi3.so"}
+        return Staged(sources=[], packages=["thing"], laid_out=laid_out)
+
+    monkeypatch.setattr(basedpython.build, "_stage", stage)
+    monkeypatch.chdir(root)
+    return root
+
+
+def built_wheel(
+    maturin: StandInMaturin,
+    out: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    **settings: str,
+) -> tuple[str, dict[str, str]]:
+    monkeypatch.setitem(sys.modules, "maturin", maturin)
+    out.mkdir(exist_ok=True)
+    options = {name.replace("_", "-"): value for name, value in settings.items()}
+    name = basedpython.build.build_wheel(str(out), options)
+    with zipfile.ZipFile(out / name) as archive:
+        contents = {entry: archive.read(entry).decode() for entry in archive.namelist()}
+    return name, contents
+
+
+@pytest.mark.usefixtures("extension_project")
+def test_an_extension_is_lowered_for_the_python_its_wheel_is_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    out = tmp_path / "out"
+    for tag, version in (
+        ("cp313-cp313-macosx_11_0_arm64", "3.13"),
+        ("cp314-cp314t-macosx_11_0_arm64", "3.14"),
+        ("cp310-abi3-macosx_11_0_arm64", None),
+        ("py3-none-macosx_11_0_arm64", None),
+    ):
+        maturin = StandInMaturin(tag)
+        name, contents = built_wheel(maturin, out, monkeypatch, build_args="--locked")
+        assert name == f"thing-1.0.0-{tag}.whl"
+        # the build of the extension in the sources is left out
+        assert contents == {"thing/__init__.py": f"LOWERED = {version!r}\n"}
+        assert maturin.settings == [{"build-args": "--locked"}] * 2
+        assert maturin.toolchains == [True]
+
+
+@pytest.mark.usefixtures("extension_project")
+def test_an_extension_is_not_built_for_a_python_it_was_not_compiled_for(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    table = {"module-name": "thing._native"}
+    for tag, refused in (
+        ("cp313-cp313-macosx_11_0_arm64", "run the build with the python"),
+        ("cp310-abi3-macosx_11_0_arm64", "leave `python-version` out"),
+    ):
+        monkeypatch.setitem(sys.modules, "maturin", StandInMaturin(tag))
+        with reports(refused):
+            _ = _MaturinPackager(Path.cwd(), table, "3.12", {"python-version": "3.12"})
+    maturin = StandInMaturin("cp313-cp313-macosx_11_0_arm64")
+    monkeypatch.setitem(sys.modules, "maturin", maturin)
+    packager = _MaturinPackager(Path.cwd(), table, "3.13", {"python-version": "3.13"})
+    assert packager.lowered_for == "3.13"
+    # the setting is this backend's own
+    assert maturin.settings == [None]
+
+
+def test_a_wheel_other_than_the_one_laid_out_is_refused(
+    tmp_path: Path, extension_project: Path, monkeypatch: pytest.MonkeyPatch
+):
+    out = tmp_path / "out"
+    tag = "cp313-cp313-macosx_11_0_arm64"
+    with reports("was not lowered for"):
+        other = StandInMaturin(tag, "cp314-cp314-macosx_11_0_arm64")
+        _ = built_wheel(other, out, monkeypatch)
+    assert list(out.iterdir()) == []
+
+    stage = basedpython.build._stage
+
+    def stage_with_a_file_dropped(staging: Path, version: str | None = None) -> Staged:
+        built = stage(staging, version)
+        (staging / "thing" / "dropped.txt").touch()
+        return built
+
+    monkeypatch.setattr(basedpython.build, "_stage", stage_with_a_file_dropped)
+    with reports("left `thing/dropped.txt` out"):
+        _ = built_wheel(StandInMaturin(tag), out, monkeypatch)
+    assert list(out.iterdir()) == []
+
+
+def test_a_maturin_table_without_a_module_name_is_reported():
+    with reports("no `module-name`"):
+        _ = _maturin_table({"tool": {"maturin": {"bindings": "pyo3"}}})
+
+
+def test_a_build_of_the_extension_is_told_by_its_name_and_place():
+    for path in (
+        "thing/_native.so",
+        "thing/_native.abi3.so",
+        "thing/_native.cpython-314-darwin.so",
+        "thing/_native.cp314-win_amd64.pyd",
+        "thing/_native.pdb",
+        "thing/lib_native.dylib",
+        "thing/_native.abi3.so.dSYM/Contents/Info.plist",
+    ):
+        assert _is_extension_artifact(path, EXTENSION), path
+    for path in (
+        "thing/_native.pyi",
+        "thing/_native.byi",
+        "thing/_natively.so",
+        "thing/_other.abi3.so",
+        "thing/sub/_native.abi3.so",
+        "_native.abi3.so",
+    ):
+        assert not _is_extension_artifact(path, EXTENSION), path
+    # `maturin` puts a module of one name in the package of that name
+    assert _is_extension_artifact("thing/thing.abi3.so", {"module-name": "thing"})
+
+
+def test_a_build_of_the_extension_in_the_sources_is_found_where_it_is_kept():
+    built = Staged(
+        sources=[],
+        packages=["thing"],
+        laid_out={
+            "thing/__init__.py": "src/thing/__init__.by",
+            "thing/_native.abi3.so": "src/thing/_native.abi3.so",
+        },
+    )
+    assert _prebuilt_extensions(EXTENSION, built) == {
+        "thing/_native.abi3.so": "src/thing/_native.abi3.so"
+    }
+
+
+def test_a_source_distribution_that_could_not_compile_the_extension_is_reported(
+    tmp_path: Path,
+):
+    root = tmp_path / "project"
+    crates = {
+        "native": f'{CRATE}[dependencies]\nshared = {{ path = "../shared" }}\n',
+        "shared": f'{CRATE}[dependencies]\nnative = {{ path = "../native" }}\n',
+    }
+    for name, manifest in crates.items():
+        (root / name).mkdir(parents=True)
+        _ = (root / name / "Cargo.toml").write_text(manifest)
+    carried = ["native/Cargo.toml", "shared/Cargo.toml"]
+    _check_crate_is_carried(root, EXTENSION, carried)
+    with reports("compiled from `native/Cargo.toml`, which"):
+        _check_crate_is_carried(root, EXTENSION, carried[1:])
+    with reports("compiled from `shared/Cargo.toml`, which"):
+        _check_crate_is_carried(root, EXTENSION, carried[:1])
+
+    _ = (root / "release.toml").write_text("")
+    configured = {**EXTENSION, "config": ["release.toml", "build.jobs = 1"]}
+    _check_crate_is_carried(root, configured, [*carried, "release.toml"])
+    with reports("compiled from `release.toml`, which"):
+        _check_crate_is_carried(root, configured, carried)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _ = (outside / "Cargo.toml").write_text(CRATE)
+    _ = (root / "native" / "Cargo.toml").write_text(
+        f'{CRATE}[target."cfg(unix)".dependencies]\nx = {{ path = "../../outside" }}\n'
+    )
+    with reports("outside the project"):
+        _check_crate_is_carried(root, EXTENSION, carried)
+
+
 def build_wheel_fixture(directory: Path) -> Path:
     """A minimal but valid wheel, tagged generically."""
-    import zipfile
-
     wheel = directory / "thing-1.0-py3-none-any.whl"
     metadata = b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
     with zipfile.ZipFile(wheel, "w") as archive:
@@ -699,7 +1104,6 @@ def build_wheel_fixture(directory: Path) -> Path:
 def test_a_retagged_wheel_keeps_everything_but_its_tag(tmp_path: Path):
     import base64
     import hashlib
-    import zipfile
 
     wheel = build_wheel_fixture(tmp_path)
     name = _retag(wheel, "3.13")
@@ -724,8 +1128,6 @@ def test_a_retagged_wheel_keeps_the_modes_it_arrived_with(tmp_path: Path):
     script in `.data/scripts/` that arrives executable has to leave executable.
     Rebuilding each entry's metadata instead of reusing it made every one
     `0o644`."""
-    import zipfile
-
     wheel = tmp_path / "thing-1.0-py3-none-any.whl"
     metadata = b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
     script = b"#!/bin/sh\necho hi\n"

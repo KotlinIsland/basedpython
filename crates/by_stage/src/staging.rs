@@ -49,6 +49,15 @@ const MANIFEST_FILENAME: &str = ty_project::build_output::BUILD_MANIFEST;
 /// the line a manifest starts with, before the paths it records
 const MANIFEST_HEADER: &str = "# written by `by build`; delete it and stale output stays\n";
 
+/// the file of a build tree that lists the files of an extension module an editable install of the
+/// project compiled into the tree, one path a line, relative to the tree, `/` between its names
+///
+/// the packaging backend writes it (`python/basedpython/build.py`, `COMPILED_EXTENSION_RECORD`).
+/// the module is compiled from a crate, which no build reads, so a build leaves it as it is: it is
+/// not deleted, and another build of it the project keeps in its sources is not laid out beside it,
+/// where python could import that one instead
+const COMPILED_EXTENSION_RECORD: &str = ".by-extension";
+
 /// how a build lays the project's files out in its tree
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +104,9 @@ pub struct Staging {
     start: Option<RunStart>,
     /// the project files read that the tree has no place for
     unshipped: BTreeSet<PathBuf>,
+    /// the files of the tree an editable install compiled an extension module into, which are not
+    /// the build's to write or delete, see [`COMPILED_EXTENSION_RECORD`]
+    compiled: BTreeSet<PathBuf>,
 }
 
 /// how a program run in place is started, which says what python puts at the head of `sys.path`
@@ -133,6 +145,7 @@ impl Staging {
             placement: Placement::Mirror,
             start: None,
             unshipped: BTreeSet::new(),
+            compiled: BTreeSet::new(),
         }
     }
 
@@ -140,6 +153,7 @@ impl Staging {
     pub fn laid_out_as(out: &Path, layout: TreeLayout, db: &ProjectDatabase, root: &Path) -> Self {
         Self {
             placement: Placement::of(layout, db, root),
+            compiled: compiled_extension(out),
             ..Self::new(out)
         }
     }
@@ -339,13 +353,24 @@ impl Staging {
     /// `source`, record it as read and lay it out nowhere: whether it is laid out
     fn place(&mut self, relative: &Path, source: Option<&Path>) -> anyhow::Result<bool> {
         if let Some(source) = source
-            && !self.placement.lays_out(relative, source)
+            && (!self.placement.lays_out(relative, source) || self.is_compiled(relative))
         {
             self.unshipped.insert(source.to_path_buf());
             return Ok(false);
         }
         self.claim(relative, source)?;
         Ok(true)
+    }
+
+    /// whether `relative` is a build of an extension module an editable install compiled into the
+    /// tree, under any of the names python imports the module by
+    fn is_compiled(&self, relative: &Path) -> bool {
+        let Some(module) = extension_module(relative) else {
+            return false;
+        };
+        self.compiled
+            .iter()
+            .any(|compiled| extension_module(compiled) == Some(module))
     }
 
     fn claim(&mut self, relative: &Path, source: Option<&Path>) -> anyhow::Result<()> {
@@ -454,7 +479,7 @@ impl Staging {
 
         let mut emptied: BTreeSet<PathBuf> = BTreeSet::new();
         for stale in &previous {
-            if current.contains(stale.as_path()) {
+            if current.contains(stale.as_path()) || self.compiled.contains(stale) {
                 continue;
             }
             let path = self.out.join(stale);
@@ -1168,6 +1193,24 @@ fn read_manifest(path: &Path) -> BTreeSet<PathBuf> {
         .collect()
 }
 
+/// the files an editable install compiled an extension module into, of the tree at `out`, that are
+/// still there, relative to it
+fn compiled_extension(out: &Path) -> BTreeSet<PathBuf> {
+    let mut compiled = read_manifest(&out.join(COMPILED_EXTENSION_RECORD));
+    compiled.retain(|path| out.join(path).is_file());
+    compiled
+}
+
+/// the directory and name of the extension module python imports from the file `path`, as
+/// `pkg` and `_native` for `pkg/_native.cpython-314-darwin.so`
+fn extension_module(path: &Path) -> Option<(&Path, &str)> {
+    if !matches!(path.extension()?.to_str()?, "so" | "pyd") {
+        return None;
+    }
+    let (module, _) = path.file_name()?.to_str()?.split_once('.')?;
+    Some((path.parent()?, module))
+}
+
 /// A relative path with `/` separators, whatever the platform.
 fn portable(path: &Path) -> String {
     path.components()
@@ -1683,6 +1726,54 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    /// an extension module an editable install compiled into the tree outlives a build, whether or
+    /// not the build before it carried a file of the same name there, and no other build of the
+    /// module is laid out beside it
+    #[test]
+    fn a_compiled_extension_is_left_as_it_is() {
+        let project = tempfile::tempdir().expect("tempdir");
+        let out = tempfile::tempdir().expect("tempdir");
+        let source = |name: &str| {
+            let path = project.path().join(name);
+            fs::write(&path, "from the sources").expect("write");
+            path
+        };
+        let compiled = Path::new("pkg").join("_native.abi3.so");
+        let other = Path::new("pkg").join("_native.cpython-314-darwin.so");
+        let unrelated = Path::new("pkg").join("_other.abi3.so");
+
+        let mut first = Staging::new(out.path());
+        for (relative, name) in [(&compiled, "a.so"), (&other, "b.so")] {
+            first.copy(relative, &source(name)).expect("copied");
+        }
+        first.write_manifest().expect("written");
+
+        fs::write(out.path().join(&compiled), "compiled").expect("write");
+        fs::write(
+            out.path().join(COMPILED_EXTENSION_RECORD),
+            "pkg/_native.abi3.so\n",
+        )
+        .expect("write");
+        for _ in 0..2 {
+            let mut next = Staging {
+                compiled: compiled_extension(out.path()),
+                ..Staging::new(out.path())
+            };
+            for (relative, name) in [(&compiled, "a.so"), (&other, "b.so"), (&unrelated, "c.so")] {
+                next.copy(relative, &source(name)).expect("copied");
+            }
+            next.write_manifest().expect("written");
+            let contents = |relative: &Path| fs::read_to_string(out.path().join(relative)).ok();
+            assert_eq!(contents(&compiled).as_deref(), Some("compiled"));
+            assert_eq!(contents(&other), None);
+            assert_eq!(contents(&unrelated).as_deref(), Some("from the sources"));
+        }
+
+        // once the compiled file is gone, the project's own is laid out as any other
+        fs::remove_file(out.path().join(&compiled)).expect("removed");
+        assert!(compiled_extension(out.path()).is_empty());
     }
 
     #[test]
