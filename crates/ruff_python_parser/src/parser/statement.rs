@@ -6,7 +6,7 @@ use ruff_python_ast::generated_names::GeneratedName;
 use ruff_python_ast::helpers::{
     DeclarationMarker, DeclarationMarkerKind, MemberVisibility, StatementExpressionValue,
     declaration_annotation_type, is_compound_statement, property_backing_name,
-    statement_expression_values, written_annotation_type,
+    statement_expression_values, word_token_ranges, written_annotation_type,
 };
 use ruff_python_ast::name::Name;
 use ruff_python_ast::token::TokenKind;
@@ -15,7 +15,6 @@ use ruff_python_ast::{
     self as ast, AnyNodeRef, AtomicNodeIndex, DecoratorList, ExceptHandler, Expr, ExprContext,
     IpyEscapeKind, Operator, Pattern, PythonVersion, Stmt, Suite, Variance, WithItem,
 };
-use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::error::StarTupleKind;
@@ -206,9 +205,8 @@ fn definition_modifier_target(marker: &str) -> ModifierTarget {
 /// basedpython modifier keywords that may prefix a parameter name — the
 /// [`is_modifier_kw`] set plus the binding keywords `let` / `var`. inside an
 /// `init(...)` shorthand these mark the parameter for auto-attribute assignment
-/// (`self.<name> = <name>`); elsewhere the chain is consumed but inert. which
-/// combinations are actually valid for the context is a semantic concern the
-/// `init_method` lowering checks, not the parser
+/// (`self.<name> = <name>`), and [`Parser::check_init_parameter_modifiers`] reports the ones
+/// that say nothing there; elsewhere the chain is consumed but inert
 fn is_param_modifier_kw(text: &str) -> bool {
     // `context` prefixes a *declaration*, and on a parameter it means something else
     // entirely — the implicit argument — which the parameter parser reads for itself
@@ -216,21 +214,17 @@ fn is_param_modifier_kw(text: &str) -> bool {
     (is_modifier_kw(text) && text != "context") || matches!(text, "let" | "var")
 }
 
-/// True when a parameter's modifier prefix (the source between the parameter
-/// node start and its name) declares an instance attribute — i.e. it contains
-/// the binding keyword `let` or `var`.
-fn param_prefix_declares_attribute(prefix: &str) -> bool {
-    prefix
-        .split_whitespace()
-        .any(|word| matches!(word, "let" | "var"))
+/// The visibility a modifier prefix declares for the member it binds.
+fn prefix_visibility(prefix: &str) -> MemberVisibility {
+    words_visibility(prefix.split_whitespace())
 }
 
-/// The visibility a modifier prefix declares for the member it binds. On a
+/// The visibility a chain of modifier keywords declares for the member it binds. On a
 /// parameter, the parameter itself always keeps the name it was written with;
 /// only the attribute it synthesises is affected.
-fn prefix_visibility(prefix: &str) -> MemberVisibility {
-    prefix
-        .split_whitespace()
+fn words_visibility<'a>(words: impl IntoIterator<Item = &'a str>) -> MemberVisibility {
+    words
+        .into_iter()
         .find_map(|word| match word {
             "private" => Some(MemberVisibility::Private),
             "protected" => Some(MemberVisibility::Protected),
@@ -239,14 +233,16 @@ fn prefix_visibility(prefix: &str) -> MemberVisibility {
         .unwrap_or_default()
 }
 
-/// The range of the `let` keyword inside a parameter's modifier prefix (the
-/// source span from the parameter node start to its name). `None` for a prefix
-/// that binds with `var` (or does not bind at all), whose attribute is mutable.
-fn param_prefix_let_range(source: &str, prefix: TextRange) -> Option<TextRange> {
-    SimpleTokenizer::new(source, prefix)
-        .skip_trivia()
-        .find(|token| token.kind == SimpleTokenKind::Name && &source[token.range] == "let")
-        .map(|token| token.range)
+/// The modifier keywords written ahead of an `init(...)` parameter's name, in source order.
+/// The parser consumes them without recording them on the [`ast::Parameter`]
+fn init_parameter_modifiers<'src>(
+    source: &'src str,
+    parameter: &ast::Parameter,
+) -> impl Iterator<Item = TextRange> + 'src {
+    word_token_ranges(
+        source,
+        TextRange::new(parameter.range.start(), parameter.name.range.start()),
+    )
 }
 
 /// A zero-width synthetic `self` parameter injected into an `init(...)` whose
@@ -5969,6 +5965,10 @@ impl<'src> Parser<'src> {
             );
         }
 
+        for parameter in &parameters {
+            self.check_init_parameter_modifiers(parameter.as_parameter());
+        }
+
         // `init(...)` implies `self` as the first parameter. inject a synthetic
         // (zero-width) `self` into the AST when the author omitted it, so ty
         // resolves `self` in the synthesised `self.<name> = <name>` assignments
@@ -6027,6 +6027,52 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// basedpython: reports the modifiers of an `init(...)` parameter that say nothing there.
+    ///
+    /// `let` and `var` declare an attribute, a visibility keyword says who may reach it, and
+    /// `local` and `once` say what becomes of the argument. The parameter parser reads every
+    /// modifier keyword, so that any other is named here rather than mistaken for the
+    /// parameter's name
+    fn check_init_parameter_modifiers(&mut self, parameter: &ast::Parameter) {
+        let source = self.source;
+        let mut declares_attribute = false;
+        let mut hidden = None;
+        let mut public = None;
+        for keyword in init_parameter_modifiers(source, parameter) {
+            match &source[keyword] {
+                "let" | "var" => declares_attribute = true,
+                "private" | "protected" => hidden = hidden.or(Some(keyword)),
+                "public" => public = public.or(Some(keyword)),
+                "local" | "once" => {}
+                word => self.add_error(
+                    ParseErrorType::BasedPythonOnly(format!(
+                        "`{word}` is not a valid modifier on an `init` parameter"
+                    )),
+                    keyword,
+                ),
+            }
+        }
+        let name = parameter.name.as_str();
+        if let (Some(hidden), Some(public)) = (hidden, public) {
+            self.add_error(
+                ParseErrorType::BasedPythonOnly(format!(
+                    "`init` parameter `{name}` cannot be both `{keyword}` and `public`",
+                    keyword = &source[hidden]
+                )),
+                public,
+            );
+        } else if let Some(visibility) = hidden.or(public)
+            && !declares_attribute
+        {
+            self.add_error(
+                ParseErrorType::BasedPythonOnly(format!(
+                    "a visibility keyword on `init` parameter `{name}` requires `let` or `var`"
+                )),
+                visibility,
+            );
+        }
+    }
+
     /// Build the synthetic `self.<name>: <ann> = <name>` statements for each
     /// attribute-declaring parameter (one prefixed with `let` or `var`). The
     /// prefix is read back from the source span between the parameter node start
@@ -6036,28 +6082,40 @@ impl<'src> Parser<'src> {
     fn synthesize_let_assignments(&mut self, params: &ast::Parameters) -> Vec<Stmt> {
         let mut out = Vec::new();
         for p in &params.posonlyargs {
-            self.maybe_synth_let_assign(&p.parameter, &mut out);
+            self.maybe_synth_let_assign(&p.parameter, p.parameter.annotation(), &mut out);
         }
         for p in &params.args {
-            self.maybe_synth_let_assign(&p.parameter, &mut out);
+            self.maybe_synth_let_assign(&p.parameter, p.parameter.annotation(), &mut out);
         }
+        // the annotation of a variadic is the type of each argument it collects, not of the
+        // tuple or dict that the attribute holds, so the attribute's type is left to the value
         if let Some(v) = &params.vararg {
-            self.maybe_synth_let_assign(v, &mut out);
+            self.maybe_synth_let_assign(v, None, &mut out);
         }
         for p in &params.kwonlyargs {
-            self.maybe_synth_let_assign(&p.parameter, &mut out);
+            self.maybe_synth_let_assign(&p.parameter, p.parameter.annotation(), &mut out);
         }
         if let Some(k) = &params.kwarg {
-            self.maybe_synth_let_assign(k, &mut out);
+            self.maybe_synth_let_assign(k, None, &mut out);
         }
         out
     }
 
-    fn maybe_synth_let_assign(&mut self, param: &ast::Parameter, out: &mut Vec<Stmt>) {
-        let prefix_start = usize::from(param.range.start());
-        let prefix_end = usize::from(param.name.range.start());
-        let prefix = &self.source[prefix_start..prefix_end];
-        if !param_prefix_declares_attribute(prefix) {
+    /// Push the `self.<name>: <declared> = <name>` that `param` stands for onto `out`, if it is
+    /// prefixed with `let` or `var`. `declared` is the attribute's type, `None` to leave it to
+    /// the value
+    fn maybe_synth_let_assign(
+        &mut self,
+        param: &ast::Parameter,
+        declared: Option<&Expr>,
+        out: &mut Vec<Stmt>,
+    ) {
+        let source = self.source;
+        let keywords: Vec<TextRange> = init_parameter_modifiers(source, param).collect();
+        if !keywords
+            .iter()
+            .any(|keyword| matches!(&source[*keyword], "let" | "var"))
+        {
             return;
         }
         let name_range = param.name.range;
@@ -6066,7 +6124,7 @@ impl<'src> Parser<'src> {
         // its visibility: the class's own body reaches a private member by that
         // name, and the lowering is what spells out the mangled one. recording
         // the visibility is the annotation marker's job, below
-        let visibility = prefix_visibility(prefix);
+        let visibility = words_visibility(keywords.iter().map(|keyword| &source[*keyword]));
         let attr_id = name_id.clone();
         // the parser writes the assignment, but the author wrote the name: both
         // nodes carry the parameter's own name, so the attribute it declares is
@@ -6101,10 +6159,10 @@ impl<'src> Parser<'src> {
         // synthesised declaration carries the same `__let__` marker. That is what
         // makes a class covariant in a type parameter it only stores: without it
         // the attribute reads as writable and pins the parameter invariant
-        let let_range = param_prefix_let_range(
-            self.source,
-            TextRange::new(param.range.start(), param.name.range.start()),
-        );
+        let let_range = keywords
+            .iter()
+            .copied()
+            .find(|keyword| &source[*keyword] == "let");
         let let_marker = |range| {
             Expr::Name(ast::ExprName {
                 id: Name::new_static(
@@ -6128,13 +6186,13 @@ impl<'src> Parser<'src> {
                 node_index: AtomicNodeIndex::NONE,
             })
         };
-        let annotation = match (&param.annotation, let_range) {
+        let annotation = match (declared, let_range) {
             // `let a: T` — the declared type rides in the marker's slice, as it
             // does for the class-body form
             (Some(ann), Some(let_range)) => Some(Box::new(Expr::Subscript(ast::ExprSubscript {
                 range: TextRange::new(let_range.start(), ann.range().end()),
                 value: Box::new(let_marker(let_range)),
-                slice: ann.clone(),
+                slice: Box::new(ann.clone()),
                 ctx: ExprContext::Load,
                 node_index: AtomicNodeIndex::NONE,
                 is_typeof: false,
@@ -6152,14 +6210,14 @@ impl<'src> Parser<'src> {
                         param.range.start(),
                         name_range.start(),
                     ))),
-                    slice: ann.clone(),
+                    slice: Box::new(ann.clone()),
                     ctx: ExprContext::Load,
                     node_index: AtomicNodeIndex::NONE,
                     is_typeof: false,
                     is_type_decoration: false,
                 })))
             }
-            (Some(ann), None) => Some(ann.clone()),
+            (Some(ann), None) => Some(Box::new(ann.clone())),
             // `private var a` — nothing is declared but the visibility, so the
             // marker stands alone and the type is read off the value
             (None, None) if visibility != MemberVisibility::Public => Some(Box::new(
@@ -8384,9 +8442,9 @@ impl<'src> Parser<'src> {
         // shorthand these mark the parameter for auto-attribute-assignment; the
         // chain is detected from the source span between `start` and the
         // parameter name by the `init_method` transform and by
-        // `synthesize_let_assignments` — no AST field needed. the parser is
-        // permissive here; the `init_method` lowering rejects combinations that
-        // are invalid for this context
+        // `synthesize_let_assignments` — no AST field needed. every modifier is
+        // read here; `check_init_parameter_modifiers` reports the ones an
+        // `init(...)` parameter does not take
         while self.at(TokenKind::Identifier)
             && declares_a_name(self.peek())
             && is_param_modifier_kw(self.src_text(self.current_token_range()))

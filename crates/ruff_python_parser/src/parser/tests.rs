@@ -5514,3 +5514,65 @@ fn a_decorated_class_named_by_a_binding_keyword_is_a_class() {
         );
     }
 }
+
+/// a modifier with nothing to say on an `init(...)` parameter is reported on the keyword
+#[test]
+fn a_meaningless_init_parameter_modifier_is_reported() {
+    for (parameter, keyword, message) in [
+        (
+            "private a: int",
+            "private",
+            "a visibility keyword on `init` parameter `a` requires `let` or `var`",
+        ),
+        (
+            "*protected a: int",
+            "protected",
+            "a visibility keyword on `init` parameter `a` requires `let` or `var`",
+        ),
+        (
+            "*, public a: int = 1",
+            "public",
+            "a visibility keyword on `init` parameter `a` requires `let` or `var`",
+        ),
+        (
+            "private public let a: int",
+            "public",
+            "`init` parameter `a` cannot be both `private` and `public`",
+        ),
+        (
+            "final let a: int",
+            "final",
+            "`final` is not a valid modifier on an `init` parameter",
+        ),
+        (
+            "context a: int",
+            "context",
+            "`context` is not a valid modifier on an `init` parameter",
+        ),
+    ] {
+        let source = format!("class A:\n    init({parameter})\n");
+        let parsed = parse_basedpython_module_with_errors(&source);
+        let errors: Vec<(String, &str)> = parsed
+            .errors()
+            .iter()
+            .map(|error| (error.error.to_string(), &source[error.location]))
+            .collect();
+        assert_eq!(errors, [(message.to_string(), keyword)], "{source}");
+    }
+}
+
+/// the modifiers an `init(...)` parameter does take, with a comment among them
+#[test]
+fn init_parameter_modifiers_that_mean_something_are_accepted() {
+    for parameter in [
+        "let a: int",
+        "private let a: int",
+        "var protected a: int",
+        "public var local a: int",
+        "*private let a: int",
+        "once a: () -> None",
+        "private let # final\n    a: int",
+    ] {
+        parse_basedpython_module(&format!("class A:\n    init({parameter})\n"));
+    }
+}

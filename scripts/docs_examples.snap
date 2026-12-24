@@ -516,14 +516,14 @@ features/inherited-parameter-types.md example 1
 features/init-method.md example 3
   4 error[invalid-assignment]: A(1).a = 2  # error: [invalid-assignment]
 
-features/init-method.md example 6
+features/init-method.md example 7
   7 warning[unused-return-value]: Fight(last=1)
 
-features/init-method.md example 8
+features/init-method.md example 9
   8 error[private-constructor]: Id("x")  # error: [private-constructor]
   8 warning[unused-return-value]: Id("x")  # error: [private-constructor]
 
-features/init-method.md example 9
+features/init-method.md example 10
   9 error[private-constructor]: Shape(3)  # error: [private-constructor]
   9 warning[unused-return-value]: Shape(3)  # error: [private-constructor]
 

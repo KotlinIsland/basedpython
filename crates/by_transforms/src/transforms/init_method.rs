@@ -22,7 +22,7 @@
 
 use std::cell::RefCell;
 
-use ruff_python_ast::helpers::MemberVisibility;
+use ruff_python_ast::helpers::{MemberVisibility, word_token_ranges};
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{Expr, Parameter, Stmt, StmtFunctionDef};
 use ruff_python_stdlib::basedpython::visibility_rename;
@@ -98,19 +98,6 @@ impl TypeAwarePass for InitMethod<'_> {
     }
 }
 
-/// modifiers acceptable on an `init` parameter: the binding keywords (`let` /
-/// `var`) that trigger the self-assignment, the visibility keywords (`private` /
-/// `public`) that name it, and the lifetime keywords (`local` / `once`) owned by
-/// the `local_once` pass. the parser is permissive and consumes the whole
-/// [`is_modifier_kw`](ruff_python_parser) set as a prefix; anything outside this
-/// set is meaningless on a parameter and rejected here
-fn is_acceptable_init_param_modifier(word: &str) -> bool {
-    matches!(
-        word,
-        "let" | "var" | "private" | "protected" | "public" | "local" | "once"
-    )
-}
-
 /// whether `word` is a binding / visibility modifier this transform owns (as
 /// opposed to a `local` / `once` lifetime modifier, which the `local_once` pass
 /// strips). a prefix carrying none of these is not this transform's to rewrite
@@ -168,8 +155,8 @@ impl State<'_> {
     /// The modifier prefix on a parameter: the source span from the parameter
     /// node start to its name, together with the whitespace-separated modifier
     /// keywords the parser consumed there. `None` for an ordinary parameter
-    /// (empty prefix). The parser only ever leaves recognised modifier keywords
-    /// in this span, so the words are always a subset of the modifier set.
+    /// (empty prefix). The parser reports a keyword that says nothing on an `init`
+    /// parameter, so the words are only ever ones that do.
     ///
     /// A variadic parameter's span opens on its `*` / `**`, which is syntax rather than a
     /// modifier — the stars are excluded from both the words and the strippable range
@@ -181,16 +168,14 @@ impl State<'_> {
             start + TextSize::try_from(stars).ok()?,
             param.name.range.start(),
         );
-        let words: Vec<&str> = full[stars..].split_whitespace().collect();
+        let words: Vec<&str> = word_token_ranges(self.source, range)
+            .map(|word| &self.source[word])
+            .collect();
         (!words.is_empty()).then_some((range, words))
     }
 
     fn push(&self, range: TextRange, repl: String) {
         self.edits.borrow_mut().push((range, repl));
-    }
-
-    fn error(&self, message: String) {
-        self.errors.borrow_mut().push(message);
     }
 
     /// The annotation text for the synthesized `self.<name>: <ann> = <name>`
@@ -274,10 +259,10 @@ impl State<'_> {
         }
 
         // 2. collect attribute-declaring parameters (`let` / `var`, optionally
-        //    `private` / `public`) from every slot, strip the modifier prefix
-        //    from the source, and validate the combination
+        //    `private` / `public`) from every slot, and strip the modifier prefix
+        //    from the source
         let mut let_assignments: Vec<SelfAssignment> = Vec::new();
-        let mut handle = |param: &Parameter| {
+        let mut handle = |param: &Parameter, declared: Option<&Expr>| {
             let Some((prefix_range, words)) = self.modifier_prefix(param) else {
                 return;
             };
@@ -290,28 +275,6 @@ impl State<'_> {
             } else {
                 MemberVisibility::Public
             };
-            let is_hidden = visibility != MemberVisibility::Public;
-            let is_public = words.contains(&"public");
-
-            for word in &words {
-                if !is_acceptable_init_param_modifier(word) {
-                    self.error(format!(
-                        "`{word}` is not a valid modifier on an `init` parameter"
-                    ));
-                }
-            }
-            if is_hidden && is_public {
-                self.error(format!(
-                    "`init` parameter `{name}` cannot be both `{keyword}` and `public`",
-                    keyword = visibility.keyword()
-                ));
-            }
-            if (is_hidden || is_public) && !declares {
-                self.error(format!(
-                    "a visibility keyword on `init` parameter `{name}` requires `let` or `var`"
-                ));
-            }
-
             // a prefix carrying only `local` / `once` belongs to the `local_once`
             // pass — leave the source untouched here. otherwise strip the whole
             // prefix (any `local` / `once` inside it composes with that pass's
@@ -330,7 +293,7 @@ impl State<'_> {
             let attr = visibility_rename(name, visibility.name_prefix())
                 .unwrap_or_else(|| name.to_owned());
             let value = crate::python_parameter_name(&func.parameters, param, self.written);
-            let line = if let Some(ann) = &param.annotation {
+            let line = if let Some(ann) = declared {
                 let ann_src = self.lower_annotation(ann);
                 // the parameter list lets its annotation run over several lines, and a
                 // statement does not
@@ -342,19 +305,21 @@ impl State<'_> {
             let_assignments.push(SelfAssignment(line));
         };
         for p in &func.parameters.posonlyargs {
-            handle(&p.parameter);
+            handle(&p.parameter, p.parameter.annotation());
         }
         for p in &func.parameters.args {
-            handle(&p.parameter);
+            handle(&p.parameter, p.parameter.annotation());
         }
+        // the annotation of a variadic is the type of each argument it collects, not of the
+        // tuple or dict that the attribute holds, so the attribute is written without one
         if let Some(v) = &func.parameters.vararg {
-            handle(v);
+            handle(v, None);
         }
         for p in &func.parameters.kwonlyargs {
-            handle(&p.parameter);
+            handle(&p.parameter, p.parameter.annotation());
         }
         if let Some(k) = &func.parameters.kwarg {
-            handle(k);
+            handle(k, None);
         }
 
         // 3. insert the self-assignments. whether there is a body at all is the
@@ -657,6 +622,40 @@ mod tests {
                 class A:
                     def __init__(self, a: int):
                         self.__a: int = a
+            "},
+        );
+    }
+
+    // the annotation of a variadic is the type of one argument, not of the attribute
+    #[test]
+    fn a_variadic_attribute_is_written_without_an_annotation() {
+        check(
+            indoc! {"
+                class A:
+                    init(*let args: int, **private var kw: str)
+            "},
+            indoc! {"
+                class A:
+                    def __init__(self, *args: int, **kw: str):
+                        self.args = args
+                        self.__kw = kw
+            "},
+        );
+    }
+
+    // a comment among the modifiers goes with them, and names none itself
+    #[test]
+    fn a_comment_among_the_modifiers_is_not_one() {
+        check(
+            indoc! {"
+                class A:
+                    init(let # private
+                        a: int)
+            "},
+            indoc! {"
+                class A:
+                    def __init__(self, a: int):
+                        self.a: int = a
             "},
         );
     }

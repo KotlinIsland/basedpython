@@ -54,8 +54,15 @@ def f(box: Box[int]):
     widened: Box[object] = box  # an error if `t` is a `var`
 ```
 
-`let` and `var` can be used on positional-only and keyword-only parameters too. on `*args` and
-`**kwargs` the attribute is assigned, but the type checker does not know about it
+`let` and `var` can be used on positional-only and keyword-only parameters too, and on `*args`
+and `**kwargs`, where the attribute is the tuple or the dict:
+
+```by
+class A:
+    init(*let args: int, **let options: str)
+
+A(1, 2).args  # (1, 2)
+```
 
 ## visibility
 

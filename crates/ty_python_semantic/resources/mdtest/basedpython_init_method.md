@@ -52,6 +52,20 @@ reveal_type(p.x)  # revealed: int
 reveal_type(p.y)  # revealed: int
 ```
 
+## `let` on `*args` and `**kwargs`
+
+The annotation of a variadic parameter is the type of each argument, and the attribute holds the
+tuple or dict that collects them.
+
+```by
+class A:
+    init(*let args: int, **var kwargs: str)
+
+a = A(1, 2, name="a")
+reveal_type(a.args)  # revealed: (*: int)
+reveal_type(a.kwargs)  # revealed: dict[str, str]
+```
+
 ## non-`let` parameters are not attributes
 
 A parameter without `let` is just a parameter — no `self.<name>` is created for it.
@@ -150,6 +164,37 @@ class A:
 
 x = A(1)
 x.a  # error: [inaccessible-member]
+```
+
+## a visibility keyword needs an attribute to name
+
+A visibility keyword on a parameter without `let` or `var` declares no attribute, so there is
+nothing for it to say who may reach.
+
+```by
+class A:
+    # error: [invalid-syntax] "a visibility keyword on `init` parameter `a` requires `let` or `var`"
+    init(protected a: A?)
+
+class B:
+    # error: [invalid-syntax] "a visibility keyword on `init` parameter `args` requires `let` or `var`"
+    init(*private args: int)
+
+class C:
+    # error: [invalid-syntax] "`init` parameter `a` cannot be both `private` and `public`"
+    init(private public let a: int)
+```
+
+## a modifier that means nothing on a parameter is rejected
+
+```by
+class A:
+    # error: [invalid-syntax] "`final` is not a valid modifier on an `init` parameter"
+    init(final let a: int)
+
+class B:
+    # error: [invalid-syntax] "`context` is not a valid modifier on an `init` parameter"
+    init(context a: int)
 ```
 
 ## a modifier chain may precede `init`
