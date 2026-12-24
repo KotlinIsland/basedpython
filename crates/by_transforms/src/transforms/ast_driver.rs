@@ -42,19 +42,19 @@ use super::{
     annotation, anon_named_tuple, auto_quote, build_stamps, call_site, callable, character_type,
     checked_cast, checker_markers, class_pattern_star, class_subscript, coalesce, compat,
     conformance, context_params, conversion, debug_field, decl_site_variance, decorated_binding,
-    decorator_keyword, dedent_string, destructure, django_lookup, dunder_all, dynamic_keyword,
-    empty_declarations, export_import, extension, flexible_keyword, float_const, force_unwrap,
-    frameworks, generic_call, generics, grapheme_string, identity_swap, if_let, implicit_receiver,
-    implicit_typing, inferred_annotation, inferred_base_arguments, init_method, just_float,
-    kw_subscript, literal_string, literal_types, local_once, main_function, match_type, modifiers,
-    module_api, mutable_defaults, name_rewrites, none_chain, operand_guard, optional_type,
-    overload, parametric_is, postfix_await, propagate, properties, protocol_type, qualified_name,
-    raises_clause, reified_class, reified_generic, repeated_underscore, runtime_union,
-    runtime_variance, sentinel, some_ctor, soundness, statement_expression, static_resource,
-    string_tag, super_keyword, symbolic_type_op, synthesized_types, template_expression,
-    template_type, top_star, trailing_lambda, tuple_index, type_fn, type_is, type_reification,
-    typed_dict_literal, typed_lambda, typeof_keyword, unique_loop_bindings, unpack,
-    use_site_variance, visibility_rename,
+    decorator_keyword, dedent_string, destructure, distributed_call, django_lookup, dunder_all,
+    dynamic_keyword, empty_declarations, export_import, extension, flexible_keyword, float_const,
+    force_unwrap, frameworks, generic_call, generics, grapheme_string, identity_swap, if_let,
+    implicit_receiver, implicit_typing, inferred_annotation, inferred_base_arguments, init_method,
+    just_float, kw_subscript, literal_string, literal_types, local_once, main_function, match_type,
+    modifiers, module_api, mutable_defaults, name_rewrites, none_chain, operand_guard,
+    optional_type, overload, parametric_is, postfix_await, propagate, properties, protocol_type,
+    qualified_name, raises_clause, reified_class, reified_generic, repeated_underscore,
+    runtime_union, runtime_variance, sentinel, some_ctor, soundness, statement_expression,
+    static_resource, string_tag, super_keyword, symbolic_type_op, synthesized_types,
+    template_expression, template_type, top_star, trailing_lambda, tuple_index, type_fn, type_is,
+    type_reification, typed_dict_literal, typed_lambda, typeof_keyword, unique_loop_bindings,
+    unpack, use_site_variance, visibility_rename,
 };
 use crate::Config;
 use crate::columns::Runs;
@@ -2071,6 +2071,8 @@ pub(crate) fn run_against_source<'a>(
     let generic_call_pass = generic_call::GenericCallStripPass::new(source_ref, config.min_version);
     let reified_generic_pass =
         reified_generic::ReifiedGenericPass::new(source_ref, written, config.min_version);
+    let distributed_call_pass =
+        distributed_call::DistributedCallPass::new(written, config.min_version);
     let reified_class_pass = reified_class::ReifiedClassPass::new(source_ref, config.min_version);
     let type_reification_pass =
         type_reification::TypeReificationPass::new(source_ref, written, config.min_version);
@@ -2385,6 +2387,9 @@ pub(crate) fn run_against_source<'a>(
         // must precede generic_call so the call-site strip skips the wrapped
         // function's specialized calls (they route through `generic.__getitem__`)
         &reified_generic_pass,
+        // calls solved once per alternative of a union argument, which the pass above leaves
+        // alone: it injects the one specialization a call has
+        &distributed_call_pass,
         // reified class generics decorate `class A[T]` (value-position `T`) with
         // `@generic_class` and bind each read from its method's receiver. it
         // must precede type_reification, whose injected `A[int](…)` is what

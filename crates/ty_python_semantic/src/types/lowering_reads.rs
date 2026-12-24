@@ -19,6 +19,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, PythonVersion, Stmt};
 
 use crate::semantic_model::LoweringModel;
+use crate::types::reified_infer::DistributedCallee;
 use crate::types::runtime_spelling::RuntimeSpelling;
 use crate::types::soundness_sites::{SoundnessPositions, soundness_sites};
 
@@ -89,6 +90,21 @@ impl Spellings<'_, '_> {
         }
         if let Some(arguments) = self.model.reified_constructor_type_arguments(call, target) {
             self.read(&arguments);
+        }
+        for row in self
+            .model
+            .distributed_call(call, target)
+            .into_iter()
+            .flatten()
+        {
+            for (_, test) in &row.tests {
+                for spelling in test.spellings() {
+                    self.read(spelling);
+                }
+            }
+            if let DistributedCallee::Specialized(Some(specialization)) = &row.callee {
+                self.read(&specialization.suffix);
+            }
         }
     }
 }

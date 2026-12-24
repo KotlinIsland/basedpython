@@ -108,6 +108,7 @@ helpers! {
     SUFFIX = "_by_suffix",
     GENERIC = "generic",
     SPECIALIZED = "_by_specialized",
+    OVERLOADED = "_by_overloaded",
     TYPE_DEFAULT = "_ByTypeDefault",
     SUBSCRIPT = "_by_subscript",
     SPECIALIZATION = "_by_specialization",

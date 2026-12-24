@@ -5301,6 +5301,11 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
                 })
             }),
 
+            // basedpython: a generic function is one object however it is specialized
+            (Type::FunctionLiteral(left), Type::FunctionLiteral(right)) => {
+                self.when(left.literal(db) != right.literal(db))
+            }
+
             // These types are disjoint whenever their represented objects differ.
             (
                 // `LiteralString` can represent different strings and is handled above.
@@ -5499,18 +5504,10 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
                 })
             }),
 
-            (Type::GenericAlias(left_alias), Type::GenericAlias(right_alias)) => self
-                .when(left_alias.origin(db) != right_alias.origin(db))
-                .or(db, self.constraints, || {
-                    nontrivial_check(self, || {
-                        self.check_specialization_pair(
-                            db,
-                            env,
-                            left_alias.specialization(db),
-                            right_alias.specialization(db),
-                        )
-                    })
-                }),
+            // basedpython: a generic class is one object however it is specialized
+            (Type::GenericAlias(left_alias), Type::GenericAlias(right_alias)) => {
+                self.when(left_alias.origin(db) != right_alias.origin(db))
+            }
 
             (Type::ClassLiteral(class), Type::GenericAlias(alias_b))
             | (Type::GenericAlias(alias_b), Type::ClassLiteral(class)) => {
@@ -5549,7 +5546,11 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
                     SubclassOfInner::Dynamic(_) => self.never(),
                     SubclassOfInner::Protocol(_) => self.never(),
                     SubclassOfInner::Class(class_a) => nontrivial_check(self, || {
-                        let class_b = ClassType::Generic(alias_b);
+                        // basedpython: the class is one object however it is specialized, so
+                        // only the arguments it gives its bases rule it out
+                        let class_b = ClassType::Generic(alias_b)
+                            .class_literal(db)
+                            .unknown_specialization(db);
                         let possible =
                             try_constraint!(class_a.could_exist_in_mro_of(db, class_b, self));
                         self.when(!possible)

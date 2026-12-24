@@ -3001,7 +3001,7 @@ pub(crate) fn combine_use_site_projections(
 }
 
 impl<'c, 'db> DisjointnessChecker<'_, 'c, 'db> {
-    pub(super) fn check_specialization_pair(
+    fn check_specialization_pair(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -3330,6 +3330,29 @@ impl<'db> ApplySpecialization<'_, 'db> {
 }
 
 impl<'db> Type<'db> {
+    /// basedpython: the first type variable in this type declared with constraints, and those. a
+    /// value of the type is one of what the constraints make of it
+    pub(crate) fn first_constrained_typevar(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Option<(BoundTypeVarInstance<'db>, &'db [Type<'db>])> {
+        let constrained = Cell::new(None);
+        any_over_type(db, env, self, false, |nested| {
+            let Type::TypeVar(typevar) = nested else {
+                return false;
+            };
+            constrained.set(
+                typevar
+                    .typevar(db)
+                    .constraints(db, env)
+                    .map(|constraints| (typevar, constraints)),
+            );
+            constrained.get().is_some()
+        });
+        constrained.get()
+    }
+
     pub(crate) fn substitute_one_typevar(
         self,
         db: &'db dyn Db,

@@ -35,19 +35,20 @@ use crate::types::class_base::ClassBase;
 use crate::types::context::InferContext;
 use crate::types::diagnostic::{
     ERASED_TYPE_CHECK, NOT_SUBSCRIPTABLE, TypeCheckDiagnostics, UNRESOLVED_REFERENCE,
-    report_erased_type_check, report_invalid_reified_override, report_unspecialized_reified_call,
-    report_unspecialized_reified_classmethod, report_unspecialized_reified_construction,
-    report_untestable_operand, report_untestable_type_argument,
+    report_erased_type_check, report_invalid_reified_override, report_undecided_specialization,
+    report_unspecialized_reified_call, report_unspecialized_reified_classmethod,
+    report_unspecialized_reified_construction, report_untestable_operand,
+    report_untestable_type_argument,
 };
 use crate::types::function::FunctionType;
 use crate::types::generics::GenericContext;
 use crate::types::infer::{infer_scope_types, original_class_type};
 use crate::types::overrides::{OverrideStep, overridden_declarations};
 use crate::types::reified_infer::{
-    BareGenericCall, ParametricIsPlan, ReifiedOverrideError, TypeParamCells, WrittenTarget,
-    constructor_specialization, forwarded_override_error, inferred_call_type_arguments,
-    solved_type_arguments, type_test_plan, type_test_plan_of, untestable_solved_type_argument,
-    untestable_type_argument, written_unbound_read,
+    BareGenericCall, ParametricIsPlan, ReifiedInferenceError, ReifiedOverrideError, TypeParamCells,
+    WrittenTarget, constructor_specialization, distributed_call_rows, forwarded_override_error,
+    inferred_call_type_arguments, solved_type_arguments, type_test_plan, type_test_plan_of,
+    untestable_solved_type_argument, untestable_type_argument, written_unbound_read,
 };
 use crate::types::runtime_spelling::RuntimeSite;
 use crate::types::soundness::{CastCheck, cast_check_plan, cast_is_redundant};
@@ -100,6 +101,8 @@ pub(crate) enum ReifiedGeneric {
     Function(Name),
     /// the class constructed, by name
     Class(Name),
+    /// the callee names the specializations to choose from, `A[int] & A[str]`
+    Specializations,
 }
 
 /// what [`runtime_read_checks`] found for one scope
@@ -523,7 +526,29 @@ impl<'a, 'db> RuntimeReadChecker<'a, 'db> {
     fn reified(&mut self, call: &'a ast::ExprCall, generic: &ReifiedGeneric) {
         let (db, env, file, model) = (self.db, self.env, self.file, self.model);
         let site = RuntimeSite::at(db, &ast::ExprRef::from(call), self.in_check_order);
+        // `None` where the call is not distributed, and otherwise whether its rows are reported
+        let undecided = || {
+            let rows = |site| {
+                distributed_call_rows(db, env, model, call, site, TypeParamCells::Lowered(None))
+            };
+            // a reason of the call's own comes ahead of a name the spelling reads not being bound
+            let failure = match rows(None)? {
+                Ok(_) => rows(Some(site))?.err(),
+                Err(failure) => Some(failure),
+            };
+            Some(failure)
+        };
         match generic {
+            // python has no value for the callee, so the call runs only where it is given one of
+            // the specializations
+            ReifiedGeneric::Specializations => {
+                let failure = undecided().unwrap_or(Some(ReifiedInferenceError::NoBinding));
+                if let Some(failure) = failure
+                    && let Some(context) = self.context(&call.func)
+                {
+                    report_undecided_specialization(context, call.range(), generic, failure);
+                }
+            }
             ReifiedGeneric::Function(callee) => {
                 let Some(bare_call) = BareGenericCall::of(db, model, call) else {
                     return;
@@ -532,6 +557,32 @@ impl<'a, 'db> RuntimeReadChecker<'a, 'db> {
                 if !function.is_unspecialized_reified(db)
                     && function.forwarded_type_params(db).required.is_empty()
                 {
+                    return;
+                }
+                if let Some(undecided) = undecided() {
+                    if let Some(failure) = undecided {
+                        if let Some(context) = self.context(&call.func) {
+                            report_undecided_specialization(
+                                context,
+                                call.range(),
+                                generic,
+                                failure,
+                            );
+                        }
+                        return;
+                    }
+                    self.report_untestable_solved_arguments(
+                        call,
+                        function_body_scope(db, function),
+                        callee,
+                        solved_type_arguments(
+                            db,
+                            env,
+                            file,
+                            &bare_call,
+                            TypeParamCells::Lowered(None),
+                        ),
+                    );
                     return;
                 }
                 // a reason of the call's own comes ahead of a name the spelling reads not being
@@ -576,6 +627,32 @@ impl<'a, 'db> RuntimeReadChecker<'a, 'db> {
                 let Some(class_literal) = callee.as_class_literal() else {
                     return;
                 };
+                if let Some(undecided) = undecided() {
+                    if let Some(failure) = undecided {
+                        if let Some(context) = self.context(&call.func) {
+                            report_undecided_specialization(
+                                context,
+                                call.range(),
+                                generic,
+                                failure,
+                            );
+                        }
+                    } else if let Some(static_class) = class_literal.as_static()
+                        && let Type::Union(alternatives) = constructed
+                    {
+                        self.report_untestable_solved_arguments(
+                            call,
+                            static_class.body_scope(db),
+                            class,
+                            alternatives
+                                .elements(db)
+                                .iter()
+                                .flat_map(|built| constructed_type_arguments(db, env, file, *built))
+                                .collect(),
+                        );
+                    }
+                    return;
+                }
                 let specialization = |site| {
                     constructor_specialization(
                         db,

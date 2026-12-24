@@ -997,6 +997,17 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         let db = self.db();
 
+        // basedpython: a collection still being filled ends up as one type whichever alternative
+        // of another argument the call is given, so the call is solved for all of them at once
+        if arguments.iter_source_order().any(|argument| {
+            let (ast::ArgOrKeyword::Arg(value)
+            | ast::ArgOrKeyword::Keyword(ast::Keyword { value, .. })) = argument;
+            self.index.fluid_use(value).is_some()
+        }) {
+            bindings.undistribute();
+        }
+        let is_distributed = bindings.is_distributed();
+
         // the specialization each matching overload's return type is solved with, by binding and
         // overload index: the call's own, until a covariant fluid argument puts its eventual
         // specialization in for the type variables it solves
@@ -1026,7 +1037,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 continue;
             }
 
-            for (binding_index, callable_binding) in bindings.iter_flat_mut().enumerate() {
+            for (binding_index, callable_binding) in bindings.iter_deciding_mut().enumerate() {
                 let receiver_offset = usize::from(callable_binding.bound_type.is_some());
 
                 for (overload_index, overload) in callable_binding.matching_overloads_mut() {
@@ -1105,6 +1116,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                         if shared_variance == TypeVarVariance::Covariant
                             && parameter_ty.as_typevar().is_none()
                         {
+                            if is_distributed && self.is_settled(argument_value, candidate_def) {
+                                continue;
+                            }
                             if let Some(signature_context) = overload.signature.generic_context {
                                 let eventual = binding_type(db, candidate_def);
                                 let constraints = ConstraintSetBuilder::new();
@@ -1194,6 +1208,12 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         }
     }
 
+    /// whether no later use widens `argument`, a use of the fluid candidate `candidate`. where a
+    /// call is solved for each alternative of such an argument, those solutions stand
+    fn is_settled(&self, argument: &ast::Expr, candidate: Definition<'db>) -> bool {
+        binding_type(self.db(), candidate) == self.expression_type(argument)
+    }
+
     /// the type variables each matching overload of `bindings` has a parameter mention that one of
     /// `arguments` that uses a fluid candidate is matched to, by binding and overload index
     fn fluid_argument_typevars(
@@ -1210,10 +1230,13 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 ast::ArgOrKeyword::Arg(expr) => expr,
                 ast::ArgOrKeyword::Keyword(keyword) => &keyword.value,
             };
-            if self.index.fluid_use(argument_value).is_none() {
+            let Some((candidate_def, _)) = self.index.fluid_use(argument_value) else {
+                continue;
+            };
+            if bindings.is_distributed() && self.is_settled(argument_value, candidate_def) {
                 continue;
             }
-            for (binding_index, callable_binding) in bindings.iter_flat().enumerate() {
+            for (binding_index, callable_binding) in bindings.iter_deciding().enumerate() {
                 let receiver_offset = usize::from(callable_binding.bound_type.is_some());
                 for (overload_index, overload) in callable_binding.matching_overloads() {
                     let Some(matched) = overload

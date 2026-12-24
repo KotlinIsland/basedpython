@@ -84,6 +84,7 @@ pub(crate) use self::optional_chain::optional_chain_present;
 pub(crate) use self::relation_error::{ErrorContext, ErrorContextTree, ParameterDescription};
 use self::set_theoretic::IntersectionElements;
 use self::set_theoretic::KnownUnion;
+use self::set_theoretic::RecursivelyDefined;
 pub(crate) use self::set_theoretic::builder::{
     IntersectionBuilder, UnionAccumulator, UnionBuilder,
 };
@@ -103,7 +104,9 @@ use crate::semantic_model::NameKind;
 use crate::suppression::{check_suppressions, suppressions};
 use crate::types::bound_super::BoundSuperType;
 use crate::types::call::bind::ConstructorCallableKind;
-use crate::types::call::{Binding, Bindings, CallArguments, CallableBinding};
+use crate::types::call::{
+    Binding, Bindings, CallArguments, CallableBinding, are_specializations_of_one,
+};
 pub(crate) use crate::types::callable::{CallableType, CallableTypes};
 pub(crate) use crate::types::class_base::ClassBase;
 use crate::types::constraints::ConstraintSetBuilder;
@@ -3315,7 +3318,7 @@ impl<'db> Type<'db> {
             // We should use the previous union type as the base and only add new element types in
             // this cycle, if any.
             let unioned = UnionType::from_elements_cycle_recovery(db, env, [previous, self]);
-            unioned.collapse_tuple_lengths(db, env)
+            unioned.collapse_tuple_lengths(db, env, previous)
         };
         // An inferred attribute updated with `self.items += (item,)` can settle on the
         // initializer plus a single update during the first few iterations. Widen new tuple
@@ -3630,10 +3633,18 @@ impl<'db> Type<'db> {
     /// salsa gives up. `tuple[T, ...]` *is* one, it is a supertype of every member, and
     /// it is what upstream infers for the same loop.
     ///
+    /// where every one of them has the same length, that length is kept, as
+    /// [`Self::fold_tuples_of_one_length`] describes.
+    ///
     /// only fixed-length members are folded, and only when there are several: two
     /// tuples of different length in a union is an ordinary type a program can mean,
     /// while a growing run of them is the shape that does not converge
-    fn collapse_tuple_lengths(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Self {
+    fn collapse_tuple_lengths(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        previous: Self,
+    ) -> Self {
         const GROWING: usize = 3;
         let Type::Union(union) = self else {
             return self;
@@ -3650,6 +3661,9 @@ impl<'db> Type<'db> {
             .count();
         if fixed < GROWING {
             return self;
+        }
+        if let Some(folded) = Self::fold_tuples_of_one_length(db, env, elements, previous) {
+            return folded;
         }
         let mut kept: Vec<Type<'db>> = Vec::with_capacity(elements.len() - fixed + 1);
         let mut element_types: Vec<Type<'db>> = Vec::new();
@@ -3670,6 +3684,92 @@ impl<'db> Type<'db> {
             db, env, element,
         )));
         UnionType::from_elements_cycle_recovery(db, env, kept)
+    }
+
+    /// a union in cycle recovery whose fixed-length members are all exact tuples of one length,
+    /// folded into a single tuple of that length whose every element is the union of theirs, or
+    /// `None` where they are anything else, or may still be growing
+    ///
+    /// a loop that rebuilds a pair, as `pair = pair[1], pair[0]` does, never makes anything but a
+    /// pair, so its length is known however many pairs it goes through. one that wraps an element
+    /// in the next pair, as `pair = [pair[0]], 1` does, only settles once the length is given up.
+    /// what tells them apart is whether a round makes an element with a type inside it that the
+    /// `previous` one didn't have
+    fn fold_tuples_of_one_length(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        elements: &[Self],
+        previous: Self,
+    ) -> Option<Self> {
+        let known: FxHashSet<Self> = previous
+            .union_elements(db)
+            .filter_map(|element| element.exact_tuple_instance_spec(db))
+            .flat_map(|tuple| tuple.iter_element_types(db).collect::<Vec<_>>())
+            .flat_map(|ty| ty.union_elements(db))
+            .collect();
+        // a literal is widened below, and there are only so many classes
+        let is_settled = |ty: Self| {
+            known.contains(&ty)
+                || ty.as_literal_value().is_some()
+                || ty.as_nominal_instance().is_some() && ty.generic_instance_parts(db).is_none()
+        };
+        let mut kept = Vec::new();
+        let mut positions: Vec<Vec<Self>> = Vec::new();
+        for element in elements {
+            let tuple_spec = element
+                .as_nominal_instance()
+                .and_then(|instance| instance.tuple_spec(db, env));
+            let Some(fixed) = tuple_spec.as_ref().and_then(|spec| spec.as_fixed_length()) else {
+                kept.push(*element);
+                continue;
+            };
+            element.exact_tuple_instance_spec(db)?;
+            let types = fixed.elements_slice();
+            if !types
+                .iter()
+                .flat_map(|ty| ty.union_elements(db))
+                .all(is_settled)
+            {
+                return None;
+            }
+            if positions.is_empty() {
+                positions.resize(types.len(), Vec::new());
+            } else if positions.len() != types.len() {
+                return None;
+            }
+            for (position, ty) in positions.iter_mut().zip(types) {
+                position.push(*ty);
+            }
+        }
+        // marked recursive so that a literal that grows by a value every round is widened
+        let folded = Self::heterogeneous_tuple(
+            db,
+            env,
+            positions.into_iter().map(|types| {
+                let mut builder = UnionBuilder::new(db, env)
+                    .cycle_recovery(true)
+                    .or_recursively_defined(RecursivelyDefined::Yes);
+                for ty in types {
+                    builder.add_in_place(ty);
+                }
+                builder.build()
+            }),
+        );
+        // an element standing for the cycle is what the divergence marker replaces, so folding it
+        // into a union would undo the marker, which undoes the fold the next round
+        if folded.self_nesting_depth(db, &mut Vec::new()) > 1
+            || any_over_type(db, env, folded, false, |ty| ty.is_divergent())
+        {
+            return None;
+        }
+        kept.push(folded);
+        Some(UnionType::from_elements_cycle_recovery(db, env, kept))
+    }
+
+    /// whether a class is nested inside itself more than `limit` times, as `list` is once in
+    /// `list[list[int]]`
+    fn nests_itself_beyond(self, db: &'db dyn Db, limit: usize) -> bool {
+        self.self_nesting_depth(db, &mut Vec::new()) > limit + 1
     }
 
     fn is_deeply_nested(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> bool {
@@ -9624,16 +9724,21 @@ impl<'db> Type<'db> {
             // but its constructor must come from `Child`, not from `Base` as an independent,
             // competing alternative. Flattening the projected instance lets intersection
             // simplification select that constructor without discarding unrelated providers.
+            //
+            // basedpython: in `C[int] & C[str]` each operand is a signature of its own to pick
+            // from, so they are not simplified into one
             Type::Intersection(intersection)
-                if intersection.positive(db).iter().all(|element| {
-                    // A metaclass instance also has an instance-space projection, but it can
-                    // provide an independent `__call__`. Only simplify actual class-object
-                    // variants so `type[Base] & Meta` retains both callable candidates.
-                    matches!(
-                        element.resolve_type_alias(db),
-                        Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_)
-                    )
-                }) && let Some(instance_type) = self.to_instance_approximation(db, env)
+                if !are_specializations_of_one(db, self)
+                    && intersection.positive(db).iter().all(|element| {
+                        // A metaclass instance also has an instance-space projection, but it can
+                        // provide an independent `__call__`. Only simplify actual class-object
+                        // variants so `type[Base] & Meta` retains both callable candidates.
+                        matches!(
+                            element.resolve_type_alias(db),
+                            Type::ClassLiteral(_) | Type::GenericAlias(_) | Type::SubclassOf(_)
+                        )
+                    })
+                    && let Some(instance_type) = self.to_instance_approximation(db, env)
                     && let Type::NominalInstance(lookup_instance) =
                         instance_type.flatten_typevars(db, env)
                     && let Some(bindings) = {
@@ -9651,6 +9756,7 @@ impl<'db> Type<'db> {
             }
 
             Type::Intersection(intersection) => Bindings::from_intersection(
+                db,
                 self,
                 intersection.positive_elements_or_object(db).map(|element| {
                     // Each callable candidate describes the same object, so bind its
@@ -10562,7 +10668,7 @@ impl<'db> Type<'db> {
         if let Type::Intersection(intersection) = self {
             return intersection
                 .try_call_dunder_with_policy(db, env, self, name, argument_types, tcx, policy)
-                .map(|bindings| bindings.into_bindings(self));
+                .map(|bindings| bindings.into_bindings(db, self));
         }
 
         // Implicit calls to dunder methods never access instance members, so we pass
@@ -14077,10 +14183,10 @@ impl<'db> DunderBindings<'db> {
         }
     }
 
-    fn into_bindings(self, receiver: Type<'db>) -> Bindings<'db> {
+    fn into_bindings(self, db: &'db dyn Db, receiver: Type<'db>) -> Bindings<'db> {
         match self {
             Self::Single(bindings) => *bindings,
-            Self::Intersection(bindings) => Bindings::from_intersection(receiver, bindings),
+            Self::Intersection(bindings) => Bindings::from_intersection(db, receiver, bindings),
         }
     }
 

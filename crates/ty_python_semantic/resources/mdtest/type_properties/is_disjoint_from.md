@@ -568,7 +568,8 @@ class C[T]:
 
 int_method = C[int].method
 str_method = C[str].method
-static_assert(is_disjoint_from(TypeOf[int_method], TypeOf[str_method]))
+# both are the one function object, whatever the class is specialized to
+static_assert(not is_disjoint_from(TypeOf[int_method], TypeOf[str_method]))
 reveal_type(int_method(C[int](), 1))  # revealed: int
 reveal_type(str_method(C[str](), "a"))  # revealed: str
 ```
@@ -1986,7 +1987,8 @@ static_assert(not is_disjoint_from(TypeOf[GenericClass], type[GenericClass[Any]]
 static_assert(not is_disjoint_from(TypeOf[GenericClass[int]], type[GenericClass[Any]]))
 static_assert(not is_disjoint_from(TypeOf[GenericClass], type[GenericClass[int]]))
 static_assert(not is_disjoint_from(TypeOf[GenericClass[int]], type[GenericClass[int]]))
-static_assert(is_disjoint_from(TypeOf[GenericClass[str]], type[GenericClass[int]]))
+# a generic class is one object whatever it is specialized to
+static_assert(not is_disjoint_from(TypeOf[GenericClass[str]], type[GenericClass[int]]))
 
 class GenericClassIntBound[T: int]:
     x: T  # invariant
@@ -2004,5 +2006,5 @@ static_assert(not is_disjoint_from(TypeOf[GenericFinalClass], type[GenericFinalC
 static_assert(not is_disjoint_from(TypeOf[GenericFinalClass[int]], type[GenericFinalClass[Any]]))
 static_assert(not is_disjoint_from(TypeOf[GenericFinalClass], type[GenericFinalClass[int]]))
 static_assert(not is_disjoint_from(TypeOf[GenericFinalClass[int]], type[GenericFinalClass[int]]))
-static_assert(is_disjoint_from(TypeOf[GenericFinalClass[str]], type[GenericFinalClass[int]]))
+static_assert(not is_disjoint_from(TypeOf[GenericFinalClass[str]], type[GenericFinalClass[int]]))
 ```

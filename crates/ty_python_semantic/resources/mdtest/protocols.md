@@ -5284,13 +5284,13 @@ class ReadOnlyConstrainedValue:
 read_only: HasConstrainedValue = ReadOnlyConstrainedValue()  # error: [invalid-assignment]
 ```
 
-Literal values select one constraint, while a union of the constraints does not:
+Literal values select one constraint, and so does each member of a union of the constraints:
 
 ```py
 def update_constrained_value(value: HasConstrainedValue, new_value: int | str) -> None:
     value.constrained_value = 1
     value.constrained_value = "valid"
-    value.constrained_value = new_value  # error: [invalid-assignment]
+    value.constrained_value = new_value  # ok
 ```
 
 ### Setters that accept `Never`
@@ -8089,7 +8089,7 @@ def infer_protocol_union_box(x: Box[T], y: U) -> tuple[T, U]:
     raise NotImplementedError
 
 def check_protocol_union_box(x: IntBox | StrBox):
-    reveal_type(infer_protocol_union_box(x, 1))  # revealed: tuple[int | str, Literal[1]]
+    reveal_type(infer_protocol_union_box(x, 1))  # revealed: tuple[int, Literal[1]] | tuple[str, Literal[1]]
 ```
 
 ## Nominal subtyping of protocols

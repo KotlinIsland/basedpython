@@ -2457,10 +2457,7 @@ def maybe_make_pair[T](x: T) -> tuple[T, T] | None:
 # revealed: tuple[A, A] | tuple[B, B]
 x1: tuple[A, A | B] | tuple[B, A | B] = reveal_type(make_pair({"x": []}))
 
-# TODO: Narrowing to arbitrary sized subsets of the declared union would allow us to infer
-# the more precise `tuple[A, A] | tuple[B, B] | None` here.
-# error: [invalid-assignment]
-# revealed: tuple[A | B, A | B] | None
+# revealed: tuple[A, A] | None | tuple[B, B]
 x2: tuple[A, A | B] | tuple[B, A | B] | None = reveal_type(maybe_make_pair({"x": []}))
 ```
 
@@ -3301,7 +3298,7 @@ def preserve_partially_specialized[T](value: list[T | int]) -> list[T | int]:
 
 def generic_type_context(values: list[int | str] | None) -> None:
     reveal_type(preserve_generic(values or []))  # revealed: list[int | str]
-    reveal_type(preserve_partially_specialized(values or []))  # revealed: list[Unknown | int]
+    reveal_type(preserve_partially_specialized(values or []))  # revealed: list[str | int] | list[int]
 
 def widened_non_empty_fallback(values: list[int] | None) -> None:
     result = values or [None]

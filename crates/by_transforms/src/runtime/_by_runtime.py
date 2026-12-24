@@ -1204,6 +1204,23 @@ def _by_specialized(callee, /, *items, **fields):
     return callee
 
 
+# a call that solves its type parameters differently for each alternative of a union argument.
+# `pick` is given `callee` and the arguments, and answers the callee as the alternative they are
+# specializes it, or `None` where they record too little to tell
+def _by_overloaded(callee, pick):
+    def call(*args, **kwargs):
+        chosen = pick(callee, *args, **kwargs)
+        if chosen is None:
+            first = callee[0] if isinstance(callee, tuple) else callee
+            name = getattr(first, "__name__", None) or repr(first)
+            raise TypeError(
+                f"{name}() cannot tell which specialization it was given: the arguments "
+                f"are none of the types the call was checked against"
+            )
+        return chosen(*args, **kwargs)
+    return call
+
+
 # --- conformance registry --------------------------------------------------
 # a module declaring `extension str(Show)` registers the conformance when it is
 # imported, and every module that tests one reads the same registry

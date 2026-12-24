@@ -431,8 +431,9 @@ def _():
 
     static_assert(not is_subtype_of(type[InvSub[bool]], type[InvSub[int]]))
     static_assert(not is_subtype_of(type[InvSub[int]], type[InvSub[bool]]))
-    static_assert(is_disjoint_from(type[InvSub[int]], type[InvSub[str]]))
-    static_assert(is_disjoint_from(type[InvSub[bool]], type[InvSub[int]]))
+    # `InvSub` is one class object, which is the type of an `InvSub[int]` and of an `InvSub[str]`.
+    static_assert(not is_disjoint_from(type[InvSub[int]], type[InvSub[str]]))
+    static_assert(not is_disjoint_from(type[InvSub[bool]], type[InvSub[int]]))
 
 def _[T]():
     static_assert(not is_subtype_of(type[CovSub[T]], type[CovSub[Any]]))
@@ -485,8 +486,9 @@ def _():
 
     static_assert(not is_subtype_of(type[InvSub[bool]], type[Inv[int]]))
     static_assert(not is_subtype_of(type[InvSub[int]], type[Inv[bool]]))
-    static_assert(is_disjoint_from(type[InvSub[bool]], type[Inv[int]]))
-    static_assert(is_disjoint_from(type[InvSub[int]], type[Inv[bool]]))
+    # `InvSub` is the type of an `InvSub[int]`, which is an `Inv[int]`.
+    static_assert(not is_disjoint_from(type[InvSub[bool]], type[Inv[int]]))
+    static_assert(not is_disjoint_from(type[InvSub[int]], type[Inv[bool]]))
 
 def _[T]():
     static_assert(not is_subtype_of(type[CovSub[T]], type[Cov[Any]]))

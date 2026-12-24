@@ -23,6 +23,7 @@ pub(crate) mod decorated_type;
 pub(crate) mod decorator_keyword;
 pub(crate) mod dedent_string;
 pub(crate) mod destructure;
+pub(crate) mod distributed_call;
 pub(crate) mod django_lookup;
 pub(crate) mod dunder_all;
 pub(crate) mod dynamic_keyword;

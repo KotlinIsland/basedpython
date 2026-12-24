@@ -70,6 +70,7 @@ use crate::types::call::bind::{
 };
 use crate::types::call::{
     Argument, Binding, Bindings, CallArgument, CallArguments, CallError, CallErrorKind,
+    are_specializations_of_one, specialized_class,
 };
 use crate::types::call_type_forms::CallTypeForm;
 use crate::types::callable::CallableTypeKind;
@@ -1163,6 +1164,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.qualifiers.extend(extra.qualifiers.iter().copied());
             self.type_expression_flags
                 .extend(extra.type_expression_flags.iter().copied());
+            self.call_solutions.extend(extra.call_solutions.iter());
             self.basedpython_chain_present
                 .extend(extra.basedpython_chain_present.iter().copied());
         }
@@ -8631,7 +8633,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             bindings.finalize_argument_inference(
                 db,
                 env,
+                constraints,
                 &checked_argument_types,
+                call_expression_tcx,
                 &self.dataclass_field_specifiers,
             );
         } else {
@@ -8790,7 +8794,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         next_bindings.finalize_argument_inference(
             db,
             self.program_environment(),
+            constraints,
             &converged_argument_types,
+            call_expression_tcx,
             &self.dataclass_field_specifiers,
         );
 
@@ -12872,18 +12878,32 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return return_type;
         }
         let db = self.db();
-        let constructed = match callable_type {
+        // `(A[int] & A[str])(…)` builds an `A` whichever specialization it is called at
+        let callee = match callable_type {
+            Type::Intersection(specializations) => specializations
+                .positive(db)
+                .first()
+                .copied()
+                .unwrap_or(callable_type),
+            _ => callable_type,
+        };
+        let constructed = match callee {
             Type::ClassLiteral(class) => class,
             Type::GenericAlias(alias) => ClassType::Generic(alias).class_literal(db),
             _ => return return_type,
         };
-        let Type::NominalInstance(instance) = return_type else {
-            return return_type;
+        let exact = |built: Type<'db>| match built {
+            Type::NominalInstance(instance)
+                if instance.class(db, env).class_literal(db) == constructed =>
+            {
+                RestrictedType::from_type_expression(db, env, TypeModifier::Final, built)
+            }
+            _ => built,
         };
-        if instance.class(db, env).class_literal(db) != constructed {
-            return return_type;
+        match return_type {
+            Type::Union(alternatives) => alternatives.map(db, env, |built| exact(*built)),
+            _ => exact(return_type),
         }
-        RestrictedType::from_type_expression(db, env, TypeModifier::Final, return_type)
     }
 
     /// Infer a callable expression without introducing new type variable bindings.
@@ -12896,7 +12916,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .context
             .inference_flags
             .replace(InferenceFlags::CHECK_UNBOUND_TYPEVARS, true);
-        let callable_type = self.infer_maybe_standalone_expression(expression, tcx);
+        let callable_type = self
+            .infer_specialization_intersection(expression)
+            .unwrap_or_else(|| self.infer_maybe_standalone_expression(expression, tcx));
         self.context.inference_flags.set(
             InferenceFlags::CHECK_UNBOUND_TYPEVARS,
             previous_check_unbound,
@@ -14270,6 +14292,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         if let Some(class) = class {
             self.check_class_call(class, callable_type, call_expression);
+        } else if let Some((operand, class)) = specialized_class(db, callable_type) {
+            self.check_class_call(class, operand, call_expression);
         }
         let mut bindings = self
             .bindings_for_call(callable_type, Some(call_expression))
@@ -14459,8 +14483,6 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             func, arguments, ..
         } = call_expression;
 
-        self.record_call_solution(call_expression, callable_type, Some(&bindings));
-
         self.report_deprecated_call(
             func.as_ref(),
             callable_type,
@@ -14482,6 +14504,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // hands the caller a new observer of that argument's specialization.
         self.record_fluid_return_observers(arguments, &mut bindings);
 
+        self.record_call_solution(call_expression, callable_type, Some(&bindings));
+
         // basedpython: a reified generic must be specialized (`f[...]`) before
         // it is called — the specialization is a runtime step. a bare call is
         // accepted only when the transpiler can inject that step: every type
@@ -14492,6 +14516,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // (`obj.m()`) is the same: its underlying function carries the reified
         // type parameters. a reified classmethod is reported at the def site,
         // so it is skipped here
+        if self.is_basedpython_file()
+            && matches!(&**func, ast::Expr::BinOp(_))
+            && are_specializations_of_one(self.db(), callable_type)
+        {
+            self.record_runtime_read(RuntimeReadSite::Reified {
+                call: call_expression.node_index().load(),
+                generic: ReifiedGeneric::Specializations,
+            });
+        }
+
         if self.is_basedpython_file()
             && let Some(function) = reified_infer::generic_call_target(self.db(), callable_type)
             && function
@@ -14530,7 +14564,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.report_bool_as_int_arguments(call_expression, &bindings);
         self.report_refutable_splat_arguments(call_expression, &bindings);
 
-        if let Some(class) = class {
+        if let Some(class) = class.or_else(|| Some(specialized_class(self.db(), callable_type)?.1))
+        {
             pydantic::report_discarded_extra_arguments(&self.context, class, arguments, &bindings);
         }
 
@@ -15149,13 +15184,24 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // exceptions are only followed through calls to functions and methods, and only in a
         // `.by` body. a call anywhere else is only read for what its callee narrows by, which
         // a call that did not bind says nothing about
+        let followed_for_exceptions = self.is_basedpython_file();
+        // the lowering of a call picks one of what a distributed call was solved to, and its
+        // inlay hint writes them all
+        if let Some(distributed) = bindings.and_then(|bindings| {
+            bindings.distributed_solution(self.db(), self.context.program_environment())
+        }) {
+            self.call_solutions.insert(
+                ExpressionNodeKey::from(call),
+                CallSolution::Distributed(distributed),
+            );
+            return;
+        }
         if !matches!(
             callable_type,
             Type::FunctionLiteral(_) | Type::BoundMethod(_)
         ) {
             return;
         }
-        let followed_for_exceptions = self.is_basedpython_file();
         let solution = match bindings {
             None if followed_for_exceptions => CallSolution::Unbound,
             None => return,
@@ -19297,7 +19343,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             fluid_creation: _,
             fluid_timeline: _,
             fluid_adoptions: _,
-            call_solutions: _,
+            mut call_solutions,
             collection_use_constraints: _,
             dataclass_field_specifiers: _,
             slice_materialization: _,
@@ -19314,9 +19360,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             type_expression_flags,
         } = self;
         let context = context.finish();
+        call_solutions.shrink_to_fit();
 
         FunctionDecoratorInference {
             is_cycle_head: false,
+            call_solutions,
             legacy_aliases: legacy_aliases.into_iter().collect(),
             deferred_name_loads: FrozenSet::from(deferred_name_loads),
             type_expression_flags: FrozenMap::from(type_expression_flags),

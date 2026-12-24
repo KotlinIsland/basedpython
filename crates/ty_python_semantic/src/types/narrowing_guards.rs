@@ -12,7 +12,7 @@ use ty_python_core::place::{PlaceExpr, ScopedPlaceId};
 use ty_python_core::place_table;
 use ty_python_core::scope::{NodeWithScopeKind, ScopeId};
 
-use crate::types::exceptions::{CallSolution, substitute_solution};
+use crate::types::exceptions::CallSolution;
 use crate::types::function::FunctionDecorators;
 use crate::types::inferred_narrowing::variable_scope_of;
 use crate::types::signatures::{NarrowingGuard, NarrowingGuardKind, Parameters, Signature};
@@ -167,10 +167,7 @@ pub(crate) fn guard_type_at_call<'db>(
     solution: Option<CallSolution<'db>>,
     ty: Type<'db>,
 ) -> Option<Type<'db>> {
-    let ty = match solution {
-        Some(CallSolution::Solved(solution)) => substitute_solution(db, env, ty, solution),
-        Some(CallSolution::Unbound) | None => ty,
-    };
+    let ty = solution.map_or(ty, |solution| solution.substitute(db, env, ty));
     let Some(generic_context) = signature.generic_context else {
         return Some(ty);
     };

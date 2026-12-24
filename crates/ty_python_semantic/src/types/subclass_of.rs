@@ -574,9 +574,20 @@ impl<'c, 'db> DisjointnessChecker<'_, 'c, 'db> {
 
         match (left.subclass_of(), right.subclass_of()) {
             (SubclassOfInner::Dynamic(_), _) | (_, SubclassOfInner::Dynamic(_)) => self.never(),
-            (SubclassOfInner::Class(left), SubclassOfInner::Class(right)) => self.when(
-                !try_constraint!(left.try_could_coexist_in_mro_with(db, right, self)),
-            ),
+            // basedpython: a generic class is one object whatever it is specialized to, so
+            // `type(x)` is the same `C` for a `C[int]` and a `C[str]`, and `type[C[int]]` and
+            // `type[C[str]]` both hold it. a class held by both sides inherits from each, with
+            // its own type parameters free to differ between the two, so it is only ruled out
+            // where one side conflicts with the other however the other is specialized. for
+            // `class D(C[int])` and `C[str]` that is `D`, which leaves no parameter to choose
+            (SubclassOfInner::Class(left), SubclassOfInner::Class(right)) => {
+                let left_any = left.class_literal(db).unknown_specialization(db);
+                let right_any = right.class_literal(db).unknown_specialization(db);
+                let can_coexist =
+                    try_constraint!(left_any.try_could_coexist_in_mro_with(db, right, self))
+                        && try_constraint!(left.try_could_coexist_in_mro_with(db, right_any, self));
+                self.when(!can_coexist)
+            }
             (SubclassOfInner::TypeVar(_), _) | (_, SubclassOfInner::TypeVar(_)) => {
                 unreachable!()
             }

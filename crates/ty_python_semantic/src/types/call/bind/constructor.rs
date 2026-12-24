@@ -252,7 +252,7 @@ impl<'db> ConstructorBinding<'db> {
         // constructors should be checked or not.
         if mode.is_provisional() {
             if let Some(downstream) = self.downstream_constructor_mut() {
-                downstream.check_types_impl(
+                downstream.check_elements(
                     db,
                     env,
                     constraints,
@@ -813,7 +813,7 @@ impl<'db> ConstructorBinding<'db> {
         )
     }
 
-    fn constructed_class_literal(
+    pub(super) fn constructed_class_literal(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,

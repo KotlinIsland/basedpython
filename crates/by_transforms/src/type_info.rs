@@ -517,6 +517,15 @@ pub(crate) trait TypeInfo {
         min_version: ruff_python_ast::PythonVersion,
     ) -> Option<ty_python_semantic::CallSpecialization>;
 
+    /// the alternatives a call runs by, when it was solved once for each alternative of a
+    /// union argument or names the specializations to choose from, `(A[int] & A[str])(x)`.
+    /// `None` for any other call, and for one whose callee needs no type arguments
+    fn distributed_call(
+        &self,
+        call: &ruff_python_ast::ExprCall,
+        min_version: ruff_python_ast::PythonVersion,
+    ) -> Option<Vec<ty_python_semantic::DistributedRow>>;
+
     /// the type parameters `function`'s body forwards into a specialization without its
     /// source reifying them: the function takes a specialization, as a reified one does,
     /// but a call need not supply the ones it does not require
@@ -1402,6 +1411,14 @@ impl TypeInfo for LoweringModel<'_> {
         min_version: ruff_python_ast::PythonVersion,
     ) -> Option<ty_python_semantic::CallSpecialization> {
         LoweringModel::reified_call_specialization(self, call, min_version)
+    }
+
+    fn distributed_call(
+        &self,
+        call: &ruff_python_ast::ExprCall,
+        min_version: ruff_python_ast::PythonVersion,
+    ) -> Option<Vec<ty_python_semantic::DistributedRow>> {
+        LoweringModel::distributed_call(self, call, min_version)
     }
 
     fn forwarded_type_params(

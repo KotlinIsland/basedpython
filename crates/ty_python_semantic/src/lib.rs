@@ -80,9 +80,9 @@ pub use types::ide_support::{
 };
 pub use types::implicit_names::implicit_names;
 pub use types::reified_infer::{
-    ArgVariance, CallSpecialization, ErasedTargetReason, ErasedUnion, ForwardedTypeParams,
-    ParametricIsPlan, ProtocolMemberCheck, TargetSpelling, python_bytes_literal,
-    python_str_literal,
+    AlternativeTest, ArgVariance, CallSpecialization, DistributedCallee, DistributedRow,
+    ErasedTargetReason, ErasedUnion, ForwardedTypeParams, ParametricIsPlan, ProtocolMemberCheck,
+    TargetSpelling, python_bytes_literal, python_str_literal,
 };
 pub use types::runtime_spelling::{RuntimeSpelling, SpellingHelper};
 pub use types::shadowed_modules::suppressed_reports;

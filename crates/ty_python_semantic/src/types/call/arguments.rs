@@ -12,13 +12,36 @@ use rustc_hash::FxHashMap;
 
 use crate::ProgramEnvironment;
 use crate::subscript::PyIndex;
+use crate::types::generics::AliasPolicy;
 use crate::types::tuple::{TupleLength, TupleSpec};
 use crate::types::type_expansion::expand_elements;
 use crate::types::typed_dict::{
     TypedDictOpenness, UnpackedTypedDictKey, extract_unpacked_typed_dict_from_value_type,
 };
+use crate::types::visitor::any_over_type;
 use crate::types::{IntersectionType, Type, TypeContext, UnionType, expand_type};
 use crate::{FxIndexMap, FxIndexSet};
+
+/// basedpython: how many times a class may be nested inside itself in an argument a call is
+/// distributed over. a loop that wraps a value in the last one, as `v = (f(v),)` does, makes a type
+/// that holds each of the earlier ones many times over, and comparing the parts of a few of those
+/// takes longer than any check may
+const MAX_SELF_NESTING: usize = 2;
+
+/// basedpython: what a call is distributed over
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DistributesOver {
+    /// the elements of a union argument
+    Unions,
+    /// also what each constraint of a type variable makes of an argument typed by it, as a
+    /// `list[T]` with `T: (int, str)` is a `list[int]` or a `list[str]`. a generic callee takes
+    /// such an argument as it is, but no element of a written intersection may
+    UnionsAndConstraints,
+}
+
+/// the alternative one case of a distributed call takes of each argument it splits, by the
+/// position of the argument
+pub(crate) type PickedAlternatives<'db> = Box<[(usize, Type<'db>)]>;
 
 /// Maximum total number of expanded argument type combinations across all arguments
 /// in [`CallArgumentExpansions::iter`].
@@ -163,6 +186,49 @@ impl<'a, 'db> CallArgument<'a, 'db> {
             }
             Self::Variadic(_) | Self::Keywords(_) => None,
         }
+    }
+
+    /// basedpython: the alternatives `over` splits this argument into. for a single callee, only if
+    /// it is the same type whatever parameter it is read against
+    fn alternatives(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        over: DistributesOver,
+    ) -> Option<Box<[Type<'db>]>> {
+        if matches!(self, Self::Synthetic(_)) {
+            return None;
+        }
+        let types = self.ordinary_types()?;
+        let ty = types.get_default()?;
+        // each element of an intersection reads the argument against a parameter of its own, and
+        // which one takes it is only known of the type it has by itself
+        if over == DistributesOver::Unions && !types.iter().all(|(_, inferred)| inferred == ty) {
+            return None;
+        }
+        let ty = ty.expand_top_level_aliases(db, env);
+        // a type a loop has not settled yet can't be split into what the loop may hold, and a
+        // result made of its parts would be one the loop then has to widen
+        if any_over_type(db, env, ty, false, |nested| nested.is_divergent())
+            || ty.nests_itself_beyond(db, MAX_SELF_NESTING)
+        {
+            return None;
+        }
+        if let Some(union) = ty.as_union() {
+            return Some(union.elements(db).into());
+        }
+        if over == DistributesOver::Unions {
+            return None;
+        }
+        let (typevar, constraints) = ty.first_constrained_typevar(db, env)?;
+        Some(
+            constraints
+                .iter()
+                .map(|constraint| {
+                    ty.substitute_one_typevar(db, env, typevar, *constraint, AliasPolicy::Expand)
+                })
+                .collect(),
+        )
     }
 
     fn expand(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Option<Vec<Self>> {
@@ -934,6 +1000,98 @@ impl<'a, 'db> CallArguments<'a, 'db> {
             env,
             types: OnceCell::new(),
         }
+    }
+
+    /// basedpython: whether `over` splits an argument passed on its own, not unpacked
+    pub(super) fn has_alternatives(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        over: DistributesOver,
+    ) -> bool {
+        self.items
+            .iter()
+            .any(|argument| argument.alternatives(db, env, over).is_some())
+    }
+
+    /// basedpython: the positions of the arguments `over` splits
+    pub(super) fn split(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        over: DistributesOver,
+    ) -> impl Iterator<Item = usize> {
+        self.items
+            .iter()
+            .positions(move |argument| argument.alternatives(db, env, over).is_some())
+    }
+
+    /// basedpython: the unions among the arguments passed on their own
+    pub(super) fn unions(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> impl Iterator<Item = UnionType<'db>> {
+        self.items.iter().filter_map(|argument| {
+            argument.alternatives(db, env, DistributesOver::Unions)?;
+            argument
+                .ordinary_types()?
+                .get_default()?
+                .expand_top_level_aliases(db, env)
+                .as_union()
+        })
+    }
+
+    /// basedpython: the argument lists that take one alternative of each argument `over` splits and
+    /// `distributes` picks, each with the position and the alternative of every argument picked,
+    /// or `None` if it picks none or there are more than `limit` of them
+    pub(super) fn distributed(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        over: DistributesOver,
+        limit: usize,
+        distributes: impl Fn(usize) -> bool,
+    ) -> Option<Vec<(PickedAlternatives<'db>, Self)>> {
+        let choices = Vec::from_iter(self.items.iter().enumerate().map(|(index, argument)| {
+            argument
+                .alternatives(db, env, over)
+                .filter(|_| distributes(index))
+                .map_or_else(
+                    || vec![(None, argument.clone())],
+                    |alternatives| {
+                        alternatives
+                            .iter()
+                            .map(|element| {
+                                (
+                                    Some((index, *element)),
+                                    CallArgument::new(argument.kind(), Some(*element)),
+                                )
+                            })
+                            .collect()
+                    },
+                )
+        }));
+        let count = choices
+            .iter()
+            .try_fold(1usize, |count, choices| count.checked_mul(choices.len()))?;
+        if !(2..=limit).contains(&count) {
+            return None;
+        }
+        Some(
+            choices
+                .into_iter()
+                .multi_cartesian_product()
+                .map(|choice| {
+                    let (picked, items): (Vec<_>, Vec<_>) = choice.into_iter().unzip();
+                    let arguments = Self {
+                        items,
+                        call_file: self.call_file,
+                    };
+                    (picked.into_iter().flatten().collect(), arguments)
+                })
+                .collect(),
+        )
     }
 
     pub(super) fn display<'env>(

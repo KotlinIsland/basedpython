@@ -9,6 +9,7 @@
 //! `ty_python_semantic::types::call::bind`.
 
 mod constructor;
+mod distribute;
 mod property;
 
 use std::borrow::Cow;
@@ -27,6 +28,11 @@ use smallvec::{SmallVec, smallvec, smallvec_inline};
 use ty_python_core::scope::ScopeId;
 
 use self::constructor::{ConstructorBinding, ConstructorContext};
+use self::distribute::DistributedCall;
+pub(crate) use self::distribute::{
+    DistributedSolution, SolvedCallee, SolvedRow, are_specializations_of_one,
+    specializations_of_one, specialized_class,
+};
 use super::{Argument, CallArguments, CallError, CallErrorKind, InferContext, Signature, Type};
 use crate::db::Db;
 use crate::dunder_all::dunder_all_names;
@@ -523,6 +529,9 @@ struct BindingsElement<'db> {
     callable_type: Type<'db>,
     items: SmallVec<[CallableItem<'db>; 1]>,
     combination: ItemCombination,
+    /// basedpython: the call evaluated for each alternative of its union arguments, where that
+    /// says more than checking `items` against the whole arguments did
+    distributed: Option<Box<DistributedCall<'db>>>,
 }
 
 /// How the multiple items of a [`BindingsElement`] combine into one result.
@@ -537,6 +546,10 @@ enum ItemCombination {
     ///
     /// [`UnsafeUnion`]: Type::UnsafeUnion
     UnsafeUnion,
+    /// basedpython: The items are specializations of one class or function, `A[int] & A[str]`,
+    /// tried in order like the overloads of a function: the call is a call of the first that
+    /// accepts the arguments, and constructs that specialization alone.
+    FirstMatch,
 }
 
 impl ItemCombination {
@@ -546,7 +559,9 @@ impl ItemCombination {
         I: IntoIterator<Item = Type<'db>>,
     {
         match self {
-            ItemCombination::Intersection => IntersectionType::from_elements(db, env, types),
+            ItemCombination::Intersection | ItemCombination::FirstMatch => {
+                IntersectionType::from_elements(db, env, types)
+            }
             ItemCombination::UnsafeUnion => UnsafeUnionType::from_inferred_elements(db, env, types),
         }
     }
@@ -580,7 +595,9 @@ impl<'db> BindingsElement<'db> {
     }
 
     fn return_type(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
-        if self.is_callable() {
+        if let Some(distributed) = &self.distributed {
+            distributed.return_type(db, env)
+        } else if self.is_callable() {
             self.combination.combine(
                 db,
                 env,
@@ -668,7 +685,7 @@ impl<'db> BindingsElement<'db> {
             .iter_constructor_items_mut()
             .filter_map(ConstructorBinding::downstream_constructor_mut)
         {
-            downstream.check_types_impl(
+            downstream.check_elements(
                 db,
                 env,
                 constraints,
@@ -685,6 +702,10 @@ impl<'db> BindingsElement<'db> {
     /// For intersections, if any binding succeeds, the element succeeds.
     /// When all bindings fail, returns the error from the highest-priority binding.
     fn as_result(&self, db: &'db dyn Db) -> Result<(), CallErrorKind> {
+        if self.distributed.is_some() {
+            return Ok(());
+        }
+
         // If any binding succeeds, the element succeeds
         if self.items.iter().any(|b| b.as_result(db).is_ok()) {
             return Ok(());
@@ -722,6 +743,9 @@ impl<'db> BindingsElement<'db> {
                         matches!(constructor.constructed_instance_type(), Type::TypeVar(_))
                     })
             });
+            if self.combination == ItemCombination::FirstMatch {
+                self.items.truncate(1);
+            }
         }
     }
 
@@ -1134,11 +1158,20 @@ impl<'db> Bindings<'db> {
     /// Creates a new `Bindings` from an iterator of [`Bindings`]s for an intersection type.
     /// All input bindings are combined into a single intersection element.
     /// Panics if the iterator is empty.
-    pub(crate) fn from_intersection<I>(callable_type: Type<'db>, bindings_iter: I) -> Self
+    pub(crate) fn from_intersection<I>(
+        db: &'db dyn Db,
+        callable_type: Type<'db>,
+        bindings_iter: I,
+    ) -> Self
     where
         I: IntoIterator<Item = Bindings<'db>>,
     {
-        Self::from_combined(callable_type, bindings_iter, ItemCombination::Intersection)
+        let combination = if are_specializations_of_one(db, callable_type) {
+            ItemCombination::FirstMatch
+        } else {
+            ItemCombination::Intersection
+        };
+        Self::from_combined(callable_type, bindings_iter, combination)
     }
 
     /// Creates a new `Bindings` from an iterator of [`Bindings`]s for the materializations of
@@ -1177,6 +1210,7 @@ impl<'db> Bindings<'db> {
             callable_type,
             items: inner_items_acc,
             combination,
+            distributed: None,
         }];
         Self {
             callable_type,
@@ -1767,6 +1801,7 @@ impl<'db> Bindings<'db> {
                     callable_type: elem.callable_type,
                     items: elem.items.into_iter().map(|item| item.map(f)).collect(),
                     combination: elem.combination,
+                    distributed: None,
                 })
                 .collect(),
         }
@@ -1882,6 +1917,33 @@ impl<'db> Bindings<'db> {
         );
     }
 
+    /// basedpython: check the elements of a downstream constructor. the call is distributed over
+    /// its arguments as a whole, never one constructor method at a time, so that every method
+    /// is solved for the same alternative
+    #[expect(clippy::too_many_arguments)]
+    fn check_elements(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        constraints: &ConstraintSetBuilder<'db>,
+        call_arguments: &CallArguments<'_, 'db>,
+        call_expression_tcx: TypeContext<'db>,
+        dataclass_field_specifiers: &[Type<'db>],
+        mode: CheckTypesMode,
+    ) {
+        for element in &mut self.elements {
+            element.check_types(
+                db,
+                env,
+                constraints,
+                call_arguments,
+                call_expression_tcx,
+                dataclass_field_specifiers,
+                mode,
+            );
+        }
+    }
+
     /// Check each union element, stopping if one rules out a required return type.
     /// On an early exit, the caller must discard these bindings.
     #[expect(clippy::too_many_arguments)]
@@ -1914,7 +1976,19 @@ impl<'db> Bindings<'db> {
                         .all(|element| element.is_typed_dict_method_returning_self(db))
             });
 
+        let callees = self.elements.len();
         for element in &mut self.elements {
+            let template = (mode == CheckTypesMode::Finalize)
+                .then(|| {
+                    element.distribution_template(
+                        db,
+                        env,
+                        call_arguments,
+                        call_expression_tcx,
+                        dataclass_field_specifiers,
+                    )
+                })
+                .flatten();
             element.check_types(
                 db,
                 env,
@@ -1924,6 +1998,18 @@ impl<'db> Bindings<'db> {
                 dataclass_field_specifiers,
                 mode,
             );
+            if let Some(template) = template {
+                element.distribute(
+                    template,
+                    callees,
+                    db,
+                    env,
+                    constraints,
+                    call_arguments,
+                    call_expression_tcx,
+                    dataclass_field_specifiers,
+                );
+            }
 
             if target.is_some_and(|target| element.rules_out_target(db, env, target)) {
                 return ControlFlow::Break(());
@@ -1986,6 +2072,42 @@ impl<'db> Bindings<'db> {
         &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        constraints: &ConstraintSetBuilder<'db>,
+        call_arguments: &CallArguments<'_, 'db>,
+        call_expression_tcx: TypeContext<'db>,
+        dataclass_field_specifiers: &[Type<'db>],
+    ) {
+        let templates = Vec::from_iter(self.elements.iter().map(|element| {
+            element.distribution_template(
+                db,
+                env,
+                call_arguments,
+                call_expression_tcx,
+                dataclass_field_specifiers,
+            )
+        }));
+        self.finalize_elements(db, env, call_arguments, dataclass_field_specifiers);
+        let callees = self.elements.len();
+        for (element, template) in self.elements.iter_mut().zip(templates) {
+            if let Some(template) = template {
+                element.distribute(
+                    template,
+                    callees,
+                    db,
+                    env,
+                    constraints,
+                    call_arguments,
+                    call_expression_tcx,
+                    dataclass_field_specifiers,
+                );
+            }
+        }
+    }
+
+    fn finalize_elements(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
         call_arguments: &CallArguments<'_, 'db>,
         dataclass_field_specifiers: &[Type<'db>],
     ) {
@@ -1997,12 +2119,7 @@ impl<'db> Bindings<'db> {
             if constructor.discard_downstream_constructor(db, env)
                 && let Some(downstream) = constructor.downstream_constructor_mut()
             {
-                downstream.finalize_argument_inference(
-                    db,
-                    env,
-                    call_arguments,
-                    dataclass_field_specifiers,
-                );
+                downstream.finalize_elements(db, env, call_arguments, dataclass_field_specifiers);
             }
         }
 
@@ -4327,6 +4444,7 @@ impl<'db> From<CallableBinding<'db>> for Bindings<'db> {
                 callable_type: from.callable_type,
                 items: smallvec_inline![CallableItem::Regular(from)],
                 combination: ItemCombination::Intersection,
+                distributed: None,
             }],
             implicit_dunder_new_is_possibly_unbound: false,
             implicit_dunder_init_is_possibly_unbound: false,
@@ -4356,6 +4474,7 @@ impl<'db> From<Binding<'db>> for Bindings<'db> {
                 callable_type,
                 items: smallvec_inline![CallableItem::Regular(callable_binding)],
                 combination: ItemCombination::Intersection,
+                distributed: None,
             }],
             implicit_dunder_new_is_possibly_unbound: false,
             implicit_dunder_init_is_possibly_unbound: false,

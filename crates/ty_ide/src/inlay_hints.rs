@@ -466,17 +466,7 @@ impl InlayHint {
             type_params_in_scope,
             &among,
         );
-        speller.text("[");
-        for (index, (parameter, argument)) in arguments.iter().enumerate() {
-            if index > 0 {
-                speller.text(", ");
-            }
-            if named {
-                speller.text(&format!("{parameter}="));
-            }
-            speller.ty(*argument);
-        }
-        speller.text("]");
+        speller.type_arguments(arguments, named);
         let (parts, written) = speller.finish();
 
         Self {
@@ -493,6 +483,65 @@ impl InlayHint {
             placement: None,
             tooltip: None,
         }
+    }
+
+    /// basedpython: the specializations a call chooses from, `⟨(⟩A⟨[int] & A[str])⟩(x)`.
+    ///
+    /// Neither half can be written without the other, so each inserts both.
+    fn distributed_type_arguments<'db>(
+        context: InlayHintImportContext<'_, 'db>,
+        call: &ast::ExprCall,
+        callee: &str,
+        rows: &[Vec<(Name, Type<'db>)>],
+        named: bool,
+        writable: bool,
+        type_params_in_scope: &[(BoundTypeVarInstance<'db>, Name)],
+    ) -> [Self; 2] {
+        let among: Vec<_> = rows
+            .iter()
+            .flatten()
+            .map(|(_, argument)| *argument)
+            .collect();
+        let mut imports = FxHashMap::default();
+        let mut speller = HintSpeller::new(
+            context,
+            &mut imports,
+            call.into(),
+            call.start(),
+            type_params_in_scope,
+            &among,
+        );
+        for (index, arguments) in rows.iter().enumerate() {
+            if index > 0 {
+                speller.text(&format!(" & {callee}"));
+            }
+            speller.type_arguments(arguments, named && arguments.len() > 1);
+        }
+        speller.text(")");
+        let (parts, written) = speller.finish();
+
+        let (start, end) = (call.func.start(), call.func.end());
+        let opening = InlayHintTextEdit {
+            range: TextRange::empty(start),
+            new_text: "(".to_string(),
+        };
+        let closing = insertion_edits(end, written.filter(|_| writable), |text| text);
+        let text_edits: Vec<_> = if closing.is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once(opening).chain(closing).collect()
+        };
+
+        [(start, vec!["(".into()]), (end, parts)].map(|(position, parts)| Self {
+            position,
+            kind: InlayHintKind::CallTypeArguments,
+            label: InlayHintLabel { parts },
+            padding_left: false,
+            padding_right: false,
+            text_edits: text_edits.clone(),
+            placement: None,
+            tooltip: None,
+        })
     }
 
     /// basedpython: the arguments a call site fills implicitly from the
@@ -2186,6 +2235,21 @@ impl<'a, 'db> HintSpeller<'a, 'db> {
         self.editable &= editable;
     }
 
+    /// `[int, str]`, or `[Key=int, Value=str]` where the arguments are `named`
+    fn type_arguments(&mut self, arguments: &[(Name, Type<'db>)], named: bool) {
+        self.text("[");
+        for (index, (parameter, argument)) in arguments.iter().enumerate() {
+            if index > 0 {
+                self.text(", ");
+            }
+            if named {
+                self.text(&format!("{parameter}="));
+            }
+            self.ty(*argument);
+        }
+        self.text("]");
+    }
+
     /// the label, and what writes the hint: the text to put at its position and the imports it
     /// needs, `None` when a type in it cannot be written
     fn finish(
@@ -2867,6 +2931,42 @@ impl<'a, 'db> InlayHintVisitor<'a, 'db> {
             writable,
             &type_params_in_scope,
         ));
+    }
+
+    /// basedpython: hint the specializations a call chooses from, where it is solved once for
+    /// each alternative of a union argument: `⟨(⟩A⟨[int] & A[str])⟩(x)`.
+    fn add_distributed_type_arguments(
+        &mut self,
+        call: &ast::ExprCall,
+        rows: &[Vec<(Name, Type<'db>)>],
+    ) {
+        if !self.settings.enabled(InlayHintKind::CallTypeArguments)
+            || rows.iter().any(Vec::is_empty)
+            // the callee already names them
+            || matches!(&*call.func, ast::Expr::BinOp(_) | ast::Expr::Subscript(_))
+        {
+            return;
+        }
+
+        let source = source_text(self.db, self.model.file());
+        let callee = &source[call.func.range()];
+        // any other callee would be evaluated once for each specialization, and python has no
+        // `&` of two of them
+        let writable = self.is_basedpython() && call.func.is_name_expr();
+        let context = self.import_context();
+        let type_params_in_scope = self.model.type_params_in_scope(call.into());
+        let hints = InlayHint::distributed_type_arguments(
+            context,
+            call,
+            callee,
+            rows,
+            self.names_type_arguments(),
+            writable,
+            &type_params_in_scope,
+        );
+        for hint in hints {
+            self.push(hint);
+        }
     }
 
     /// Whether a rendered type argument should name the parameter it fills.
@@ -3899,7 +3999,14 @@ impl<'a> SourceOrderVisitor<'a> for InlayHintVisitor<'a, '_> {
                 };
 
                 if !reveals_type {
-                    self.add_call_type_arguments(call, &details.type_arguments);
+                    if details.distributed_type_arguments.len() > 1 {
+                        self.add_distributed_type_arguments(
+                            call,
+                            &details.distributed_type_arguments,
+                        );
+                    } else {
+                        self.add_call_type_arguments(call, &details.type_arguments);
+                    }
                 }
                 self.add_implicit_context_arguments(call, callee);
 
@@ -15712,6 +15819,25 @@ def each(fn: (int) -> None) -> None:
             plain(1)
             Box(1)
             Box[str]('a')
+            ",
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            call_type_arguments: true,
+            ..InlayHintSettings::none()
+        }));
+    }
+
+    #[test]
+    fn basedpython_distributed_call_type_arguments() {
+        let mut test = basedpython_inlay_hint_test(
+            "
+            class A[out B, out C]:
+                init(x: tuple[B, C])
+
+            def m(a: tuple[int, int] | tuple[str, str]):
+                A(a)
+                (A[int, int] & A[str, str])(a)
             ",
         );
 

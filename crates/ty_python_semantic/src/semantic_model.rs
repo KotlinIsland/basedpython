@@ -39,7 +39,8 @@ use crate::types::list_members::{
 };
 use crate::types::place_stability::{narrows_place, unnarrowed_name_type};
 use crate::types::reified_infer::{
-    ArgVariance, BareGenericCall, CallSpecialization, ForwardedTypeParams, WrittenTarget,
+    ArgVariance, BareGenericCall, CallSpecialization, DistributedRow, ForwardedTypeParams,
+    TypeParamCells, WrittenTarget, distributed_call_rows,
 };
 use crate::types::runtime_spelling::RuntimeSite;
 use crate::types::soundness::CastCheck;
@@ -3145,6 +3146,30 @@ impl<'db> LoweringModel<'db> {
             )),
             min_version,
         )
+    }
+
+    /// basedpython: the alternatives the transpiler lowers a distributed call to, or a call
+    /// whose callee is written `A[int] & A[str]`. `None` for any other call, and where nothing
+    /// at runtime depends on the alternative or tells which it is: the checker reports the
+    /// latter where the callee needs to know
+    pub fn distributed_call(
+        &self,
+        call: &ast::ExprCall,
+        min_version: PythonVersion,
+    ) -> Option<Vec<DistributedRow>> {
+        distributed_call_rows(
+            self.db,
+            &self.program_environment(),
+            self,
+            call,
+            Some(RuntimeSite::at(
+                self.db,
+                &ruff_python_ast::ExprRef::from(call),
+                self.inferred_in_check_order(),
+            )),
+            TypeParamCells::Lowered(Some(min_version)),
+        )?
+        .ok()
     }
 
     /// basedpython: whether a function called `function` here is given its type arguments at

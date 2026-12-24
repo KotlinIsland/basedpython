@@ -419,17 +419,33 @@ features/generic-calls.md example 3
   4 warning[unused-return-value]: Box[int](42)  # → Box[int](42)
 
 features/generic-calls.md example 4
+  5 Revealed type: `final Pair[int, int] | final Pair[str, str]`: reveal_type(Pair(x))  # final Pair[int, int] | final Pair[str, str]
+
+features/generic-calls.md example 5
+  5 warning[unused-return-value]: (Pair[int, int] & Pair[str, str])(x)
+
+features/generic-calls.md example 6
   1 error[invalid-implicit-return-in-function-with-stub-body]: def identity[T](x: T) -> T: ...
   6 error[invalid-syntax]: identity⟨[int]⟩(1)
   6 error[invalid-syntax]: identity⟨[int]⟩(1)
   7 error[invalid-syntax]: Box⟨[int]⟩(1)
   7 error[invalid-syntax]: Box⟨[int]⟩(1)
 
-features/generic-calls.md example 5
+features/generic-calls.md example 7
   3 error[invalid-syntax]: pair⟨[Key=int, Value=str]⟩(1, "x")
   3 error[invalid-syntax]: pair⟨[Key=int, Value=str]⟩(1, "x")
   3 error[invalid-syntax]: pair⟨[Key=int, Value=str]⟩(1, "x")
   3 error[invalid-syntax]: pair⟨[Key=int, Value=str]⟩(1, "x")
+
+features/generic-calls.md example 8
+  5 error[invalid-syntax]: ⟨(⟩Pair⟨[A=int, B=int] & Pair[A=str, B=str])⟩(x)
+  5 error[invalid-syntax]: ⟨(⟩Pair⟨[A=int, B=int] & Pair[A=str, B=str])⟩(x)
+  5 error[invalid-syntax]: ⟨(⟩Pair⟨[A=int, B=int] & Pair[A=str, B=str])⟩(x)
+  5 error[invalid-syntax]: ⟨(⟩Pair⟨[A=int, B=int] & Pair[A=str, B=str])⟩(x)
+  5 error[invalid-syntax]: ⟨(⟩Pair⟨[A=int, B=int] & Pair[A=str, B=str])⟩(x)
+  5 error[invalid-syntax]: ⟨(⟩Pair⟨[A=int, B=int] & Pair[A=str, B=str])⟩(x)
+  5 error[invalid-syntax]: ⟨(⟩Pair⟨[A=int, B=int] & Pair[A=str, B=str])⟩(x)
+  5 error[unsupported-operator]: ⟨(⟩Pair⟨[A=int, B=int] & Pair[A=str, B=str])⟩(x)
 
 features/generics.md example 3
   1 error[invalid-implicit-return-in-function-with-stub-body]: def f[P: (*: *, **: *)](fn: (**P) -> None) -> (**P) -> int: ...
@@ -1230,51 +1246,54 @@ features/types-at-runtime.md example 22
  15 error[unspecialized-reified-generic]: g(*args)  # error: unpacked arguments
  21 error[unspecialized-reified-generic]: g(v)  # error: `K` is another variable here
 
-features/types-at-runtime.md example 24
+features/types-at-runtime.md example 23
+  6 warning[unused-return-value]: twice(t)
+
+features/types-at-runtime.md example 25
   4 warning[unused-return-value]: pair[U=int, T=bytes]()  # (bytes, int)
   5 warning[unused-return-value]: pair[T=bytes]()  # (bytes, str)
 
-features/types-at-runtime.md example 25
+features/types-at-runtime.md example 26
   8 warning[unused-return-value]: check[int](1)  # True
   9 warning[unused-return-value]: check[Out[Sequence[str]]](Out[str]())  # True
  10 warning[unused-return-value]: check[(int, str)]((1, "a"))  # True
 
-features/types-at-runtime.md example 26
+features/types-at-runtime.md example 27
   8 error[erased-type-check]: check[UserId](1)  # error: erased-type-check
   8 warning[unused-return-value]: check[UserId](1)  # error: erased-type-check
 
-features/types-at-runtime.md example 30
+features/types-at-runtime.md example 31
   4 error[invalid-assignment]: c: () -> None = f  # error: invalid-assignment
 
-features/types-at-runtime.md example 31
+features/types-at-runtime.md example 32
   6 error[incompatible-method-override]: override def f[T, U](self):  # error: incompatible-method-override
 
-features/types-at-runtime.md example 32
+features/types-at-runtime.md example 33
   4 warning[unused-return-value]: f[int](1)
 
-features/types-at-runtime.md example 33
+features/types-at-runtime.md example 34
   5 warning[unused-return-value]: Box[int]().kind()  # int
   6 warning[unused-return-value]: Box[str]().kind()  # str
 
-features/types-at-runtime.md example 35
+features/types-at-runtime.md example 36
  13 warning[unused-return-value]: Box[int].kind()  # int
  14 warning[unused-return-value]: Ints.kind()  # int
  15 warning[unused-return-value]: Defaulted.kind()  # int
  16 error[unspecialized-reified-generic]: Box.kind()  # error: unspecialized-reified-generic
  16 warning[unused-return-value]: Box.kind()  # error: unspecialized-reified-generic
 
-features/types-at-runtime.md example 36
+features/types-at-runtime.md example 37
   5 warning[unused-return-value]: Box[int]().holds(1)  # True
   6 warning[unused-return-value]: Box[int]().holds("a")  # False
 
-features/types-at-runtime.md example 37
+features/types-at-runtime.md example 38
   2 error[reified-without-receiver]: kind = T  # error: reified-without-receiver
   6 error[reified-without-receiver]: return T  # error: reified-without-receiver
 
-features/types-at-runtime.md example 40
+features/types-at-runtime.md example 41
   7 error[invalid-argument-type]: take(Box[int]())  # error: invalid-argument-type
 
-features/types-at-runtime.md example 41
+features/types-at-runtime.md example 42
  14 warning[unused-return-value]: IntBox().kind()  # int
  15 warning[unused-return-value]: Wrapper[str]().kind()  # str
  16 warning[unused-return-value]: Listed[int]().kind()  # list[int]

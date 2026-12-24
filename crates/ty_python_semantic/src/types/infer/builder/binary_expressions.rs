@@ -4,7 +4,7 @@ use ruff_python_ast::helpers::TypeModifier;
 use ruff_python_ast::{self as ast, AnyNodeRef};
 
 use super::TypeInferenceBuilder;
-use crate::types::call::CallArguments;
+use crate::types::call::{CallArguments, specializations_of_one};
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::cyclic::CycleDetector;
 use crate::types::deferred::{is_integer_operand, is_symbolic_operand};
@@ -329,6 +329,31 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             };
 
         self.infer_binary_expression_from_types(binary, left_ty, right_ty, tcx)
+    }
+
+    /// basedpython: the callee `A[int] & A[str]`, which calls `A` at whichever of the
+    /// specializations its arguments fit. python has no value for one that is not called, so an
+    /// `&` anywhere else is the ordinary operator
+    pub(super) fn infer_specialization_intersection(
+        &mut self,
+        callee: &ast::Expr,
+    ) -> Option<Type<'db>> {
+        let ast::Expr::BinOp(binary) = callee else {
+            return None;
+        };
+        if binary.op != ast::Operator::BitAnd || !self.is_basedpython_file() {
+            return None;
+        }
+        let db = self.db();
+        let tcx = TypeContext::default();
+        let left = self
+            .infer_specialization_intersection(&binary.left)
+            .unwrap_or_else(|| self.infer_expression(&binary.left, tcx));
+        let right = self.infer_expression(&binary.right, tcx);
+        let ty = specializations_of_one(db, left, right)
+            .unwrap_or_else(|| self.infer_binary_expression_from_types(binary, left, right, tcx));
+        self.store_expression_type(callee, ty);
+        Some(ty)
     }
 
     /// Evaluate a binary operator whose operands have already been inferred in their type contexts.

@@ -33,6 +33,7 @@ use crate::types::display::{
     displays_as_bounded_paramspec, displays_pack_after_prefix, reads_as_negation,
 };
 use crate::types::enums::enum_metadata;
+use crate::types::exceptions::CallSolution;
 use crate::types::extensions::{
     applicable_extensions, extension_can_apply, resolve_extension_member,
 };
@@ -2650,6 +2651,10 @@ pub struct InlayHintCallArgumentDetails<'db> {
     /// type parameter each fills paired with the type it was solved to, in
     /// declaration order. Empty when the callee is not generic.
     pub type_arguments: Vec<(Name, Type<'db>)>,
+
+    /// basedpython: the type arguments of each specialization the call chooses from, where it
+    /// was solved once for each alternative of a union argument. Empty for any other call.
+    pub distributed_type_arguments: Vec<Vec<(Name, Type<'db>)>>,
 }
 
 /// the parameter a positional argument is passed to, which it could be passed to by name
@@ -2761,10 +2766,50 @@ pub fn inlay_hint_call_argument_details<'db>(
         }
     }
 
+    let distributed_type_arguments = distributed_type_arguments(db, model, call_expr, |name| {
+        type_arguments.iter().any(|(own, _)| own == name)
+    });
+
     Some(InlayHintCallArgumentDetails {
         argument_names,
         type_arguments,
+        distributed_type_arguments,
     })
+}
+
+fn distributed_type_arguments<'db>(
+    db: &'db dyn Db,
+    model: &SemanticModel<'db>,
+    call: &ast::ExprCall,
+    is_own_parameter: impl Fn(&Name) -> bool,
+) -> Vec<Vec<(Name, Type<'db>)>> {
+    let Some(CallSolution::Distributed(solution)) = model.call_solution(call) else {
+        return Vec::new();
+    };
+    solution
+        .rows(db)
+        .iter()
+        .filter_map(|row| {
+            let specialization = row.specialization.or_else(|| {
+                let (_, specialization) = row
+                    .return_type
+                    .as_nominal_instance()?
+                    .class(db, &model.program_environment())
+                    .class_literal_and_specialization(db);
+                specialization
+            })?;
+            Some(
+                specialization
+                    .generic_context(db)
+                    .variables(db)
+                    .zip(specialization.types(db).iter().copied())
+                    .map(|(variable, ty)| (variable.name(db).clone(), ty))
+                    .filter(|(name, _)| is_own_parameter(name))
+                    .collect(),
+            )
+        })
+        .unique()
+        .collect()
 }
 
 /// Information about a class in the type hierarchy.

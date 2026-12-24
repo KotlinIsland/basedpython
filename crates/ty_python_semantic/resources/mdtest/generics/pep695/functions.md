@@ -2034,7 +2034,7 @@ def _(
     possibly_empty: tuple[()] | tuple[A, A],
 ):
     reveal_type(elements(same))  # revealed: tuple[A, ...]
-    reveal_type(elements(mixed))  # revealed: tuple[A | B, ...]
+    reveal_type(elements(mixed))  # revealed: tuple[A, ...] | tuple[B, ...]
     reveal_type(elements(possibly_empty))  # revealed: tuple[A, ...]
 ```
 
@@ -2045,13 +2045,13 @@ def swap[T, U](values: tuple[U, T]) -> tuple[T, U]:
     return values[1], values[0]
 
 def _(pairs: tuple[A, B] | tuple[C, D]):
-    reveal_type(swap(pairs))  # revealed: tuple[B | D, A | C]
+    reveal_type(swap(pairs))  # revealed: tuple[B, A] | tuple[D, C]
 
 def tail[T](values: tuple[A, *tuple[T, ...]]) -> tuple[T, ...]:
     return values[1:]
 
 def _(tails: tuple[A, B] | tuple[A, C, C]):
-    reveal_type(tail(tails))  # revealed: tuple[B | C, ...]
+    reveal_type(tail(tails))  # revealed: tuple[B, ...] | tuple[C, ...]
 ```
 
 ## Inferring a bound typevar
@@ -2479,9 +2479,8 @@ def constrained[T: (Value, int)](producer: Callable[[], T]) -> None: ...
 
 ## Inferring a constrained typevar from a union of protocols
 
-A union of text and binary writers requires one specialization that both writers accept. The
-inferred upper bounds are `str` and `bytes`; neither allowed specialization satisfies both. Each
-writer alone accepts one of the declared constraints.
+No one specialization is accepted by both a text and a binary writer, but each accepts one of the
+declared constraints. A union of the two is passed as whichever it is.
 
 ```py
 from typing import Protocol
@@ -2493,27 +2492,7 @@ def constrained[T: (str, bytes)](writer: Writer[T]) -> None: ...
 def f(text: Writer[str], binary: Writer[bytes], either: Writer[str] | Writer[bytes]):
     constrained(text)  # ok
     constrained(binary)  # ok
-    # snapshot: invalid-argument-type
-    constrained(either)
-```
-
-```snapshot
-error[invalid-argument-type]: Argument to function `constrained` is incorrect
-  --> src/mdtest_snippet.py:11:17
-   |
-11 |     constrained(either)
-   |                 ^^^^^^ Expected `Writer[T@constrained]`, found `Writer[str] | Writer[bytes]`
-info: No allowed specialization of `T` satisfies all inferred upper bounds: `str`, `bytes`
-info: Parameter declared here
- --> src/mdtest_snippet.py:6:34
-  |
-6 | def constrained[T: (str, bytes)](writer: Writer[T]) -> None: ...
-  |                                  ^^^^^^^^^^^^^^^^^
-info: Type variable defined here
- --> src/mdtest_snippet.py:6:17
-  |
-6 | def constrained[T: (str, bytes)](writer: Writer[T]) -> None: ...
-  |                 ^^^^^^^^^^^^^^^
+    constrained(either)  # ok
 ```
 
 ## Constraint diagnostics for unpacked parameters
@@ -3572,12 +3551,12 @@ def union_arguments(value: P[int] | Q[int], reverse: Q[int] | P[int], nested: P[
     reveal_type(extract_t(nested))  # revealed: list[int]
 ```
 
-Invariant members must agree on one specialization; inferring `int | str` would satisfy neither
-member of this argument:
+Where invariant members have no specialization in common, each is solved on its own. Inferring
+`int | str` for both would satisfy neither:
 
 ```py
 def incompatible_members(value: P[int] | Q[str]):
-    extract_t(value)  # error: [invalid-argument-type]
+    reveal_type(extract_t(value))  # revealed: int | str
 ```
 
 Passing anything else results in an error:
@@ -3768,8 +3747,8 @@ def check_overload(value: int | str):
 
 ## Constrained variables shared by union members
 
-All members of an argument union must select the same declared constraint. That constraint also
-determines the result's element type.
+Each member of an argument union selects a declared constraint, which also determines the result's
+element type.
 
 ```py
 def collect[Text: (str, bytes)](value: Text | list[Text]) -> list[Text]:
@@ -3779,7 +3758,7 @@ def check(value: str | list[str], mixed: str | list[bytes]):
     result = collect(value)
     reveal_type(result)  # revealed: list[str]
     result.append(1)  # error: [invalid-argument-type]
-    collect(mixed)  # error: [invalid-argument-type]
+    reveal_type(collect(mixed))  # revealed: list[str] | list[bytes]
 ```
 
 ## Concrete union members preserve type variable defaults
@@ -4086,7 +4065,7 @@ def f[T](x: T) -> tuple[T, int]:
 def g[T](x: T) -> T | None:
     return x
 
-reveal_type(f(g("a")))  # revealed: tuple[Literal["a"] | None, int]
+reveal_type(f(g("a")))  # revealed: tuple[Literal["a"], int] | tuple[None, int]
 reveal_type(g(f("a")))  # revealed: tuple[Literal["a"], int] | None
 ```
 

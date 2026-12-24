@@ -62,6 +62,7 @@ use crate::Db;
 use crate::place::builtins_symbol;
 use crate::reified::{method_receiver, reified_class_reads, reified_type_param_names};
 use crate::types::ProgramEnvironment;
+use crate::types::call::DistributedSolution;
 use crate::types::context::InferContext;
 use crate::types::context_manager::ExceptionSuppression;
 use crate::types::diagnostic::{
@@ -100,8 +101,34 @@ pub(crate) struct RaiseEffect<'db> {
 pub(crate) enum CallSolution<'db> {
     /// The call bound, solving the callee's type parameters to this.
     Solved(Specialization<'db>),
+    /// basedpython: the call bound once for each alternative of its union arguments, solving
+    /// the callee's type parameters each time.
+    Distributed(DistributedSolution<'db>),
     /// The call did not bind, so nothing is known about what it solved.
     Unbound,
+}
+
+impl<'db> CallSolution<'db> {
+    /// `ty`, written in terms of the callee's type parameters, as the call sees it.
+    pub(crate) fn substitute(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        ty: Type<'db>,
+    ) -> Type<'db> {
+        match self {
+            Self::Solved(solution) => substitute_solution(db, env, ty, solution),
+            Self::Distributed(solution) => UnionType::from_elements(
+                db,
+                env,
+                solution.rows(db).iter().map(|row| {
+                    row.specialization
+                        .map_or(ty, |solution| substitute_solution(db, env, ty, solution))
+                }),
+            ),
+            Self::Unbound => ty,
+        }
+    }
 }
 
 /// One call in a function body whose exceptions are not fully handled there.
@@ -752,7 +779,7 @@ fn function_type_raised_exceptions<'db>(
 /// occurrence of its callee's type parameters, so a solution is keyed on that, while the
 /// callee's set is written in the source-level one. `f(KeyError())` inside
 /// `def f[T](e: T)` solves the fresh `T` to `KeyError`, and that is the `T` of `f`'s clause.
-pub(crate) fn substitute_solution<'db>(
+fn substitute_solution<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
@@ -1123,7 +1150,10 @@ fn skips_recursive_call<'db>(
         return false;
     }
     let changes_nothing = function.applied_specializations(db).is_empty()
-        && !matches!(call.solution, Some(CallSolution::Solved(_)));
+        && !matches!(
+            call.solution,
+            Some(CallSolution::Solved(_) | CallSolution::Distributed(_))
+        );
     changes_nothing || !site.resolves_recursion
 }
 
@@ -1150,10 +1180,9 @@ fn call_raised_exceptions<'db>(
         Callee::Signature(raises) => raises.resolve(db, env).unwrap_or_else(Type::unknown),
     };
     let raised = without_fates(db, env, raised);
-    let raised = match call.solution {
-        Some(CallSolution::Solved(solution)) => substitute_solution(db, env, raised, solution),
-        Some(CallSolution::Unbound) | None => raised,
-    };
+    let raised = call
+        .solution
+        .map_or(raised, |solution| solution.substitute(db, env, raised));
     widen_type_parameters(
         db,
         env,
@@ -1161,7 +1190,7 @@ fn call_raised_exceptions<'db>(
         |bound_typevar| !site.visible.contains(&bound_typevar.binding_context(db)),
         |bound_typevar| match call.solution {
             Some(CallSolution::Unbound) => Type::unknown(),
-            Some(CallSolution::Solved(_)) | None => {
+            Some(CallSolution::Solved(_) | CallSolution::Distributed(_)) | None => {
                 bound_typevar.typevar(db).declared_ceiling(db, env)
             }
         },

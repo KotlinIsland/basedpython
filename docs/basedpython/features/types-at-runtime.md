@@ -453,6 +453,25 @@ def shadowed(v: K):
     g(v)  # error: `K` is another variable here
 ```
 
+when the argument is a union and the type parameter is part of the return type, the type argument is
+the member that the argument is at runtime:
+
+```by
+def twice[T](t: T) -> tuple[T, T]:
+    print(T)
+    return t, t
+
+def g(t: int | str):
+    twice(t)
+
+g(1)  # <class 'int'>
+g("a")  # <class 'str'>
+```
+
+when it is not part of the return type, the type argument is the whole union, `int | str`
+
+see [a union argument](generic-calls.md#a-union-argument)
+
 a default is used when nothing else determines the type argument:
 
 ```by
@@ -787,6 +806,9 @@ take(Box[int]())  # error: invalid-argument-type
 
 so using a type parameter as a value in a method can make existing code an error, when the parameter
 was [covariant or contravariant](variance.md) before
+
+for the same reason, a call with a [union argument](generic-calls.md#a-union-argument) is solved once for the whole
+union. to choose by the argument, [name the specializations](generic-calls.md#choosing-between-type-arguments)
 
 ### inheriting from a reified class
 

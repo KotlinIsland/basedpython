@@ -30,7 +30,7 @@ use crate::types::overrides::{MethodKind, MethodOverrideViolation};
 use crate::types::protocol_class::ProtocolMember;
 use crate::types::reified_infer::{ErasedTargetReason, ReifiedInferenceError};
 use crate::types::repeated_underscore::{RepeatedUnderscoreRead, UnderscoreRefusal};
-use crate::types::runtime_reads::RuntimeReadCheck;
+use crate::types::runtime_reads::{ReifiedGeneric, RuntimeReadCheck};
 use crate::types::special_form::TypeQualifier;
 use crate::types::string_annotation::{
     ESCAPE_CHARACTER_IN_FORWARD_ANNOTATION, IMPLICIT_STRING_CONCATENATION_IN_ANNOTATION,
@@ -6065,6 +6065,77 @@ pub(crate) fn report_unspecialized_reified_call<'db>(
             "the specialization cannot be inferred from this call — specialize with \
              `{name}[...]`"
         )),
+        Some(ReifiedInferenceError::Untestable(ty)) => {
+            report_untestable_alternative(context, &mut diagnostic, ty);
+        }
+        Some(ReifiedInferenceError::UnspellableAlternative(ty)) => {
+            report_unspellable_alternative(context, &mut diagnostic, ty);
+        }
+    }
+}
+
+fn report_untestable_alternative<'db>(
+    context: &InferContext<'db, '_>,
+    diagnostic: &mut Diagnostic,
+    ty: Type<'db>,
+) {
+    diagnostic.info(format_args!(
+        "the call is solved differently for each alternative of the argument, and nothing at \
+         runtime tells whether a value is a `{}`",
+        ty.display(context.db(), context.program_environment()),
+    ));
+}
+
+fn report_unspellable_alternative<'db>(
+    context: &InferContext<'db, '_>,
+    diagnostic: &mut Diagnostic,
+    ty: Type<'db>,
+) {
+    diagnostic.info(format_args!(
+        "the call is solved differently for each alternative of the argument, and `{}` has no \
+         runtime spelling to test a value against",
+        ty.display(context.db(), context.program_environment()),
+    ));
+}
+
+/// reports a call solved once for each alternative of a union argument, or whose callee is
+/// written `A[int] & A[str]`, where the specialization to call can't be decided at runtime
+pub(crate) fn report_undecided_specialization<'db>(
+    context: &InferContext<'db, '_>,
+    call: TextRange,
+    generic: &ReifiedGeneric,
+    failure: ReifiedInferenceError<'db>,
+) {
+    match generic {
+        ReifiedGeneric::Function(name) => {
+            report_unspecialized_reified_call(context, call, name, Some(failure));
+        }
+        ReifiedGeneric::Class(name) => {
+            report_unspecialized_reified_construction(context, call, name, failure);
+        }
+        ReifiedGeneric::Specializations => {
+            let Some(builder) = context.report_lint(&UNSPECIALIZED_REIFIED_GENERIC, call) else {
+                return;
+            };
+            let mut diagnostic =
+                builder.into_diagnostic("Cannot decide which specialization to call");
+            match failure {
+                ReifiedInferenceError::Untestable(ty) => {
+                    report_untestable_alternative(context, &mut diagnostic, ty);
+                }
+                ReifiedInferenceError::UnspellableAlternative(ty) => {
+                    report_unspellable_alternative(context, &mut diagnostic, ty);
+                }
+                ReifiedInferenceError::NotAtRuntime(read, binding) => {
+                    diagnostic.info(binding.describe(&read));
+                }
+                ReifiedInferenceError::Unsolved(_)
+                | ReifiedInferenceError::Unspellable(..)
+                | ReifiedInferenceError::NoBinding => {
+                    diagnostic.info("the arguments decide it, so none of them can be unpacked");
+                }
+            }
+        }
     }
 }
 
@@ -6100,6 +6171,12 @@ pub(crate) fn report_unspecialized_reified_construction<'db>(
             "the specialization cannot be inferred from this call — construct one, as in \
              `{name}[int](...)`"
         )),
+        ReifiedInferenceError::Untestable(ty) => {
+            report_untestable_alternative(context, &mut diagnostic, ty);
+        }
+        ReifiedInferenceError::UnspellableAlternative(ty) => {
+            report_unspellable_alternative(context, &mut diagnostic, ty);
+        }
     }
 }
 

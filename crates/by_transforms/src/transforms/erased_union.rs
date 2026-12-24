@@ -322,6 +322,29 @@ mod tests {
     }
 
     #[test]
+    fn a_tuple_lists_each_of_its_elements() {
+        let out = out(indoc! {"
+            def f(data: tuple[int, int] | tuple[str, str]): ...
+            def g(data: tuple[int, ...] | tuple[str, ...]): ...
+            def h(data: tuple[str, list[int]] | tuple[str, list[bool]]): ...
+        "});
+        assert!(
+            out.contains("def f(data: tuple[int, int] | tuple[str, str]):"),
+            "arms that differ in two elements share no one parameter: {out}"
+        );
+        assert!(
+            out.contains("def g(data: tuple[int, ...] | tuple[str, ...]):"),
+            "nor do tuples of any length: {out}"
+        );
+        assert!(
+            out.contains(
+                "def h[__by_erased_0: (list[int], list[bool])](data: tuple[str, __by_erased_0]):"
+            ),
+            "one element that differs is the parameter: {out}"
+        );
+    }
+
+    #[test]
     fn a_user_generic_union_is_untouched() {
         // `A` carries `__orig_class__`, so the runtime can already discriminate
         // the arms — there is nothing to reify

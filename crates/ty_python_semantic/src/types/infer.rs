@@ -468,6 +468,8 @@ pub(crate) struct FunctionDecoratorInference<'db> {
     /// basedpython: how the decorators' expressions are read, as the argument of `@deco(A and B)`
     /// is read as a type where `deco` takes a `TypeForm`
     type_expression_flags: FrozenMap<ExpressionNodeKey, TypeExpressionFlags>,
+    /// basedpython: what each call in the decorators solved its callee's type parameters to
+    call_solutions: FxHashMap<ExpressionNodeKey, CallSolution<'db>>,
     /// basedpython `?.`: the type each optional-chain link in the decorators has when every
     /// receiver in its chain is present — see
     /// [`ExpressionInferenceExtra::basedpython_chain_present`]

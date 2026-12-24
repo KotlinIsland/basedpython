@@ -5,6 +5,8 @@
 //!   `B[_by_lit(1)]` → `B[1]` (the spelling of a literal type argument)
 //!   `B[_by_int_range(0, 3)]` → `B[LiteralRange[0, 3]]` (the spelling of a range type argument)
 //!   `_by_specialized(c.m, int)` → `c.m[int]` (`crate::transforms::reified_generic`)
+//!   `_by_overloaded(f, lambda …)(x)` → `f(x)`, and `_by_overloaded((A[int], A[str]), lambda …)(x)`
+//!   → `(A[int] & A[str])(x)` (`crate::transforms::distributed_call`)
 //!   `_by_cell_is(x, T)` → `x is T` (`crate::transforms::parametric_is`)
 //!   `Box[_by_out(int)]` → `Box[out int]` (the spelling of a use-site projection)
 //!   `_by_variance(1)(Sequence)` → `Sequence`, and `@_by_variance(1)` is dropped
@@ -54,7 +56,7 @@ use crate::transforms::repeated_underscore::CodeNames;
 use crate::transforms::source_util::{line_past_end, line_start};
 use crate::type_info::TypeInfo;
 
-const REVERSED: [Helper; 15] = [
+const REVERSED: [Helper; 16] = [
     runtime::ABSTRACT,
     runtime::PROTOCOL,
     runtime::TOLD,
@@ -70,6 +72,7 @@ const REVERSED: [Helper; 15] = [
     runtime::IN,
     runtime::INT_RANGE,
     runtime::LITERAL_RANGE,
+    runtime::OVERLOADED,
 ];
 
 /// what an expression's replacement has to bind tighter than, to stay the same expression
@@ -865,6 +868,74 @@ impl<'src> RuntimeHelpersReverse<'src> {
         true
     }
 
+    /// `_by_overloaded(f, lambda …)` → `f`, and `_by_overloaded((A[int], A[str]), lambda …)` →
+    /// `(A[int] & A[str])`
+    fn overloaded(&mut self, call: &ExprCall, enclosing: Enclosing) -> bool {
+        let [callee, Expr::Lambda(_)] = &*call.arguments.args else {
+            return false;
+        };
+        let (operands, spans, outer) = match callee {
+            Expr::Tuple(tuple) if tuple.len() > 1 && !tuple.iter().any(Expr::is_starred_expr) => (
+                tuple.elts.as_slice(),
+                tuple
+                    .iter()
+                    .map(|operand| {
+                        parenthesized_range(
+                            ExprRef::from(operand),
+                            AnyNodeRef::from(tuple),
+                            self.tokens,
+                        )
+                        .unwrap_or_else(|| operand.range())
+                    })
+                    .collect(),
+                self.outer_parentheses(call, true),
+            ),
+            Expr::Name(_) | Expr::Attribute(_) => (
+                std::slice::from_ref(callee),
+                vec![self.argument_spans(call)[0]],
+                ("", ""),
+            ),
+            _ => return false,
+        };
+        let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+            return false;
+        };
+        let mut gaps = vec![(TextRange::new(call.start(), first.start()), outer.0)];
+        gaps.extend(
+            spans
+                .iter()
+                .zip(&spans[1..])
+                .map(|(left, right)| (TextRange::new(left.end(), right.start()), " & ")),
+        );
+        gaps.push((TextRange::new(last.end(), call.end()), outer.1));
+        if !call.arguments.keywords.is_empty()
+            || gaps.iter().any(|(gap, _)| {
+                self.tokens
+                    .in_range(*gap)
+                    .iter()
+                    .any(|token| token.kind() == TokenKind::Comment)
+            })
+        {
+            return false;
+        }
+        for (gap, written) in gaps {
+            self.edits.push(Fix::safe_edit(if written.is_empty() {
+                Edit::range_deletion(gap)
+            } else {
+                Edit::range_replacement(written.to_owned(), gap)
+            }));
+        }
+        let enclosing = if operands.len() > 1 {
+            Enclosing::Operand(OperatorPrecedence::BitAnd)
+        } else {
+            enclosing
+        };
+        for operand in operands {
+            self.visit_operand(operand, enclosing);
+        }
+        true
+    }
+
     /// whether `stmt` is what telling the runtime about the classes of a stub is written as
     fn is_telling_classes(&self, stmt: &Stmt) -> bool {
         matches!(stmt, Stmt::Expr(expr) if matches!(expr.value.as_ref(), Expr::Call(call)
@@ -895,6 +966,7 @@ impl<'src> RuntimeHelpersReverse<'src> {
             runtime::IN => in_type && self.projection(call, "in"),
             runtime::INT_RANGE => in_type && self.int_range(call),
             runtime::FORWARD => self.forward(call, enclosing),
+            runtime::OVERLOADED => self.overloaded(call, enclosing),
             _ => false,
         }
     }
@@ -1092,6 +1164,28 @@ mod tests {
         assert!(lowered.contains("_by_told((\""), "{lowered}");
         assert!(!reversed.contains("_by_told"), "{reversed}");
         assert!(reversed.contains("a = Out[str]()"), "{reversed}");
+    }
+
+    #[test]
+    fn a_call_that_picks_its_specialization_is_the_call() {
+        let source = indoc! {"
+            def f[T](t: T) -> tuple[T, T]:
+                print(T)
+                return t, t
+            def m(x: int | str):
+                f(x)
+                (f[int] & f[str])(x)
+        "};
+        let (lowered, reversed) = round_trip(source);
+        assert!(lowered.contains("_by_overloaded(f, lambda"), "{lowered}");
+        assert!(
+            lowered.contains("_by_overloaded((f[int], f[str]), lambda"),
+            "{lowered}"
+        );
+        assert!(
+            reversed.contains("    f(x)\n    (f[int] & f[str])(x)\n"),
+            "{reversed}"
+        );
     }
 
     #[test]
