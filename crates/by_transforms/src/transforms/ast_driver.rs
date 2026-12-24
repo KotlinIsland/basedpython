@@ -59,7 +59,7 @@ use super::{
 use crate::Config;
 use crate::columns::Runs;
 use crate::functions::FunctionRecord;
-use crate::source_map::Replacement;
+use crate::source_map::{Origin, Replacement};
 use crate::type_info::TypeInfo;
 
 /// Holds the db backing the type-aware passes. `Local` owns a single-file
@@ -99,6 +99,25 @@ pub(crate) enum Fragment {
     /// recorded, so the names it reads are bound where they are imported. only
     /// [`WrittenQuotes::quote_span`](super::quotes::WrittenQuotes::quote_span) makes one
     Quote(super::quotes::QuotedSpan),
+    /// a passthrough of the lines a function is decorated on, or of the point ahead of its
+    /// `def` where a lowering writes one, for a template that writes the function at the
+    /// start of a line where the source has it after `indent`
+    ///
+    /// the indentation of the source's last line, which is the one the next token stands on,
+    /// is left out, and that of each line a lowering wrote. a line the source continues a
+    /// decorator on, inside its brackets or a string, stays as it is written
+    Decorators {
+        span: TextRange,
+        indent: String,
+    },
+    /// a passthrough of the callee of a method, for a template that writes the receiver at its
+    /// start elsewhere. text inserted at that start belongs to the receiver: `(await ` ahead of
+    /// `later().await.shown` awaits what `shown` is read off
+    Callee(TextRange),
+    /// a passthrough of the parenthesized arguments of a call, for a template that has written
+    /// the `(` and an argument of its own: a comma, the arguments with whatever is lowered or
+    /// added among them, and the `)`. only the `)` where nothing is written between them
+    ArgumentsAfter(TextRange),
     /// a string the lowering writes as a value, spelled where its edit lands: a string literal
     /// as [`FStringFields::str_literal`] spells it, or, where no literal can be written, as
     /// its code points ([`spell_strings`])
@@ -123,7 +142,12 @@ impl Fragment {
                     text.clone()
                 }
                 Fragment::Str(value) => ty_python_semantic::python_str_literal(value),
-                Fragment::Src(_) | Fragment::Operand(_) | Fragment::Quote(_) => String::new(),
+                Fragment::Src(_)
+                | Fragment::Operand(_)
+                | Fragment::Quote(_)
+                | Fragment::Decorators { .. }
+                | Fragment::Callee(_)
+                | Fragment::ArgumentsAfter(_) => String::new(),
             })
             .collect()
     }
@@ -142,7 +166,10 @@ impl Fragment {
             Fragment::Lit(_) | Fragment::Str(_) | Fragment::Code(_) | Fragment::Function(..) => {
                 None
             }
-            Fragment::Src(span) => Some(*span),
+            Fragment::Src(span)
+            | Fragment::Decorators { span, .. }
+            | Fragment::Callee(span)
+            | Fragment::ArgumentsAfter(span) => Some(*span),
             Fragment::Operand(operand) => Some(operand.span()),
             Fragment::Quote(quoted) => Some(quoted.range()),
         }
@@ -221,6 +248,9 @@ fn spell_strings<'t>(
                 | Fragment::Src(_)
                 | Fragment::Operand(_)
                 | Fragment::Quote(_)
+                | Fragment::Decorators { .. }
+                | Fragment::Callee(_)
+                | Fragment::ArgumentsAfter(_)
                 | Fragment::Function(..) => {
                     continue;
                 }
@@ -526,6 +556,8 @@ pub(crate) enum Lowering {
     OptionalType,
     ParametricIs,
     ProtocolType,
+    /// a `raises` clause, which no python function has
+    RaisesClause,
     RepeatedUnderscore,
     RuntimeUnion,
     /// the tuple a starred subscript of a value reads, below 3.11
@@ -782,7 +814,12 @@ fn rewrites_covered_source(range: TextRange, frags: &[Fragment], source: &str) -
         let piece = match frag {
             Fragment::Lit(text) | Fragment::Function(text, _) => text.as_str(),
             // a quote writes delimiters no source has there, and a string is the lowering's
-            Fragment::Quote(_) | Fragment::Str(_) | Fragment::Code(_) => return true,
+            Fragment::Quote(_)
+            | Fragment::Str(_)
+            | Fragment::Code(_)
+            | Fragment::Decorators { .. }
+            | Fragment::Callee(_)
+            | Fragment::ArgumentsAfter(_) => return true,
             Fragment::Src(span) => {
                 match source.get(usize::from(span.start())..usize::from(span.end())) {
                     Some(text) => text,
@@ -821,6 +858,25 @@ fn materialize_fragments(
     emitted: &mut [bool],
     env: &SpliceEnv,
 ) {
+    // whether a passthrough of this template other than the one at `i` starts at `at`
+    let starts_at = |i: usize, at: TextSize| {
+        frags.iter().enumerate().any(|(j, fragment)| {
+            j != i
+                && matches!(
+                    fragment,
+                    Fragment::Src(span) | Fragment::Decorators { span, .. } if span.start() == at
+                )
+        })
+    };
+    // the edits a passthrough of `span` applies, where text inserted at its start is another's
+    let after_start = |span: &TextRange| -> Vec<usize> {
+        let start = usize::from(span.start());
+        contained
+            .iter()
+            .copied()
+            .filter(|&edit| (all[edit].0, all[edit].1) != (start, start))
+            .collect()
+    };
     for (i, frag) in frags.iter().enumerate() {
         match frag {
             Fragment::Lit(s) => out.push_generated(s, anchor),
@@ -931,10 +987,6 @@ fn materialize_fragments(
                 // defer it to, so this span must emit it — otherwise a wrap whose
                 // closing token sits at the span boundary (a reified `[1]` →
                 // `list[int]([1])`) loses that token
-                let include_end = !frags.iter().enumerate().any(|(j, fragment)| {
-                    j != i
-                        && matches!(fragment, Fragment::Src(other) if other.start() == span.end())
-                });
                 apply_within(
                     out,
                     source,
@@ -942,13 +994,93 @@ fn materialize_fragments(
                     usize::from(span.end()),
                     all,
                     contained,
-                    include_end,
+                    !starts_at(i, span.end()),
                     emitted,
                     env,
                 );
             }
+            Fragment::Callee(span) => apply_within(
+                out,
+                source,
+                usize::from(span.start()),
+                usize::from(span.end()),
+                all,
+                &after_start(span),
+                !starts_at(i, span.end()),
+                emitted,
+                env,
+            ),
+            Fragment::Decorators { span, indent } => {
+                let mut written = Replacement::default();
+                apply_within(
+                    &mut written,
+                    source,
+                    usize::from(span.start()),
+                    usize::from(span.end()),
+                    all,
+                    contained,
+                    !starts_at(i, span.end()),
+                    emitted,
+                    env,
+                );
+                append_unindented(out, &written, indent);
+            }
+            Fragment::ArgumentsAfter(span) => {
+                let mut written = Replacement::default();
+                apply_within(
+                    &mut written,
+                    source,
+                    usize::from(span.start()),
+                    usize::from(span.end()),
+                    all,
+                    // text inserted between a callee and its arguments ends the callee
+                    &after_start(span),
+                    true,
+                    emitted,
+                    env,
+                );
+                let text = written.text();
+                let Some(inside) = text
+                    .strip_prefix('(')
+                    .and_then(|rest| rest.strip_suffix(')'))
+                else {
+                    env.errors.borrow_mut().push(format!(
+                        "transform conflict: the arguments `{}` were written as `{text}`, which \
+                         is not a list of arguments",
+                        &source[*span],
+                    ));
+                    continue;
+                };
+                if inside.trim().is_empty() {
+                    out.push_generated(")", anchor);
+                } else {
+                    let broken = inside.starts_with(char::is_whitespace);
+                    out.push_generated(if broken { "," } else { ", " }, anchor);
+                    out.append_part(&written, 1..text.len());
+                }
+            }
         }
     }
+}
+
+/// append `written`, the text of a [`Fragment::Decorators`], without the `indent` of the lines
+/// a lowering wrote and of the line after its last line break
+fn append_unindented(out: &mut Replacement, written: &Replacement, indent: &str) {
+    let text = written.text();
+    let mut kept = 0;
+    let mut offset = 0;
+    for (run, origin) in written.runs() {
+        let copied = matches!(origin, Origin::Copied(_));
+        for (index, _) in run.match_indices('\n') {
+            let line = offset + index + 1;
+            if text[line..].starts_with(indent) && (!copied || text[line..] == *indent) {
+                out.append_part(written, kept..line);
+                kept = line + indent.len();
+            }
+        }
+        offset += run.len();
+    }
+    out.append_part(written, kept..text.len());
 }
 
 /// Emit `source[s0..e0]` with the edits from `contained` (indices into `all`,
@@ -1055,9 +1187,9 @@ fn splice(
                 SubPatch::Template(frags)
                 | SubPatch::Statement(frags)
                 | SubPatch::Relocating(frags)
-                | SubPatch::Rerendered(frags) => frags
-                    .iter()
-                    .any(|frag| matches!(frag, Fragment::Src(_) | Fragment::Operand(_))),
+                | SubPatch::Rerendered(frags) => frags.iter().any(|frag| {
+                    !matches!(frag, Fragment::Quote(_)) && frag.passthrough().is_some()
+                }),
             });
             let statement = i64::from(!matches!(e.2, SubPatch::Statement(_)));
             let relocating = i64::from(!matches!(e.2, SubPatch::Relocating(_)));
@@ -2123,7 +2255,7 @@ pub(crate) fn run_against_source<'a>(
     let flexible_keyword_pass = flexible_keyword::FlexibleKeywordPass;
     let some_ctor_pass = some_ctor::SomeCtorPass::new();
     let propagate_pass = propagate::PropagatePass::new(source_ref, written);
-    let none_chain_pass = none_chain::NoneChainPass::new(source_ref, &call_sites);
+    let none_chain_pass = none_chain::NoneChainPass::new(source_ref);
     let optional_type_pass =
         optional_type::OptionalTypePass::new(source_ref, written, config.min_version);
     let runtime_union_pass =
@@ -2159,19 +2291,11 @@ pub(crate) fn run_against_source<'a>(
         sites: &call_sites,
     };
     let extension_block_pass =
-        extension::ExtensionBlockPass::new(source_ref, written, accessor_bodies, config.is_stub);
-    let extension_call_pass = extension::ExtensionCallPass {
-        source,
-        written,
-        sites: &call_sites,
-    };
+        extension::ExtensionBlockPass::new(source_ref, written, accessor_bodies, config);
+    let extension_call_pass = extension::ExtensionCallPass { written };
     let witness_dispatch_pass = conformance::WitnessDispatchPass;
     let conversion_pass = conversion::ConversionPass::new(source_ref);
-    let implicit_receiver_pass = implicit_receiver::ImplicitReceiverPass {
-        source,
-        written,
-        sites: &call_sites,
-    };
+    let implicit_receiver_pass = implicit_receiver::ImplicitReceiverPass { written };
     let django_lookup_pass = django_lookup::DjangoLookupPass;
     let frameworks_pass = frameworks::FrameworksPass::new(source_ref);
     let variance_pass = decl_site_variance::VarianceStripPass::new(source_ref);
@@ -4372,6 +4496,13 @@ mod subsumed_lowerings {
                  i: list[(y is int)]) -> int:\n        return 1\n",
                 &["(self, n, k, s, p, f, t, u, d, i):"],
                 &[],
+            ),
+            case(
+                "ExtensionBlockPass",
+                &[Lowering::LocalOnce, Lowering::RaisesClause],
+                "extension int:\n    def held(self, local x: str, once f: (once int) -> None) raises ValueError:\n        f(self)\n",
+                &["(self, x, f):  #"],
+                &["local ", "once ", "raises "],
             ),
             case(
                 "ExtensionBlockPass",

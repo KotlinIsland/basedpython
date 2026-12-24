@@ -41,6 +41,10 @@ impl<'src> RaisesStripPass<'src> {
 }
 
 impl AstPass for RaisesStripPass<'_> {
+    fn lowering(&self) -> Option<super::ast_driver::Lowering> {
+        Some(super::ast_driver::Lowering::RaisesClause)
+    }
+
     fn run(&self, module: &mut ModModule, ctx: &mut PassContext) {
         let mut inner = ClauseVisitor {
             source: self.source,

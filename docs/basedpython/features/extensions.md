@@ -313,6 +313,9 @@ x = _by_ext__list__second(xs)
     `functools.partial(_by_ext__list__second, xs)`
 - a second extension of the same type in one module gets a number, as in
     `_by_ext2__list__third`. the number is also used when the module already defines the name
+- a method that uses its own type parameter as a value takes its type arguments like any other
+    [reified function](types-at-runtime.md#reified-type-parameters-of-a-function): `"a".kind[int](1)` is
+    `_by_ext__str__kind[int]("a", 1)`
 
 a member from another module is imported from there:
 

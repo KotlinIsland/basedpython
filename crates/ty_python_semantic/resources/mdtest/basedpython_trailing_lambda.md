@@ -319,6 +319,57 @@ def _(names: list[str]):
         reveal_type(it)  # revealed: bytes
 ```
 
+## a generic callee returns its own type variable
+
+```by
+def tapped[T](x: T, f: (T) -> None) -> T:
+    f(x)
+    return x
+
+extension str:
+    def tapped[T](self, x: T, f: (T) -> None) -> T:
+        f(x)
+        return x
+
+seen: list[object] = []
+number = tapped(2):
+    seen.append(it)
+text = "a".tapped("b"):
+    seen.append(it)
+reveal_type(number)  # revealed: 2
+reveal_type(text)  # revealed: "b"
+assert (number, text, seen) == (2, "b", [2, "b"])
+```
+
+## an extension method with a default ahead of the callback
+
+```by
+extension str:
+    def each(self, times: int = 1, f: (str) -> None):
+        f(self * times)
+
+seen: list[str] = []
+"ab".each:
+    seen.append(it)
+"ab".each(2):
+    seen.append(it)
+assert seen == ["ab", "abab"]
+```
+
+## a generator expression beside the block
+
+```by
+from collections.abc import Iterable
+
+def total(xs: Iterable[int], f: (int) -> None):
+    f(sum(xs))
+
+seen: list[int] = []
+total(x * 2 for x in [1, 2]):
+    seen.append(it)
+assert seen == [6]
+```
+
 ## an argument is read against the parameter of each overload
 
 A list or dict display takes the type its parameter asks for, as it does without a block, so the

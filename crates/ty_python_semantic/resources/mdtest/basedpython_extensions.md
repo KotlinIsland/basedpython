@@ -78,6 +78,93 @@ xs = [1, 2]
 reveal_type(xs.pair("a"))  # revealed: (int, "a")
 ```
 
+## a method may read its own type parameter
+
+Reading a type parameter as a value reifies it, on an extension's method as on any function. A call
+gives the type argument it infers or is written with. One written through an optional chain is given
+where the receiver is present.
+
+```by
+extension str:
+    def kind[T](self, x: T) -> object:
+        return T
+
+def inferred(number: int) -> object:
+    return "a".kind(number)
+
+def through(text: str?) -> object:
+    return text?.kind[int](1)
+
+assert inferred(1) == int
+assert "a".kind[str]("b") == str
+assert ("a".kind)[int](1) == int
+
+bound = "a".kind[int]
+assert bound(1) == int
+
+assert through("a") == int
+assert through(None) is None
+```
+
+## a method may forward its own type parameter
+
+```by
+class Box[T]:
+    init(let item: T)
+
+extension str:
+    def boxed[T](self, item: T) -> Box[T]:
+        return Box(item)
+
+def boxed(number: int):
+    box = "a".boxed(number)
+    reveal_type(box)  # revealed: Box[int]
+    assert box is Box[int]
+
+boxed(1)
+```
+
+## a parameter may be `local` or `once`
+
+```by
+extension str:
+    def each(self, local times: int, once f: (str) -> None):
+        f(self * times)
+
+seen: list[str] = []
+"ab".each(2):
+    seen.append(it)
+assert seen == ["abab"]
+```
+
+## a method may say how its result is treated
+
+```by
+extension str:
+    @ignorable_return_value
+    def shown(self) -> int:
+        return len(self)
+
+    @must_use_return_value
+    static def made() -> int:
+        return 1
+
+"ab".shown()
+assert str.made() == 1
+```
+
+## a method may have a `raises` clause
+
+```by
+extension int:
+    def checked(self) -> int raises ValueError:
+        if self > 2:
+            raise ValueError("big")
+        return self
+
+assert (2).checked() == 2
+```
+
 ## extensions on a first-party class
 
 ```by

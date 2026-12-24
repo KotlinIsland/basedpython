@@ -386,6 +386,26 @@ def nested(flag: bool):
     (show[Local] & show[int])(value)  # error: [unspecialized-reified-generic] "Cannot decide which specialization to call"
 ```
 
+## a method of an extension
+
+an [extension](basedpython_extensions.md) method is given its type argument in the same way, whether
+the argument is passed by position or by name
+
+```by
+extension str:
+    def kind[T in (int, str)](self, x: T) -> object:
+        return T
+
+    static def fixed[T in (int, str)](x: T) -> object:
+        return T
+
+def kinds(x: int | str) -> list[object]:
+    return ["a".kind(x), "a".kind(x=x), str.fixed(x)]
+
+assert kinds(1) == [int, int, int]
+assert kinds("b") == [str, str, str]
+```
+
 ## a type argument the callee passes on or records
 
 a function that only passes its type argument on needs one answer too, and so does a class, whose

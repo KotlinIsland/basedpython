@@ -20,6 +20,7 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::ExtensionMemberKind;
 
 use crate::transforms::extension::{EXTENSION_MARKER, parse_kind_word};
+use crate::transforms::reified_generic::REIFIED_MARKER;
 use crate::transforms::source_util::line_start;
 
 /// a backing function recognised by its marker, keyed for call re-sugaring
@@ -226,7 +227,11 @@ impl<'src> ExtensionReverse<'src> {
         let text = &self.source[usize::from(start)..usize::from(func.range().end())];
 
         let mut result = String::new();
-        for (position, line) in text.split('\n').enumerate() {
+        // the wrapper of a reified member is the lowering's, as it is above any function
+        let lines = text
+            .split('\n')
+            .filter(|line| !(line.starts_with('@') && line.ends_with(REIFIED_MARKER)));
+        for (position, line) in lines.enumerate() {
             if position > 0 {
                 result.push('\n');
             }
@@ -320,20 +325,38 @@ impl<'src> ExtensionReverse<'src> {
         }
     }
 
+    /// the member whose backing function `callee` names, spelled as it is read off a receiver, with
+    /// the type arguments `callee` gives it
+    fn member_named(&self, callee: &Expr) -> Option<(&BackingFn, String)> {
+        let (name, type_arguments) = match callee {
+            Expr::Name(name) => (name, ""),
+            Expr::Subscript(subscript) => {
+                let name = subscript.value.as_name_expr()?;
+                (
+                    name,
+                    &self.source[TextRange::new(name.end(), subscript.end())],
+                )
+            }
+            _ => return None,
+        };
+        let function = self.functions.get(name.id.as_str())?;
+        Some((function, format!("{}{type_arguments}", function.member)))
+    }
+
     fn resugar_call(&mut self, call: &ruff_python_ast::ExprCall) {
         // `functools.partial(_by_ext__list__second, xs)` → `xs.second`
         if let Expr::Attribute(attr) = call.func.as_ref()
             && attr.attr.as_str() == "partial"
             && matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "functools")
-            && let [Expr::Name(backing), receiver] = call.arguments.args.as_ref()
+            && let [backing, receiver] = call.arguments.args.as_ref()
             && call.arguments.keywords.is_empty()
-            && let Some(function) = self.functions.get(backing.id.as_str())
+            && let Some((function, member)) = self.member_named(backing)
             && matches!(
                 function.kind,
                 ExtensionMemberKind::Method | ExtensionMemberKind::ClassMethod
             )
         {
-            let replacement = format!("{}.{}", self.receiver_source(receiver), function.member);
+            let replacement = format!("{}.{member}", self.receiver_source(receiver));
             self.edits.push(Fix::safe_edit(Edit::range_replacement(
                 replacement,
                 call.range(),
@@ -341,10 +364,7 @@ impl<'src> ExtensionReverse<'src> {
             return;
         }
 
-        let Expr::Name(name) = call.func.as_ref() else {
-            return;
-        };
-        let Some(function) = self.functions.get(name.id.as_str()) else {
+        let Some((function, member)) = self.member_named(&call.func) else {
             return;
         };
         let rest = |args: &[Expr]| -> String {
@@ -369,24 +389,22 @@ impl<'src> ExtensionReverse<'src> {
                 if !call.arguments.keywords.is_empty() {
                     return;
                 }
-                format!("{}.{}", self.receiver_source(receiver), function.member)
+                format!("{}.{member}", self.receiver_source(receiver))
             }
             ExtensionMemberKind::Method | ExtensionMemberKind::ClassMethod => {
                 let Some((receiver, rest_args)) = call.arguments.args.split_first() else {
                     return;
                 };
                 format!(
-                    "{}.{}({})",
+                    "{}.{member}({})",
                     self.receiver_source(receiver),
-                    function.member,
                     rest(rest_args)
                 )
             }
             ExtensionMemberKind::StaticMethod => {
                 format!(
-                    "{}.{}({})",
+                    "{}.{member}({})",
                     function.target,
-                    function.member,
                     rest(&call.arguments.args)
                 )
             }
@@ -413,6 +431,8 @@ impl<'ast> Visitor<'ast> for ExtensionReverse<'_> {
 
 #[cfg(test)]
 mod tests {
+    use ruff_python_ast::PythonVersion;
+
     use crate::{Config, reverse_transpile, transpile};
 
     fn rev(source: &str) -> String {
@@ -436,6 +456,24 @@ mod tests {
         assert_eq!(out.matches("extension list:").count(), 1, "got:\n{out}");
         assert!(out.contains("    def second(self):"), "got:\n{out}");
         assert!(out.contains("    def third(self):"), "got:\n{out}");
+    }
+
+    #[test]
+    fn a_member_that_reads_its_type_parameter_comes_back() {
+        let source = "extension str:\n    def kind[T](self, x):\n        return T\n\nf = \"a\".kind[int]\nprint(\"a\".kind[str](\"b\"))\n";
+        let config = Config {
+            min_version: PythonVersion::PY313,
+            ..Config::test_default()
+        };
+        let out = rev(&transpile(source, &config).unwrap());
+        for written in [
+            "\nextension str:\n    def kind[T](self, x):\n",
+            "\nf = \"a\".kind[int]\nprint(\"a\".kind[str](\"b\"))\n",
+        ] {
+            assert!(out.contains(written), "{written} in {out}");
+        }
+        assert!(!out.contains("_by_ext__"), "{out}");
+        assert!(!out.contains("@generic"), "{out}");
     }
 
     #[test]

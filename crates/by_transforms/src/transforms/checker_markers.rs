@@ -108,10 +108,7 @@ impl AstPass for CheckerMarkersPass<'_> {
         }
         let mut edits = Vec::new();
         for decorator in &self.markers.decorators {
-            edits.push((
-                decorator_through_next_indentation(self.source, *decorator),
-                String::new(),
-            ));
+            edits.push((decorator_lines(self.source, *decorator), String::new()));
         }
         ctx.text_edits.extend(edits);
 
@@ -135,7 +132,7 @@ impl AstPass for CheckerMarkersPass<'_> {
 /// pass writes in its place survives: the overload pass inserts `@overload` at the
 /// column of the first decorator of an implicit overload, and an insertion where a
 /// deletion starts is kept, where one inside it is swallowed.
-fn decorator_through_next_indentation(source: &str, decorator: TextRange) -> TextRange {
+pub(super) fn decorator_lines(source: &str, decorator: TextRange) -> TextRange {
     let after_decorator = &source[decorator.end().to_usize()..];
     let rest_of_line = after_decorator
         .find('\n')

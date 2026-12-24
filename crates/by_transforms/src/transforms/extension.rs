@@ -22,8 +22,10 @@
 //!
 //! backing functions are plain and unannotated: their annotations reference
 //! the extended type's type parameters (`Element` on `list`), which have no
-//! runtime binding at module level. member bodies pass through as
-//! [`Fragment::Src`] spans, so lowerings inside them still compose. when a
+//! runtime binding at module level. member bodies, decorators and the arguments
+//! and callees of calls pass through as source, so what other passes lower inside
+//! them, or add to them, still composes. a member that reads its own type
+//! parameters keeps them, for the wrapper that gives it their values. when a
 //! module declares more than one extension of the same target, later ones
 //! mangle with an ordinal (`_by_ext2__list__…`) so their members don't
 //! collide — the same rule ty uses when resolving call sites
@@ -31,17 +33,24 @@
 use std::collections::{BTreeSet, HashMap};
 
 use ruff_python_ast::helpers::{MemberVisibility, is_optional_chain_link, property_backing_name};
-use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{self as ast, ArgOrKeyword, Expr, PySourceType, Stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::{self as ast, Expr, PySourceType, Stmt};
 use ruff_python_parser::parse_unchecked_source;
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::ExtensionMemberKind;
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::checker_markers::decorator_lines;
+use super::implicit_receiver::unqualified_extension_method;
+use super::operand::Operand;
 use super::properties::AccessorBodies;
+use super::reified_generic::keeps_type_parameters;
 use super::repeated_underscore::{WrittenNames, positional_only_count};
-use super::source_util::{is_synthetic_decorator, line_start, parenthesized_value_range};
-use super::trailing_lambda::block_call;
+use super::source_util::{
+    definition_keyword, is_synthetic_decorator, line_indent, line_start,
+    needs_parentheses_as_argument,
+};
+use crate::Config;
 use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 
@@ -128,7 +137,8 @@ pub(crate) fn parse_kind_word(word: &str) -> Option<ExtensionMemberKind> {
 
 /// render a member's parameter list without annotations (they reference type
 /// parameters with no runtime binding). defaults pass through as source spans
-/// so lowerings inside them compose
+/// so lowerings inside them compose, and so does the end of each parameter, where a
+/// lowering writes a default the source leaves out or the `/` it moves there
 fn parameter_fragments(
     parameters: &ast::Parameters,
     written: WrittenNames,
@@ -143,30 +153,23 @@ fn parameter_fragments(
     };
     let name =
         |parameter: &ast::Parameter| crate::python_parameter_name(parameters, parameter, written);
-    // a repeated `_` moves the `/` to after the last of them
-    let positional_only = positional_only_count(parameters, written);
+    // a repeated `_` moves the `/` to after the last of them, as an insertion at the end of
+    // that parameter
+    let written_slash = Some(parameters.posonlyargs.len())
+        .filter(|&count| count > 0 && count == positional_only_count(parameters, written));
     for (index, param) in parameters
         .posonlyargs
         .iter()
         .chain(&parameters.args)
         .enumerate()
     {
-        if index > 0 && index == positional_only {
+        separate(fragments);
+        fragments.push(Fragment::Lit(name(&param.parameter).to_string()));
+        push_default(param, fragments);
+        if written_slash == Some(index + 1) {
             separate(&mut *fragments);
             fragments.push(Fragment::Lit("/".to_owned()));
         }
-        separate(fragments);
-        fragments.push(Fragment::Lit(name(&param.parameter).to_string()));
-        if let Some(default) = &param.default {
-            fragments.push(Fragment::Lit("=".to_owned()));
-            fragments.push(Fragment::Src(default.range()));
-        }
-    }
-    if positional_only > 0
-        && positional_only == parameters.posonlyargs.len() + parameters.args.len()
-    {
-        separate(&mut *fragments);
-        fragments.push(Fragment::Lit("/".to_owned()));
     }
     if let Some(vararg) = &parameters.vararg {
         separate(&mut *fragments);
@@ -178,14 +181,27 @@ fn parameter_fragments(
     for param in &parameters.kwonlyargs {
         separate(fragments);
         fragments.push(Fragment::Lit(name(&param.parameter).to_string()));
-        if let Some(default) = &param.default {
-            fragments.push(Fragment::Lit("=".to_owned()));
-            fragments.push(Fragment::Src(default.range()));
-        }
+        push_default(param, fragments);
     }
     if let Some(kwarg) = &parameters.kwarg {
         separate(&mut *fragments);
         fragments.push(Fragment::Lit(format!("**{}", name(kwarg))));
+    }
+}
+
+/// the default of `parameter`, and its end, where a lowering inserts what follows it
+fn push_default(parameter: &ast::ParameterWithDefault, fragments: &mut Vec<Fragment>) {
+    if let Some(default) = &parameter.default {
+        fragments.push(Fragment::Lit("=".to_owned()));
+        fragments.push(Fragment::Src(default.range()));
+    }
+    // a parenthesized default ends ahead of the parameter
+    if parameter
+        .default
+        .as_ref()
+        .is_none_or(|default| default.end() != parameter.end())
+    {
+        fragments.push(Fragment::Src(TextRange::empty(parameter.end())));
     }
 }
 
@@ -202,13 +218,13 @@ impl<'a> ExtensionBlockPass<'a> {
         source: &'a str,
         written: WrittenNames<'a>,
         bodies: AccessorBodies<'a>,
-        is_stub: bool,
+        config: &Config,
     ) -> Self {
         Self {
             source,
             written,
             bodies,
-            is_stub,
+            is_stub: config.is_stub,
         }
     }
 
@@ -295,9 +311,19 @@ impl<'a> ExtensionBlockPass<'a> {
                 {
                     continue;
                 }
-                fragments.push(Fragment::Lit("@".to_owned()));
-                fragments.push(Fragment::Src(decorator.expression.range()));
-                fragments.push(Fragment::Lit("\n".to_owned()));
+                fragments.push(Fragment::Decorators {
+                    span: decorator_lines(source, decorator.range()),
+                    indent: line_indent(source, decorator.start()).to_owned(),
+                });
+            }
+            // a property's `get` or `set` is a block of the property, as it is in a class
+            let is_accessor = func.property_construct_range().is_some();
+            // a decorator a lowering writes goes ahead of the `def`, which an accessor has none of
+            if !is_accessor {
+                fragments.push(Fragment::Decorators {
+                    span: TextRange::empty(definition_keyword(source, func)),
+                    indent: line_indent(source, func.name.start()).to_owned(),
+                });
             }
 
             // every call of the member was rewritten to the name ty gives it, so the
@@ -305,8 +331,7 @@ impl<'a> ExtensionBlockPass<'a> {
             let name = types
                 .extension_backing_function(class, func.name.as_str())
                 .unwrap_or_else(|| backing_name(target, ordinal, func.name.as_str()));
-            // a property's `get` or `set` is a block of the property, as it is in a class
-            let record = if func.property_construct_range().is_some() {
+            let record = if is_accessor {
                 super::properties::accessor_record(func)
             } else {
                 FunctionRecord::Renamed {
@@ -316,6 +341,12 @@ impl<'a> ExtensionBlockPass<'a> {
             let async_prefix = if func.is_async { "async " } else { "" };
             fragments.push(Fragment::Lit(format!("{async_prefix}def ")));
             fragments.push(Fragment::Function(name.clone(), record));
+            if let Some(type_params) = func.type_params.as_deref()
+                && !self.is_stub
+                && keeps_type_parameters(types, func)
+            {
+                fragments.push(Fragment::Src(type_params.range()));
+            }
             fragments.push(Fragment::Lit("(".to_owned()));
             ctx.extension_backing_functions.insert(name);
             parameter_fragments(&func.parameters, self.written, &mut fragments);
@@ -327,7 +358,7 @@ impl<'a> ExtensionBlockPass<'a> {
                 continue;
             };
             // a `get() = expr` accessor's `return` is nowhere in the source
-            if func.property_construct_range().is_some() {
+            if is_accessor {
                 fragments.push(Fragment::Lit(format!(":  {marker}\n")));
                 // a stored field is refused, so a `field` here names nothing
                 let backing = property_backing_name(func.name.as_str(), MemberVisibility::Public);
@@ -372,9 +403,9 @@ impl<'a> ExtensionBlockPass<'a> {
 }
 
 impl TypeAwarePass for ExtensionBlockPass<'_> {
-    /// a member's backing function writes its own header: no annotations, no modifiers or
-    /// `context` prefixes, the extension's type parameters as the class's own, and each
-    /// parameter under the name ty decided, with the `/` a repeated `_` needs
+    /// a member's backing function writes its own header: no annotations, no `raises` clause, no
+    /// modifiers of the member or its parameters, no `context` prefixes, the extension's type
+    /// parameters as the class's own, and each parameter under the name ty decided
     fn subsumes(&self) -> &'static [super::ast_driver::Lowering] {
         &[
             super::ast_driver::Lowering::Callable,
@@ -393,6 +424,8 @@ impl TypeAwarePass for ExtensionBlockPass<'_> {
             super::ast_driver::Lowering::TypedDictLiteral,
             super::ast_driver::Lowering::TypeIs,
             super::ast_driver::Lowering::Modifiers,
+            super::ast_driver::Lowering::LocalOnce,
+            super::ast_driver::Lowering::RaisesClause,
             super::ast_driver::Lowering::ContextParams,
             super::ast_driver::Lowering::GenericPolyfill,
             super::ast_driver::Lowering::TypeParameterName,
@@ -542,35 +575,20 @@ pub(crate) fn hoist_backing_functions<T: Clone>(
     (result, new_table)
 }
 
-/// a call's arguments (positional and keyword), passed through without the parentheses of the
-/// call. `None` when the call has no arguments
-pub(super) fn arguments_fragment(source: &str, arguments: &ast::Arguments) -> Option<Fragment> {
-    let written = arguments.iter_source_order().collect::<Vec<_>>();
-    written_arguments_fragment(source, arguments, &written)
-}
-
-/// `written`, neighbouring arguments of the call whose `arguments` hold them, passed through
-fn written_arguments_fragment(
-    source: &str,
+/// the edit that lets another argument be written beside a generator expression that is the only
+/// argument of a call, and so is written without parentheses of its own
+pub(super) fn lone_generator_edit(
     arguments: &ast::Arguments,
-    written: &[ArgOrKeyword],
-) -> Option<Fragment> {
-    if let [ArgOrKeyword::Arg(argument)] = written {
-        return Some(Fragment::argument(argument));
-    }
-    // an argument's range stops inside its own parentheses. what is written ahead of it, back
-    // to the argument before it or the parenthesis of the call, ends in those
-    let mut before = arguments.range().start() + TextSize::of('(');
-    let mut span: Option<TextRange> = None;
-    for argument in written {
-        let written = match argument {
-            ArgOrKeyword::Arg(arg) => parenthesized_value_range(source, arg.range(), before),
-            ArgOrKeyword::Keyword(keyword) => keyword.range(),
-        };
-        span = Some(span.map_or(written, |span| span.cover(written)));
-        before = written.end();
-    }
-    span.map(Fragment::Src)
+) -> Option<(TextRange, Vec<Fragment>)> {
+    let ([generator], []) = (&*arguments.args, &*arguments.keywords) else {
+        return None;
+    };
+    (generator.is_generator_expr() && needs_parentheses_as_argument(generator)).then(|| {
+        (
+            generator.range(),
+            vec![Fragment::Operand(Operand::element(generator))],
+        )
+    })
 }
 
 /// whether `attribute` is read through a basedpython optional chain: written `a?.b`, or off a
@@ -579,127 +597,96 @@ fn is_chain_access(attribute: &ast::ExprAttribute) -> bool {
     attribute.optional || is_optional_chain_link(&attribute.value)
 }
 
-/// the argument a block is passed as, as it is written in the call
-pub(super) enum BlockArgument {
-    Positional(String),
-    /// `name=function`, for a callee whose last parameter takes a keyword
-    Keyword(String),
+/// what an extension method is called or bound through: the member's access itself, or the
+/// subscript of it that names its type arguments
+///
+/// the callee passes through a template as source, where [`backing_function_edit`] writes the
+/// backing function in place of the access. so a lowering of the callee applies to the backing
+/// function, be it type arguments put after it, a wrapper around it, or a subscript erased
+fn method_access(callee: &Expr) -> Option<&ast::ExprAttribute> {
+    match callee {
+        Expr::Attribute(attribute) => Some(attribute),
+        Expr::Subscript(subscript) => subscript.value.as_attribute_expr(),
+        _ => None,
+    }
+}
+
+/// the edit that writes the backing function of `info` in place of `access`, the reference of
+/// the member in a callee that passes through a template as source
+pub(super) fn backing_function_edit(
+    access: TextRange,
+    info: &ty_python_semantic::ExtensionAttributeInfo,
+) -> (TextRange, Vec<Fragment>) {
+    (access, vec![Fragment::Lit(info.function.clone())])
 }
 
 /// The fragments a call of an extension method lowers to, given the fragments that produce its
-/// receiver: the backing function called with the receiver and the call's arguments, and the
-/// `context` parameters the call fills implicitly.
+/// receiver: `callee`, which [`backing_function_edit`] makes the backing function, called with
+/// the receiver and the call's `arguments`. what another lowering adds to the arguments is
+/// written with them.
 ///
 /// A `class def` is handed the class object, through `type(…)` when the receiver is an
 /// instance, and a `static def` no receiver at all.
-///
-/// `block` is the argument a block after the call is passed as.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the call is written whole here, so everything spelling its parts is passed in"
-)]
 pub(super) fn extension_call_fragments(
-    source: &str,
-    types: &dyn TypeInfo,
     written: WrittenNames,
-    sites: &super::call_site::CallSites,
     info: &ty_python_semantic::ExtensionAttributeInfo,
+    callee: TextRange,
     receiver: &[Fragment],
-    call: &ast::ExprCall,
-    block: Option<&BlockArgument>,
-    errors: &mut Vec<String>,
+    arguments: TextRange,
 ) -> Vec<Fragment> {
-    let mut fragments = vec![Fragment::Lit(format!("{}(", info.function))];
-    let mut written_any = false;
+    let mut fragments = vec![Fragment::Callee(callee)];
     match info.kind {
-        ExtensionMemberKind::StaticMethod => {}
+        ExtensionMemberKind::StaticMethod => {
+            fragments.push(Fragment::Src(arguments));
+            return fragments;
+        }
         ExtensionMemberKind::ClassMethod if !info.receiver_is_class => {
-            fragments.push(Fragment::Lit(format!("{}(", written.builtin("type"))));
+            fragments.push(Fragment::Lit(format!("({}(", written.builtin("type"))));
             fragments.extend_from_slice(receiver);
             fragments.push(Fragment::Lit(")".to_owned()));
-            written_any = true;
         }
         _ => {
+            fragments.push(Fragment::Lit("(".to_owned()));
             fragments.extend_from_slice(receiver);
-            written_any = true;
         }
     }
-    // a block passed by position goes ahead of the first keyword argument
-    let (positional_block, keyword_block) = match block {
-        Some(BlockArgument::Positional(block)) => (Some(block), None),
-        Some(BlockArgument::Keyword(block)) => (None, Some(block)),
-        None => (None, None),
-    };
-    let arguments = call.arguments.iter_source_order().collect::<Vec<_>>();
-    let (before_block, after_block) = match positional_block {
-        Some(_) => arguments.split_at(
-            arguments
-                .iter()
-                .position(|argument| matches!(argument, ArgOrKeyword::Keyword(_)))
-                .unwrap_or(arguments.len()),
-        ),
-        None => (&*arguments, &[][..]),
-    };
-    for argument in [
-        written_arguments_fragment(source, &call.arguments, before_block),
-        positional_block.map(|block| Fragment::Lit(block.clone())),
-        written_arguments_fragment(source, &call.arguments, after_block),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if written_any {
-            fragments.push(Fragment::Lit(", ".to_owned()));
-        }
-        fragments.push(argument);
-        written_any = true;
-    }
-    // this template replaces the whole call, so `context` parameters have to be filled here —
-    // the injection `context_params` anchors to the closing paren lands inside the range being
-    // replaced and is dropped
-    let implicit = match types.implicit_context_arguments(call) {
-        Ok(implicit) => implicit,
-        Err(error) => {
-            errors.push(error);
-            Vec::new()
-        }
-    };
-    for argument in implicit {
-        if written_any {
-            fragments.push(Fragment::Lit(", ".to_owned()));
-        }
-        fragments.push(Fragment::Lit(argument.keyword(written, sites)));
-        written_any = true;
-    }
-    if let Some(block) = keyword_block {
-        if written_any {
-            fragments.push(Fragment::Lit(", ".to_owned()));
-        }
-        fragments.push(Fragment::Lit(block.clone()));
-    }
-    fragments.push(Fragment::Lit(")".to_owned()));
+    fragments.push(Fragment::ArgumentsAfter(arguments));
     fragments
 }
 
-/// the extension method `call` calls, where the call is rewritten whole. a call through an
+/// whether the extension member `info` is a method, a call of which is written as a call of its
+/// backing function. a call of a property is a call of the value it reads
+pub(super) fn is_method(info: &ty_python_semantic::ExtensionAttributeInfo) -> bool {
+    !matches!(
+        info.kind,
+        ExtensionMemberKind::Property | ExtensionMemberKind::StaticProperty
+    )
+}
+
+/// the extension method `callee` reaches, where the reference is rewritten whole. one through an
 /// optional chain is written by the chain's lowering, which reads the receiver that is present
-pub(super) fn called_extension_method<'ast>(
+fn accessed_extension_method<'ast>(
     types: &dyn TypeInfo,
-    call: &'ast ast::ExprCall,
+    callee: &'ast Expr,
 ) -> Option<(
     &'ast ast::ExprAttribute,
     ty_python_semantic::ExtensionAttributeInfo,
 )> {
-    let attribute = call.func.as_attribute_expr()?;
+    let attribute = method_access(callee)?;
     if !attribute.ctx.is_load() || is_chain_access(attribute) {
         return None;
     }
     let info = types.extension_attribute_info(attribute)?;
-    (!matches!(
-        info.kind,
-        ExtensionMemberKind::Property | ExtensionMemberKind::StaticProperty
-    ))
-    .then_some((attribute, info))
+    is_method(&info).then_some((attribute, info))
+}
+
+/// whether a call of `callee` is lowered to one that passes a receiver ahead of the arguments
+/// the source writes, so that each of those is one position further on
+pub(super) fn passes_receiver_first(types: &dyn TypeInfo, callee: &Expr) -> bool {
+    method_access(callee)
+        .and_then(|attribute| types.extension_attribute_info(attribute))
+        .or_else(|| unqualified_extension_method(types, callee).map(|(_, info)| info))
+        .is_some_and(|info| is_method(&info) && info.kind != ExtensionMemberKind::StaticMethod)
 }
 
 /// The fragments an extension member *reference* lowers to, given the fragments
@@ -707,10 +694,11 @@ pub(super) fn called_extension_method<'ast>(
 ///
 /// Shared by the attribute form (`xs.second`, whose receiver is a source span)
 /// and the unqualified form inside a trailing-lambda block (`second`, whose
-/// receiver is the block's receiver parameter). Returns `None` when the member
-/// needs `functools`, which the caller must then import.
+/// receiver is the block's receiver parameter). `function` is what writes the backing
+/// function. Returns whether the member needs `functools`, which the caller must then import.
 pub(super) fn member_reference_fragments(
     info: &ty_python_semantic::ExtensionAttributeInfo,
+    function: Fragment,
     receiver: &[Fragment],
     functools: &str,
     written: WrittenNames,
@@ -720,14 +708,16 @@ pub(super) fn member_reference_fragments(
     match info.kind {
         // a property is *read*, so the reference is the call itself
         ExtensionMemberKind::Property => {
-            fragments.push(Fragment::Lit(format!("{}(", info.function)));
+            fragments.push(function);
+            fragments.push(Fragment::Lit("(".to_owned()));
             fragments.extend_from_slice(receiver);
             fragments.push(Fragment::Lit(")".to_owned()));
         }
         // a class-level property reads like an instance one but its backing
         // function takes the class, so an instance receiver has to be widened
         ExtensionMemberKind::StaticProperty => {
-            fragments.push(Fragment::Lit(format!("{}(", info.function)));
+            fragments.push(function);
+            fragments.push(Fragment::Lit("(".to_owned()));
             if info.receiver_is_class {
                 fragments.extend_from_slice(receiver);
             } else {
@@ -739,16 +729,15 @@ pub(super) fn member_reference_fragments(
         }
         // a `static def` takes no receiver at all
         ExtensionMemberKind::StaticMethod => {
-            fragments.push(Fragment::Lit(info.function.clone()));
+            fragments.push(function);
         }
         // an unapplied member reference: bind the receiver the way the bound
         // method would have
         ExtensionMemberKind::Method | ExtensionMemberKind::ClassMethod => {
             needs_functools = true;
-            fragments.push(Fragment::Lit(format!(
-                "{functools}.partial({}, ",
-                info.function
-            )));
+            fragments.push(Fragment::Lit(format!("{functools}.partial(")));
+            fragments.push(function);
+            fragments.push(Fragment::Lit(", ".to_owned()));
             if info.kind == ExtensionMemberKind::ClassMethod && !info.receiver_is_class {
                 fragments.push(Fragment::Lit(format!("{}(", written.builtin("type"))));
                 fragments.extend_from_slice(receiver);
@@ -764,42 +753,28 @@ pub(super) fn member_reference_fragments(
 
 /// rewrites attribute accesses that ty resolved to extension members
 struct ExtensionCallLower<'a> {
-    source: &'a str,
     types: &'a dyn TypeInfo,
     written: WrittenNames<'a>,
-    sites: &'a super::call_site::CallSites<'a>,
     /// the name the `functools` module is imported under
     functools: String,
     edits: Vec<(TextRange, Vec<Fragment>)>,
     imports: BTreeSet<String>,
     needs_functools: bool,
-    errors: Vec<String>,
-    /// attribute nodes consumed by a whole-call rewrite, so the attribute
-    /// visit doesn't rewrite them a second time
+    /// the callees a rewrite of what is around them has written, so the visit of
+    /// them doesn't rewrite them a second time
     handled: Vec<TextRange>,
-    /// calls a block follows, which the block's lowering writes with the block as an argument
-    block_calls: Vec<TextRange>,
 }
 
 impl<'a> ExtensionCallLower<'a> {
-    fn new(
-        source: &'a str,
-        types: &'a dyn TypeInfo,
-        written: WrittenNames<'a>,
-        sites: &'a super::call_site::CallSites<'a>,
-    ) -> Self {
+    fn new(types: &'a dyn TypeInfo, written: WrittenNames<'a>) -> Self {
         Self {
-            source,
             types,
             written,
-            sites,
             functools: written.imported_module("functools"),
             edits: Vec::new(),
             imports: BTreeSet::new(),
             needs_functools: false,
-            errors: Vec::new(),
             handled: Vec::new(),
-            block_calls: Vec::new(),
         }
     }
 
@@ -808,42 +783,59 @@ impl<'a> ExtensionCallLower<'a> {
             self.imports.insert(import.statement());
         }
     }
+
+    /// write the reference of an extension member at `range`, whose backing function `function`
+    /// writes
+    fn lower_reference(
+        &mut self,
+        range: TextRange,
+        attribute: &ast::ExprAttribute,
+        info: &ty_python_semantic::ExtensionAttributeInfo,
+        function: Fragment,
+    ) {
+        self.note_import(info);
+        let receiver = [Fragment::argument(&attribute.value)];
+        let (fragments, needs_functools) =
+            member_reference_fragments(info, function, &receiver, &self.functools, self.written);
+        self.needs_functools |= needs_functools;
+        self.edits.push((range, fragments));
+    }
 }
 
 impl<'ast> Visitor<'ast> for ExtensionCallLower<'_> {
-    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-        if let Stmt::FunctionDef(function) = stmt
-            && let Some(call) = block_call(function)
-        {
-            self.block_calls.push(call.range());
-        }
-        walk_stmt(self, stmt);
-    }
-
     fn visit_expr(&mut self, expr: &'ast Expr) {
         match expr {
             Expr::Call(call)
-                if let Some((attr, info)) = called_extension_method(self.types, call) =>
+                if let Some((attr, info)) = accessed_extension_method(self.types, &call.func) =>
+            {
+                self.handled.extend([call.func.range(), attr.range()]);
+                self.note_import(&info);
+                self.edits.push((
+                    call.range(),
+                    extension_call_fragments(
+                        self.written,
+                        &info,
+                        call.func.range(),
+                        &[Fragment::argument(&attr.value)],
+                        call.arguments.range(),
+                    ),
+                ));
+                self.edits.push(backing_function_edit(attr.range(), &info));
+                self.edits.extend(lone_generator_edit(&call.arguments));
+            }
+            // the type arguments of a method that isn't called go to its backing function
+            Expr::Subscript(subscript)
+                if !self.handled.contains(&subscript.range())
+                    && let Some((attr, info)) = accessed_extension_method(self.types, expr) =>
             {
                 self.handled.push(attr.range());
-                self.note_import(&info);
-                if self.block_calls.contains(&call.range()) {
-                    walk_expr(self, expr);
-                    return;
-                }
-                let receiver = [Fragment::argument(&attr.value)];
-                let fragments = extension_call_fragments(
-                    self.source,
-                    self.types,
-                    self.written,
-                    self.sites,
+                self.lower_reference(
+                    subscript.range(),
+                    attr,
                     &info,
-                    &receiver,
-                    call,
-                    None,
-                    &mut self.errors,
+                    Fragment::Callee(subscript.range()),
                 );
-                self.edits.push((call.range(), fragments));
+                self.edits.push(backing_function_edit(attr.range(), &info));
             }
             Expr::Attribute(attr)
                 if attr.ctx.is_load()
@@ -851,12 +843,8 @@ impl<'ast> Visitor<'ast> for ExtensionCallLower<'_> {
                     && !is_chain_access(attr)
                     && let Some(info) = self.types.extension_attribute_info(attr) =>
             {
-                self.note_import(&info);
-                let receiver = [Fragment::argument(&attr.value)];
-                let (fragments, needs_functools) =
-                    member_reference_fragments(&info, &receiver, &self.functools, self.written);
-                self.needs_functools |= needs_functools;
-                self.edits.push((attr.range(), fragments));
+                let function = Fragment::Lit(info.function.clone());
+                self.lower_reference(attr.range(), attr, &info, function);
             }
             Expr::UnaryOp(_) | Expr::BinOp(_) | Expr::Compare(_) => self.lower_operator(expr),
             _ => {}
@@ -928,18 +916,15 @@ fn operator_operands(expr: &Expr) -> Option<(&Expr, Option<&Expr>)> {
 }
 
 pub(crate) struct ExtensionCallPass<'src> {
-    pub(crate) source: &'src str,
     pub(crate) written: WrittenNames<'src>,
-    pub(crate) sites: &'src super::call_site::CallSites<'src>,
 }
 
 impl TypeAwarePass for ExtensionCallPass<'_> {
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
-        let mut inner = ExtensionCallLower::new(self.source, types, self.written, self.sites);
+        let mut inner = ExtensionCallLower::new(types, self.written);
         for stmt in stmts {
             inner.visit_stmt(stmt);
         }
-        ctx.errors.extend(inner.errors);
         if inner.edits.is_empty() {
             return;
         }
@@ -954,6 +939,9 @@ impl TypeAwarePass for ExtensionCallPass<'_> {
 
 #[cfg(test)]
 mod tests {
+    use indoc::indoc;
+    use ruff_python_ast::PythonVersion;
+
     use crate::{Config, transpile};
 
     fn check(input: &str) -> String {
@@ -989,6 +977,21 @@ mod tests {
             out.contains("def _by_ext__list__pick(self, _, _2, /, i):"),
             "got:\n{out}"
         );
+    }
+
+    /// what a lowering inserts at the end of a parameter follows it in the backing function
+    #[test]
+    fn a_member_with_a_required_parameter_after_a_default() {
+        let out = check(indoc! {"
+            extension str:
+                def each(self, _: int, _: int = (2), n: int, *, f: (str) -> None):
+                    f(self * n)
+        "});
+        assert!(
+            out.contains("def _by_ext__str__each(self, _, _2=2, /, n = _MISSING, *, f):"),
+            "{out}"
+        );
+        assert!(out.contains("    if n is _MISSING:\n"), "{out}");
     }
 
     #[test]
@@ -1091,6 +1094,184 @@ mod tests {
         );
         // the plain-class descriptor is not needed here and must not be emitted
         assert!(!out.contains("class _by_static_property"), "got:\n{out}");
+    }
+
+    fn check_at_313(input: &str) -> String {
+        let config = Config {
+            min_version: PythonVersion::PY313,
+            ..Config::test_default()
+        };
+        transpile(input, &config).unwrap()
+    }
+
+    /// `local` and `once` are the checker's, in a member's header as in any other
+    #[test]
+    fn parameter_modifiers_are_left_out() {
+        let out = check(
+            "extension str:\n    def each(self, local n: int, once local f: (once str) -> None) -> None:\n        f(self)\n\n\"ab\".each(1):\n    print(it)\n",
+        );
+        assert!(out.contains("def _by_ext__str__each(self, n, f):"), "{out}");
+        assert!(
+            out.contains("_by_ext__str__each(\"ab\", 1, f=_trailing_lambda_0)"),
+            "{out}"
+        );
+    }
+
+    /// the receiver is an argument of the backing function, ahead of the ones that are tested
+    #[test]
+    fn a_member_solved_for_each_alternative_of_an_argument() {
+        let out = check_at_313(indoc! {r#"
+            extension str:
+                def kind[T in (int, str)](self, x: T) -> object:
+                    return T
+
+                static def fixed[T in (int, str)](x: T) -> object:
+                    return T
+
+            def on(f: str.() -> None):
+                f("r")
+
+            def f(x: int | str):
+                "s".kind(x)
+                "s".kind(x=x)
+                str.fixed(x)
+                on:
+                    kind(x)
+        "#});
+        let by_position = "_by_f[int] if isinstance(_by_0, int) else _by_f[str] if isinstance(_by_0, str) else None)";
+        let picked = |function: &str, parameters: &str| {
+            format!(
+                "_by_overloaded({function}, lambda _by_f, {parameters}/, **_by_k: {by_position}"
+            )
+        };
+        for written in [
+            picked("_by_ext__str__kind", "_by_r, _by_0, ") + "(\"s\", x)",
+            picked("_by_ext__str__fixed", "_by_0, ") + "(x)",
+            picked("_by_ext__str__kind", "_by_r, _by_0, ") + "(_by_self, x)",
+            "lambda _by_f, _by_r, /, **_by_k: _by_f[int] if isinstance(_by_k[\"x\"], int)"
+                .to_owned(),
+        ] {
+            assert!(out.contains(&written), "{written} in {out}");
+        }
+    }
+
+    /// a member that reads its own type parameter is a reified generic: it keeps the parameter,
+    /// and a call gives the type argument to the backing function
+    #[test]
+    fn a_member_that_reads_its_own_type_parameter() {
+        let out = check_at_313(indoc! {r#"
+            extension str:
+                def kind[T: object](self, x: T) -> object:
+                    return T
+
+            a: str? = "s"
+            "s".kind(1)
+            "s".kind[str]("x")
+            ("s".kind)(1)
+            f = "s".kind[int]
+            a?.kind(1)
+            a?.kind[str]("x")
+            (a?.kind)(1)
+            g = a?.kind[int]
+        "#});
+        for written in [
+            "\n@generic  # basedpython: reified\ndef _by_ext__str__kind[T: object](self, x):  # basedpython: extension method str\n        return T\n",
+            "\n_by_ext__str__kind[_by_lit(1)](\"s\", 1)\n",
+            "\n_by_ext__str__kind[str](\"s\", \"x\")\n",
+            "\n_by_ext__str__kind[_by_lit(1)](\"s\", 1)\nf = ",
+            "\nf = functools.partial(_by_ext__str__kind[int], \"s\")\n",
+            "\n(None if a is None else _by_ext__str__kind[_by_lit(1)](a, 1))\n",
+            "\n(None if a is None else _by_ext__str__kind[str](a, \"x\"))\n",
+            "\n(None if a is None else (_by_ext__str__kind[_by_lit(1)](a, 1)))\n",
+            "\ng = (None if a is None else functools.partial(_by_ext__str__kind[int], a))\n",
+        ] {
+            assert!(out.contains(written), "{written} in {out}");
+        }
+    }
+
+    /// a type argument an erased member is given is erased from the call of its backing function
+    #[test]
+    fn an_erased_type_argument_of_a_member() {
+        let out = check(
+            "extension str:\n    def pair[T](self, x: T) -> T:\n        return x\n\n\"s\".pair[int](1)\nf = \"s\".pair[int]\n",
+        );
+        assert!(out.contains("def _by_ext__str__pair(self, x):"), "{out}");
+        assert!(out.contains("\n_by_ext__str__pair(\"s\", 1)\n"), "{out}");
+        assert!(
+            out.contains("\nf = functools.partial(_by_ext__str__pair, \"s\")\n"),
+            "{out}"
+        );
+    }
+
+    /// the checker's own decorators are left out, and every other keeps its line
+    #[test]
+    fn checker_markers_are_left_out() {
+        let out = check(indoc! {r#"
+            def deco[F](f: F) -> F:
+                return f
+
+            extension str:
+                @deco
+                @ignorable_return_value  # the text is what is wanted
+                @deco  # again
+                def show(self) -> int:
+                    return 1
+
+                @ignorable_return_value
+                async def later(self) -> int:
+                    return 1
+
+                @must_use_return_value
+                static def made() -> int:
+                    return 1
+        "#});
+        for written in [
+            "\n@deco\n@deco  # again\ndef _by_ext__str__show(self):",
+            "\nasync def _by_ext__str__later(self):",
+            "\ndef _by_ext__str__made():",
+        ] {
+            assert!(out.contains(written), "{written} in {out}");
+        }
+        assert!(!out.contains("return_value"), "{out}");
+    }
+
+    /// a decorator a lowering writes above the member is written above its backing function
+    #[test]
+    fn a_raises_clause_is_guarded() {
+        let config = Config {
+            runtime_raises_checks: true,
+            min_version: PythonVersion::PY313,
+            ..Config::test_default()
+        };
+        let out = transpile(
+            indoc! {r#"
+                def deco[F](f: F) -> F:
+                    return f
+
+                extension str:
+                    @deco
+                    def parsed[T](self, x: T) -> object raises ValueError:
+                        return T
+            "#},
+            &config,
+        )
+        .unwrap();
+        assert!(
+            out.contains("\n@deco\n@_by_raises(ValueError, \"parsed\")\n@generic  # basedpython: reified\ndef _by_ext__str__parsed[T](self, x):  #"),
+            "{out}"
+        );
+    }
+
+    /// the arguments pass through with their layout, a trailing comma and comments included
+    #[test]
+    fn arguments_keep_their_layout() {
+        let out = check(
+            "extension str:\n    def m(self, *xs: object) -> None: ...\n\n\"s\".m(\n    1,\n    2,  # two\n)\n\"s\".m( )\n\"s\".m(x for x in [1])\n",
+        );
+        assert!(
+            out.contains("\n_by_ext__str__m(\"s\",\n    1,\n    2,  # two\n)\n_by_ext__str__m(\"s\")\n_by_ext__str__m(\"s\", (x for x in [1]))\n"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1373,6 +1554,55 @@ mod tests {
             "got:\n{out}"
         );
         assert!(out.contains("import functools"), "got:\n{out}");
+    }
+
+    #[test]
+    fn an_unqualified_member_that_reads_its_own_type_parameter() {
+        let out = check_at_313(indoc! {"
+            extension int:
+                def kind[T](self, x: T) -> object:
+                    return T
+
+            def run(block: int.() -> None):
+                block(1)
+
+            def go(n: int):
+                run:
+                    print(kind(n), kind[int](n), kind[int], kind)
+        "});
+        assert!(
+            out.contains(
+                "print(_by_ext__int__kind[int](_by_self, n), _by_ext__int__kind[int](_by_self, n), \
+                 functools.partial(_by_ext__int__kind[int], _by_self), \
+                 functools.partial(_by_ext__int__kind, _by_self))"
+            ),
+            "{out}"
+        );
+    }
+
+    /// what is inserted ahead of a receiver goes with it into the arguments
+    #[test]
+    fn an_awaited_receiver() {
+        let out = check(indoc! {"
+            extension str:
+                def times(self, n: int) -> str:
+                    return self * n
+
+            async def later() -> str:
+                return 'a'
+
+            async def main():
+                print(later().await.times(2))
+                print(later().await.upper().times(2))
+                f = later().await.times
+        "});
+        for written in [
+            "print(_by_ext__str__times((await later()), 2))",
+            "print(_by_ext__str__times((await later()).upper(), 2))",
+            "f = functools.partial(_by_ext__str__times, (await later()))",
+        ] {
+            assert!(out.contains(written), "{written} in {out}");
+        }
     }
 
     #[test]

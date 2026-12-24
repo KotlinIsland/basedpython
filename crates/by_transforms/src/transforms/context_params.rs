@@ -49,8 +49,9 @@ use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use super::ast_driver::{PassContext, TypeAwarePass};
+use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::call_site::CallSites;
+use super::extension::lone_generator_edit;
 use super::repeated_underscore::WrittenNames;
 use crate::type_info::TypeInfo;
 
@@ -86,12 +87,14 @@ impl TypeAwarePass for ContextParamsPass<'_> {
             sites: self.sites,
             types,
             edits: Vec::new(),
+            generators: Vec::new(),
             errors: Vec::new(),
         };
         for stmt in stmts {
             lowerer.visit_stmt(stmt);
         }
         ctx.text_edits.extend(lowerer.edits);
+        ctx.template_edits.extend(lowerer.generators);
         ctx.errors.extend(lowerer.errors);
     }
 }
@@ -102,6 +105,8 @@ struct ContextLowerer<'src, 'ti> {
     sites: &'src CallSites<'src>,
     types: &'ti dyn TypeInfo,
     edits: Vec<(TextRange, String)>,
+    /// the parentheses of the generator expressions an argument is written beside
+    generators: Vec<(TextRange, Vec<Fragment>)>,
     errors: Vec<String>,
 }
 
@@ -123,24 +128,6 @@ impl ContextLowerer<'_, '_> {
 
     /// append the resolved implicit arguments before the call's closing paren
     fn lower_call(&mut self, call: &ast::ExprCall) {
-        // an extension member's call is re-emitted whole by the extension
-        // lowering — receiver first, then the arguments — so the separator this
-        // reads off the source parens is not the one the output needs. that
-        // lowering fills the `context` arguments itself
-        if let Expr::Attribute(attr) = call.func.as_ref()
-            && attr.ctx.is_load()
-            && self.types.extension_attribute_info(attr).is_some()
-        {
-            return;
-        }
-        // a call through an implicit receiver, `receiver.handler()`, is re-emitted whole too,
-        // as `handler(receiver)`, which writes the `context` arguments itself
-        if let Expr::Attribute(attr) = call.func.as_ref()
-            && attr.ctx.is_load()
-            && self.types.is_implicit_receiver_attribute(attr)
-        {
-            return;
-        }
         let implicit = match self.types.implicit_context_arguments(call) {
             Ok(implicit) if implicit.is_empty() => return,
             Ok(implicit) => implicit,
@@ -166,6 +153,7 @@ impl ContextLowerer<'_, '_> {
             TextRange::empty(parens.end() - TextSize::from(1)),
             format!("{separator}{arguments}"),
         ));
+        self.generators.extend(lone_generator_edit(&call.arguments));
     }
 }
 

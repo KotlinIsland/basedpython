@@ -309,7 +309,10 @@ impl<'src> GenericPolyfill<'src> {
                     written.push_str(&ty_python_semantic::python_str_literal(value));
                     false
                 }
-                Fragment::Quote(_) => true,
+                Fragment::Quote(_)
+                | Fragment::Decorators { .. }
+                | Fragment::Callee(_)
+                | Fragment::ArgumentsAfter(_) => true,
             });
             if unwritable {
                 continue;

@@ -47,7 +47,7 @@ use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
-use super::extension::{BlockArgument, called_extension_method, extension_call_fragments};
+use super::extension::lone_generator_edit;
 use super::source_util::line_indent;
 use crate::WrittenNames;
 use crate::functions::FunctionRecord;
@@ -64,7 +64,7 @@ pub(crate) const RECEIVER_PARAMETER: &str = "_by_self";
 /// the call the block of `function` is an argument of, `None` where the callee is written without
 /// parentheses. a `cast` and a string tag are calls with none in the source either, whose
 /// arguments can't be extended in place, which `trailing_lambda_callee` tells apart too
-pub(super) fn block_call(function: &StmtFunctionDef) -> Option<&ExprCall> {
+fn block_call(function: &StmtFunctionDef) -> Option<&ExprCall> {
     let signature_callee = function.trailing_lambda_callee()?;
     let [decorator] = function.decorator_list.as_slice() else {
         return None;
@@ -204,6 +204,64 @@ impl TrailingLambdaLower<'_, '_> {
         (Some(out), preinits)
     }
 
+    /// the arguments of `call`, a block's callee, with `block` added to them: ahead of the
+    /// keyword arguments when it is passed by position, and last when it is `by_keyword`
+    fn arguments_with_block(
+        &self,
+        call: &ExprCall,
+        block: &str,
+        by_keyword: bool,
+    ) -> Vec<Fragment> {
+        let arguments = &call.arguments;
+        let (start, end) = (arguments.start(), arguments.end());
+        let first_keyword = arguments.iter_source_order().find_map(|argument| {
+            matches!(argument, ArgOrKeyword::Keyword(_)).then(|| argument.range().start())
+        });
+        if !by_keyword && let Some(keyword) = first_keyword {
+            return vec![
+                Fragment::Src(TextRange::new(start, keyword)),
+                Fragment::Lit(format!("{block}, ")),
+                Fragment::Src(TextRange::new(keyword, end)),
+            ];
+        }
+        // the `context` lowering inserts its keyword arguments at the closing parenthesis, with a
+        // separator read from the source alone. a refused one is reported by that lowering, which
+        // writes nothing for it
+        let fills_context = self
+            .types
+            .implicit_context_arguments(call)
+            .is_ok_and(|implicit| !implicit.is_empty());
+        let is_empty = arguments.is_empty();
+        let ends_with_comma = super::context_params::ends_with_comma(self.source, arguments);
+        let separator = if is_empty {
+            ""
+        } else if ends_with_comma {
+            " "
+        } else {
+            ", "
+        };
+        let rparen = end - TextSize::from(1);
+        let written = Fragment::Src(TextRange::new(start, rparen));
+        match (fills_context, by_keyword) {
+            (false, _) => vec![written, Fragment::Lit(format!("{separator}{block})"))],
+            (true, true) => vec![written, Fragment::Lit(format!(", {block})"))],
+            // the source passed through from the parenthesis on takes in what is inserted there,
+            // which reads the separator ahead of it as the one it needs itself
+            (true, false) => {
+                let after = if is_empty || ends_with_comma {
+                    ", "
+                } else {
+                    ""
+                };
+                vec![
+                    written,
+                    Fragment::Lit(format!("{separator}{block}{after}")),
+                    Fragment::Src(TextRange::new(rparen, end)),
+                ]
+            }
+        }
+    }
+
     /// Rewrites one block. `stmt_range` is the statement the block occupies —
     /// its own when it stands alone, and the enclosing assignment when it is
     /// that assignment's value, so the `def` is hoisted in front of the whole
@@ -222,6 +280,7 @@ impl TrailingLambdaLower<'_, '_> {
         // the header colon sits between the called expression and the suite, with
         // nothing before it but the ends of the parentheses opened ahead of the callee
         let mut closing = 0;
+        let mut header_end = callee.range().end();
         let mut colon = None;
         for token in SimpleTokenizer::new(
             self.source,
@@ -230,7 +289,10 @@ impl TrailingLambdaLower<'_, '_> {
         .skip_trivia()
         {
             match token.kind() {
-                SimpleTokenKind::RParen => closing += 1,
+                SimpleTokenKind::RParen => {
+                    closing += 1;
+                    header_end = token.end();
+                }
                 SimpleTokenKind::Colon => {
                     colon = Some(token.start());
                     break;
@@ -341,85 +403,19 @@ impl TrailingLambdaLower<'_, '_> {
         }
         fragments.push(Fragment::Lit(format!("\n{indent}")));
         match plain_call {
-            // the call of an extension method is written anew around its receiver and arguments,
-            // so the block goes in as it is
-            Some(call)
-                if let Some((attribute, info)) = called_extension_method(self.types, call) =>
-            {
+            // the block is added to the arguments in an edit of theirs, so whatever is written
+            // around the call, or in place of its callee, is written around the block too
+            Some(call) => {
                 fragments.push(Fragment::Src(TextRange::new(
                     stmt_range.start(),
-                    call.range().start(),
+                    header_end,
                 )));
-                let block = match &keyword {
-                    Some(_) => BlockArgument::Keyword(trailing_argument.clone()),
-                    None => BlockArgument::Positional(trailing_argument.clone()),
-                };
-                fragments.extend(extension_call_fragments(
-                    self.source,
-                    self.types,
-                    self.written,
-                    self.sites,
-                    &info,
-                    &[Fragment::argument(&attribute.value)],
-                    call,
-                    Some(&block),
-                    &mut self.errors,
-                ));
-            }
-            Some(call) => {
                 let arguments = &call.arguments;
-                let rparen = arguments.range().end() - TextSize::from(1);
-                // a positional trailing argument must precede any keyword
-                // argument to stay valid python; a keyword one appends freely
-                let first_keyword_start = if keyword.is_none() {
-                    arguments.iter_source_order().find_map(|arg| {
-                        matches!(arg, ArgOrKeyword::Keyword(_)).then(|| arg.range().start())
-                    })
-                } else {
-                    None
-                };
-                if let Some(keyword_start) = first_keyword_start {
-                    fragments.push(Fragment::Src(TextRange::new(
-                        stmt_range.start(),
-                        keyword_start,
-                    )));
-                    fragments.push(Fragment::Lit(format!("{trailing_argument}, ")));
-                    fragments.push(Fragment::Src(TextRange::new(
-                        keyword_start,
-                        arguments.range().end(),
-                    )));
-                } else {
-                    // splice the trailing argument in before the closing paren
-                    fragments.push(Fragment::Src(TextRange::new(stmt_range.start(), rparen)));
-                    let last_argument_end = arguments
-                        .iter_source_order()
-                        .map(|arg| arg.range().end())
-                        .max();
-                    // the `context` lowering splices its own arguments in at
-                    // this same point, and it decides *its* separator from the
-                    // source alone — which has nothing in the parens to
-                    // separate from. so a call that writes no arguments but
-                    // fills a `context` parameter still needs one here, or the
-                    // two insertions run together: `f(theme=themeblock=...)`
-                    // a refused `context` argument is reported by the `context` lowering,
-                    // which writes nothing for it
-                    let fills_context = self
-                        .types
-                        .implicit_context_arguments(call)
-                        .is_ok_and(|implicit| !implicit.is_empty());
-                    let separator = match last_argument_end {
-                        None if fills_context => ", ",
-                        None => "",
-                        // a trailing comma in the source already separates
-                        Some(_)
-                            if super::context_params::ends_with_comma(self.source, arguments) =>
-                        {
-                            " "
-                        }
-                        Some(_) => ", ",
-                    };
-                    fragments.push(Fragment::Lit(format!("{separator}{trailing_argument})")));
-                }
+                self.edits.push((
+                    arguments.range(),
+                    self.arguments_with_block(call, &trailing_argument, keyword.is_some()),
+                ));
+                self.edits.extend(lone_generator_edit(arguments));
             }
             None => {
                 // call the expression itself; parenthesize anything that isn't
@@ -440,10 +436,9 @@ impl TrailingLambdaLower<'_, '_> {
                     fragments.push(Fragment::Src(callee.range()));
                     fragments.push(Fragment::Lit(format!(")({trailing_argument})")));
                 }
+                fragments.push(Fragment::Lit(")".repeat(closing)));
             }
         }
-
-        fragments.push(Fragment::Lit(")".repeat(closing)));
 
         // basedpython: once the `once` block's call has run, return its captured
         // value to the enclosing function (an empty cell means it never returned)
@@ -705,6 +700,54 @@ mod tests {
             out.contains("    _by_ext__str__each(\"b\", times=2, f=_trailing_lambda_1)\n"),
             "{out}"
         );
+    }
+
+    /// a generator expression has to be parenthesized beside the block
+    #[test]
+    fn a_generator_argument() {
+        let out = check(
+            "def f(xs: object, a: (int) -> None):\n    a(1)\n\nextension str:\n    def each(self, xs: object, a: (int) -> None):\n        a(1)\n\nf(x for x in [1]):\n    print(it)\n\"s\".each(x for x in [1]):\n    print(it)\n",
+        );
+        assert!(
+            out.contains("\nf((x for x in [1]), a=_trailing_lambda_0)\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n_by_ext__str__each(\"s\", (x for x in [1]), a=_trailing_lambda_1)\n"),
+            "{out}"
+        );
+    }
+
+    /// `context` arguments are written among the call's own, and the block with both
+    #[test]
+    fn a_block_beside_context_arguments() {
+        let out = check(indoc! {r#"
+            context cfg = 3
+
+            def f(n: int = 1, a: (int) -> None, context cfg: int):
+                a(cfg)
+
+            extension str:
+                def each(self, n: int = 1, a: (int) -> None, context cfg: int):
+                    a(cfg)
+
+            f():
+                print(it)
+            f(2,):
+                print(it)
+            "s".each():
+                print(it)
+            "s".each(2,):
+                print(it)
+        "#});
+        for written in [
+            "\nf(cfg=cfg, a=_trailing_lambda_0)\n",
+            "\nf(2, cfg=cfg, a=_trailing_lambda_1)\n",
+            "\n_by_ext__str__each(\"s\", cfg=cfg, a=_trailing_lambda_2)\n",
+            "\n_by_ext__str__each(\"s\", 2, cfg=cfg, a=_trailing_lambda_3)\n",
+        ] {
+            assert!(out.contains(written), "{written} in {out}");
+        }
     }
 
     #[test]

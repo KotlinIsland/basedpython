@@ -6,16 +6,17 @@ use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprName, Stmt, UnaryOp};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use super::call_site::CallSites;
 use crate::transforms::ast_driver::{Fragment, PassContext, TypeAwarePass};
-use crate::transforms::extension::{extension_call_fragments, member_reference_fragments};
+use crate::transforms::extension::{
+    backing_function_edit, extension_call_fragments, is_method, lone_generator_edit,
+    member_reference_fragments,
+};
 use crate::transforms::operand::Operand;
 use crate::transforms::repeated_underscore::WrittenNames;
 use crate::transforms::source_util::temporary_name;
 use crate::transforms::walrus_scope::WalrusRegions;
 use crate::type_info::TypeInfo;
 use ty_python_semantic::ExtensionAttributeInfo;
-use ty_python_semantic::ExtensionMemberKind;
 use ty_python_semantic::types::OptionalWrapperAccess;
 
 /// rewrites `a?.b` to `(None if a is None else a.b)` and chains like `a?.b?.c`
@@ -26,7 +27,6 @@ pub(crate) struct NoneChain<'src> {
     types: &'src dyn TypeInfo,
     regions: &'src WalrusRegions,
     written: WrittenNames<'src>,
-    sites: &'src CallSites<'src>,
     /// the name the `functools` module is imported under
     functools: String,
     template_edits: Vec<(TextRange, Vec<Fragment>)>,
@@ -167,14 +167,6 @@ fn open_groups(value: &mut Vec<Fragment>, count: usize) {
     }
 }
 
-/// the call of `func` that `layer` is, when it is one
-fn call_of<'a>(layer: Option<&&'a Expr>, func: TextRange) -> Option<&'a ExprCall> {
-    match layer {
-        Some(Expr::Call(call)) if call.func.range() == func => Some(call),
-        _ => None,
-    }
-}
-
 impl NoneChain<'_> {
     /// builds a `None if ... is None else ...` chain from the chain's links, using walrus
     /// assignment to avoid evaluating compound intermediate expressions twice. the trailers
@@ -218,8 +210,8 @@ impl NoneChain<'_> {
         let mut layers = Vec::new();
         trailer_layers(expr, head, &mut layers);
         let mut layers = layers.as_slice();
-        // the call of the chain's last link, when that is an extension method it takes in
-        let mut head_call = None;
+        // the trailers the chain's last link takes in, when that is an extension method
+        let mut head_taken = None;
 
         for (position, link) in chain.links.iter().enumerate() {
             if link.guarded {
@@ -257,22 +249,22 @@ impl NoneChain<'_> {
                     .map(|info| (attribute, info)),
                 Step::Force { .. } => None,
             };
-            // the last link may be an extension method the first trailer calls
-            let called = if position + 1 == chain.links.len()
-                && let Some((attribute, info)) = &extension
-                && takes_its_call(info)
-            {
-                call_of(layers.first(), attribute.range())
-            } else {
-                None
+            // the last link may be an extension method the first trailers specialize and call
+            let taken = match &extension {
+                Some((attribute, info)) if position + 1 == chain.links.len() => {
+                    Taken::of(layers, attribute, info)
+                }
+                _ => None,
             };
             receiver = match &extension {
-                Some((_, info)) => self.extension_access(info, &receiver, called),
+                Some((attribute, info)) => {
+                    self.extension_access(attribute, info, &receiver, taken.as_ref())
+                }
                 None => self.apply(link.step, receiver),
             };
-            if called.is_some() {
-                layers = &layers[1..];
-                head_call = called;
+            if let Some(taken) = taken {
+                layers = &layers[taken.layers..];
+                head_taken = Some(taken);
             }
         }
 
@@ -285,12 +277,15 @@ impl NoneChain<'_> {
         // what the trailers write from here on passes through as source: after the call the
         // last link took in, the parentheses written around the callee
         let mut written = head.range().end();
-        if let Some(call) = &head_call {
-            push_source(&mut value, written, call.arguments.range().start());
-            written = call.range().end();
+        if let Some(taken) = &head_taken {
+            opened += left_parentheses(
+                self.source,
+                TextRange::new(taken.callee.start(), head.range().start()),
+            );
+            written = taken.close(self.source, &mut value);
         }
-        let mut layers = layers.iter().peekable();
-        while let Some(layer) = layers.next() {
+        while let Some((layer, rest)) = layers.split_first() {
+            layers = rest;
             let Expr::Attribute(attribute) = layer else {
                 continue;
             };
@@ -304,13 +299,16 @@ impl NoneChain<'_> {
             );
             open_groups(&mut value, around_receiver - opened);
             opened = around_receiver;
-            let called = call_of(layers.peek().copied(), attribute.range())
-                .filter(|_| takes_its_call(&info));
-            value = self.extension_access(&info, &value, called);
-            written = match called {
-                Some(call) => {
-                    layers.next();
-                    call.range().end()
+            let taken = Taken::of(layers, attribute, &info);
+            value = self.extension_access(attribute, &info, &value, taken.as_ref());
+            written = match taken {
+                Some(taken) => {
+                    layers = &layers[taken.layers..];
+                    opened += left_parentheses(
+                        self.source,
+                        TextRange::new(taken.callee.start(), attribute.range().start()),
+                    );
+                    taken.close(self.source, &mut value)
                 }
                 None => attribute.range().end(),
             };
@@ -344,46 +342,103 @@ impl NoneChain<'_> {
         }
     }
 
-    /// the extension member `info` read off the value `receiver` writes, or with `called`, the
-    /// call of it
+    /// the extension member `info` read off the value `receiver` writes at `attribute`, with the
+    /// trailers it takes in
     fn extension_access(
         &mut self,
+        attribute: &ExprAttribute,
         info: &ExtensionAttributeInfo,
         receiver: &[Fragment],
-        called: Option<&ExprCall>,
+        taken: Option<&Taken<'_>>,
     ) -> Vec<Fragment> {
         if let Some(import) = &info.import {
             self.imports.insert(import.statement());
         }
-        match called {
-            Some(call) => extension_call_fragments(
-                self.source,
-                self.types,
-                self.written,
-                self.sites,
-                info,
-                receiver,
-                call,
-                None,
-                &mut self.errors,
-            ),
-            _ => {
-                let (fragments, needs_functools) =
-                    member_reference_fragments(info, receiver, &self.functools, self.written);
-                self.needs_functools |= needs_functools;
-                fragments
+        let function = match taken {
+            Some(taken) => {
+                self.template_edits
+                    .push(backing_function_edit(attribute.range(), info));
+                if let Some(call) = taken.call {
+                    self.template_edits
+                        .extend(lone_generator_edit(&call.arguments));
+                    return extension_call_fragments(
+                        self.written,
+                        info,
+                        taken.callee,
+                        receiver,
+                        call.arguments.range(),
+                    );
+                }
+                Fragment::Callee(taken.callee)
             }
-        }
+            None => Fragment::Lit(info.function.clone()),
+        };
+        let (fragments, needs_functools) =
+            member_reference_fragments(info, function, receiver, &self.functools, self.written);
+        self.needs_functools |= needs_functools;
+        fragments
     }
 }
 
-/// whether a call of the extension member `info` is written as a call of its backing function.
-/// a call of a property is a call of the value it reads, which the trailer writes on its own
-fn takes_its_call(info: &ExtensionAttributeInfo) -> bool {
-    !matches!(
-        info.kind,
-        ExtensionMemberKind::Property | ExtensionMemberKind::StaticProperty
-    )
+/// the trailers written as a part of the extension method they follow: the subscript that names
+/// its type arguments, and its call
+struct Taken<'a> {
+    /// what is called or bound: the access of the method, or the subscript of it
+    callee: TextRange,
+    call: Option<&'a ExprCall>,
+    /// how many trailers there are
+    layers: usize,
+}
+
+impl<'a> Taken<'a> {
+    /// the trailers `attribute`, which reads the extension member `info`, takes from `layers`,
+    /// those that follow it
+    fn of(
+        layers: &[&'a Expr],
+        attribute: &ExprAttribute,
+        info: &ExtensionAttributeInfo,
+    ) -> Option<Self> {
+        if !is_method(info) {
+            return None;
+        }
+        let mut callee = attribute.range();
+        let mut taken = 0;
+        if let Some(Expr::Subscript(subscript)) = layers.first()
+            && subscript.value.range() == callee
+        {
+            callee = subscript.range();
+            taken += 1;
+        }
+        let call = match layers.get(taken) {
+            Some(Expr::Call(call)) if call.func.range() == callee => Some(call),
+            _ => None,
+        };
+        taken += usize::from(call.is_some());
+        (taken > 0).then_some(Self {
+            callee,
+            call,
+            layers: taken,
+        })
+    }
+
+    /// writes the ends of the parentheses around the callee of the call after it, whose opening
+    /// ones the chain writes in front, and says where the source goes on
+    ///
+    /// they are written rather than passed through, as what a lowering puts at the end of the
+    /// callee belongs to the callee
+    fn close(&self, source: &str, value: &mut Vec<Fragment>) -> TextSize {
+        let Some(call) = self.call else {
+            return self.callee.end();
+        };
+        let around = TextRange::new(self.callee.end(), call.arguments.range().start());
+        let closing = SimpleTokenizer::new(source, around)
+            .filter(|token| token.kind() == SimpleTokenKind::RParen)
+            .count();
+        if closing > 0 {
+            value.push(Fragment::Lit(")".repeat(closing)));
+        }
+        call.range().end()
+    }
 }
 
 /// where the source `attribute`'s value is written in ends, the parentheses around it included
@@ -428,12 +483,11 @@ fn chain_head<'a>(expr: &'a Expr, types: &dyn TypeInfo) -> Option<(&'a Expr, Cha
 
 pub(crate) struct NoneChainPass<'src> {
     source: &'src str,
-    sites: &'src CallSites<'src>,
 }
 
 impl<'src> NoneChainPass<'src> {
-    pub(crate) fn new(source: &'src str, sites: &'src CallSites<'src>) -> Self {
-        Self { source, sites }
+    pub(crate) fn new(source: &'src str) -> Self {
+        Self { source }
     }
 }
 
@@ -449,7 +503,6 @@ impl TypeAwarePass for NoneChainPass<'_> {
             types,
             regions: &ctx.walrus_regions,
             written,
-            sites: self.sites,
             functools: written.imported_module("functools"),
             template_edits: Vec::new(),
             errors: Vec::new(),

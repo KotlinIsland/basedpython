@@ -22,25 +22,26 @@ use ruff_python_ast::helpers::is_optional_chain_link;
 use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, ExprAttribute, Stmt};
 use ruff_text_size::{Ranged, TextRange};
-use ty_python_semantic::ImplicitReceiverReference;
+use ty_python_semantic::{ExtensionAttributeInfo, ImplicitReceiverReference};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
-use super::extension::arguments_fragment;
+use super::extension::{
+    backing_function_edit, extension_call_fragments, is_method, lone_generator_edit,
+    member_reference_fragments,
+};
 use super::repeated_underscore::WrittenNames;
 use super::trailing_lambda::RECEIVER_PARAMETER;
 use crate::type_info::TypeInfo;
 
 struct ImplicitReceiverLower<'a> {
-    source: &'a str,
     types: &'a dyn TypeInfo,
     written: WrittenNames<'a>,
-    sites: &'a super::call_site::CallSites<'a>,
     /// the name the `functools` module is imported under
     functools: String,
     edits: Vec<(TextRange, Vec<Fragment>)>,
     errors: Vec<String>,
-    /// attribute ranges already rewritten as part of an enclosing call, so the
-    /// bare-access arm doesn't rewrite them a second time
+    /// the callees already rewritten as part of what is around them, so the
+    /// arms for a bare reference don't rewrite them a second time
     handled: Vec<TextRange>,
     needs_functools: bool,
     /// precise imports for backing functions declared in another module
@@ -62,6 +63,35 @@ impl<'ast> Visitor<'ast> for ImplicitReceiverLower<'_> {
                     } else {
                         self.rewrite_receiver_call(call, attr);
                     }
+                } else if let Some((name, info)) =
+                    unqualified_extension_method(self.types, &call.func)
+                {
+                    self.handled.extend([call.func.range(), name]);
+                    self.note_import(&info);
+                    self.edits.push((
+                        call.range(),
+                        extension_call_fragments(
+                            self.written,
+                            &info,
+                            call.func.range(),
+                            &[Fragment::Lit(RECEIVER_PARAMETER.to_owned())],
+                            call.arguments.range(),
+                        ),
+                    ));
+                    self.edits.push(backing_function_edit(name, &info));
+                    self.edits.extend(lone_generator_edit(&call.arguments));
+                }
+            }
+            // the type arguments of a method that isn't called go to its backing function
+            Expr::Subscript(subscript) => {
+                if !self.handled.contains(&subscript.range())
+                    && let Some((name, info)) = unqualified_extension_method(self.types, expr)
+                {
+                    self.handled.push(name);
+                    let fragments =
+                        self.extension_reference(&info, Fragment::Callee(subscript.range()));
+                    self.edits.push((subscript.range(), fragments));
+                    self.edits.push(backing_function_edit(name, &info));
                 }
             }
             // an unapplied reference: bind the receiver the way a bound method
@@ -109,6 +139,7 @@ impl<'ast> Visitor<'ast> for ImplicitReceiverLower<'_> {
             // used unqualified inside the block
             Expr::Name(name) => {
                 if name.ctx.is_load()
+                    && !self.handled.contains(&name.range())
                     && let Some(reference) = self.types.implicit_receiver_name(name)
                 {
                     let fragments = match reference {
@@ -122,18 +153,7 @@ impl<'ast> Visitor<'ast> for ImplicitReceiverLower<'_> {
                         // to read off the receiver — the reference is its
                         // backing function bound to the block's receiver
                         ImplicitReceiverReference::ExtensionMember(info) => {
-                            if let Some(import) = &info.import {
-                                self.imports.insert(import.statement());
-                            }
-                            let (fragments, needs_functools) =
-                                super::extension::member_reference_fragments(
-                                    &info,
-                                    &[Fragment::Lit(RECEIVER_PARAMETER.to_owned())],
-                                    &self.functools,
-                                    self.written,
-                                );
-                            self.needs_functools |= needs_functools;
-                            fragments
+                            self.extension_reference(&info, Fragment::Lit(info.function.clone()))
                         }
                     };
                     self.edits.push((name.range(), fragments));
@@ -146,32 +166,65 @@ impl<'ast> Visitor<'ast> for ImplicitReceiverLower<'_> {
 }
 
 impl ImplicitReceiverLower<'_> {
+    fn note_import(&mut self, info: &ExtensionAttributeInfo) {
+        if let Some(import) = &info.import {
+            self.imports.insert(import.statement());
+        }
+    }
+
+    /// the reference of the extension member `info` of the block's receiver, whose backing
+    /// function `function` writes
+    fn extension_reference(
+        &mut self,
+        info: &ExtensionAttributeInfo,
+        function: Fragment,
+    ) -> Vec<Fragment> {
+        self.note_import(info);
+        let (fragments, needs_functools) = member_reference_fragments(
+            info,
+            function,
+            &[Fragment::Lit(RECEIVER_PARAMETER.to_owned())],
+            &self.functools,
+            self.written,
+        );
+        self.needs_functools |= needs_functools;
+        fragments
+    }
+
     /// `x.fn(a)` → `fn(x, a)`. The receiver and the arguments pass through as
-    /// source spans, so lowerings nested inside them still apply
+    /// source, so lowerings nested inside them, and arguments added to them, still apply
     fn rewrite_receiver_call(&mut self, call: &ruff_python_ast::ExprCall, attr: &ExprAttribute) {
-        let mut fragments = vec![
-            Fragment::Lit(format!("{}(", attr.attr)),
-            Fragment::argument(&attr.value),
-        ];
-        if let Some(arguments) = arguments_fragment(self.source, &call.arguments) {
-            fragments.push(Fragment::Lit(", ".to_owned()));
-            fragments.push(arguments);
+        self.edits.push((
+            call.range(),
+            vec![
+                Fragment::Lit(format!("{}(", attr.attr)),
+                Fragment::argument(&attr.value),
+                Fragment::ArgumentsAfter(call.arguments.range()),
+            ],
+        ));
+        self.edits.extend(lone_generator_edit(&call.arguments));
+    }
+}
+
+/// the extension method `callee` reads off the block's receiver by its name alone, and the
+/// range of that name. `callee` may be a subscript, naming the method's type arguments
+pub(super) fn unqualified_extension_method(
+    types: &dyn TypeInfo,
+    callee: &Expr,
+) -> Option<(TextRange, ExtensionAttributeInfo)> {
+    let name = match callee {
+        Expr::Name(name) => name,
+        Expr::Subscript(subscript) => subscript.value.as_name_expr()?,
+        _ => return None,
+    };
+    if !name.ctx.is_load() {
+        return None;
+    }
+    match types.implicit_receiver_name(name)? {
+        ImplicitReceiverReference::ExtensionMember(info) if is_method(&info) => {
+            Some((name.range(), info))
         }
-        // this template replaces the whole call, so the `context` arguments the
-        // `context` lowering would write ahead of its closing parenthesis are written here
-        match self.types.implicit_context_arguments(call) {
-            Ok(implicit) => {
-                for argument in implicit {
-                    fragments.push(Fragment::Lit(format!(
-                        ", {}",
-                        argument.keyword(self.written, self.sites)
-                    )));
-                }
-            }
-            Err(error) => self.errors.push(error),
-        }
-        fragments.push(Fragment::Lit(")".to_owned()));
-        self.edits.push((call.range(), fragments));
+        _ => None,
     }
 }
 
@@ -186,18 +239,14 @@ fn chain_error(name: &str, verb: &str) -> String {
 }
 
 pub(crate) struct ImplicitReceiverPass<'src> {
-    pub(crate) source: &'src str,
     pub(crate) written: WrittenNames<'src>,
-    pub(crate) sites: &'src super::call_site::CallSites<'src>,
 }
 
 impl TypeAwarePass for ImplicitReceiverPass<'_> {
     fn run(&self, stmts: &[Stmt], types: &dyn TypeInfo, ctx: &mut PassContext) {
         let mut inner = ImplicitReceiverLower {
-            source: self.source,
             types,
             written: self.written,
-            sites: self.sites,
             functools: self.written.imported_module("functools"),
             edits: Vec::new(),
             handled: Vec::new(),

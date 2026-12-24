@@ -26,6 +26,7 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::{AlternativeTest, DistributedCallee, DistributedRow, python_str_literal};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::extension::passes_receiver_first;
 use super::parametric_is::{PredicateNeeds, PredicateRuntime, ProbeStrictness, fragments_for_plan};
 use super::repeated_underscore::WrittenNames;
 use crate::functions::FunctionRecord;
@@ -34,6 +35,8 @@ use crate::type_info::TypeInfo;
 /// the parameters of the lambda that picks a row. a test reads only these and names of types
 const CALLEE: &str = "_by_f";
 const KEYWORDS: &str = "_by_k";
+/// what takes the receiver an extension method is passed ahead of the arguments the source writes
+const RECEIVER: &str = "_by_r";
 
 pub(crate) struct DistributedCallPass<'src> {
     written: WrittenNames<'src>,
@@ -142,6 +145,9 @@ impl DistributedCalls<'_> {
             FunctionRecord::Helper,
         ));
         frags.push(Fragment::Lit(format!(" {CALLEE}, ")));
+        if passes_receiver_first(self.types, &call.func) {
+            frags.push(Fragment::Lit(format!("{RECEIVER}, ")));
+        }
         for index in 0..call.arguments.args.len() {
             frags.push(Fragment::Lit(format!("_by_{index}, ")));
         }

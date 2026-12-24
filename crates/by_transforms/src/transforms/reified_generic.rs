@@ -56,13 +56,12 @@
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, PySourceType, PythonVersion, Stmt, StmtFunctionDef};
-use ruff_python_trivia::SimpleTokenizer;
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::reified::{has_classmethod_binding, reified_type_param_names};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::repeated_underscore::WrittenNames;
-use super::source_util::{accessed_end, line_indent};
+use super::source_util::{accessed_end, definition_keyword, line_indent};
 use crate::type_info::TypeInfo;
 
 /// marker comment appended to the synthesized `@generic` decorator line. the
@@ -157,14 +156,7 @@ impl<'src> ReifiedGeneric<'src> {
         // the decorators, modifiers among them
         let name_start = function.name.range().start();
         let indent = line_indent(self.source, name_start);
-        let after_decorators = function
-            .decorator_list
-            .last()
-            .map_or(function.range().start(), Ranged::end);
-        let anchor = SimpleTokenizer::starts_at(after_decorators, self.source)
-            .skip_trivia()
-            .next()
-            .map_or(after_decorators, |keyword| keyword.start());
+        let anchor = definition_keyword(self.source, function);
         // what the runtime type-parameter list doesn't say: the parameters a call may leave
         // out, and the ones written after a bare `*`, which a call only gives by name
         let optional: Vec<String> = forwarded.optional().map(ToString::to_string).collect();
@@ -199,6 +191,13 @@ impl<'src> ReifiedGeneric<'src> {
         ));
         self.used = true;
     }
+}
+
+/// whether the python `function` is lowered to keeps its type parameters, for the body to read
+/// as values: it reads one itself, or forwards one. a target that can hold none refuses both
+pub(super) fn keeps_type_parameters(types: &dyn TypeInfo, function: &StmtFunctionDef) -> bool {
+    !reified_type_param_names(PySourceType::BasedPython, function).is_empty()
+        || !types.forwarded_type_params(function).names.is_empty()
 }
 
 /// `names` as a python tuple of strings

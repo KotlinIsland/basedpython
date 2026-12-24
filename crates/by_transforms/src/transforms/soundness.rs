@@ -784,6 +784,35 @@ mod tests {
         assert!(out.contains("def _soundness_check"), "got:\n{out}");
     }
 
+    /// the check wraps the call the block is an argument of, whichever way the callee is written
+    #[test]
+    fn a_call_a_block_follows_is_checked() {
+        let out = check(indoc! {r#"
+            extension str:
+                def pick[T](self, x: T, f: (T) -> object) -> T:
+                    f(x)
+                    return x
+
+            def twice[T](x: T, f: (T) -> object) -> T:
+                f(x)
+                return x
+
+            a = twice(1):
+                print(it)
+            b = "s".pick(2):
+                print(it)
+            twice(3):
+                print(it)
+        "#});
+        for written in [
+            "a = _soundness_check(twice(1, f=_trailing_lambda_0), int)\n",
+            "b = _soundness_check(_by_ext__str__pick(\"s\", 2, f=_trailing_lambda_1), int)\n",
+            "\n_soundness_check(twice(3, f=_trailing_lambda_2), int)\n",
+        ] {
+            assert!(out.contains(written), "{out}");
+        }
+    }
+
     /// a literal type the source wrote is checked against its class, as an inferred literal
     /// promoted to it is: the check is shallow, and membership is `cast!`'s
     #[test]

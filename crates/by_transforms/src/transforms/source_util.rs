@@ -449,6 +449,19 @@ pub(crate) fn line_indent(source: &str, pos: TextSize) -> &str {
     &source[line_start..line_start + ws_len]
 }
 
+/// where the `def` or `async` of `function` starts, past its decorators and the modifiers
+/// written on its line
+pub(crate) fn definition_keyword(source: &str, function: &StmtFunctionDef) -> TextSize {
+    let after_decorators = function
+        .decorator_list
+        .last()
+        .map_or(function.start(), Ranged::end);
+    SimpleTokenizer::starts_at(after_decorators, source)
+        .skip_trivia()
+        .next()
+        .map_or(after_decorators, |keyword| keyword.start())
+}
+
 /// Source range of the keyword that separates a `from` import's module from its
 /// imported names — `import`, or basedpython's `export`.
 ///
