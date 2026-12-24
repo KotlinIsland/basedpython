@@ -3877,6 +3877,8 @@ struct StatementKeyword {
 enum KeywordPosition {
     /// Wherever a statement may start.
     Anywhere,
+    /// Outside every class and function.
+    ModuleLevel,
     /// Directly in a class body.
     ClassBody,
     /// In the body of an `async def`.
@@ -3952,6 +3954,11 @@ const STATEMENT_KEYWORDS: &[StatementKeyword] = &[
     StatementKeyword {
         text: "public def",
         position: KeywordPosition::Anywhere,
+        basedpython: true,
+    },
+    StatementKeyword {
+        text: "decorator def",
+        position: KeywordPosition::ModuleLevel,
         basedpython: true,
     },
     StatementKeyword {
@@ -4051,6 +4058,7 @@ fn add_statement_keyword_completions(
         }
         let valid = match keyword.position {
             KeywordPosition::Anywhere => true,
+            KeywordPosition::ModuleLevel => cursor.is_at_module_level(),
             KeywordPosition::ClassBody => cursor.is_in_class_body(),
             KeywordPosition::AsyncFunction => cursor.is_in_async_function(),
         };
@@ -15753,6 +15761,27 @@ if foo:
                 "did not expect `{unexpected}` among {offered:?}"
             );
         }
+    }
+
+    /// a `decorator def` is declared at module level only, a block there included
+    #[test]
+    fn basedpython_decorator_def_keyword() {
+        let offered = |file: &str, source: &str| {
+            CursorTest::builder()
+                .source(file, source)
+                .completion_test_builder()
+                .skip_auto_import()
+                .build()
+                .completions()
+                .iter()
+                .any(|completion| completion.name == "decorator def")
+        };
+        assert!(offered("main.by", "dec<CURSOR>"));
+        assert!(offered("main.byi", "dec<CURSOR>"));
+        assert!(offered("main.by", "if True:\n    dec<CURSOR>"));
+        assert!(!offered("main.by", "class C:\n    dec<CURSOR>"));
+        assert!(!offered("main.by", "def f():\n    dec<CURSOR>"));
+        assert!(!offered("main.py", "dec<CURSOR>"));
     }
 
     #[test]

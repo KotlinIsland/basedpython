@@ -136,7 +136,8 @@ it is spelled with one word or several. the single words are basedpython's own â
 spelled with more than one keyword is offered whole: `async def`, `data class`,
 `frozen data class`, `enum class`, `override def`, `static var`, and the rest of
 the [modifiers](modifiers.md). the method modifiers only appear inside a class
-body, and `async for` / `async with` only inside an `async def`
+body, `async for` / `async with` only inside an `async def`, and
+[`decorator def`](decorator-keyword.md) only at module level
 
 they are offered at the start of a statement only â€” after `async` the plain
 `def` keyword completes the rest
