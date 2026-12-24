@@ -167,11 +167,10 @@ file, taking it also writes the modifiers the override needs before the `def` �
 
 in a class body, once a name is begun, the special methods the class does not
 have yet — from itself or anything it inherits, `object` included — are offered
-as the whole declaration, with the body selected to type over: `__ex` offers
+as the whole declaration, with the caret left in the body: `__ex` offers
 
 ```by
-    def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> None:
-        ...
+    def __exit__(self, exc_type: type[BaseException]?, exc_value: BaseException?, traceback: TracebackType?):
 ```
 
 with `TracebackType` imported. a type the class decides, what `__iter__` yields
@@ -179,7 +178,9 @@ or `__getitem__` takes, is a tab stop of its own. the context manager,
 container, iteration, conversion, comparison, arithmetic and descriptor methods
 are offered, and an async one is written `async def`. at the name of a `def`
 they complete the rest of the declaration. in python, `Self` and `Iterator` are
-imported too: basedpython has them without an import
+imported too: basedpython has them without an import. python also writes
+`T | None` for `T?`, and the `-> None` basedpython leaves out. in a stub file
+the declaration is written without a body
 
 ### types
 
