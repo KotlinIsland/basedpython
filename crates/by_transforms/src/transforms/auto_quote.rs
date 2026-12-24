@@ -49,6 +49,7 @@
 //! as text — ends up between the quotes. a specialization cannot be a string, so
 //! there only the type arguments holding a reference are quoted
 
+use ruff_python_ast::helpers::DeclarationMarker;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{AnyNodeRef, AnyParameterRef, Expr, ExprName, Stmt, TypeParams};
 use ruff_text_size::{Ranged, TextRange};
@@ -149,7 +150,17 @@ impl Walk<'_> {
             }
             // a local variable's annotation is never evaluated
             Stmt::AnnAssign(assign) if scope != Scope::Function && self.quote_annotations => {
-                self.annotation(&assign.annotation);
+                // `let x: T` parses as `x: __let__[T]`, whose marker is the modifiers, and the
+                // modifiers' lowering writes what they stand for around `T`. a marker with no
+                // `T` declares no annotation the source wrote
+                match DeclarationMarker::of(&assign.annotation) {
+                    Some((_, declared)) => {
+                        if let Some(declared) = declared {
+                            self.annotation(declared);
+                        }
+                    }
+                    None => self.annotation(&assign.annotation),
+                }
             }
             Stmt::If(node) => {
                 self.block(&node.body, scope);
@@ -526,6 +537,33 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("def _by_text("), "{out}");
+    }
+
+    /// a modifier's lowering writes the `Final` or `ClassVar` around the declared type, so the
+    /// quote goes inside it, whatever the modifiers are
+    #[test]
+    fn a_modified_variable_naming_its_class_is_quoted_inside_the_qualifier() {
+        check(
+            indoc! {"
+                class A:
+                    let a: dict[int, A] = {}
+                    class let b: dict[int, A] = {}
+                    class var c: dict[int, A] = {}
+                    protected d: dict[int, A] = {}
+                    protected class let e: dict[int, A] = {}
+                    class var f: A
+            "},
+            indoc! {"
+                from typing import ClassVar, Final
+                class A:
+                    a: \"dict[int, A]\" = {}
+                    b: Final[\"dict[int, A]\"] = {}
+                    c: ClassVar[\"dict[int, A]\"] = {}
+                    _d: \"dict[int, A]\" = {}
+                    _e: Final[\"dict[int, A]\"] = {}
+                    f: ClassVar[\"A\"]
+            "},
+        );
     }
 
     /// a callable type is basedpython syntax, so a self-reference inside one

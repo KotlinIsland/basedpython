@@ -881,7 +881,14 @@ fn materialize_fragments(
                     }
                 };
                 out.push_generated(delimiter, anchor);
-                out.append(&quoted);
+                // python reads the escapes of this string before those of one inside it
+                let mut written = 0;
+                for (backslash, _) in quoted.text().match_indices('\\') {
+                    out.append_part(&quoted, written..backslash);
+                    out.push_generated("\\", anchor);
+                    written = backslash;
+                }
+                out.append_part(&quoted, written..quoted.text().len());
                 out.push_generated(delimiter, anchor);
             }
             Fragment::Operand(operand) => {

@@ -20,7 +20,7 @@
 //! `Annotated[int, b, a]`, matching what `@a @b int` spells in a type position.
 //!
 //! The lowering deletes each decorator line and wraps the written type. The wrap is
-//! a template so that whatever else lowers inside that type — an `int?`, a callable
+//! a template so that whatever else lowers that type — an `int?`, a callable
 //! arrow, a `dynamic` — still applies. The `Final` an
 //! [immutable declaration](super::modifiers) adds is a separate edit over the
 //! statement's prefix, and the two compose because that prefix now starts past
@@ -31,7 +31,7 @@ use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{Decorator, Expr, ModModule, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use super::ast_driver::{AstPass, PassContext};
+use super::ast_driver::{AstPass, Fragment, PassContext};
 use super::repeated_underscore::WrittenNames;
 
 pub(crate) struct DecoratedBindingPass<'src> {
@@ -50,16 +50,18 @@ impl AstPass for DecoratedBindingPass<'_> {
         let mut inner = BindingVisitor {
             source: self.source,
             annotated: self.written.imported("typing", "Annotated"),
-            edits: Vec::new(),
+            erased: Vec::new(),
+            wrapped: Vec::new(),
         };
         for stmt in &module.body {
             inner.visit_stmt(stmt);
         }
-        if !inner.edits.is_empty() {
+        if !inner.wrapped.is_empty() {
             ctx.required_imports
                 .push(self.written.import_from("typing", &["Annotated"]));
         }
-        ctx.text_edits.extend(inner.edits);
+        ctx.text_edits.extend(inner.erased);
+        ctx.template_edits.extend(inner.wrapped);
     }
 }
 
@@ -67,13 +69,14 @@ struct BindingVisitor<'src> {
     source: &'src str,
     /// the name `typing.Annotated` is written under
     annotated: String,
-    /// `(range, replacement)` — the decorator-line erasures, and the two inserts
-    /// that put the `Annotated` around the written type
-    edits: Vec<(TextRange, String)>,
+    /// the decorator lines, each replaced with nothing
+    erased: Vec<(TextRange, String)>,
+    /// the written types, each wrapped in its `Annotated`
+    wrapped: Vec<(TextRange, Vec<Fragment>)>,
 }
 
 impl BindingVisitor<'_> {
-    /// Record the two edits one decorated binding needs: erase the decorator
+    /// Record the edits one decorated binding needs: erase the decorator
     /// lines, and wrap the written type in the `Annotated` they become.
     fn lower(&mut self, decorators: &[Decorator], written_type: &Expr) {
         // each decorator is erased with the line break that ends it, up to the
@@ -81,7 +84,7 @@ impl BindingVisitor<'_> {
         // the decorator line had. Erasing the whole span from the statement to
         // the binding instead would take a comment written between them with it
         for decorator in decorators {
-            self.edits
+            self.erased
                 .push((decorator_line(self.source, decorator), String::new()));
         }
 
@@ -92,19 +95,17 @@ impl BindingVisitor<'_> {
             .rev()
             .map(|decorator| &self.source[decorator.expression.range()])
             .collect();
-        // two inserts at the type's edges rather than one edit over the type: the
-        // type is a rewrite target of its own — `int?`, a callable arrow, a
-        // decoration already written there — and an edit spanning it would be the
-        // one that won, dropping the metadata. Nothing sits at a zero-width range,
-        // so these two compose with whatever rewrites the type between them
+        // the type is a rewrite target of its own: `int?`, a callable arrow, a forward
+        // reference written as a string. a template that passes the whole type through
+        // wraps whatever each of those makes of it
         let range = written_type.range();
-        self.edits.push((
-            TextRange::empty(range.start()),
-            format!("{}[", self.annotated),
-        ));
-        self.edits.push((
-            TextRange::empty(range.end()),
-            format!(", {}]", metadata.join(", ")),
+        self.wrapped.push((
+            range,
+            vec![
+                Fragment::Lit(format!("{}[", self.annotated)),
+                Fragment::Src(range),
+                Fragment::Lit(format!(", {}]", metadata.join(", "))),
+            ],
         ));
     }
 }

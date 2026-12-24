@@ -27,10 +27,14 @@ use interpreters::Interpreter;
 
 /// every place an annotation runs with the definition, naming something bound after it
 const PROGRAM: &str = r#"
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Literal, get_type_hints
 
 if TYPE_CHECKING:
     from collections import OrderedDict
+
+
+def mark[T](declaration: T) -> T:
+    return declaration
 
 
 def make() -> Later:
@@ -48,6 +52,27 @@ class Node:
 
 
 value: Later
+let constant: list[Later] = []
+private let hidden: list[Later] = []
+
+
+class Modified:
+    let a: dict[int, Modified] = {}
+    class let b: dict[int, Modified] = {}
+    class var c: dict[int, Modified] = {}
+    protected d: dict[int, Modified] = {}
+    private class let e: dict[int, Modified] = {}
+    protected class let f: dict[int, Modified] = {}
+    final g: dict[int, Modified] = {}
+    class var h: Modified?
+    let i: Later
+    class let j: list[Literal["\n"] | Modified] = []
+    @mark
+    let k: list[Modified] = []
+    @mark
+    l: Modified? = None
+    @mark
+    protected class let m: list[Modified] = []
 
 
 def ordered(counts: OrderedDict[str, int]) -> None: ...
@@ -58,6 +83,15 @@ class Later: ...
 
 assert type(make()) == Later, "a function above the class it returns runs"
 assert len(Node().child(Node())) == 1, "so does a method naming its own class"
+hints = get_type_hints(Modified, include_extras=True)
+assert hints["a"] == dict[int, Modified], hints
+assert hints["b"] == Final[dict[int, Modified]], hints
+assert hints["c"] == ClassVar[dict[int, Modified]], hints
+assert hints["i"] == Final[Later], hints
+assert hints["j"] == Final[list[Literal["\n"] | Modified]], hints
+assert hints["k"] == Annotated[list[Modified], mark], hints
+assert hints["l"] == Annotated[Modified | None, mark], hints
+assert hints["_m"] == Final[Annotated[list[Modified], mark]], hints
 print("ok")
 "#;
 
