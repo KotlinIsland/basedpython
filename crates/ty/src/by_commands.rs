@@ -11996,6 +11996,8 @@ class _JsonDocument:
     strict = True
     object_hook = None
     object_pairs_hook = None
+    # read from python 3.15 on
+    array_hook = None
     parse_float = float
     parse_int = int
     parse_constant = float
