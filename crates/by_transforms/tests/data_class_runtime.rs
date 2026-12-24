@@ -16,13 +16,21 @@ use interpreters::Interpreter;
 
 const PROGRAM: &str = r#"
 import pickle
+from dataclasses import InitVar
 
 data class Pair:
     a: int
     b: list[int] = []
+    class var seen: list[int] = []
+    class made = []
+    var untyped = []
 
     def total(self) -> int:
         return self.a + len(self.b)
+
+data class Seeded:
+    seed: InitVar[list[int]] = []
+    size: int = 0
 
 frozen data class Point:
     x: int
@@ -44,6 +52,10 @@ else:
     raise AssertionError("a slotted instance takes no attribute it does not declare")
 p.b.append(2)
 assert Pair(1).b == [], "a mutable default is still made per instance"
+assert p.seen is Pair.seen and Pair(1).seen is Pair.seen, "a class variable is shared"
+assert p.made is Pair.made and p.untyped is Pair.untyped
+assert Pair(1, [2]) == Pair(1, [2]), "only `a` and `b` are fields"
+assert Seeded([1], 2).size == 2 and Seeded().size == 0, "an `InitVar` keeps its default"
 q = Point(1)
 assert pickle.loads(pickle.dumps(q)) == q, "a frozen slotted instance round-trips"
 assert getattr(Child, "__slots__") == ("c",), "a base's slots are not declared again"

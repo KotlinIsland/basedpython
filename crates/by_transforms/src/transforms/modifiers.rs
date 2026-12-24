@@ -114,16 +114,34 @@ fn is_field_specifier(default: &Expr) -> bool {
     }
 }
 
-/// whether an annotation declares `ClassVar[...]`, which `dataclasses` treats
-/// as class state rather than a field
-fn is_class_var(annotation: &Expr) -> bool {
+/// whether a member declared with `annotation` is a field to `dataclasses`, which is what may
+/// have a default factory. A `ClassVar` is class state and an `InitVar` only a parameter of
+/// `__init__`, and a member that lowers to no annotation at all is class state too: `var a = v`
+/// is `a = v`, which `dataclasses` does not look at
+fn declares_field(annotation: &Expr) -> bool {
+    let declared = match DeclarationMarker::of(annotation) {
+        Some((marker, declared)) => match marker.kind {
+            DeclarationMarkerKind::ClassVar
+            | DeclarationMarkerKind::ClassVarAnnot
+            | DeclarationMarkerKind::Assign => return false,
+            DeclarationMarkerKind::Let
+            | DeclarationMarkerKind::Final
+            | DeclarationMarkerKind::Annot => declared,
+        },
+        None => Some(annotation),
+    };
+    !declared.is_some_and(is_pseudo_field)
+}
+
+/// whether a written type is `ClassVar` or `InitVar`, with or without a type argument
+fn is_pseudo_field(annotation: &Expr) -> bool {
     let head = match annotation {
         Expr::Subscript(subscript) => subscript.value.as_ref(),
         other => other,
     };
     match head {
-        Expr::Name(name) => name.id.as_str() == "ClassVar",
-        Expr::Attribute(attribute) => attribute.attr.as_str() == "ClassVar",
+        Expr::Name(name) => matches!(name.id.as_str(), "ClassVar" | "InitVar"),
+        Expr::Attribute(attribute) => matches!(attribute.attr.as_str(), "ClassVar" | "InitVar"),
         _ => false,
     }
 }
@@ -316,9 +334,9 @@ impl<'src> Modifiers<'src> {
             if is_immutable_scalar_default(default) || is_field_specifier(default) {
                 continue;
             }
-            // a `ClassVar` is shared class state, not a field — `dataclasses`
-            // leaves it alone, and so must we
-            if is_class_var(&field.annotation) {
+            // class state is shared, not made per instance — `dataclasses` refuses a
+            // factory for it, or never calls the one it is given
+            if !declares_field(&field.annotation) {
                 continue;
             }
             self.needs_dataclass_field = true;
@@ -1539,6 +1557,43 @@ mod tests {
                     count: int = 0
                     explicit: list[int] = field(default_factory=list)
                     registry: ClassVar[list[str]] = []
+            "},
+        );
+    }
+
+    /// a class variable is not a field however it is declared, and neither is a member that
+    /// states no type, which `dataclass` does not see at all
+    #[test]
+    fn a_data_class_member_that_is_no_field_keeps_its_default() {
+        check(
+            indoc! {"
+                data class Config:
+                    class var a: list[int] = []
+                    class var b = []
+                    class c = []
+                    private class var d: list[int] = []
+                    protected class e = []
+                    var f = []
+                    private g = []
+                    h: InitVar[list[int]] = []
+                    items: list[int] = []
+                    let read_only: list[int] = []
+            "},
+            indoc! {"
+                from dataclasses import dataclass, field
+                from typing import ClassVar
+                @dataclass(slots=True)
+                class Config:
+                    a: ClassVar[list[int]] = []
+                    b: ClassVar = []
+                    c: ClassVar = []
+                    __d: ClassVar[list[int]] = []
+                    _e: ClassVar = []
+                    f = []
+                    __g = []
+                    h: InitVar[list[int]] = []
+                    items: list[int] = field(default_factory=lambda: [])
+                    read_only: list[int] = field(default_factory=lambda: [])
             "},
         );
     }
