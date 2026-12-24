@@ -95,6 +95,8 @@ class J:
     private tally = 0
     private class var registry: int = 0
     protected class let CAP: int = 9
+    @print
+    class   var   decorated: int = 9
     private class hits = 0
     protected def helper(self) -> int:
         return self.step

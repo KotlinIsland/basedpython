@@ -74,6 +74,28 @@ class A:
 reveal_type(A.a)  # revealed: int
 ```
 
+## on a class variable
+
+```by
+def tag(label: str) -> str:
+    return label
+
+class A:
+    @tag("units")
+    class let a: int = 1
+    @tag("units")
+    class var b: int = 1
+    @tag("units")
+    private class var c: int = 1
+
+reveal_type(A.a)  # revealed: int
+reveal_type(A.b)  # revealed: int
+
+A.a = 2  # error: [invalid-assignment]
+A().b = 2  # error: [invalid-attribute-access]
+A.c  # error: [inaccessible-member]
+```
+
 ## an unresolved decorator is reported
 
 The decorator is an ordinary expression, evaluated where it is written.

@@ -5427,3 +5427,90 @@ fn a_class_variable_declaration_never_panics() {
         }
     }
 }
+
+/// a decorator above a class variable is read as one above any other binding, rather than as
+/// the decorator of a class named by the binding keyword
+#[test]
+fn a_decorator_is_carried_by_a_class_variable() {
+    for source in [
+        "@foo\nclass let x: int = 1",
+        "@foo\nclass var x: int = 1",
+        "@foo\nprivate class let x: int = 1",
+        "@foo\nprotected class var x: int = 1",
+        "@foo\n# why\nclass var x: int = 1",
+    ] {
+        let (declaration, errors) = class_body_declaration(source);
+        assert_eq!(errors, [""; 0], "{source}");
+        assert_eq!(declaration.decorator_list.len(), 1, "{source}");
+        assert!(declaration.value.is_some(), "{source}");
+    }
+}
+
+/// a class variable that states no type, or binds no value, gives a decorator as little to
+/// annotate as any other binding that does not
+#[test]
+fn a_decorated_class_variable_needs_a_type_and_a_value() {
+    for (source, message) in [
+        (
+            "@foo\nclass x = 1",
+            "a decorator on a binding annotates its type, so the binding needs one",
+        ),
+        (
+            "@foo\nprivate class x = 1",
+            "a decorator on a binding annotates its type, so the binding needs one",
+        ),
+        (
+            "@foo\nclass let x = 1",
+            "a decorator on a binding annotates its type, so the binding needs one",
+        ),
+        (
+            "@foo\nclass let x: int",
+            "a declaration with no value binds nothing for a decorator to annotate",
+        ),
+        (
+            "@foo\nclass let x",
+            "a declaration with no value binds nothing for a decorator to annotate",
+        ),
+    ] {
+        let (_, errors) = class_body_declaration(source);
+        assert_eq!(errors, [message], "{source}");
+    }
+}
+
+/// `class` followed by two names is a declaration whose binding keyword is not one, under a
+/// decorator or a modifier as well as without either
+#[test]
+fn an_unknown_class_binding_keyword_is_reported() {
+    for prefix in ["", "@foo\n    ", "private ", "@foo\n    private "] {
+        for keyword in ["static", "match", "type"] {
+            let source = format!("class A:\n    {prefix}class {keyword} x: int = 1\n");
+            let parsed = parse_basedpython_module_with_errors(&source);
+            let expected = format!("`{keyword}` is not a binding keyword");
+            assert!(
+                parsed
+                    .errors()
+                    .iter()
+                    .any(|error| error.error.to_string().contains(&expected)),
+                "{source}: {:?}",
+                parsed.errors()
+            );
+        }
+    }
+}
+
+/// a class may still be named `let` or `var`
+#[test]
+fn a_decorated_class_named_by_a_binding_keyword_is_a_class() {
+    for source in [
+        "@foo\nclass let(int):\n    pass\n",
+        "@foo\nprivate class let(int):\n    pass\n",
+        "@foo\nprivate class var:\n    pass\n",
+    ] {
+        let parsed = parse_basedpython_module(source);
+        assert!(
+            matches!(parsed.suite().as_ref(), [Stmt::ClassDef(_)]),
+            "{source}: {:?}",
+            parsed.suite()
+        );
+    }
+}

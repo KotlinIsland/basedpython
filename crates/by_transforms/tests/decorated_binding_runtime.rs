@@ -25,7 +25,7 @@ mod interpreters;
 /// basedpython whose module-level `assert`s exercise the lowering end to end
 const PROGRAM: &str = r#"
 import sys
-from typing import Annotated, Final, get_type_hints
+from typing import Annotated, ClassVar, Final, get_type_hints
 
 def tag(label: str) -> str:
     return f"tag:{label}"
@@ -50,6 +50,18 @@ class Chained:
 assert get_type_hints(Chained, include_extras=True)["both"] == Annotated[
     int, "tag:inner", "tag:outer"
 ], get_type_hints(Chained, include_extras=True)["both"]
+
+# a class variable carries the metadata inside the qualifier it is declared with
+class Registry:
+    @tag("read-only")
+    class let first: list[int] = [1]
+    @tag("writable")
+    class var second: list[int] = [2]
+
+assert Registry.first == [1] and Registry.second == [2]
+registry_hints = get_type_hints(Registry, include_extras=True)
+assert registry_hints["first"] == Final[Annotated[list[int], "tag:read-only"]], registry_hints
+assert registry_hints["second"] == ClassVar[Annotated[list[int], "tag:writable"]], registry_hints
 
 # a decoration in the type position and one above the binding add up
 class Together:

@@ -240,6 +240,33 @@ mod tests {
     }
 
     #[test]
+    fn decorated_class_variable() {
+        check(
+            indoc! {"
+                class A:
+                    @foo
+                    class let a: list[int] = []
+                    @foo
+                    class var b: list[int] = []
+                    @foo
+                    private class let c: int = 1
+                    @foo
+                    # why
+                    protected class var d: int = 1
+            "},
+            indoc! {"
+                from typing import Annotated, ClassVar, Final
+                class A:
+                    a: Final[Annotated[list[int], foo]] = []
+                    b: ClassVar[Annotated[list[int], foo]] = []
+                    __c: Final[Annotated[int, foo]] = 1
+                    # why
+                    _d: ClassVar[Annotated[int, foo]] = 1
+            "},
+        );
+    }
+
+    #[test]
     fn decorated_var_declaration() {
         check(
             indoc! {"

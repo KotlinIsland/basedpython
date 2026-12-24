@@ -1390,6 +1390,8 @@ impl<'src> Parser<'src> {
                         ),
                         TextRange::new(start, name_range.end()),
                     );
+                } else {
+                    self.check_class_binding_keyword();
                 }
                 break;
             }
@@ -8078,7 +8080,15 @@ impl<'src> Parser<'src> {
 
         match self.current_token_kind() {
             TokenKind::Def => Stmt::FunctionDef(self.parse_function_definition(decorators, start)),
-            TokenKind::Class => Stmt::ClassDef(self.parse_class_definition(decorators, start)),
+            // basedpython: a `class` that declares a variable is a binding, read as one below
+            TokenKind::Class
+                if !(self.options.is_basedpython && self.class_declares_variable_at(0)) =>
+            {
+                if self.options.is_basedpython {
+                    self.check_class_binding_keyword();
+                }
+                Stmt::ClassDef(self.parse_class_definition(decorators, start))
+            }
             TokenKind::Async if self.peek() == TokenKind::Def => {
                 self.bump(TokenKind::Async);
 
@@ -8160,14 +8170,11 @@ impl<'src> Parser<'src> {
                 // `class def f` continues the chain as the classmethod modifier;
                 // `class Foo` is the definition, and `class let x` is a binding
                 TokenKind::Class => {
-                    let (next, next_range) = self.peek_nth(idx);
-                    if matches!(next, TokenKind::Def | TokenKind::Async) {
+                    if matches!(self.peek_nth(idx).0, TokenKind::Def | TokenKind::Async) {
                         idx += 1;
                         continue;
                     }
-                    // `class let x` / `class var x` declares a class variable
-                    return !(next == TokenKind::Identifier
-                        && matches!(self.src_text(next_range), "let" | "var"));
+                    return !self.class_declares_variable_at(idx);
                 }
                 TokenKind::Identifier => {
                     let text = self.src_text(range);
