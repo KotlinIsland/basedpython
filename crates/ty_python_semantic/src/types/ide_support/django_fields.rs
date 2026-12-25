@@ -161,6 +161,16 @@ fn field_string_reading<'db>(
                 }
             }
         }
+        // after a field, the names of its lookups and transforms
+        if with_candidates {
+            let before = string.value.get(..span.start).unwrap_or_default();
+            for name in django::lookup_candidates(db, &env, &string, read_on, span.start) {
+                let named = is_keyword && siblings.contains(format!("{before}{name}").as_str());
+                if !named && !candidates.iter().any(|candidate| candidate.name == name) {
+                    candidates.push(DjangoFieldCandidate { name, ty: None });
+                }
+            }
+        }
     }
     // a name the queryset's chain added is resolved before the model's fields
     if with_candidates

@@ -13766,6 +13766,67 @@ def q():
         "#);
     }
 
+    /// [`crate::goto_definition::test::django_lookup_registry_builder`], for completion
+    fn django_lookup_names_builder(queries: &str) -> CompletionTestBuilder {
+        crate::goto_definition::test::django_lookup_registry_builder(queries)
+            .completion_test_builder()
+    }
+
+    #[test]
+    fn django_field_keyword_offers_the_lookups_and_transforms_of_a_field() {
+        let builder = django_lookup_names_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    Book.objects.filter(published__<CURSOR>)
+"#,
+        )
+        .filter(|completion| completion.kind == Some(CompletionKind::Field));
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        exact=
+        icontains=
+        year=
+        ");
+    }
+
+    #[test]
+    fn django_field_keyword_offers_the_lookups_of_a_transform_after_it() {
+        // the transform `year` answers what it registers nothing under from its output field,
+        // which is the field it is applied to
+        let builder = django_lookup_names_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    Book.objects.filter(published__year__<CURSOR>)
+"#,
+        )
+        .filter(|completion| completion.kind == Some(CompletionKind::Field));
+
+        assert_snapshot!(builder.build().snapshot(), @"
+        exact=
+        icontains=
+        year=
+        ");
+    }
+
+    #[test]
+    fn django_field_string_offers_the_transforms_of_a_field_alone() {
+        // `order_by()` applies transforms to a field, and no lookup
+        let builder = django_lookup_names_builder(
+            r#"
+from blog.models import Book
+
+def q():
+    Book.objects.order_by("published__<CURSOR>")
+"#,
+        );
+
+        assert_snapshot!(builder.build().snapshot(), @"year");
+    }
+
     #[test]
     fn django_field_keyword_being_renamed_offers_the_fields_alone() {
         let builder = crate::goto_definition::test::django_lookup_builder(

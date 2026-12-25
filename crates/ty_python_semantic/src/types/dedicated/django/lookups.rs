@@ -1599,6 +1599,42 @@ impl<'db> Lhs<'db> {
         }
     }
 
+    /// the names `get_lookup` or `get_transform` answers with a class of one of `kinds`. `None`
+    /// where what they answer can't all be read
+    fn names(
+        &self,
+        db: &'db dyn Db,
+        environment: ResolverEnvironment<'db>,
+        kinds: &[Kind],
+    ) -> Option<Vec<CompactString>> {
+        let output = field_class_lookups(db, environment, &self.output);
+        if !matches!(output.fallback(), Some(Fallback::Nothing)) {
+            return None;
+        }
+        let mut candidates: Vec<&CompactString> = Vec::new();
+        for lookups in self.own.into_iter().chain([output]) {
+            let ClassLookups::Closed { names, .. } = lookups else {
+                return None;
+            };
+            candidates.extend(names.iter().map(|(name, _)| name));
+        }
+        let mut found = Vec::new();
+        for name in candidates {
+            let mut taken = false;
+            for kind in kinds {
+                match self.answer(db, environment, name, *kind) {
+                    Answer::Found(_) => taken = true,
+                    Answer::Missing => {}
+                    Answer::Open => return None,
+                }
+            }
+            if taken {
+                found.push(name.clone());
+            }
+        }
+        Some(found)
+    }
+
     /// the expression the transform `transform` makes of this one
     fn transformed(
         &self,
@@ -1617,6 +1653,54 @@ impl<'db> Lhs<'db> {
             output,
         })
     }
+}
+
+/// the names django takes after `before`, transforms applied in turn to a field of the class
+/// `field`, as `end` reads them: where `last`, a lookup or a transform for [`ChainEnd::Lookup`],
+/// and otherwise a transform. empty where what it takes can't be read
+pub(crate) fn names_after(
+    db: &dyn Db,
+    environment: ResolverEnvironment<'_>,
+    field: ClassKey,
+    before: &[&str],
+    end: ChainEnd,
+    last: bool,
+) -> Vec<CompactString> {
+    let mut lhss = vec![Lhs::field(field)];
+    for name in before {
+        let mut next = Vec::new();
+        for lhs in &lhss {
+            match lhs.answer(db, environment, name, Kind::Transform) {
+                Answer::Found(found) => {
+                    for transform in found {
+                        let Some(transformed) = lhs.transformed(db, environment, &transform.class)
+                        else {
+                            return Vec::new();
+                        };
+                        next.push(transformed);
+                    }
+                }
+                Answer::Missing => {}
+                Answer::Open => return Vec::new(),
+            }
+        }
+        lhss = next;
+    }
+    let kinds: &[Kind] = if last && end == ChainEnd::Lookup {
+        &[Kind::Lookup, Kind::Transform]
+    } else {
+        &[Kind::Transform]
+    };
+    let mut names = Vec::new();
+    for lhs in &lhss {
+        let Some(found) = lhs.names(db, environment, kinds) else {
+            return Vec::new();
+        };
+        names.extend(found);
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// [`ClassLookups`] of the class `key` names

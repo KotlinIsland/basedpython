@@ -87,8 +87,8 @@ mod setting_values;
 
 pub(in crate::types) use field_strings::{
     FieldString, added_names_given, admin_unhashable_field_lists, class_attribute_field_strings,
-    field_candidates, field_declaration, field_is_null, queryset_call_field_keywords,
-    queryset_call_field_strings,
+    field_candidates, field_declaration, field_is_null, lookup_candidates,
+    queryset_call_field_keywords, queryset_call_field_strings,
 };
 pub(in crate::types) use setting_paths::report_unimportable_setting_paths;
 pub(in crate::types) use setting_values::report_invalid_setting_values;
@@ -11933,6 +11933,64 @@ fn field_class_key<'db>(
     field: &FieldRef<'db>,
 ) -> Option<lookups::ClassKey> {
     lookups::ClassKey::of(db, instance_static_class(db, env, field.declared_type?)?)
+}
+
+/// the names django takes after `path`, read against `model` as `end` reads it: the lookups and
+/// transforms of the field it reaches, after the transforms it applies to the field. where `last`,
+/// the name is the last of the path, which for [`PathEnd::Lookup`] may be a lookup
+fn lookup_names_after<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    path: &str,
+    end: PathEnd,
+    last: bool,
+) -> Vec<Name> {
+    let walk = walk_lookup(db, env, model, path, end);
+    if !matches!(walk.resolution, FieldResolution::Resolved { .. }) {
+        return Vec::new();
+    }
+    let segments: Vec<&str> = path.split("__").collect();
+    let Some(field_segment) = walk
+        .segments
+        .iter()
+        .rev()
+        .find(|segment| segment.names != SegmentNames::Lookup)
+    else {
+        return Vec::new();
+    };
+    let Some(&name) = segments.get(field_segment.index) else {
+        return Vec::new();
+    };
+    let before = segments.get(field_segment.index + 1..).unwrap_or_default();
+    let (found, names) = LookupField::resolve_segment_named(db, env, field_segment.model, name);
+    let declared = match &names {
+        SegmentNames::Field(declared) | SegmentNames::Attname(declared) => declared.as_str(),
+        _ => name,
+    };
+    let class = match &found {
+        LookupField::Field(field) if field.followed_model(db, env).is_none() => {
+            field_class_key(db, env, field)
+        }
+        LookupField::Field(_) | LookupField::Reverse { .. } => {
+            relation_names_class(db, env, field_segment.model, declared, &found, end)
+        }
+        LookupField::Undetermined | LookupField::Unknown => None,
+    };
+    let Some(class) = class else {
+        return Vec::new();
+    };
+    lookups::names_after(
+        db,
+        env.resolver_environment(db),
+        class,
+        before,
+        end.chain_end(),
+        last,
+    )
+    .into_iter()
+    .map(|name| Name::new(name.as_str()))
+    .collect()
 }
 
 /// whether each class `chain` finds the last name as is one of django's own, which the operand of

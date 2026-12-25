@@ -884,6 +884,19 @@ impl FieldString<'_> {
         }
     }
 
+    /// `value`, the start of the string's value, with the prefix its reading strips before the path
+    /// left out: an ordering's `-`
+    fn unprefixed<'v>(&self, value: &'v str) -> &'v str {
+        match self.reading {
+            FieldReading::Ordering
+            | FieldReading::ExpressionOrdering
+            | FieldReading::ExpressionReference { ordered: true, .. } => {
+                value.strip_prefix('-').unwrap_or(value)
+            }
+            _ => value,
+        }
+    }
+
     /// the path the string's reading reads, with the prefix of an expression's ordering left out
     fn path(&self) -> &str {
         match self.reading {
@@ -2724,6 +2737,36 @@ pub(in crate::types) fn field_candidates<'db>(
         .map(|name| {
             let ty = candidate_type(db, env, model, &name);
             (name, ty)
+        })
+        .collect()
+}
+
+/// the lookups and transforms the segment of `string` starting `start` bytes into its value may be
+/// completed to, read against `read_on`: the names django takes after the field the path before
+/// the segment reaches, each of them one the check takes there
+pub(in crate::types) fn lookup_candidates<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    string: &FieldString<'db>,
+    read_on: StaticClassLiteral<'db>,
+    start: usize,
+) -> Vec<Name> {
+    let end = string.path_end();
+    if end == PathEnd::Unchecked {
+        return Vec::new();
+    }
+    let (Some(before), Some(after)) = (string.value.get(..start), string.value.get(start..)) else {
+        return Vec::new();
+    };
+    let Some(path) = string.unprefixed(before).strip_suffix("__") else {
+        return Vec::new();
+    };
+    let last = !after.contains("__");
+    super::lookup_names_after(db, env, read_on, path, end, last)
+        .into_iter()
+        .filter(|name| {
+            let mut visited = FxHashSet::from_iter([read_on]);
+            string.takes(db, env, read_on, &format!("{before}{name}"), &mut visited)
         })
         .collect()
 }
