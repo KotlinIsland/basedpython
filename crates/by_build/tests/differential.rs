@@ -33232,6 +33232,55 @@ class Holds:
 }
 
 #[test]
+fn a_class_the_compiled_one_replaced_is_collected_though_its_names_are_still_read() {
+    // the annotations of a class and of its methods read what the body bound out of one
+    // namespace, which outlives the interpreted class they came from without keeping it: a
+    // base of that class would go on listing it among its subclasses
+    let Some((project, lazy)) = lazy_project(
+        "classnames",
+        "\
+from bases import Plugin
+
+class Json(Plugin):
+    def go(self) -> int:
+        return 1
+
+class Uses:
+    Kind = Json
+    Other = Json
+    plugin: Kind
+    many: list[Json]
+
+    def go(self) -> int:
+        return 1
+
+    @staticmethod
+    def made(kind: Other) -> Kind:
+        return kind
+",
+        &[("bases", "class Plugin:\n    pass\n")],
+    ) else {
+        return;
+    };
+    // below 3.15 python has not collected the interpreted class by then
+    if !lazy {
+        return;
+    }
+    project.agree(
+        "\
+import gc, app, bases
+gc.collect()
+gc.collect()
+print([(found.__name__, found is app.Json) for found in bases.Plugin.__subclasses__()])
+print(app.Uses.__annotate__(1)['plugin'] is app.Json, app.Uses.__annotations__['many'] == list[app.Json])
+made = vars(app.Uses)['made']
+print(made.__annotate__(1)['kind'] is app.Json, made.__annotate__(1)['return'] is app.Json)
+",
+        "[('Json', True)]\nTrue True\nTrue True",
+    );
+}
+
+#[test]
 fn a_class_answers_the_annotate_function_its_body_wrote() {
     // 3.14 keeps the function a class body's annotations are computed by, and
     // `__annotate__` answers with it — `None` only for a class that wrote none. it

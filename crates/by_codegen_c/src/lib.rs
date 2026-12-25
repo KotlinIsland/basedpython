@@ -12636,6 +12636,7 @@ fn standing_down_over_an_orphaned_base(
          {}{}{}\
          \x20     for (Py_ssize_t by_at = 0; by_at < {}; by_at++) Py_XDECREF(by_twin[by_at]);\n\
          \x20     Py_CLEAR(by_twins.moved);\n\
+         \x20     Py_CLEAR(by_twins.namespaces);\n\
          {release_forwarders}{}\
          \x20     return 0;\n\
          \x20   }}\n",
@@ -13230,8 +13231,8 @@ fn emit_module_init(module: &ModuleIr) -> String {
             "    PyObject *by_twin[{count}];\n\
              \x20   PyObject *by_type[{count}] = {{NULL}};\n\
              \x20   static const By_Field *const by_layout[{count}] = {{{layouts}}};\n\
-             \x20   By_Twins by_twins = {{by_twin, by_type, by_layout, {count}, PyDict_New()}};\n\
-             \x20   if (by_twins.moved == NULL) return -1;"
+             \x20   By_Twins by_twins = {{by_twin, by_type, by_layout, {count}, PyDict_New(), 0, PyDict_New()}};\n\
+             \x20   if (by_twins.moved == NULL || by_twins.namespaces == NULL) return -1;"
         );
         // and the bodies those `class` statements wrote, which is where a class-level
         // constant's value comes from — the twin has been through its own decorators by
@@ -13445,6 +13446,7 @@ fn emit_module_init(module: &ModuleIr) -> String {
              {verify}\
              \x20     for (Py_ssize_t by_at = 0; by_at < {count}; by_at++) Py_XDECREF(by_twin[by_at]);\n\
              \x20     Py_CLEAR(by_twins.moved);\n\
+             \x20     Py_CLEAR(by_twins.namespaces);\n\
              \x20     if (by_remapped < 0) return -1; }}"
         );
     }

@@ -4978,7 +4978,10 @@ typedef struct {
  * `rebuilds` says a type expression holding a twin — `list[Node]`, `Optional[Node]` — may be
  * made again with the replacement in its place. it is set only for a class's annotations
  * (see `By_CarryAnnotations`): anywhere else such a value is left as the body made it, so it
- * goes on agreeing with every other holder of it, the module's own name among them */
+ * goes on agreeing with every other holder of it, the module's own name among them.
+ *
+ * `namespaces` is the mapping from what a `__classdict__` cell holds in place of a replaced
+ * class's own namespace to that namespace: see `By_KeepNamespaceReads` */
 typedef struct {
     PyObject *const *twins;
     PyObject *const *types;
@@ -4986,6 +4989,7 @@ typedef struct {
     Py_ssize_t count;
     PyObject *moved;
     int rebuilds;
+    PyObject *namespaces;
 } By_Twins;
 
 /* what a value carried onto an emitted type becomes, as a new reference — defined with the
@@ -7925,6 +7929,118 @@ static int By_SettleNamespaceReads(PyObject *fn, PyObject *namespace_, const By_
     return settled;
 }
 
+#if PY_VERSION_HEX >= 0x030F0000
+/* whether `namespace_` is the dict of an interpreted class an emitted type has replaced */
+static int By_IsReplacedNamespace(PyObject *namespace_, const By_Twins *twins) {
+    Py_ssize_t at;
+    for (at = 0; at < twins->count; at++) {
+        PyObject *twin = twins->twins[at], *type = twins->types[at];
+        if (twin != NULL && type != NULL && type != twin && PyType_Check(twin)
+            && ((PyTypeObject *)twin)->tp_dict == namespace_) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* the namespace the class body wrote, as a new reference, for what its `__classdict__` cell
+ * holds: that very namespace, or what `By_KeepNamespaceReads` put in its place */
+static PyObject *By_WrittenNamespace(PyObject *held, const By_Twins *twins) {
+    PyObject *address = twins->namespaces == NULL ? NULL : PyLong_FromVoidPtr(held);
+    PyObject *pair = address == NULL ? NULL : PyDict_GetItem(twins->namespaces, address);
+    Py_XDECREF(address);
+    PyErr_Clear();
+    return By_NewRef(pair == NULL ? held : PyTuple_GET_ITEM(pair, 1));
+}
+
+/* copy what `code`, or a scope written inside it, can look up in `written` into `kept` */
+static int By_CopyNamespaceReads(PyObject *code, PyObject *written, PyObject *kept) {
+    PyObject *consts = ((PyCodeObject *)code)->co_consts;
+    PyObject *names = ((PyCodeObject *)code)->co_names;
+    Py_ssize_t at;
+    for (at = 0; at < PyTuple_GET_SIZE(names); at++) {
+        PyObject *name = PyTuple_GET_ITEM(names, at);
+        PyObject *value = PyDict_GetItemWithError(written, name);
+        if (value == NULL ? PyErr_Occurred() != NULL : PyDict_SetItem(kept, name, value) < 0) {
+            return -1;
+        }
+    }
+    for (at = 0; at < PyTuple_GET_SIZE(consts); at++) {
+        PyObject *held = PyTuple_GET_ITEM(consts, at);
+        if (PyCode_Check(held) && By_CopyNamespaceReads(held, written, kept) < 0) return -1;
+    }
+    return 0;
+}
+
+/* give `cell`, the `__classdict__` of `fn`, a namespace that outlives the class it is of
+ *
+ * the cell holds the interpreted class's own dict, and not the class. so once an emitted
+ * type has replaced the class and python 3.15 has collected it, the dict is still there and
+ * python has emptied it.
+ *
+ * only what `fn` reads goes in. the rest of the namespace is the interpreted methods and
+ * annotations, which reach the class, and keeping those would keep it alive and in its
+ * base's `__subclasses__()`. every scope of one body closes over the one cell, so what the
+ * next function reads is added to what the cell already holds */
+static int By_KeepNamespaceReads(PyObject *fn, PyObject *cell, PyObject *held, PyObject *written,
+                                 const By_Twins *twins) {
+    PyObject *kept, *address, *pair;
+    int failed;
+    if (held != written) return By_CopyNamespaceReads(PyFunction_GetCode(fn), written, held);
+    if (twins->namespaces == NULL || !By_IsReplacedNamespace(held, twins)) return 0;
+    kept = PyDict_New();
+    if (kept == NULL) return -1;
+    address = PyLong_FromVoidPtr(kept);
+    pair = address == NULL ? NULL : PyTuple_Pack(2, kept, written);
+    failed = pair == NULL || By_CopyNamespaceReads(PyFunction_GetCode(fn), written, kept) < 0
+             || PyDict_SetItem(twins->namespaces, address, pair) < 0
+             || PyCell_Set(cell, kept) < 0;
+    Py_XDECREF(pair);
+    Py_XDECREF(address);
+    Py_DECREF(kept);
+    return failed ? -1 : 0;
+}
+#endif
+
+static int By_SettleFunction(PyObject *fn, const By_Twins *twins, int depth);
+
+#if PY_VERSION_HEX >= 0x030F0000
+/* settle `owner.name` where it is a function */
+static void By_SettleDeferredScope(PyObject *owner, const char *name, const By_Twins *twins,
+                                   int depth) {
+    PyObject *scope = PyObject_GetAttrString(owner, name);
+    if (scope == NULL) {
+        PyErr_Clear();
+        return;
+    }
+    if (PyFunction_Check(scope)) By_SettleFunction(scope, twins, depth);
+    Py_DECREF(scope);
+}
+
+/* settle the functions python works out the annotations of a `def` and the bounds of its type
+ * parameters with, once something asks. written in a class body, each reads the names of
+ * that body out of the namespace `By_KeepNamespaceReads` stands in for, so what it reads has
+ * to be among what is kept */
+static void By_SettleDeferredScopes(PyObject *fn, const By_Twins *twins, int depth) {
+    PyObject *params;
+    Py_ssize_t at;
+    By_SettleDeferredScope(fn, "__annotate__", twins, depth);
+    params = PyObject_GetAttrString(fn, "__type_params__");
+    if (params == NULL || !PyTuple_Check(params)) {
+        PyErr_Clear();
+        Py_XDECREF(params);
+        return;
+    }
+    for (at = 0; at < PyTuple_GET_SIZE(params); at++) {
+        PyObject *param = PyTuple_GET_ITEM(params, at);
+        By_SettleDeferredScope(param, "evaluate_bound", twins, depth);
+        By_SettleDeferredScope(param, "evaluate_constraints", twins, depth);
+        By_SettleDeferredScope(param, "evaluate_default", twins, depth);
+    }
+    Py_DECREF(params);
+}
+#endif
+
 /* settle what a function captured, in place, and say whether it now holds no twin
  *
  * a `def` evaluates its defaults and closes over its cells where it stands, and everything
@@ -7951,6 +8067,9 @@ static int By_SettleFunction(PyObject *fn, const By_Twins *twins, int depth) {
     Py_ssize_t at;
     int settled = 1;
 
+#if PY_VERSION_HEX >= 0x030F0000
+    By_SettleDeferredScopes(fn, twins, depth);
+#endif
     if (closure != NULL && PyTuple_Check(closure) && PyTuple_GET_SIZE(closure) > 0) {
         PyObject *freevars = PyObject_GetAttrString(PyFunction_GetCode(fn), "co_freevars");
         if (freevars == NULL) PyErr_Clear();
@@ -7967,7 +8086,17 @@ static int By_SettleFunction(PyObject *fn, const By_Twins *twins, int depth) {
                 continue;
             }
             if (By_IsClassNamespaceCell(freevars, at)) {
+#if PY_VERSION_HEX >= 0x030F0000
+                PyObject *written = By_WrittenNamespace(held, twins);
+                if (!By_SettleNamespaceReads(fn, written, twins, depth)) settled = 0;
+                if (By_KeepNamespaceReads(fn, cell, held, written, twins) < 0) {
+                    PyErr_Clear();
+                    settled = 0;
+                }
+                Py_DECREF(written);
+#else
                 if (!By_SettleNamespaceReads(fn, held, twins, depth)) settled = 0;
+#endif
                 Py_DECREF(held);
                 continue;
             }
@@ -9434,6 +9563,40 @@ static int By_ReadsATwinLayout(PyObject *value, const By_Twins *twins) {
     return reads;
 }
 
+#if PY_VERSION_HEX >= 0x030F0000
+/* `By_SettleDeferredScopes` for every `def` in `source`, a twin's dict */
+static int By_SettleClassScopes(PyObject *source, const By_Twins *twins) {
+    static const char *const halves[] = {"fget", "fset", "fdel"};
+    PyObject *values = PyDict_Values(source);
+    Py_ssize_t at;
+    size_t half;
+    if (values == NULL) return -1;
+    for (at = 0; at < PyList_GET_SIZE(values); at++) {
+        PyObject *value = By_UnwrappedMethod(PyList_GET_ITEM(values, at));
+        if (value == NULL) {
+            Py_DECREF(values);
+            return -1;
+        }
+        if (PyFunction_Check(value)) {
+            By_SettleDeferredScopes(value, twins, BY_SETTLE_DEPTH);
+        } else if (Py_IS_TYPE(value, &PyProperty_Type)) {
+            for (half = 0; half < sizeof(halves) / sizeof(halves[0]); half++) {
+                PyObject *accessor = PyObject_GetAttrString(value, halves[half]);
+                if (accessor == NULL) {
+                    PyErr_Clear();
+                } else if (PyFunction_Check(accessor)) {
+                    By_SettleDeferredScopes(accessor, twins, BY_SETTLE_DEPTH);
+                }
+                Py_XDECREF(accessor);
+            }
+        }
+        Py_DECREF(value);
+    }
+    Py_DECREF(values);
+    return 0;
+}
+#endif
+
 static inline int By_AdoptTwinAttributes(const By_Twins *twins) {
     Py_ssize_t index;
     for (index = 0; index < twins->count; index++) {
@@ -9448,6 +9611,9 @@ static inline int By_AdoptTwinAttributes(const By_Twins *twins) {
         if (source == NULL || target == NULL) continue;
         if (By_CarryAnnotations(source, target, twins) < 0) return -1;
         if (By_CarryAnnotate(source, target, twins) < 0) return -1;
+#if PY_VERSION_HEX >= 0x030F0000
+        if (By_SettleClassScopes(source, twins) < 0) return -1;
+#endif
         if (By_AdoptMethodTwins(source, target) < 0) return -1;
         /* ahead of the walk below, which leaves a name the target already holds alone —
          * and the target holds an `_abc_impl` of its own, the empty one it was built with */
