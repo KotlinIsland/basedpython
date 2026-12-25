@@ -13373,6 +13373,762 @@ def f(a: int) -> str:
     );
 }
 
+/// a project of modules that import from one another, for the tests of how compiled code
+/// reads a name a lazy import binds. python 3.15 binds such a name to a placeholder and
+/// imports at the first read; the versions before import where the statement stands
+///
+/// `modules` are the ones beside `app`, whose functions are the reads
+fn lazy_project(tag: &str, app: &str, modules: &[(&str, &str)]) -> Option<(AgreeingProject, bool)> {
+    let mut all = modules.to_vec();
+    all.push(("app", app));
+    let project = AgreeingProject::new(tag, &all, &[])?;
+    let (_, toolchain) = environment()?;
+    let lazy = supports(&toolchain, (3, 15));
+    Some((project, lazy))
+}
+
+/// what the reading tests ask of `app`: whether a name still holds the placeholder. before
+/// python 3.15 there is none, and an interpreted `from` import binds nothing in the module,
+/// so there only the answers are compared
+const LAZY_HELPERS: &str = "\
+import sys, app
+assert app.__file__.endswith(('.so', '.pyd')) == native, app.__file__
+placeholders = sys.version_info >= (3, 15)
+def unread(name):
+    return placeholders and type(vars(app)[name]).__name__ == 'lazy_import'
+def first(name, module, read, *args):
+    if not placeholders:
+        print(tried(read, *args), tried(read, *args))
+        return
+    before = (unread(name), module in sys.modules)
+    answer = tried(read, *args)
+    print(before, answer, (unread(name), module in sys.modules), tried(read, *args) == answer)
+";
+
+#[test]
+fn a_name_a_lazy_import_binds_is_imported_by_the_first_compiled_read_of_it() {
+    // the values a type is known for are read through a site that remembers the object, or
+    // the number out of it, and the ones `json` answers through no known type at all, where
+    // a placeholder is true, is not `None` and passes for any object
+    let Some((project, lazy)) = lazy_project(
+        "lazyread",
+        "\
+from shapes import Circle, area
+import counts
+from sizes import SIZE
+from rates import RATE
+from flags import FLAG
+from untyped import DEBUG, NOTHING
+from held import HELD
+from texts import TEXT
+from errors import Refused
+from kinds import Kind
+from yielded import STEP
+from inner import INNER
+from late import LATE
+import pkg.a
+import pkg.b as pb
+from pkg import c
+import never
+
+def called(r: int) -> int:
+    return area(r)
+
+def built(r: int) -> int:
+    return Circle(r).r
+
+def attribute() -> int:
+    return counts.COUNT + 1
+
+def looped(n: int) -> int:
+    total = 0
+    i = 0
+    while i < n:
+        total += SIZE
+        i += 1
+    return total
+
+def rated(n: int) -> float:
+    total = 0.0
+    for _ in range(n):
+        total += RATE
+    return total
+
+def flagged() -> str:
+    return \"on\" if FLAG else \"off\"
+
+def debugging() -> str:
+    if DEBUG:
+        return \"on\"
+    return \"off\"
+
+def nothing() -> bool:
+    return NOTHING is None
+
+def kept() -> list[object]:
+    return [HELD]
+
+def written() -> str:
+    return f\"<{TEXT}>\"
+
+def caught(refuse: () -> object) -> str:
+    try:
+        refuse()
+    except Refused:
+        return \"refused\"
+    except ValueError:
+        return \"value\"
+    return \"fine\"
+
+def is_kind(x: object) -> bool:
+    return isinstance(x, Kind)
+
+def steps(n: int):
+    for i in range(n):
+        yield i * STEP
+
+def nested() -> () -> int:
+    def read() -> int:
+        return INNER
+    return read
+
+def defaulted(n: int = LATE) -> int:
+    return n
+
+def submodule() -> int:
+    return pkg.a.A
+
+def aliased() -> int:
+    return pb.B
+
+def from_package() -> int:
+    return c.C
+
+def unused(b: bool) -> object:
+    if b:
+        return never
+    return None
+",
+        &[
+            (
+                "shapes",
+                "\
+class Circle:
+    def __init__(self, r: int):
+        self.r = r
+
+def area(r: int) -> int:
+    return 3 * r * r
+",
+            ),
+            ("counts", "COUNT = 41\n"),
+            ("sizes", "SIZE = 7\n"),
+            ("rates", "RATE = 1.5\n"),
+            ("flags", "FLAG = False\n"),
+            (
+                "untyped",
+                "import json\nDEBUG = json.loads(\"false\")\nNOTHING = json.loads(\"null\")\n",
+            ),
+            ("held", "import json\nHELD = json.loads(\"[1]\")\n"),
+            ("texts", "TEXT = \"t\"\n"),
+            ("errors", "class Refused(Exception):\n    pass\n"),
+            ("kinds", "class Kind:\n    pass\n"),
+            ("yielded", "STEP = 3\n"),
+            ("inner", "INNER = 11\n"),
+            ("late", "LATE = 13\n"),
+            ("pkg/__init__", "TOP = 0\n"),
+            ("pkg/a", "A = 21\n"),
+            ("pkg/b", "B = 22\n"),
+            ("pkg/c", "C = 23\n"),
+            ("never", "NEVER = 1\n"),
+        ],
+    ) else {
+        return;
+    };
+    let body = "\
+def refuse():
+    raise ValueError
+first('area', 'shapes', app.called, 2)
+first('Circle', 'shapes', app.built, 5)
+first('counts', 'counts', app.attribute)
+first('SIZE', 'sizes', app.looped, 0)
+first('SIZE', 'sizes', app.looped, 3)
+first('RATE', 'rates', app.rated, 2)
+first('FLAG', 'flags', app.flagged)
+first('DEBUG', 'untyped', app.debugging)
+first('NOTHING', 'untyped', app.nothing)
+first('HELD', 'held', app.kept)
+first('TEXT', 'texts', app.written)
+first('Refused', 'errors', app.caught, lambda: 1)
+first('Refused', 'errors', app.caught, refuse)
+first('Kind', 'kinds', app.is_kind, 3)
+first('STEP', 'yielded', lambda: app.steps(2) and None)
+first('STEP', 'yielded', lambda: list(app.steps(2)))
+first('INNER', 'inner', lambda: app.nested() and None)
+first('INNER', 'inner', lambda: app.nested()())
+first('LATE', 'late', app.defaulted, 1)
+first('LATE', 'late', app.defaulted)
+first('pkg', 'pkg.a', app.submodule)
+first('pb', 'pkg.b', app.aliased)
+first('c', 'pkg.c', app.from_package)
+first('never', 'never', app.unused, False)
+first('never', 'never', lambda: app.unused(True) is sys.modules['never'])
+";
+    let answers: &[(&str, bool, bool)] = &[
+        // what each read answers, whether the module is loaded before it, and after
+        ("12", false, true),
+        ("5", true, true),
+        ("42", false, true),
+        ("0", false, false),
+        ("21", false, true),
+        ("3.0", false, true),
+        ("off", false, true),
+        ("off", false, true),
+        ("True", true, true),
+        ("[[1]]", false, true),
+        ("<t>", false, true),
+        ("fine", false, false),
+        ("value", false, true),
+        ("False", false, true),
+        ("None", false, false),
+        ("[0, 3]", false, true),
+        ("None", false, false),
+        ("11", false, true),
+        ("1", false, false),
+        ("13", false, true),
+        ("21", false, true),
+        ("22", false, true),
+        ("23", false, true),
+        ("None", false, false),
+        ("True", false, true),
+    ];
+    let expected: Vec<String> = answers
+        .iter()
+        .map(|(answer, before, after)| {
+            if !lazy {
+                return format!("{answer} {answer}");
+            }
+            let spell = |loaded: bool, read: bool| {
+                format!(
+                    "({}, {})",
+                    if read { "False" } else { "True" },
+                    if loaded { "True" } else { "False" }
+                )
+            };
+            // a name whose module another name already loaded is still unread itself
+            format!(
+                "{} {answer} {} True",
+                spell(*before, false),
+                spell(*after, *after)
+            )
+        })
+        .collect();
+    project.agree(&format!("{LAZY_HELPERS}{body}"), &expected.join("\n"));
+}
+
+#[test]
+fn a_lazy_import_a_module_body_reads_is_resolved_as_the_body_runs() {
+    // a base class, a decorator, a class body and a statement at the top of the module read
+    // the name as the module is imported, and a star import reads everything it copies. a
+    // method and a `type` statement read theirs when they are asked
+    let Some((project, lazy)) = lazy_project(
+        "lazybody",
+        "\
+from bases import Base
+from wraps import twice
+from fields import FIELD
+from tops import TOP
+from stars import *
+from methods import METHOD
+from bound import Bound
+
+DOUBLED = TOP * 2
+
+class Child(Base):
+    field = FIELD
+
+    def size(self) -> int:
+        return self.base() + METHOD
+
+def bases() -> list[str]:
+    return [base.__name__ for base in Child.__bases__]
+
+type Named = Bound
+
+def starred() -> int:
+    return STARRED
+
+@twice
+def decorated(n: int) -> int:
+    return n + 1
+",
+        &[
+            (
+                "bases",
+                "class Base:\n    def base(self) -> int:\n        return 1\n",
+            ),
+            (
+                "wraps",
+                "\
+def twice(f: (int) -> int) -> (int) -> int:
+    def inner(n: int) -> int:
+        return f(f(n))
+    return inner
+",
+            ),
+            ("fields", "FIELD = 5\n"),
+            ("tops", "TOP = 6\n"),
+            ("stars", "from starred import STARRED as STARRED\n"),
+            ("starred", "STARRED = 7\n"),
+            ("methods", "METHOD = 8\n"),
+            ("bound", "class Bound:\n    pass\n"),
+        ],
+    ) else {
+        return;
+    };
+    let loaded = "\
+print([name for name in ('bases', 'wraps', 'fields', 'tops', 'stars', 'methods', 'bound')
+       if name in sys.modules])
+";
+    let body = format!(
+        "{LAZY_HELPERS}{loaded}\
+print(app.DOUBLED, app.Child.field, app.decorated(1), app.bases(), app.starred())
+print(app.Child().size(), unread('METHOD'))
+print(unread('Bound'), app.Named.__value__.__name__, unread('Bound'))
+"
+    );
+    let at_import = if lazy {
+        "['bases', 'wraps', 'fields', 'tops', 'stars']"
+    } else {
+        "['bases', 'wraps', 'fields', 'tops', 'stars', 'methods', 'bound']"
+    };
+    let unread = if lazy { "True" } else { "False" };
+    project.agree(
+        &body,
+        &format!("{at_import}\n12 5 3 ['Base'] 7\n9 False\n{unread} Bound False"),
+    );
+}
+
+#[test]
+fn a_lazy_import_that_fails_raises_from_every_compiled_read_until_it_succeeds() {
+    // the placeholder is left where it is by an import that fails, so the next read imports
+    // again. the traceback has the function that read the name and then the module's own
+    // body, and names where the import was written as the cause
+    let Some((project, lazy)) = lazy_project(
+        "lazyfailure",
+        "\
+import sys
+from flaky import VALUE
+import missing_from_here
+from shapes import NOTHING
+
+def value() -> int:
+    return VALUE
+
+def missing() -> object:
+    return missing_from_here.x
+
+def nothing() -> object:
+    return NOTHING
+
+def caught() -> str:
+    try:
+        return str(VALUE)
+    except LookupError as error:
+        return f\"caught {error}\"
+",
+        &[
+            (
+                "flaky",
+                "\
+import sys
+
+attempts: list[int] = sys.__dict__.setdefault(\"by_attempts\", [])
+attempts.append(1)
+if len(attempts) < 4:
+    raise LookupError(len(attempts))
+VALUE = 9
+",
+            ),
+            ("shapes", "SHAPE = 1\n"),
+        ],
+    ) else {
+        return;
+    };
+    // the versions before fail where the statement stands, which leaves no module to ask
+    if !lazy {
+        return;
+    }
+    project.agree(
+        &format!(
+            "{LAZY_HELPERS}\
+import traceback
+def failure(f):
+    try:
+        f()
+    except BaseException as error:
+        frames = [frame.name for frame in traceback.extract_tb(error.__traceback__)
+                  if 'importlib' not in frame.filename]
+        return type(error).__name__, str(error), frames, str(error.__cause__), [
+            frame.lineno for frame in traceback.extract_tb(error.__cause__.__traceback__)]
+print(failure(app.value))
+print(app.caught(), unread('VALUE'), 'flaky' in sys.modules)
+print(failure(app.value)[:2])
+print(app.value(), app.value(), app.caught(), unread('VALUE'))
+print(failure(app.missing), unread('missing_from_here'))
+print(failure(app.nothing)[1].split(' (')[0], unread('NOTHING'))
+"
+        ),
+        "\
+('LookupError', '1', ['failure', 'value', '<module>'], \"lazy import of 'flaky.VALUE' raised an exception during resolution\", [2])
+caught 2 True False
+('LookupError', '3')
+9 9 9 False
+('ModuleNotFoundError', \"No module named 'missing_from_here'\", ['failure', 'missing'], \"lazy import of 'missing_from_here' raised an exception during resolution\", [3]) True
+cannot import name 'NOTHING' from 'shapes' True",
+    );
+}
+
+#[test]
+fn a_circle_of_lazy_imports_is_read_by_compiled_code_as_python_reads_it() {
+    // each module reads a name of the other from a function, which a circle of ordinary
+    // imports cannot always give it. `early` is read while the module that defines it is
+    // still being imported, which python refuses, and answers once that is over
+    let Some((project, lazy)) = lazy_project(
+        "lazycircle",
+        "\
+from other import back, called_early
+
+def here(n: int) -> int:
+    return back(n) if n > 0 else 100
+
+EARLY = called_early()
+LATER = 5
+",
+        &[(
+            "other",
+            "\
+from app import here, LATER
+
+def back(n: int) -> int:
+    return here(n - 1) + 1
+
+def called_early() -> str:
+    try:
+        return str(LATER)
+    except ImportError as error:
+        return type(error).__name__
+
+def called_late() -> int:
+    return LATER
+",
+        )],
+    ) else {
+        return;
+    };
+    if !lazy {
+        return;
+    }
+    project.agree(
+        &format!(
+            "{LAZY_HELPERS}\
+import other
+print(app.EARLY, app.here(3), other.called_late(), unread('back'))
+"
+        ),
+        "ImportError 103 5 False",
+    );
+}
+
+#[test]
+fn what_a_compiled_read_imports_is_what_everything_else_finds_under_the_name() {
+    // the read writes what it imported over the placeholder, and a name written over or
+    // deleted since answers what it holds now, whether or not it was read before
+    let Some((project, lazy)) = lazy_project(
+        "lazyrebound",
+        "\
+from values import READ, WRITTEN, UNREAD, DELETED, GLOBAL
+
+def read() -> int:
+    return READ
+
+def raw(name: str) -> object:
+    return globals()[name]
+
+def written() -> int:
+    return WRITTEN
+
+def unread_one() -> int:
+    return UNREAD
+
+def deleted() -> int:
+    return DELETED
+
+def rebinds(n: int) -> int:
+    global GLOBAL
+    if n > 0:
+        GLOBAL = n
+    return GLOBAL
+",
+        &[(
+            "values",
+            "READ = 1\nWRITTEN = 2\nUNREAD = 3\nDELETED = 4\nGLOBAL = 5\n",
+        )],
+    ) else {
+        return;
+    };
+    // before python 3.15 there is no placeholder to write over, and the interpreted module
+    // holds none of these names
+    if !lazy {
+        return;
+    }
+    project.agree(
+        &format!(
+            "{LAZY_HELPERS}\
+names = ('READ', 'WRITTEN', 'UNREAD', 'DELETED', 'GLOBAL')
+def standing():
+    return [unread(name) for name in names if name in vars(app)]
+print(standing(), type(app.raw('READ')) is type(vars(app)['READ']))
+print(app.read(), app.raw('READ'), vars(app)['READ'], standing())
+print(app.written(), app.written())
+app.WRITTEN = 20
+print(app.written())
+vars(app)['WRITTEN'] = 21
+print(app.written())
+app.UNREAD = 30
+print(app.unread_one(), app.unread_one())
+del app.DELETED
+print(tried(app.deleted))
+print(app.rebinds(7), app.rebinds(0))
+app.READ = 10
+print(app.read(), app.READ)
+del app.READ
+print(tried(app.read))
+"
+        ),
+        "[True, True, True, True, True] True\n\
+         1 1 1 [False, True, True, True, True]\n\
+         2 2\n20\n21\n30 30\nNameError: name 'DELETED' is not defined\n7 7\n10 10\n\
+         NameError: name 'READ' is not defined",
+    );
+}
+
+#[test]
+fn a_name_from_its_own_package_s_submodule_answers_the_name_and_not_the_submodule() {
+    // importing `pkg.child` binds the module under `child` in the package, over the
+    // placeholder the read found, and python puts the name's own value back
+    let Some((project, _)) = lazy_project(
+        "lazychild",
+        "\
+import pkg
+
+def through() -> str:
+    return pkg.asked()
+",
+        &[
+            (
+                "pkg/__init__",
+                "\
+from pkg.child import child
+from .beside import BESIDE
+from . import nested
+
+def asked() -> str:
+    return child()
+
+def relative() -> int:
+    return BESIDE + nested.NESTED
+",
+            ),
+            ("pkg/beside", "BESIDE = 1\n"),
+            ("pkg/nested", "NESTED = 2\n"),
+            (
+                "pkg/child",
+                "def child() -> str:\n    return \"the function\"\n",
+            ),
+        ],
+    ) else {
+        return;
+    };
+    project.agree(
+        &format!(
+            "{LAZY_HELPERS}\
+print(app.through(), app.through(), callable(vars(sys.modules['pkg'])['child']))
+print(sys.modules['pkg'].relative(), sys.modules['pkg'].relative())
+"
+        ),
+        "the function the function True\n3 3",
+    );
+}
+
+#[test]
+fn a_call_imports_what_it_calls_before_its_arguments_run() {
+    // python reads the function before it works out the arguments, so a callee a lazy import
+    // binds is imported ahead of them, and one whose import fails leaves them unrun
+    let Some((project, lazy)) = lazy_project(
+        "lazyorder",
+        "\
+from called import call
+from given import GIVEN
+from built import Built
+from broken import refused
+
+RAN: list[str] = []
+
+def note(name: str) -> str:
+    RAN.append(name)
+    return name
+
+def calls() -> object:
+    return call(note(\"argument\"), GIVEN)
+
+def builds() -> int:
+    return Built(len(note(\"built\"))).size
+
+def refuses() -> object:
+    return refused(note(\"never\"))
+",
+        &[
+            (
+                "called",
+                "\
+import sys
+sys.modules[\"app\"].RAN.append(\"called\")
+
+def call(*args: object) -> int:
+    return len(args)
+",
+            ),
+            (
+                "given",
+                "\
+import sys
+sys.modules[\"app\"].RAN.append(\"given\")
+GIVEN = 1
+",
+            ),
+            (
+                "built",
+                "\
+import sys
+sys.modules[\"app\"].RAN.append(\"built module\")
+
+class Built:
+    def __init__(self, size: int):
+        self.size = size
+",
+            ),
+            ("broken", "raise LookupError(\"broken\")\n"),
+        ],
+    ) else {
+        return;
+    };
+    if !lazy {
+        return;
+    }
+    project.agree(
+        &format!(
+            "{LAZY_HELPERS}\
+print(app.calls(), app.calls(), app.builds(), app.builds())
+print(tried(app.refuses))
+print(app.RAN)
+"
+        ),
+        "\
+2 2 5 5
+LookupError: broken
+['called', 'argument', 'given', 'argument', 'built module', 'built', 'built']",
+    );
+}
+
+#[test]
+fn a_loop_that_never_goes_round_imports_nothing() {
+    // the compiler asks on the way into a loop whether `len` is still the builtin, which is
+    // no read of the name
+    let Some((project, lazy)) = lazy_project(
+        "lazyloop",
+        "\
+from limits import LIMIT, len
+
+def lengths(xs: list[str]) -> int:
+    total = 0
+    for x in xs:
+        total += len(x)
+    return total
+
+def counted(n: int) -> int:
+    i = 0
+    while i < n:
+        i += LIMIT
+    return i
+",
+        &[("limits", "from builtins import len as len\n\nLIMIT = 2\n")],
+    ) else {
+        return;
+    };
+    let unread = if lazy { "True" } else { "False" };
+    project.agree(
+        &format!(
+            "{LAZY_HELPERS}\
+print(app.lengths([]), unread('len'), app.lengths(['ab', 'c']), unread('len'), app.lengths(['ab']))
+print(app.counted(0), unread('LIMIT'), app.counted(5), unread('LIMIT'))
+"
+        ),
+        &format!("0 {unread} 3 False 2\n0 {unread} 6 False"),
+    );
+}
+
+#[test]
+fn two_threads_reading_a_lazy_import_first_at_once_import_it_once() {
+    let Some((project, _)) = lazy_project(
+        "lazythreads",
+        "\
+from slow import VALUE, make
+
+def value() -> int:
+    return VALUE
+
+def made() -> int:
+    return make()
+",
+        &[(
+            "slow",
+            "\
+import sys
+import time
+
+sys.__dict__.setdefault(\"by_loads\", []).append(1)
+time.sleep(0.2)
+VALUE = 4
+
+def make() -> int:
+    return VALUE + 1
+",
+        )],
+    ) else {
+        return;
+    };
+    project.agree(
+        &format!(
+            "{LAZY_HELPERS}\
+import threading
+answers = []
+gate = threading.Barrier(8)
+def ask(read):
+    gate.wait()
+    answers.append(tried(read))
+threads = [threading.Thread(target=ask, args=(read,)) for read in (app.value, app.made) * 4]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(sorted(answers), len(sys.by_loads), app.value(), app.made())
+"
+        ),
+        "[4, 4, 4, 4, 5, 5, 5, 5] 1 4 5",
+    );
+}
+
 #[test]
 fn a_compiled_function_is_a_c_function_object() {
     // one of the few places the two builds are *meant* to differ: a natively
@@ -54690,13 +55446,34 @@ print([m.Told(x).told() for x in values])
 [False, False, True, False, False, False, False]"
         ),
     );
+    // from python 3.15 it is the first test that imports it, and one that finds something else
+    // in `sys.modules` by then goes on reading that
+    let deferred = environment().is_some_and(|(_, toolchain)| supports(&toolchain, (3, 15)));
+    if deferred {
+        project.agree(
+            &format!(
+                "{ASKED}\
+sys.modules['shapes'] = type('S', (), {{'Square': int, 'Circle': str}})
+print(m.one(1), m.one('a'))
+del sys.modules['shapes']
+print(m.one(1), m.one('a'))
+"
+            ),
+            "True False\nTrue False",
+        );
+    }
+    let firsts: &[&str] = if deferred {
+        &["asked()\n"]
+    } else {
+        &["", "asked()\n"]
+    };
     for replaced in [
         "None",
         "type(sys)('shapes')",
         "type('S', (), {'Square': int, 'Circle': str})",
     ] {
         // once before the first test of any of them, and once after the first
-        for first in ["", "asked()\n"] {
+        for first in firsts {
             project.agree(
                 &format!(
                     "{ASKED}{first}\
@@ -57433,6 +58210,11 @@ def either(x: object) -> bool:
     let Some(project) = AgreeingProject::new("typetestlazy", &modules, &[]) else {
         return;
     };
+    let Some((_, toolchain)) = environment() else {
+        return;
+    };
+    // from python 3.15 the import that finds the class is one python itself defers
+    let deferred = supports(&toolchain, (3, 15));
     project.agree(
         "\
 import m
@@ -57441,15 +58223,18 @@ print(m.either(2), m.held(2))
 import held
 print(m.held(held.Thing()), m.either(held.Thing()))
 ",
-        "\
+        &format!(
+            "\
 m runs
-imported True True
+imported {} True
 held runs
 False False
 True True",
+            if deferred { "False" } else { "True" }
+        ),
     );
     // a module that is not there raises where it is first looked for, which is the import of
-    // the module the test is in
+    // the module the test is in, or the first test where that import is deferred
     for build in [&project.compiled, &project.interpreted] {
         for entry in std::fs::read_dir(build).expect("the build is there") {
             let path = entry.expect("the build is read").path();
@@ -57458,6 +58243,18 @@ True True",
                 std::fs::remove_file(&path).expect("the module is removed");
             }
         }
+    }
+    if deferred {
+        project.agree(
+            "\
+import m
+print(m.either(1), tried(m.held, 1), tried(m.either, 2), 'held' in sys.modules)
+",
+            "\
+m runs
+True ModuleNotFoundError: No module named 'held' ModuleNotFoundError: No module named 'held' False",
+        );
+        return;
     }
     project.agree(
         "\
@@ -57505,6 +58302,7 @@ def held(x: object) -> bool:
     ) else {
         return;
     };
+    let deferred = environment().is_some_and(|(_, toolchain)| supports(&toolchain, (3, 15)));
     // below 3.13 a module whose lazy import failed is still named for the class the lazy
     // loader gave it
     let module = if environment().is_some_and(|(_, toolchain)| supports(&toolchain, (3, 13))) {
@@ -57520,13 +58318,25 @@ print(tried(m.held, 1))
 sys.ready = True
 print(tried(m.held, 1))
 ",
-        &format!(
+        &if deferred {
+            // python 3.15 imports again at each read until one succeeds
             "\
+held runs False
+RuntimeError: not yet
+held runs False
+RuntimeError: not yet
+held runs True
+False"
+                .to_string()
+        } else {
+            format!(
+                "\
 held runs False
 RuntimeError: not yet
 AttributeError: {module} has no attribute 'Thing'
 AttributeError: {module} has no attribute 'Thing'"
-        ),
+            )
+        },
     );
 }
 

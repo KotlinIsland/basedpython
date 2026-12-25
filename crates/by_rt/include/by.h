@@ -569,6 +569,97 @@ BY_REFUSAL void By_SoundViolation(PyObject *o, PyObject *target) {
     Py_DECREF(got);
 }
 
+/* ── a name a lazy import binds ───────────────────────────────────────────────
+ *
+ * python 3.15 binds the name in `lazy import x` to a placeholder, and imports nothing until
+ * the name is first read. every read the interpreter makes of a namespace resolves the
+ * placeholder it finds and puts what was imported in its place; a read of the dict made
+ * through the C API is handed the placeholder itself. the versions before have none */
+#if PY_VERSION_HEX >= 0x030F0000
+
+/* the placeholder's type, which the headers do not declare. python publishes it as
+ * `types.LazyImportType`, and `_types` is where `types` has it from: built into the
+ * interpreter, so no module of the program can stand in front of it, and finding it runs
+ * no python */
+static PyTypeObject *by_lazy_import_type = NULL;
+
+static int By_FindLazyImportType(void) {
+    PyObject *types, *found;
+    if (by_lazy_import_type != NULL) return 0;
+    types = PyImport_ImportModuleLevel("_types", NULL, NULL, NULL, 0);
+    if (types == NULL) return -1;
+    found = PyObject_GetAttrString(types, "LazyImportType");
+    Py_DECREF(types);
+    if (found == NULL) return -1;
+    if (!PyType_Check(found)) {
+        Py_DECREF(found);
+        PyErr_SetString(PyExc_ImportError, "`LazyImportType` is not a type");
+        return -1;
+    }
+    by_lazy_import_type = (PyTypeObject *)found;
+    return 0;
+}
+
+static inline int By_IsLazyImport(PyObject *value) {
+    return Py_IS_TYPE(value, by_lazy_import_type);
+}
+
+/* what `name` answers once `held`, the placeholder `space` holds under it, is resolved, as
+ * a new reference, where `space` is `dict` or the builtins behind it. `held` is given up
+ *
+ * the interpreter is asked to make the read, by running the name as an expression. so the
+ * import, the refusal of a circular one, the error of a failed one and what is written back
+ * over the placeholder are the interpreter's own, and an `__import__` hook or the imported
+ * module's body sees a caller whose globals are this module's. the frame of that expression
+ * is taken off the traceback: python's read is made in the frame of the function, which the
+ * compiled function adds for itself */
+BY_COLD PyObject *By_ResolveLazyImport(PyObject *dict, PyObject *space, PyObject *name,
+                                       PyObject *held) {
+    const char *text = PyUnicode_AsUTF8(name);
+    PyObject *code = text == NULL ? NULL : Py_CompileString(text, "<string>", Py_eval_input);
+    PyObject *value, *raised, *traceback;
+    Py_DECREF(held);
+    if (code == NULL) return NULL;
+    value = PyEval_EvalCode(code, dict, space);
+    if (value == NULL) {
+        raised = PyErr_GetRaisedException();
+        traceback = raised == NULL ? NULL : PyException_GetTraceback(raised);
+        if (traceback != NULL && PyTraceBack_Check(traceback)) {
+            PyTracebackObject *entry = (PyTracebackObject *)traceback;
+            PyCodeObject *ran = PyFrame_GetCode(entry->tb_frame);
+            if ((PyObject *)ran == code) {
+                PyObject *rest = entry->tb_next == NULL ? Py_None : (PyObject *)entry->tb_next;
+                if (PyException_SetTraceback(raised, rest) < 0) PyErr_Clear();
+            }
+            Py_DECREF(ran);
+        }
+        Py_XDECREF(traceback);
+        PyErr_SetRaisedException(raised);
+    }
+    Py_DECREF(code);
+    return value;
+}
+
+#else
+
+static inline int By_FindLazyImportType(void) { return 0; }
+
+static inline int By_IsLazyImport(PyObject *value) {
+    (void)value;
+    return 0;
+}
+
+/* unreachable, since nothing is a placeholder */
+static inline PyObject *By_ResolveLazyImport(PyObject *dict, PyObject *space, PyObject *name,
+                                             PyObject *held) {
+    (void)dict;
+    (void)space;
+    (void)name;
+    return held;
+}
+
+#endif /* PY_VERSION_HEX >= 0x030F0000 */
+
 /* the function the module's python makes each soundness check with, `_soundness_check`,
  * as the module binds it: a new reference, or NULL where it binds none, with an error set
  * only where asking raised */
@@ -581,6 +672,9 @@ static PyObject *By_SoundHelper(PyObject *globals) {
     if (globals == NULL) return NULL;
     helper = PyDict_GetItemWithError(globals, name);
     Py_XINCREF(helper);
+    if (helper != NULL && BY_UNLIKELY(By_IsLazyImport(helper))) {
+        return By_ResolveLazyImport(globals, globals, name, helper);
+    }
     return helper;
 }
 
@@ -2444,6 +2538,7 @@ static int By_RecordModule(PyObject *module, PyModuleDef *def) {
 static int By_BindBuiltins(PyObject *dict) {
     PyObject *stood;
     if (dict == NULL) return -1;
+    if (By_FindLazyImportType() < 0) return -1;
     stood = PyDict_GetItemString(dict, "__builtins__");
     if (stood == NULL) {
         /* what python's own `exec` fills in for a namespace that carries no entry,
@@ -2468,6 +2563,19 @@ static int By_BindBuiltins(PyObject *dict) {
     return 0;
 }
 
+/* the entry `name` has in `dict`, as a new reference in `found`: 1 where there is one, 0
+ * where there is none, and -1 with an error where asking raised, `found` NULL in both */
+static inline int By_DictItem(PyObject *dict, PyObject *name, PyObject **found) {
+#if PY_VERSION_HEX >= 0x030D0000
+    return PyDict_GetItemRef(dict, name, found);
+#else
+    *found = PyDict_GetItemWithError(dict, name);
+    if (*found == NULL) return PyErr_Occurred() ? -1 : 0;
+    Py_INCREF(*found);
+    return 1;
+#endif
+}
+
 /* the two namespaces a global can be answered by, in order, reporting which one did
  *
  * the name arrives already interned, because this is on the path of every read of
@@ -2479,23 +2587,24 @@ static int By_BindBuiltins(PyObject *dict) {
  * both lookups are made every time, and that is not the slow half: a module that
  * rebinds a builtin name means it, and python would see it.
  *
- * the answer is borrowed, and `answered` is left NULL where the name is bound in
- * neither namespace. this is the single place either lookup path decides what
+ * the answer is a new reference: the first read of a lazy import writes over the object the
+ * namespace held, and on a free-threaded build another thread can be reading that object.
+ * `answered` is left NULL where the name is bound in neither namespace. the answer can be
+ * the placeholder of a lazy import, which every caller has to ask about: see
+ * [`By_IsLazyImport`]. this is the single place either lookup path decides what
  * builtins are, so a build with the memo below and a build without it — an
  * interpreter too old for dict watchers — cannot drift apart on the question */
 static inline PyObject *By_ProbeGlobal(PyObject *dict, PyObject *name,
                                        PyObject **answered) {
-    PyObject *value;
+    PyObject *value = NULL;
     *answered = NULL;
     if (name == NULL) return NULL;
-    value = dict == NULL ? NULL : PyDict_GetItemWithError(dict, name);
-    if (value != NULL) {
-        *answered = dict;
+    if (dict != NULL && By_DictItem(dict, name, &value) != 0) {
+        if (value != NULL) *answered = dict;
         return value;
     }
-    if (PyErr_Occurred() || by_module_builtins == NULL) return NULL;
-    value = PyDict_GetItemWithError(by_module_builtins, name);
-    if (value != NULL) *answered = by_module_builtins;
+    if (by_module_builtins == NULL) return NULL;
+    if (By_DictItem(by_module_builtins, name, &value) > 0) *answered = by_module_builtins;
     return value;
 }
 
@@ -2509,7 +2618,9 @@ static inline PyObject *By_LookupGlobal(PyObject *dict, PyObject *name) {
         PyErr_Format(PyExc_NameError, "name '%U' is not defined", name);
         return NULL;
     }
-    Py_INCREF(value);
+    if (BY_UNLIKELY(By_IsLazyImport(value))) {
+        return By_ResolveLazyImport(dict, answered, name, value);
+    }
     return value;
 }
 
@@ -3395,13 +3506,18 @@ static PyObject *By_ArmGlobalSite(ByGlobalSite *site, PyObject *dict, PyObject *
         PyErr_Format(PyExc_NameError, "name '%U' is not defined", name);
         return NULL;
     }
+    /* nothing is kept of the read that imports: what it answers is borrowed from no dict,
+     * and the next read finds it in the namespace */
+    if (BY_UNLIKELY(By_IsLazyImport(value))) {
+        return By_ResolveLazyImport(dict, answered, name, value);
+    }
     /* whichever namespace answered has to be one this build hears about being written
      * to, or the answer is handed back without being kept */
     if (By_WatchGlobals(answered)) {
         site->value = value;
         site->generation = generation;
     }
-    return Py_NewRef(value);
+    return value;
 }
 
 #else
@@ -15361,13 +15477,41 @@ static inline char By_BuiltinStands(ByBuiltinSite *site, PyObject *dict, const c
     return By_ArmBuiltinSite(site, dict, builtin);
 }
 
+/* whether the name holds the placeholder of a lazy import, asked without resolving it. an
+ * error asking is left for the read that follows to raise again */
+static inline char By_BuiltinIsUnread(ByBuiltinSite *site, PyObject *dict, const char *builtin) {
+#if PY_VERSION_HEX >= 0x030F0000
+    PyObject *answered, *held;
+    char unread;
+#ifdef BY_GLOBAL_SITES
+    if (BY_LIKELY(site->lookup.generation == by_globals->generation)) return 0;
+#endif
+    if (site->name == NULL) site->name = By_InternedStr(builtin, (Py_ssize_t)strlen(builtin));
+    held = By_ProbeGlobal(dict, site->name, &answered);
+    if (held == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    unread = (char)By_IsLazyImport(held);
+    Py_DECREF(held);
+    return unread;
+#else
+    (void)site;
+    (void)dict;
+    (void)builtin;
+    return 0;
+#endif
+}
+
 /* whether `builtin` resolves to the builtin, asked on the way into a loop that asks
  * nothing again until it reaches code that can run python
  *
  * only python code can write a namespace, so while this thread runs no python the answer
  * stands — but only while no other thread can run either. a build without the GIL answers
  * no. a failed lookup answers no too, and leaves no error behind: the loop as written asks
- * the question again where python would, and raises what python raises */
+ * the question again where python would, and raises what python raises. a name a lazy import
+ * binds and nothing has read yet answers no without being read: python imports at the first
+ * read, which a loop that never goes round does not make */
 static inline char By_BuiltinStandsOnEntry(ByBuiltinSite *site, PyObject *dict,
                                            const char *builtin) {
 #ifdef Py_GIL_DISABLED
@@ -15376,7 +15520,9 @@ static inline char By_BuiltinStandsOnEntry(ByBuiltinSite *site, PyObject *dict,
     (void)builtin;
     return 0;
 #else
-    char answer = By_BuiltinStands(site, dict, builtin);
+    char answer;
+    if (By_BuiltinIsUnread(site, dict, builtin)) return 0;
+    answer = By_BuiltinStands(site, dict, builtin);
     if (BY_UNLIKELY(answer == 2)) {
         PyErr_Clear();
         return 0;

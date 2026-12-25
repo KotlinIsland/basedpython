@@ -289,10 +289,13 @@ pub fn build_module<'a>(
     // every attribute a `del` anywhere in this module names — see `deleted_attributes`
     let deleted = deleted_attributes(suite);
 
+    let lazily_bound = lazily_bound(suite, target);
+
     let module_facts = ModuleFacts {
         suite,
         watched: &watched,
         deleted: &deleted,
+        lazily_bound: &lazily_bound,
     };
 
     // pass one: which classes get an emitted layout. a body cannot be lowered
@@ -2002,6 +2005,7 @@ fn lower_resume(
         native_callees,
         decorated: unit.decorated,
         suite: unit.facts.suite,
+        lazily_bound: unit.facts.lazily_bound,
         layouts,
         methods,
         signatures,
@@ -6611,14 +6615,16 @@ fn stores_through_setattr(class: &ast::StmtClassDef) -> bool {
 
 /// what a class's layout is decided against beyond its own `class` statement
 ///
-/// three module-wide readings, all of them about what the *rest* of the module does: the
-/// body a base is resolved in, the definitions that body goes on running below, and the
-/// attributes a `del` anywhere in it names
+/// module-wide readings, all of them about what the *rest* of the module does: the
+/// body a base is resolved in, the definitions that body goes on running below, the
+/// attributes a `del` anywhere in it names, and the names whose first read can import a
+/// module
 #[derive(Clone, Copy)]
 struct ModuleFacts<'a> {
     suite: &'a [Stmt],
     watched: &'a BTreeSet<&'a str>,
     deleted: &'a HashSet<String>,
+    lazily_bound: &'a HashSet<String>,
 }
 
 /// the declared fields of a class, or a decline explaining why it has no layout
@@ -6634,6 +6640,7 @@ fn class_fields(
         suite,
         watched,
         deleted,
+        ..
     } = module;
     if stores_through_setattr(class) {
         return Err(Decline::new(
@@ -9072,6 +9079,7 @@ fn lower_function_with_receiver(
         native_callees,
         decorated: unit.decorated,
         suite: unit.facts.suite,
+        lazily_bound: unit.facts.lazily_bound,
         layouts,
         methods,
         signatures,
@@ -11200,6 +11208,24 @@ fn declared_global_anywhere(body: &[Stmt]) -> HashSet<String> {
     out
 }
 
+/// the names an import in the module body binds, where the first read of one can be what
+/// imports it: python 3.15 has lazy imports, and none before it does
+fn lazily_bound(suite: &[Stmt], target: ast::PythonVersion) -> HashSet<String> {
+    if target < ast::PythonVersion::PY315 {
+        return HashSet::new();
+    }
+    walk(suite)
+        .into_iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Import(ast::StmtImport { names, .. })
+            | Stmt::ImportFrom(ast::StmtImportFrom { names, .. }) => Some(names),
+            _ => None,
+        })
+        .flatten()
+        .map(|alias| closures::bound_by_import(alias).to_string())
+        .collect()
+}
+
 /// the names global in `function`'s frame: the ones it declares, and the ones it is handed
 /// as a nested function — see [`closures::Nested::globals`]
 fn frame_globals(
@@ -11348,6 +11374,8 @@ struct Lowering<'a, 'db> {
     native_callees: &'a HashSet<String>,
     /// the module-level functions whose name a decorator rebinds
     decorated: &'a HashSet<String>,
+    /// see [`lazily_bound`]
+    lazily_bound: &'a HashSet<String>,
     /// the module body, so a value's type can be asked whether one of the classes
     /// this module writes could be standing behind it — see
     /// [`Lowering::could_be_one_of_ours`]
@@ -20866,12 +20894,23 @@ impl Lowering<'_, '_> {
             if !node.arguments.keywords.is_empty() {
                 return self.call_unpacked(node);
             }
+            // python reads what it calls before the arguments, which is a difference
+            // where the read is what imports it
+            let imported = if !node.arguments.args.is_empty() && self.lazily_bound.contains(name) {
+                Some(self.callable(&node.func)?)
+            } else {
+                None
+            };
             let mut args = Vec::with_capacity(node.arguments.args.len());
             for argument in &node.arguments.args {
                 let (value, ty) = self.expression(argument)?;
                 args.push(self.widen_to_object(value, &ty));
             }
             let dest = self.builder.temp(RType::OBJECT);
+            if let Some(callee) = imported {
+                self.builder.push(Op::CallValue { dest, callee, args });
+                return self.narrow_call_result(dest, &Expr::Call(node.clone()));
+            }
             self.builder.push(Op::CallPython {
                 dest,
                 callee: self.private.bound_as(name).to_string(),

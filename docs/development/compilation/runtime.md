@@ -746,6 +746,26 @@ the builtins a compiled function falls back to are the ones the module it was
 defined in was imported with, which is where python looks too — a caller standing
 in a builtins namespace of its own does not redirect it
 
+from python 3.15 an [import that waits for its first read](../../basedpython/features/lazy-imports.md)
+is python's own `lazy import`, and a module's namespace holds a placeholder under the name
+until something reads it. a compiled read that finds one has the interpreter read the name
+in that namespace. so what is imported, when, what replaces the placeholder and what a
+failed or circular import raises are python's own answers. the frame python would show for
+that read is the compiled function's, but code that walks the frames *while* the import
+runs finds one more, for the read itself:
+
+```python
+# in the module being imported, on 3.15
+import sys
+
+sys._getframe(1).f_code.co_filename  # python: the file of the reader; compiled: '<string>'
+```
+
+a call reads what it calls before it works out the arguments where that name is one an
+import binds, since that read is what can import it. an attribute is read off its owner
+after the arguments, as every compiled method call reads it: `pkg.area(size())` imports
+`pkg` first, and what `pkg` itself holds lazily under `area` once `size()` has run
+
 installing a native definition writes over the name the fallback left behind,
 which is that definition only while nothing rebound it. the singleton idiom
 rebinds it:
