@@ -36,6 +36,7 @@ use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
 
 use ruff_db::files::File;
+use ruff_db::source::source_text;
 use ty_module_resolver::{ModuleName, resolve_module};
 
 use crate::Db;
@@ -106,6 +107,11 @@ pub(crate) fn visible_conformances<'db>(
 #[salsa::tracked(cycle_initial = |_, _, _, _| false)]
 pub fn declares_conformances(db: &dyn Db, file: File) -> bool {
     if !file.source_type(db).is_basedpython() {
+        return false;
+    }
+    // only an `extension` declares one, and reading the text is far cheaper than indexing the
+    // module, which matters where every file of a project is asked
+    if !source_text(db, file).contains("extension") {
         return false;
     }
     extensions_in_module(db, db.program_file(file))

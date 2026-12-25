@@ -1648,6 +1648,55 @@ mod tests {
         Ok(())
     }
 
+    /// whether a call dispatches through the witness table can't depend on which files a run
+    /// names, or transpiling one file would write a different call than building the project
+    #[test]
+    fn a_conformance_is_seen_from_outside_the_check_paths() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/project");
+        system.memory_file_system().write_files_all([
+            (root.join("pyproject.toml"), "[project]\nname = \"p\"\n"),
+            (root.join("use.by"), ""),
+            (
+                root.join("conform.by"),
+                "protocol Named:\n    def name(self) -> str\n\nextension int(Named):\n    def name(self) -> str:\n        return \"\"\n",
+            ),
+        ])?;
+        let metadata = ProjectMetadata::discover(&root, &system)?;
+        let mut db = ProjectDatabase::fallible(metadata, system)?;
+        let project = db.project();
+        project.set_included_paths(&mut db, vec![SystemPathBuf::from("/project/use.by")]);
+
+        assert!(*super::project_declares_conformances(&db, project));
+        Ok(())
+    }
+
+    /// a file named on the command line is transpiled even where the configuration leaves it out,
+    /// so its own conformances count
+    #[test]
+    fn a_conformance_is_seen_in_an_excluded_file_that_is_named() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/project");
+        system.memory_file_system().write_files_all([
+            (
+                root.join("pyproject.toml"),
+                "[project]\nname = \"p\"\n[tool.ty.src]\nexclude = [\"conform.by\"]\n",
+            ),
+            (
+                root.join("conform.by"),
+                "protocol Named:\n    def name(self) -> str\n\nextension int(Named):\n    def name(self) -> str:\n        return \"\"\n",
+            ),
+        ])?;
+        let metadata = ProjectMetadata::discover(&root, &system)?;
+        let mut db = ProjectDatabase::fallible(metadata, system)?;
+        let project = db.project();
+        assert!(!*super::project_declares_conformances(&db, project));
+
+        project.set_included_paths(&mut db, vec![SystemPathBuf::from("/project/conform.by")]);
+        assert!(*super::project_declares_conformances(&db, project));
+        Ok(())
+    }
+
     #[test]
     fn source_files_follow_files_made_and_removed_outside_the_check_paths() -> anyhow::Result<()> {
         let (fs, mut db) = project_with_an_excluded_directory()?;
@@ -1750,8 +1799,7 @@ fn project_file_list(db: &dyn Db, project: Project) -> Box<[File]> {
 /// adding the first conformance invalidates the call sites that read this.
 #[salsa::tracked]
 fn project_declares_conformances(db: &dyn Db, project: Project) -> bool {
-    project
-        .files(db)
-        .iter()
-        .any(|file| *ty_python_semantic::declares_conformances(db, file))
+    // `files` also holds a file named on the command line which the configuration leaves out
+    let declares = |file| *ty_python_semantic::declares_conformances(db, file);
+    project.files(db).iter().any(declares) || project.source_files(db).iter().any(declares)
 }
