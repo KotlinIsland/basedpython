@@ -46,7 +46,11 @@ kinds = ["function", "cache", "partial", "descriptor", "decorated", "instance"]
 "#;
 
 fn run(name: &str, body: &str) {
-    let source = format!("{PRELUDE}{body}\nprint(\"ok\")\n");
+    run_program(name, &format!("{PRELUDE}{body}"));
+}
+
+fn run_program(name: &str, program: &str) {
+    let source = format!("{program}\nprint(\"ok\")\n");
     for interpreter in interpreters::interpreters() {
         let target = interpreter.version.min(PythonVersion::PY314);
         let config = Config {
@@ -443,5 +447,414 @@ class Box[T]:
 Box[int].a = plain
 assert Box[int]().a(1) == "plain 1"
 "#,
+    );
+}
+
+const DECORATORS: &str = r#"
+from typing import Any
+
+class Counting:
+    """counts what it is called with, and does not bind"""
+    def __call__(self, *args: object) -> str:
+        return ", ".join(type(arg).__name__ if not isinstance(arg, type) else f"type[{arg.__name__}]" for arg in args)
+
+def returned(kind: str) -> (object) -> str:
+    counting = Counting()
+    if kind == "function":
+        return lambda x: counting(x)
+    if kind == "cache":
+        return functools.lru_cache(counting)
+    if kind == "partial":
+        return functools.partial(counting)
+    if kind == "method":
+        return counting.__call__
+    return counting
+
+def deco(kind: str) -> (object) -> (object) -> str:
+    return lambda function: returned(kind)
+"#;
+
+#[test]
+fn a_decorated_method_binds_whatever_its_decorator_returned() {
+    run(
+        "a decorated method",
+        &format!(
+            "{DECORATORS}{}",
+            r#"
+def check(kind: str):
+    @deco(kind)
+    def free(x: object) -> str: return ""
+
+    class Base:
+        def replaced(self) -> str:
+            return "base"
+        def __neg__(self) -> str:
+            return "base"
+
+    class A(Base):
+        @deco(kind)
+        def method(self) -> str: return ""
+        alias = free
+        replaced = returned(kind)
+        @deco(kind)
+        def __pos__(self) -> str: return ""
+        __neg__ = returned(kind)
+        @deco(kind)
+        @classmethod
+        def on_class(cls) -> str: return ""
+        @deco(kind)
+        @staticmethod
+        def static(x: object) -> str: return ""
+        @staticmethod
+        @deco(kind)
+        def wrapped_static(x: object) -> str: return ""
+        @classmethod
+        @deco(kind)
+        def wrapped_class(cls) -> str: return ""
+
+    class B(A): ...
+
+    a = A()
+    assert a.method() == "A", kind
+    assert A.method(1) == "int", kind
+    assert a.alias() == "A", kind
+    assert a.replaced() == "A", kind
+    assert +a == "A", kind
+    assert -a == "A", kind
+    assert a.on_class() == "type[A]", kind
+    assert A.on_class() == "type[A]", kind
+    assert B().on_class() == "type[B]", kind
+    assert B().method() == "B", kind
+    assert a.static(1) == "int", kind
+    assert A.static(1) == "int", kind
+    assert a.wrapped_static(1) == "int", kind
+    assert a.wrapped_class() == "type[A]", kind
+
+for kind in ["function", "cache", "partial", "method", "object"]:
+    check(kind)
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_decorated_abstract_method_stays_abstract() {
+    run(
+        "a decorated abstract method",
+        &format!(
+            "{DECORATORS}{}",
+            r#"
+from abc import ABC, abstractmethod
+
+class Shape(ABC):
+    @abstractmethod
+    @deco("object")
+    def area(self) -> str: return ""
+
+class Square(Shape):
+    @deco("object")
+    def area(self) -> str: return ""
+
+shape: Any = Shape
+try:
+    shape()
+except TypeError:
+    pass
+else:
+    assert False
+assert Square().area() == "Square"
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_value_that_binds_itself_is_left_to() {
+    run(
+        "a decorator with a `__get__`",
+        &format!(
+            "{DECORATORS}{}",
+            r#"
+class Traced:
+    """binds what it wraps, as `wrapt` does"""
+    def __init__(self, function: Any):
+        self.function = function
+    def __get__(self, instance: Any, owner: Any = None) -> Any:
+        return Traced(self.function.__get__(instance, owner))
+    def __call__(self, *args: Any) -> str:
+        return "traced " + self.function(*args)
+
+def traced(function: Any) -> (object) -> str:
+    return Traced(function)
+
+class A:
+    @traced
+    def method(self) -> str:
+        return type(self).__name__
+    @traced
+    @classmethod
+    def on_class(cls) -> str:
+        return cls.__name__
+
+class B(A): ...
+
+assert A().method() == "traced A"
+assert B().method() == "traced B"
+assert A.on_class() == "traced A"
+assert B().on_class() == "traced B"
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_class_holds_what_can_be_told_apart_from_no_wrapper() {
+    run(
+        "reads of the class's `__dict__`",
+        &format!(
+            "{DECORATORS}{}",
+            r#"
+import inspect
+
+def tagged(kind: str) -> (Any) -> (object) -> str:
+    def decorate(function: Any) -> (object) -> str:
+        value: Any = returned(kind)
+        value.route = "/"
+        functools.update_wrapper(value, function)
+        return value
+    return decorate
+
+class A:
+    @tagged("cache")
+    def cached(self) -> str:
+        """cached doc"""
+        return ""
+    @tagged("object")
+    def counted(self) -> str:
+        """counted doc"""
+        return ""
+    @classmethod
+    @tagged("object")
+    def on_class(cls) -> str:
+        return ""
+
+held: Any = vars(A)
+for name in ["cached", "counted"]:
+    value = held[name]
+    assert callable(value), name
+    assert value.route == "/", name
+    assert value.__name__ == name, name
+    assert value.__doc__ == f"{name} doc", name
+    assert id(inspect.unwrap(value)) == id(value.__wrapped__), name
+    assert value(1) == "int", name
+assert isinstance(held["counted"], Counting)
+assert A().counted() == "A"
+assert isinstance(held["on_class"], classmethod)
+assert A.on_class() == "type[A]"
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_method_defined_in_one_branch_binds() {
+    run(
+        "a method defined under a condition",
+        &format!(
+            "{DECORATORS}{}",
+            r#"
+def check(kind: str, decorated: bool):
+    class A:
+        if decorated:
+            @deco(kind)
+            def method(self) -> str: return ""
+            @deco(kind)
+            @classmethod
+            def on_class(cls) -> str: return ""
+        else:
+            def method(self) -> str: return "plain"
+            @classmethod
+            def on_class(cls) -> str: return "plain"
+
+    assert A().method() == ("A" if decorated else "plain"), kind
+    assert A.on_class() == ("type[A]" if decorated else "plain"), kind
+
+for kind in ["function", "cache", "partial", "method", "object"]:
+    check(kind, True)
+    check(kind, False)
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_method_written_to_a_class_binds() {
+    run(
+        "a write of a decorated method",
+        &format!(
+            "{DECORATORS}{}",
+            r#"
+def check(kind: str):
+    class A:
+        @deco(kind)
+        def method(self) -> str: return ""
+
+    class B:
+        method = A.method
+
+    class C(A): ...
+
+    assert B().method() == "B", kind
+    B.method = A.method
+    assert B().method() == "B", kind
+    C.method = B.method
+    assert C().method() == "C", kind
+    written: type[B] = B
+    written.method = A.method
+    assert B().method() == "B", kind
+
+for kind in ["function", "cache", "partial", "method", "object"]:
+    check(kind)
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_decorated_method_of_an_extension_takes_the_value() {
+    run_program(
+        "a decorated method of an extension",
+        r#"
+from collections.abc import Generator
+from contextlib import contextmanager
+
+extension str:
+    @contextmanager
+    def opened(self) -> Generator[int]:
+        yield len(self)
+
+with "abc".opened() as size:
+    assert size == 3
+"#,
+    );
+}
+
+#[test]
+fn a_value_written_over_a_method_is_left_to_python() {
+    run(
+        "a write over a decorated method",
+        &format!(
+            "{DECORATORS}{}",
+            r#"
+from collections.abc import Callable
+from unittest.mock import Mock
+
+class A:
+    @deco("object")
+    def method(self) -> str: return ""
+    @deco("object")
+    @classmethod
+    def on_class(cls) -> str: return ""
+
+def own(function: object) -> Callable[dynamic, str]:
+    return Counting().__call__
+
+class Loose:
+    @own
+    def method(self) -> str: return ""
+
+assert Loose().method() == ""
+
+mock: Any = Mock(return_value="mocked")
+A.method = mock
+assert A().method() == "mocked"
+mock.assert_called_once_with()
+A.method = Mock(return_value="typed")
+assert A().method() == "typed"
+
+class Fake:
+    def method(self) -> str: return "fake"
+
+class Replaced(Loose): ...
+
+Replaced.method = Fake().method
+assert Replaced().method() == "fake"
+Replaced.method = staticmethod(lambda: "static")
+assert Replaced().method() == "static"
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_write_to_either_of_two_classes_keeps_an_attribute_unbound() {
+    run(
+        "a write to a union of classes",
+        &format!(
+            "{DECORATORS}{}",
+            r#"
+class A:
+    callback: (Any) -> str = plain
+class B:
+    @deco("function")
+    def callback(self) -> str: return ""
+
+def written(value: Any) -> str:
+    return f"written {type(value).__name__}"
+
+for kind in (A, B):
+    kind.callback = written
+assert A().callback("s") == "written str"
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_held_method_takes_writes_and_equality() {
+    run(
+        "a method found in the class's `__dict__`",
+        &format!(
+            "{DECORATORS}{}",
+            r#"
+class A:
+    @deco("object")
+    def method(self) -> str: return ""
+
+held: Any = vars(A)["method"]
+held.calls = 5
+method: Any = A.method
+assert method.calls == 5
+assert held == method
+assert method == held
+assert hash(held) == hash(method)
+del held.calls
+assert not hasattr(method, "calls")
+"#
+        ),
+    );
+}
+
+#[test]
+fn a_member_python_makes_of_an_enum_stays_one() {
+    run(
+        "a decorated method of an enum",
+        &format!(
+            "{DECORATORS}{}",
+            r#"
+from enum import Enum
+
+class E(Enum):
+    X = 1
+    @deco("object")
+    def method(self) -> str: return ""
+
+members: Any = list(E)
+assert len(members) == 2
+assert E.__dict__["method"] is not None
+held: Any = E
+assert isinstance(held.method, Enum)
+"#
+        ),
     );
 }

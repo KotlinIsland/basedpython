@@ -69,6 +69,9 @@ features/call-sites.md example 5
 features/callable-attributes.md example 2
     not in the output: _by_nobind_class(Button).on_click = greet
 
+features/callable-attributes.md example 6
+  5 error[missing-method-receiver]: @constant  # error: missing-method-receiver
+
 features/callable.md example 13
   1 error[invalid-implicit-return-in-function-with-stub-body]: def traced[P: (...), R](fn: (**P) -> R) -> (**P, context trace: Trace) -> R: ...
 

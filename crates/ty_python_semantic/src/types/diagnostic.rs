@@ -312,6 +312,7 @@ pub(crate) fn register_lints(registry: &mut LintRegistryBuilder) {
     registry.register_lint(&AMBIGUOUS_CONTEXT_ARGUMENT);
     registry.register_lint(&INVALID_CONTEXT_DECLARATION);
     registry.register_lint(&REIFIED_WITHOUT_RECEIVER);
+    registry.register_lint(&MISSING_METHOD_RECEIVER);
     registry.register_lint(&UNSPECIALIZED_REIFIED_GENERIC);
     registry.register_lint(&REIFIED_CLASSMETHOD);
     registry.register_lint(&INVALID_REIFIED_TYPE_PARAM);
@@ -4748,6 +4749,37 @@ declare_lint! {
     /// ```
     pub(crate) static REIFIED_WITHOUT_RECEIVER = {
         summary: "detects reads of a reified class type parameter with no receiver to read it from",
+        status: LintStatus::stable("0.0.72"),
+        default_level: Level::Error,
+        ty_compat: TyCompat::BasedPython,
+    }
+}
+
+declare_lint! {
+    /// ## What it does
+    /// Checks for a decorated method whose decorator returns a callable with no parameter
+    /// for the instance.
+    ///
+    /// ## Why is this bad?
+    /// A `def` in a class is read as a method, so a call through an instance passes the
+    /// instance first. A callable that takes no positional argument raises a `TypeError`
+    /// on every such call.
+    ///
+    /// ## Example
+    ///
+    /// ```by
+    /// def constant(fn: object) -> () -> int:
+    ///     return lambda: 1
+    ///
+    /// class A:
+    ///     @constant  # error: `() -> int` can't take the instance
+    ///     def value(self) -> int:
+    ///         return 1
+    /// ```
+    ///
+    /// Return a callable that takes the instance, or add `@staticmethod` above the decorator.
+    pub(crate) static MISSING_METHOD_RECEIVER = {
+        summary: "detects decorated methods that can't take the instance they are read through",
         status: LintStatus::stable("0.0.72"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,

@@ -74,6 +74,29 @@ impl<'db> Type<'db> {
         }
     }
 
+    /// basedpython: the callable type, this one or an alternative of it, that is bound and has no
+    /// parameter for what it is bound to
+    pub(super) fn callable_without_receiver(self, db: &'db dyn Db) -> Option<CallableType<'db>> {
+        match self {
+            Type::Callable(callable) => Some(callable).filter(|callable| {
+                matches!(
+                    callable.kind(db),
+                    CallableTypeKind::FunctionLike | CallableTypeKind::ClassMethodLike
+                ) && callable
+                    .signatures(db)
+                    .overloads
+                    .iter()
+                    .all(|signature| !signature.parameters().accepts_a_receiver())
+            }),
+            Type::Union(union) => union
+                .elements(db)
+                .iter()
+                .find_map(|element| element.callable_without_receiver(db)),
+            Type::TypeAlias(alias) => alias.value_type(db).callable_without_receiver(db),
+            _ => None,
+        }
+    }
+
     /// Returns the function exposed by descriptor access or a bound method's `__func__`.
     pub(super) fn underlying_function(self, db: &'db dyn Db) -> Type<'db> {
         match self {

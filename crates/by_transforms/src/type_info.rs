@@ -28,6 +28,7 @@ use ty_python_semantic::types::repeated_underscore::{
 use ty_python_semantic::types::type_arguments::{
     OpenTypeParameter, TypeParameterShape, fixed_default,
 };
+use ty_python_semantic::types::unbound_members::{MemberBinding, WrittenMember};
 use ty_python_semantic::types::{
     DisplaySettings, DynamicType, KnownClass, KnownInstanceType, NameResolution,
     OptionalWrapperAccess, SpecialFormType, Type, UnpackedKwargs, character,
@@ -963,12 +964,19 @@ pub(crate) trait TypeInfo {
         ty_python_semantic::ParametricIsPlan,
     )>;
 
-    /// the names `class`'s body binds whose value must be kept from binding the instance it is
-    /// read through
-    fn unbound_class_members(&self, class: &StmtClassDef) -> Vec<ruff_python_ast::name::Name>;
+    /// the names `class`'s body binds whose value the runtime has to make read as its type says,
+    /// and how that is
+    fn enforced_class_members(
+        &self,
+        class: &StmtClassDef,
+    ) -> Vec<(ruff_python_ast::name::Name, MemberBinding)>;
 
-    /// whether writing `target` puts a value in a class where it must be kept from binding
-    fn writes_unbound_class_member(&self, target: &ruff_python_ast::ExprAttribute) -> bool;
+    /// how the runtime has to make what writing `target` puts in a class read, where that isn't
+    /// how the value may be
+    fn written_class_member(
+        &self,
+        target: &ruff_python_ast::ExprAttribute,
+    ) -> Option<WrittenMember>;
 
     /// every runtime soundness check `suite` makes under `positions` — the checker's one
     /// answer, which the native backend reads as well
@@ -2005,12 +2013,18 @@ impl TypeInfo for LoweringModel<'_> {
         SemanticModel::operand_guard(self, function)
     }
 
-    fn unbound_class_members(&self, class: &StmtClassDef) -> Vec<ruff_python_ast::name::Name> {
-        ty_python_semantic::types::unbound_members::unbound_class_members(self, class)
+    fn enforced_class_members(
+        &self,
+        class: &StmtClassDef,
+    ) -> Vec<(ruff_python_ast::name::Name, MemberBinding)> {
+        ty_python_semantic::types::unbound_members::enforced_class_members(self, class)
     }
 
-    fn writes_unbound_class_member(&self, target: &ruff_python_ast::ExprAttribute) -> bool {
-        ty_python_semantic::types::unbound_members::writes_unbound_class_member(self, target)
+    fn written_class_member(
+        &self,
+        target: &ruff_python_ast::ExprAttribute,
+    ) -> Option<WrittenMember> {
+        ty_python_semantic::types::unbound_members::written_class_member(self, target)
     }
 
     fn soundness_sites<'ast>(

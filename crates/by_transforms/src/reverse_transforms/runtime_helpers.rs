@@ -12,7 +12,8 @@
 //!   `_by_variance(1)(Sequence)` → `Sequence`, and `@_by_variance(1)` is dropped
 //!   (`crate::transforms::runtime_variance`), leaving a parameter written `in`, `out` or `in out`
 //!   where the checker wouldn't read the same variance off the class
-//!   `_by_nobind_class(A).a = f` → `A.a = f`, and `@_by_nobind_members("a")` is dropped
+//!   `_by_nobind_class(A).a = f` and `_by_bind_class(A).a = f` → `A.a = f`, and `@_by_nobind_members("a")`,
+//!   `@_by_bind_members("a")` and `@_by_bind_class_members("a")` are dropped
 //!   (`crate::transforms::unbound_members`)
 //! - `class P(_ByProtocol)` → `protocol P`, and `class Q(P, _ByProtocol)` → `protocol Q(P)`
 //!   (`crate::transforms::protocol_base`)
@@ -59,7 +60,7 @@ use crate::transforms::repeated_underscore::CodeNames;
 use crate::transforms::source_util::{line_past_end, line_start};
 use crate::type_info::TypeInfo;
 
-const REVERSED: [Helper; 18] = [
+const REVERSED: [Helper; 21] = [
     runtime::ABSTRACT,
     runtime::PROTOCOL,
     runtime::TOLD,
@@ -78,6 +79,9 @@ const REVERSED: [Helper; 18] = [
     runtime::OVERLOADED,
     runtime::NOBIND_MEMBERS,
     runtime::NOBIND_CLASS,
+    runtime::BIND_MEMBERS,
+    runtime::BIND_CLASS_MEMBERS,
+    runtime::BIND_CLASS,
 ];
 
 /// what an expression's replacement has to bind tighter than, to stay the same expression
@@ -801,16 +805,23 @@ impl<'src> RuntimeHelpersReverse<'src> {
         ))
     }
 
-    /// whether `expr` calls the runtime's `_by_nobind_members`, which is what finishes a class
+    /// whether `expr` calls one of the runtime's helpers that finish a class
     fn is_finishing_call(&self, expr: &Expr) -> bool {
         matches!(expr, Expr::Call(call) if matches!(
             call.func.as_ref(),
             Expr::Name(name)
-                if self.reads_helper(name.id.as_str()) == Some(runtime::NOBIND_MEMBERS)
+                if matches!(
+                    self.reads_helper(name.id.as_str()),
+                    Some(
+                        runtime::NOBIND_MEMBERS
+                            | runtime::BIND_MEMBERS
+                            | runtime::BIND_CLASS_MEMBERS
+                    )
+                )
         ))
     }
 
-    /// `_by_nobind_class(target)` → `target`, which an attribute is read of
+    /// `_by_nobind_class(target)` and `_by_bind_class(target)` → `target`, which an attribute is read of
     fn written_class(&mut self, call: &ExprCall) -> bool {
         let spans = self.argument_spans(call);
         let ([class], [span]) = (&*call.arguments.args, &*spans) else {
@@ -999,7 +1010,7 @@ impl<'src> RuntimeHelpersReverse<'src> {
             runtime::INT_RANGE => in_type && self.int_range(call),
             runtime::FORWARD => self.forward(call, enclosing),
             runtime::OVERLOADED => self.overloaded(call, enclosing),
-            runtime::NOBIND_CLASS => self.written_class(call),
+            runtime::NOBIND_CLASS | runtime::BIND_CLASS => self.written_class(call),
             _ => false,
         }
     }
@@ -1742,6 +1753,23 @@ mod tests {
     fn a_decorator_of_their_own_called_the_same_stays() {
         let source = "def _by_variance(*codes):\n    return lambda c: c\n@_by_variance(1)\nclass Out[T]:\n    x = 1\n";
         assert_eq!(reverse_transpile(source, &config()).unwrap(), source);
+    }
+
+    #[test]
+    fn a_class_made_to_bind_round_trips() {
+        let (out, back) = round_trip(indoc! {"
+            def deco(fn: object) -> (object) -> None: ...
+            class A:
+                @deco
+                def a(self) -> None: ...
+            class B:
+                a = A.a
+            B.a = A.a
+        "});
+        assert!(out.contains("@_by_bind_members(\"a\")\nclass A:"), "{out}");
+        assert!(out.contains("\n_by_bind_class(B).a = A.a\n"), "{out}");
+        assert!(!back.contains("_by_bind"), "{back}");
+        assert!(back.contains("\nB.a = A.a\n"), "{back}");
     }
 
     #[test]

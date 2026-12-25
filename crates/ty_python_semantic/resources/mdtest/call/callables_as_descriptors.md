@@ -606,6 +606,65 @@ reveal_type(-Whole())  # revealed: str
 reveal_type(+Whole())  # revealed: str
 ```
 
+## Decorated methods of a basedpython class
+
+A `def` in a class body is read as a method whatever its decorators returned, and the runtime makes
+one of a value that python would not. The callable therefore has to take what it is bound to:
+
+`decorated.by`:
+
+```by
+def describe(fn: object) -> (object) -> str:
+    return lambda x: "described"
+
+def constant(fn: object) -> () -> int:
+    return lambda: 1
+
+def keywords(fn: object) -> (*, x: int) -> int:
+    raise NotImplementedError
+
+def anything(fn: object) -> (*: object) -> int:
+    raise NotImplementedError
+
+class A:
+    @describe
+    def described(self) -> str:
+        return ""
+
+    # error: [missing-method-receiver] "Method `one` can't take the instance it is read through"
+    @constant
+    def one(self) -> int:
+        return 1
+
+    @keywords  # error: [missing-method-receiver]
+    def two(self) -> int:
+        return 1
+
+    # error: [missing-method-receiver] "Method `on_class` can't take the class it is read through"
+    @constant
+    @classmethod
+    def on_class(cls) -> int:
+        return 1
+
+    @anything  # ok
+    def many(self) -> int:
+        return 1
+
+    @staticmethod  # ok
+    @constant
+    def static() -> int:
+        return 1
+
+@constant  # ok
+def free() -> int:
+    return 1
+
+reveal_type(A().described())  # revealed: str
+reveal_type(A.described(1))  # revealed: str
+reveal_type(A().many())  # revealed: int
+reveal_type(A().static())  # revealed: int
+```
+
 ## Functions written in C
 
 Python makes a method of a function written in Python, and hands back one written in C as it is. The
@@ -1457,6 +1516,58 @@ that same method, so receiver checking is recursive.
 ```py
 class C:
     __pow__ = pow
+```
+
+One alternative of what a decorator returns is enough:
+
+`decorated_union.by`:
+
+```by
+def either(fn: object) -> (() -> int) | ((object) -> int):
+    return lambda: 1
+
+class A:
+    @either  # error: [missing-method-receiver]
+    def value(self) -> int:
+        return 1
+```
+
+A function the class body deletes or binds again is only the body's to call, so it needs no
+receiver:
+
+`decorated_helper.by`:
+
+```by
+def constant(fn: object) -> () -> int:
+    return lambda: 1
+
+class A:
+    @constant  # ok
+    def table() -> int:
+        return 1
+    size = table()
+    del table
+
+    @constant  # ok
+    def static() -> int:
+        return 1
+    static = staticmethod(static)
+
+reveal_type(A.size)  # revealed: int
+```
+
+A method an extension adds is called with the value it extends:
+
+`decorated_extension.by`:
+
+```by
+def constant(fn: object) -> () -> int:
+    return lambda: 1
+
+extension str:
+    @constant  # error: [missing-method-receiver]
+    def size(self) -> int:
+        return 1
 ```
 
 [`tensorbase`]: https://github.com/pytorch/pytorch/blob/f3913ea641d871f04fa2b6588a77f63efeeb9f10/torch/_tensor.py#L1084-L1092

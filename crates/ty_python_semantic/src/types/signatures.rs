@@ -8805,6 +8805,16 @@ impl<'db> Parameters<'db> {
         self.iter().take_while(|param| param.is_positional())
     }
 
+    /// basedpython: whether a call may pass an argument by position, as one of a method does with
+    /// the receiver
+    pub(super) fn accepts_a_receiver(&self) -> bool {
+        self.is_gradual()
+            || self.as_paramspec().is_some()
+            || self
+                .get(0)
+                .is_some_and(|parameter| parameter.is_positional() || parameter.is_variadic())
+    }
+
     /// Return parameter at given index, or `None` if index is out-of-range.
     pub(crate) fn get(&self, index: usize) -> Option<&Parameter<'db>> {
         self.data.value.get(index)

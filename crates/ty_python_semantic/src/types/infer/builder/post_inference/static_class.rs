@@ -219,6 +219,9 @@ pub(crate) fn check_static_class_definitions<'db>(
 ) {
     let db = context.db();
 
+    // basedpython: a decorated method has to take what it is read through, in an extension too
+    crate::types::unbound_members::check_method_receivers(context, class);
+
     // basedpython: an `extension` declaration is not a class — it references
     // one. it gets its own validation, and none of the inheritance-based
     // checks below apply (it has no bases by construction)

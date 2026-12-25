@@ -2654,6 +2654,16 @@
             }
           ]
         },
+        "missing-method-receiver": {
+          "title": "detects decorated methods that can't take the instance they are read through",
+          "description": "## What it does\nChecks for a decorated method whose decorator returns a callable with no parameter\nfor the instance.\n\n## Why is this bad?\nA `def` in a class is read as a method, so a call through an instance passes the\ninstance first. A callable that takes no positional argument raises a `TypeError`\non every such call.\n\n## Example\n\n```by\ndef constant(fn: object) -> () -> int:\n    return lambda: 1\n\nclass A:\n    @constant  # error: `() -> int` can't take the instance\n    def value(self) -> int:\n        return 1\n```\n\nReturn a callable that takes the instance, or add `@staticmethod` above the decorator.",
+          "default": "error",
+          "oneOf": [
+            {
+              "$ref": "#/definitions/Level"
+            }
+          ]
+        },
         "missing-module-member": {
           "title": "detects imports of missing names from resolved modules",
           "description": "## What it does\n\nChecks for names in a `from ... import ...` statement that ty cannot find in the resolved module.\nFor a package, an importable submodule also satisfies the import.\n\n## Why is this bad?\n\nImporting a missing name from an existing module raises `ImportError` at runtime. Check the spelling\nof the imported name and whether the installed version of the module provides it.\n\n## Examples\n\n```python\nfrom math import sine  # error\n```\n\nUse instead:\n\n```python\nfrom math import sin\n```\n\n## Rule history\n\n- v0.0.105: Split from `import-not-found`.",

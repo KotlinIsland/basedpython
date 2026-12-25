@@ -990,6 +990,10 @@ _by_function_type = type(_by_positional_names)
 _by_cell_type = type((lambda _x: lambda: _x)(None).__closure__[0])
 
 
+# what `types` calls `MethodType`, for the same reason: a method is made on every read of one
+_by_method_type = type(classmethod(_by_positional_names).__get__(None, object))
+
+
 # what a class holds for an attribute typed as reading back the value itself: where the
 # value has a `__get__` that would answer something else, such as a function's, a
 # `staticmethod` hands it back to an instance and to the class alike. what can't be called
@@ -1029,15 +1033,20 @@ def _by_nobind_members(*names):
 # `Box[int]` is one to `Box`, and any other object that turns out not to be a class has
 # nothing bound out of it
 def _by_nobind_class(target):
+    return _by_class_target(target, _by_nobind)
+
+
+def _by_class_target(target, hold):
     if not isinstance(target, type) and not isinstance(getattr(target, "__origin__", None), type):
         return target
-    return _ByNoBindClass(target)
+    return _ByClassTarget(target, hold)
 
 
-class _ByNoBindClass:
-    __slots__ = ("_by_target",)
-    def __init__(self, target):
+class _ByClassTarget:
+    __slots__ = ("_by_target", "_by_hold")
+    def __init__(self, target, hold):
         object.__setattr__(self, "_by_target", target)
+        object.__setattr__(self, "_by_hold", hold)
     def __getattribute__(self, name):
         return getattr(object.__getattribute__(self, "_by_target"), name)
     def __setattr__(self, name, value):
@@ -1048,7 +1057,105 @@ class _ByNoBindClass:
                 if hasattr(type(kind.__dict__[name]), "__set__"):
                     return setattr(target, name, value)
                 break
-        setattr(target, name, _by_nobind(value))
+        setattr(target, name, object.__getattribute__(self, "_by_hold")(value))
+
+
+# what a class holds for an attribute typed as reading back a method, where python would make
+# none of the value. it answers for the value in everything else, as some code looks for what
+# it wants in the `__dict__` of the class: a test runner, `abc`, `doctest`
+class _ByBound:
+    __slots__ = ("_by_function",)
+    def __init__(self, function):
+        object.__setattr__(self, "_by_function", function)
+    def __getattribute__(self, name):
+        if name == "__get__":
+            return object.__getattribute__(self, name)
+        return getattr(object.__getattribute__(self, "_by_function"), name)
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_by_function"), name, value)
+    def __delattr__(self, name):
+        delattr(object.__getattribute__(self, "_by_function"), name)
+    def __eq__(self, other):
+        return object.__getattribute__(self, "_by_function") == other
+    def __hash__(self):
+        return hash(object.__getattribute__(self, "_by_function"))
+    def __repr__(self):
+        return repr(object.__getattribute__(self, "_by_function"))
+    def __get__(self, instance, owner=None):
+        function = object.__getattribute__(self, "_by_function")
+        return function if instance is None else _by_method_type(function, instance)
+    def __call__(self, /, *args, **kwargs):
+        return object.__getattribute__(self, "_by_function")(*args, **kwargs)
+
+
+# whether a read through an instance makes no method of `value`: its type has no `__get__`, or
+# is one of python's own whose `__get__` never binds. an object with a `__get__` of its own knows what it
+# binds, which can be more than itself
+def _by_never_binds(value):
+    import functools
+    import sys
+    get = getattr(type(value), "__get__", None)
+    return (
+        get is None
+        or isinstance(value, (_by_method_type, staticmethod))
+        # python 3.13 has one that only warns
+        or (sys.version_info < (3, 14) and get == getattr(functools.partial, "__get__", None))
+    )
+
+
+def _by_hold_bound(value):
+    if isinstance(value, staticmethod):
+        # one can't be called before python 3.10
+        return _ByBound(value.__func__)
+    return _ByBound(value) if callable(value) and _by_never_binds(value) else value
+
+
+# the same for one typed as reading back a method of the class
+def _by_hold_class_bound(value):
+    import functools
+    if isinstance(value, classmethod):
+        # before python 3.13 it reads through the `__get__` of what it holds
+        held = value.__func__
+        never = getattr(type(held), "__get__", None) is not None and _by_never_binds(held)
+        return classmethod(_by_hold_bound(held)) if never else value
+    if isinstance(value, staticmethod) or (callable(value) and _by_never_binds(value)):
+        return classmethod(_by_hold_bound(value))
+    # these bind the instance alone
+    binds_instance = (_by_function_type, functools.partial, type(functools.lru_cache(_by_hold_bound)))
+    return classmethod(value) if isinstance(value, binds_instance) else value
+
+
+def _by_finish_members(names, hold):
+    import enum
+    def finish(cls):
+        if isinstance(cls, type):
+            # python has made members of an enum of the values that don't bind
+            members = cls.__members__ if isinstance(cls, enum.EnumMeta) else ()
+            for name in names:
+                if name in cls.__dict__ and name not in members:
+                    value = cls.__dict__[name]
+                    held = hold(value)
+                    if held is not value:
+                        type.__setattr__(cls, name, held)
+        return cls
+    return finish
+
+
+# finish a class once its body and other decorators have run, as `_by_nobind_members` does, so
+# that each name reads as a method of the instance, and off the class as the value itself
+def _by_bind_members(*names):
+    return _by_finish_members(names, _by_hold_bound)
+
+
+# the same for a name that reads as a method of the class, through an instance or not
+def _by_bind_class_members(*names):
+    return _by_finish_members(names, _by_hold_class_bound)
+
+
+# the target of a write of one class's method to another, as `_by_nobind_class` is of a write to
+# an attribute that doesn't bind
+def _by_bind_class(target):
+    return _by_class_target(target, _by_hold_bound)
 
 
 class _by_static_property:

@@ -1,5 +1,5 @@
-//! keep a value stored in a class from binding the instance it is read through, where the
-//! attribute's type says a read is the value itself
+//! have a value stored in a class bind the instance it is read through where the attribute's type
+//! says it does, and keep it from binding where the type says a read is the value itself
 //!
 //! python calls the `__get__` of a class attribute's value when an instance reads it, and a
 //! function's makes a method of it. an attribute typed as a callable is read as that callable,
@@ -20,6 +20,11 @@
 //! _by_nobind_class(A).a = g
 //! ```
 //!
+//! a decorated method is typed as binding, and an object its decorator returned may not, so the
+//! class is finished with `@_by_bind_members("a")`, or `@_by_bind_class_members("a")` where it is a
+//! classmethod that was decorated. a write of a class's method to another class goes through
+//! `_by_bind_class(A)`
+//!
 //! which attributes those are is the checker's to say
 //! ([`unbound_members`](ty_python_semantic::types::unbound_members)). a class is finished once
 //! its body has run rather than at each binding: the body reads its own names too, where nothing
@@ -28,14 +33,19 @@
 //! defaults of its fields. a write to a class hands its target to the runtime instead of its
 //! value, so one assigning through a tuple, a `for` or a `with` is the same as a plain assignment
 
+use std::fmt::Write;
+
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ExprContext, Stmt, StmtClassDef};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use super::source_util::{line_indent, line_start, python_string_literal};
-use crate::runtime::{Helper, NOBIND_CLASS, NOBIND_MEMBERS};
+use crate::runtime::{
+    BIND_CLASS, BIND_CLASS_MEMBERS, BIND_MEMBERS, Helper, NOBIND_CLASS, NOBIND_MEMBERS,
+};
 use crate::type_info::TypeInfo;
+use ty_python_semantic::types::unbound_members::{MemberBinding, WrittenMember};
 
 pub(crate) struct UnboundMembersPass<'src> {
     source: &'src str,
@@ -77,29 +87,43 @@ impl Finder<'_, '_> {
 
     /// put what finishes `class` above its other decorators
     fn finish(&mut self, class: &StmtClassDef) {
-        let members = self.types.unbound_class_members(class);
+        let members = self.types.enforced_class_members(class);
         if members.is_empty() {
             return;
         }
-        let names: Vec<String> = members
-            .iter()
-            .map(|member| {
-                let name = self
-                    .types
-                    .class_member_spellings(class, member)
-                    .map_or_else(|| member.to_string(), |(in_body, _)| in_body);
-                python_string_literal(&bound_name(&class.name, &name))
-            })
-            .collect();
+        let names = |wanted: MemberBinding| -> Vec<String> {
+            members
+                .iter()
+                .filter(|(_, binding)| *binding == wanted)
+                .map(|(member, _)| {
+                    let name = self
+                        .types
+                        .class_member_spellings(class, member)
+                        .map_or_else(|| member.to_string(), |(in_body, _)| in_body);
+                    python_string_literal(&bound_name(&class.name, &name))
+                })
+                .collect()
+        };
+        let finishers = [
+            (BIND_MEMBERS, names(MemberBinding::ToInstance)),
+            (BIND_CLASS_MEMBERS, names(MemberBinding::ToClass)),
+            (NOBIND_MEMBERS, names(MemberBinding::Unbound)),
+        ];
         let top = class
             .decorator_list
             .first()
             .map_or(class.start(), Ranged::start);
         let indent = line_indent(self.source, top);
-        let helper = self.need(NOBIND_MEMBERS);
+        let mut lines = String::new();
+        for (helper, names) in finishers {
+            if !names.is_empty() {
+                let helper = self.need(helper);
+                let _ = write!(lines, "@{helper}({})\n{indent}", names.join(", "));
+            }
+        }
         self.ctx.text_edits.push((
             TextRange::empty(line_start(self.source, top) + TextSize::of(indent)),
-            format!("@{helper}({})\n{indent}", names.join(", ")),
+            lines,
         ));
     }
 }
@@ -126,9 +150,12 @@ impl<'ast> Visitor<'ast> for Finder<'_, '_> {
         walk_expr(self, expr);
         if let Expr::Attribute(attribute) = expr
             && attribute.ctx == ExprContext::Store
-            && self.types.writes_unbound_class_member(attribute)
+            && let Some(write) = self.types.written_class_member(attribute)
         {
-            let helper = self.need(NOBIND_CLASS);
+            let helper = self.need(match write {
+                WrittenMember::Unbound => NOBIND_CLASS,
+                WrittenMember::Method => BIND_CLASS,
+            });
             self.ctx.template_edits.push((
                 attribute.value.range(),
                 vec![
@@ -239,6 +266,53 @@ mod tests {
     }
 
     #[test]
+    fn what_a_decorator_returned_is_made_to_bind_as_the_function_did() {
+        let out = lowered(indoc! {"
+            def deco(fn: object) -> (object) -> None: ...
+            @deco
+            def free(x: object): ...
+            class A:
+                a = f()
+                alias = free
+                @deco
+                def b(self): ...
+                @deco
+                @classmethod
+                def c(cls): ...
+                @deco
+                @staticmethod
+                def d(x: object): ...
+        "});
+        assert!(
+            out.contains(
+                "@_by_bind_members(\"alias\", \"b\")\n@_by_bind_class_members(\"c\")\n@_by_nobind_members(\"a\", \"d\")\nclass A:"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_value_written_as_what_binds_needs_nothing() {
+        let out = lowered(indoc! {"
+            def deco(fn: object) -> (object) -> None: ...
+            def dynamic(fn): ...
+            class A:
+                a = lambda self: 1
+                @staticmethod
+                @deco
+                def b(x: object): ...
+                @classmethod
+                def c(cls): ...
+                @property
+                def d(self) -> int: ...
+                @dynamic
+                def e(self): ...
+                def g(self): ...
+        "});
+        assert!(!out.contains("bind_"), "{out}");
+    }
+
+    #[test]
     fn a_write_to_a_class_wraps_its_target() {
         let out = lowered(indoc! {"
             class A:
@@ -251,6 +325,72 @@ mod tests {
         assert!(out.contains("    _by_nobind_class(A).a = g\n"), "{out}");
         assert!(out.contains("    x = _by_nobind_class(c).a = g\n"), "{out}");
         assert!(out.contains("    i.a = g\n"), "{out}");
+    }
+
+    #[test]
+    fn a_function_over_a_method_binds_already() {
+        let out = lowered(indoc! {"
+            def g(self) -> str: ...
+            class A:
+                __repr__ = g
+                __str__ = __repr__
+        "});
+        assert!(!out.contains("bind_"), "{out}");
+    }
+
+    #[test]
+    fn a_write_of_a_method_has_it_bind() {
+        let out = lowered(indoc! {"
+            def deco(fn: object) -> (object) -> None: ...
+            class A:
+                @deco
+                def a(self): ...
+            class B:
+                a = A.a
+            B.a = A.a
+        "});
+        assert!(out.contains("_by_bind_class(B).a = A.a\n"), "{out}");
+    }
+
+    #[test]
+    fn a_write_of_what_is_no_method_is_left_to_python() {
+        let out = lowered(indoc! {"
+            from unittest.mock import Mock
+            def deco(fn: object) -> (object) -> None: ...
+            class A:
+                @deco
+                def a(self): ...
+            A.a = Mock()
+        "});
+        assert!(out.contains("\nA.a = Mock()\n"), "{out}");
+    }
+
+    #[test]
+    fn a_callable_of_no_known_parameters_promises_no_binding() {
+        let out = lowered(indoc! {"
+            from collections.abc import Callable
+            def deco(fn: object) -> Callable[dynamic, None]: ...
+            def unknown(fn: object) -> (...) -> None: ...
+            class A:
+                @deco
+                def a(self): ...
+                @unknown
+                def b(self): ...
+            class B(A):
+                a = A.a
+        "});
+        assert!(!out.contains("bind_"), "{out}");
+    }
+
+    #[test]
+    fn an_extension_is_no_class_to_finish() {
+        let out = lowered(indoc! {"
+            def deco(fn: object) -> (object) -> None: ...
+            extension str:
+                @deco
+                def a(self): ...
+        "});
+        assert!(!out.contains("bind_"), "{out}");
     }
 
     #[test]
