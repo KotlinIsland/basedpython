@@ -266,7 +266,8 @@ point it at a directory to convert a whole tree in place, every `.py` to a
 by transpile --reverse src/
 ```
 
-a converted file transpiles back to an equivalent python program
+a converted file transpiles back to an equivalent python program. a `.py` that already has a
+different `.by` beside it is skipped, see [`by transpile`](cli-reference.md#by-transpile)
 
 !!! warning "read the diff"
 

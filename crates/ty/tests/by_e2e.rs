@@ -25953,6 +25953,139 @@ fn transpile_directory_reverses_in_place() {
     assert!(!root.join(".venv/dep.by").exists());
 }
 
+/// `by transpile <args> .` in `root`
+fn transpile_in_place(root: &Path, args: &[&str]) -> std::process::Output {
+    by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .arg("transpile")
+        .args(args)
+        .arg(".")
+        .current_dir(root)
+        .output()
+        .expect("failed to spawn by")
+}
+
+/// the python an in-place transpile would write over can be a module the author wrote, so a file
+/// that holds something else is kept until `--overwrite` says otherwise
+#[test]
+fn transpile_directory_keeps_a_different_file_where_it_would_write() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    fs::write(root.join("pkg/a.by"), "x = 1\n").unwrap();
+    fs::write(root.join("pkg/a.py"), "# mine\n").unwrap();
+    fs::write(root.join("pkg/b.by"), "y = 2\n").unwrap();
+    fs::write(root.join("pkg/__init__.py"), "# mine\n").unwrap();
+    let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+
+    let output = transpile_in_place(root, &[]);
+    let stderr = output_text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("already exists and is different, pass `--overwrite` to replace it"),
+        "{stderr}"
+    );
+    assert_eq!(read("pkg/a.py"), "# mine\n");
+    assert_eq!(read("pkg/b.py"), "y = 2\n__all__ = [\"y\"]\n");
+    assert_eq!(read("pkg/__init__.py"), "# mine\n");
+
+    let output = transpile_in_place(root, &["--overwrite"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(read("pkg/a.py"), "x = 1\n__all__ = [\"x\"]\n");
+    assert_eq!(read("pkg/__init__.py"), "# mine\n");
+
+    // nothing is different any more, so there is nothing to ask about
+    let output = transpile_in_place(root, &[]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// the directory named is the one written to, whatever project it is part of
+#[test]
+fn transpile_directory_writes_nothing_outside_it() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
+    fs::write(root.join("src/a.by"), "x = 1\n").unwrap();
+    fs::write(root.join("tests/t.by"), "z = 1\n").unwrap();
+    fs::write(root.join("tests/t.py"), "# mine\n").unwrap();
+    fs::write(root.join("tests/u.by"), "z = 1\n").unwrap();
+
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["transpile", "src", "--overwrite"])
+        .current_dir(root)
+        .output()
+        .expect("failed to spawn by");
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(root.join("src/a.py").is_file());
+    assert_eq!(
+        fs::read_to_string(root.join("tests/t.py")).unwrap(),
+        "# mine\n"
+    );
+    assert!(!root.join("tests/u.py").exists());
+}
+
+/// what a link at the destination leads to can be the source itself
+#[cfg(unix)]
+#[test]
+fn transpile_directory_never_writes_through_a_link() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::write(root.join("a.by"), "x: int? = 1\n").unwrap();
+    std::os::unix::fs::symlink("a.by", root.join("a.py")).unwrap();
+
+    let output = transpile_in_place(root, &["--overwrite"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+    assert_eq!(read("a.by"), "x: int? = 1\n");
+    assert!(read("a.py").contains("int | None"), "{}", read("a.py"));
+}
+
+/// python goes beside its source, so a link elsewhere to a source in the directory is not one of
+/// the directory's
+#[cfg(unix)]
+#[test]
+fn transpile_directory_leaves_a_link_to_one_of_its_sources_alone() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/pkg")).unwrap();
+    fs::create_dir_all(root.join("src/other")).unwrap();
+    fs::write(root.join("pyproject.toml"), "[project]\nname = \"p\"\n").unwrap();
+    fs::write(root.join("src/pkg/a.by"), "x = 1\n").unwrap();
+    std::os::unix::fs::symlink("../pkg/a.by", root.join("src/other/alias.by")).unwrap();
+    fs::write(root.join("src/other/alias.py"), "# mine\n").unwrap();
+
+    let output = transpile_in_place(&root.join("src/pkg"), &["--overwrite"]);
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(root.join("src/pkg/a.py").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("src/other/alias.py")).unwrap(),
+        "# mine\n"
+    );
+    assert!(!root.join("src/other/__init__.py").exists());
+}
+
+/// a stub is a stub in python too, beside the module it describes
+#[test]
+fn transpile_directory_writes_a_stub_beside_its_module() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    fs::write(root.join("a.by"), "def f() -> int:\n    return 41\n").unwrap();
+    fs::write(root.join("a.byi"), "def f() -> int: ...\n").unwrap();
+
+    let output = transpile_in_place(root, &[]);
+
+    assert!(output.status.success(), "{output:?}");
+    let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+    assert!(read("a.py").contains("return 41"), "{}", read("a.py"));
+    assert!(read("a.pyi").contains("..."), "{}", read("a.pyi"));
+}
+
 #[test]
 fn transpile_directory_round_trips_through_build() {
     // reverse a whole project, then `by build` it back: the forward pass uses

@@ -313,13 +313,22 @@ makes the module slower, so use it to track down a wrong result
 by transpile FILE                     # write the transpiled python to stdout
 by transpile                          # read from stdin
 by transpile DIR                      # transpile a directory in place
+by transpile DIR --overwrite          # replace files that already exist
 by transpile FILE --reverse           # convert python to basedpython
 by transpile FILE --min-version 3.12  # target a specific python version
 echo 'x: int = 1' | by transpile
 ```
 
-a directory is transpiled in place: each `.by` file gets a `.py` file beside it, or with
-`--reverse`, each `.py` file a `.by` file
+a directory is transpiled in place: each `.by` file gets a `.py` file beside it, and each `.byi` a
+`.pyi`. with `--reverse`, each `.py` file is replaced by a `.by` file, and each `.pyi` by a `.byi`
+
+a file that already exists where the output goes is kept if its text is different. its source is
+skipped with a message, and the command exits with 1. pass `--overwrite` to replace such files, for
+example when you transpile a directory again after an edit. a module with a
+[`BUILT_AT` stamp](features/build-stamps.md) is different each time
+
+only files in the directory are written, but the whole project it belongs to is checked. a symlink
+where the output goes is replaced, and the file it points to is not changed
 
 `by transpile FILE` stops at the first transpile error
 

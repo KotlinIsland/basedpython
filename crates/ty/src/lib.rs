@@ -313,12 +313,18 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
         Command::Transpile {
             file,
             reverse,
+            overwrite,
             min_version,
             lowering,
             source_roots,
         } => by_commands::cmd_transpile(
             file.as_ref(),
             reverse,
+            if overwrite {
+                by_commands::ExistingFiles::Overwrite
+            } else {
+                by_commands::ExistingFiles::Keep
+            },
             min_version.as_deref(),
             &lowering,
             &source_roots.roots,

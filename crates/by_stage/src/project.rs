@@ -153,10 +153,7 @@ impl Rebuilder {
                 root: Some(roots),
                 ..EnvironmentOptions::default()
             }),
-            rules: Some(Rules::from_iter([(
-                RangedValue::cli("shadowed-first-party-module".to_owned()),
-                RangedValue::cli(Level::Ignore),
-            )])),
+            rules: Some(without_shadowed_modules()),
             ..Options::default()
         });
         Self {
@@ -243,6 +240,14 @@ pub fn discover_project(path: &SystemPath, system: &dyn System) -> anyhow::Resul
     Ok(metadata)
 }
 
+/// `shadowed-first-party-module` off, for a project that no build lays out
+fn without_shadowed_modules() -> Rules {
+    Rules::from_iter([(
+        RangedValue::cli("shadowed-first-party-module".to_owned()),
+        RangedValue::cli(Level::Ignore),
+    )])
+}
+
 /// a project discovered once, for every database a command builds of it and every option it
 /// reads from it
 ///
@@ -261,6 +266,20 @@ pub struct DiscoveredProject {
 }
 
 impl DiscoveredProject {
+    /// this project for a command that lays nothing out, and writes the python of each source
+    /// beside it
+    ///
+    /// `shadowed-first-party-module` is about the project as a build lays it out, and would report
+    /// a source and the python an earlier run made of it as two modules of one name
+    #[must_use]
+    pub fn transpiled_in_place(mut self) -> Self {
+        self.metadata.apply_override_options(Options {
+            rules: Some(without_shadowed_modules()),
+            ..Options::default()
+        });
+        self
+    }
+
     /// the project around `start`, read as [`discover_project`] reads it
     ///
     /// `start` is canonicalized first, so that the project root and every path under it are

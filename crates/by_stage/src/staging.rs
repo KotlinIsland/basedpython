@@ -1317,7 +1317,7 @@ pub(crate) fn transpiled_module_path(roots: &[PathBuf], root: &Path, source: &Pa
 }
 
 /// the extension of what `source` transpiles to: a stub stays a stub
-fn transpiled_extension(source: &Path) -> &'static str {
+pub fn transpiled_extension(source: &Path) -> &'static str {
     match source.extension().and_then(std::ffi::OsStr::to_str) {
         Some("byi") => "pyi",
         _ => "py",

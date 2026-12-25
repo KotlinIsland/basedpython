@@ -547,11 +547,16 @@ pub(crate) enum Command {
     /// Transpile a file to stdout, or a whole directory in place (reads stdin if no path given).
     Transpile {
         /// file to transpile to stdout, or a directory to transpile in place
-        /// (every `.by` → `.py`, or with `--reverse` every `.py` → `.by`)
+        /// (every `.by` → `.py` and `.byi` → `.pyi`, or the other way with `--reverse`)
         file: Option<PathBuf>,
         /// convert Python source into basedpython idioms (instead of the default by → py direction)
         #[arg(long)]
         reverse: bool,
+        /// in a directory, replace a file that already exists where the output of another is
+        /// written, and holds something else. without this it is kept, and the file it is the
+        /// output of is skipped
+        #[arg(long)]
+        overwrite: bool,
         /// minimum Python version the output must run on
         /// [default: the project's configured python version]
         #[arg(long, value_name = "VERSION")]

@@ -541,7 +541,7 @@ by transpile [OPTIONS] [FILE]
 
 <h3 class="cli-reference">Arguments</h3>
 
-<dl class="cli-reference"><dt id="by-transpile--file"><a href="#by-transpile--file"><code>FILE</code></a></dt><dd><p>file to transpile to stdout, or a directory to transpile in place (every <code>.by</code> → <code>.py</code>, or with <code>--reverse</code> every <code>.py</code> → <code>.by</code>)</p>
+<dl class="cli-reference"><dt id="by-transpile--file"><a href="#by-transpile--file"><code>FILE</code></a></dt><dd><p>file to transpile to stdout, or a directory to transpile in place (every <code>.by</code> → <code>.py</code> and <code>.byi</code> → <code>.pyi</code>, or the other way with <code>--reverse</code>)</p>
 </dd></dl>
 
 <h3 class="cli-reference">Options</h3>
@@ -549,6 +549,7 @@ by transpile [OPTIONS] [FILE]
 <dl class="cli-reference"><dt id="by-transpile--help"><a href="#by-transpile--help"><code>--help</code></a>, <code>-h</code></dt><dd><p>Print help (see a summary with '-h')</p>
 </dd><dt id="by-transpile--min-version"><a href="#by-transpile--min-version"><code>--min-version</code></a> <i>version</i></dt><dd><p>minimum Python version the output must run on [default: the project's configured python version]</p>
 </dd><dt id="by-transpile--no-unique-loop-bindings"><a href="#by-transpile--no-unique-loop-bindings"><code>--no-unique-loop-bindings</code></a></dt><dd><p>leave a closure made inside a loop sharing the loop's one binding, as python does, instead of binding the values of the iteration it was made in</p>
+</dd><dt id="by-transpile--overwrite"><a href="#by-transpile--overwrite"><code>--overwrite</code></a></dt><dd><p>in a directory, replace a file that already exists where the output of another is written, and holds something else. without this it is kept, and the file it is the output of is skipped</p>
 </dd><dt id="by-transpile--reverse"><a href="#by-transpile--reverse"><code>--reverse</code></a></dt><dd><p>convert Python source into basedpython idioms (instead of the default by → py direction)</p>
 </dd><dt id="by-transpile--source-root"><a href="#by-transpile--source-root"><code>--source-root</code></a> <i>dir</i></dt><dd><p>a directory to resolve the project's modules from as one of its own, after the module roots its configuration or its layout gives: a source root, as an editor marks one. repeatable</p>
 <p>a relative path is taken from the working directory, a directory that is already a module root keeps its place, and a path that is no directory is skipped with a warning. a root inside the project is laid out with it, so a program <code>by run</code> runs has it on its <code>PYTHONPATH</code> after the project's module roots. one outside it is not, and an import from it is reported as <code>shadowed-first-party-module</code>, or in <code>by repl</code>, which leaves it out, as unresolved. a wheel and the project's <code>api.lock</code> hold only what its own module roots do</p>

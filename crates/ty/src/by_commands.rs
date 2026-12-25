@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -52,7 +52,9 @@ use by_stage::sourcemap::{
     BY_SOURCEMAP_FILENAME, OwnCode, TracebackEntry, sourcemap_module, stage_module,
     write_sourcemap_module,
 };
-use by_stage::staging::{RunStart, Staging, TreeLayout, laid_out_transpile, portable};
+use by_stage::staging::{
+    RunStart, Staging, TreeLayout, laid_out_transpile, portable, transpiled_extension,
+};
 use by_stage::verbatim::stage_verbatim;
 
 /// The transpile config for a command whose `--min-version` is optional.
@@ -2449,6 +2451,7 @@ pub(crate) fn cmd_compile(
 pub(crate) fn cmd_transpile(
     file: Option<&PathBuf>,
     reverse: bool,
+    existing: ExistingFiles,
     min_version: Option<&str>,
     lowering: &LoweringArgs,
     source_roots: &[SystemPathBuf],
@@ -2477,8 +2480,11 @@ pub(crate) fn cmd_transpile(
     // the single-file/stdin path below
     if let Some(p) = file {
         if p.is_dir() {
-            return cmd_transpile_dir(p, reverse, &config, project);
+            return cmd_transpile_dir(p, reverse, existing, &config, project);
         }
+    }
+    if existing == ExistingFiles::Overwrite {
+        anyhow::bail!("`--overwrite` is for a directory, and one file is written to stdout");
     }
 
     let (source, path) = match file {
@@ -2594,16 +2600,110 @@ pub(crate) fn cmd_transpile(
 
 // ── directory transpile ───────────────────────────────────────────────────────
 
+/// What a directory transpile does with a file that is already where it writes one, and holds
+/// something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExistingFiles {
+    Keep,
+    Overwrite,
+}
+
+/// What [`write_in_place`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InPlaceWrite {
+    Written,
+    /// the file already held the text
+    Unchanged,
+    /// nothing was written, and whatever was at the path is as it was, for the reason given
+    Kept(String),
+}
+
+/// Writes `text` to `path` in the source tree, where a file already there can be one the author
+/// wrote.
+///
+/// A link at `path` is a file of its own: it is replaced, and what it leads to is never written,
+/// which can be the source `text` was made from.
+fn write_in_place(path: &Path, text: &str, existing: ExistingFiles) -> InPlaceWrite {
+    try_write_in_place(path, text, existing)
+        .unwrap_or_else(|error| InPlaceWrite::Kept(format!("`{}`: {error}", path.display())))
+}
+
+fn try_write_in_place(
+    path: &Path,
+    text: &str,
+    existing: ExistingFiles,
+) -> io::Result<InPlaceWrite> {
+    // made only if nothing is there, so no file is lost between asking and writing
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(text.as_bytes()) {
+                drop(file);
+                fs::remove_file(path).ok();
+                return Err(error);
+            }
+            return Ok(InPlaceWrite::Written);
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    if metadata.is_file() && fs::read(path)? == text.as_bytes() {
+        return Ok(InPlaceWrite::Unchanged);
+    }
+    match existing {
+        ExistingFiles::Keep => Ok(InPlaceWrite::Kept(format!(
+            "`{}` already exists and is different, pass `--overwrite` to replace it",
+            path.display()
+        ))),
+        ExistingFiles::Overwrite if metadata.is_file() && metadata.permissions().readonly() => {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        ExistingFiles::Overwrite => {
+            replace_file(path, text, &metadata)?;
+            Ok(InPlaceWrite::Written)
+        }
+    }
+}
+
+/// Puts a file holding `text` where the file or link `existing` describes is at `path`, in one
+/// step, so that a failure leaves the old one whole.
+fn replace_file(path: &Path, text: &str, existing: &fs::Metadata) -> io::Result<()> {
+    let mut builder = tempfile::Builder::new();
+    // a temporary file is its owner's alone unless told otherwise, and this one stays
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = builder.tempfile_in(directory)?;
+    file.write_all(text.as_bytes())?;
+    if existing.is_file() {
+        file.as_file().set_permissions(existing.permissions())?;
+    }
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 fn cmd_transpile_dir(
     dir: &Path,
     reverse: bool,
+    existing: ExistingFiles,
     config: &Config,
     project: anyhow::Result<ResolvedProject>,
 ) -> anyhow::Result<ExitStatus> {
     if reverse {
-        reverse_dir(dir, config)
+        reverse_dir(dir, existing, config)
     } else {
-        forward_dir(&project?.discovered, config)
+        forward_dir(dir, project?.discovered, existing, config)
     }
 }
 
@@ -2619,9 +2719,10 @@ fn cmd_transpile_dir(
 /// tree is not all-or-nothing: one file the transpiler chokes on must not cost
 /// the caller every other file's conversion. Each file's original is removed
 /// only once its replacement is on disk, so nothing is ever left both deleted
-/// and unconverted.
-fn reverse_dir(dir: &Path, config: &Config) -> anyhow::Result<ExitStatus> {
-    reverse_dir_converting(dir, config, by_transforms::reverse_transpile)
+/// and unconverted. One whose replacement would be written over a different file
+/// is skipped too, as `existing` says.
+fn reverse_dir(dir: &Path, existing: ExistingFiles, config: &Config) -> anyhow::Result<ExitStatus> {
+    reverse_dir_converting(dir, existing, config, by_transforms::reverse_transpile)
 }
 
 /// [`reverse_dir`], with the conversion of a single source given by the caller so
@@ -2629,6 +2730,7 @@ fn reverse_dir(dir: &Path, config: &Config) -> anyhow::Result<ExitStatus> {
 #[allow(clippy::print_stderr)]
 fn reverse_dir_converting(
     dir: &Path,
+    existing: ExistingFiles,
     config: &Config,
     convert: impl Fn(&str, &Config) -> Result<String, String> + std::panic::RefUnwindSafe,
 ) -> anyhow::Result<ExitStatus> {
@@ -2671,13 +2773,8 @@ fn reverse_dir_converting(
                 continue;
             }
         };
-        let source = match crate::by_source_encoding::decode(&bytes) {
-            Ok(decoded) => {
-                if let Some(from) = decoded.recoded_from {
-                    recoded.push((py.as_path(), from));
-                }
-                decoded.text
-            }
+        let decoded = match crate::by_source_encoding::decode(&bytes) {
+            Ok(decoded) => decoded,
             Err(e) => {
                 skipped.push((py.as_path(), e));
                 continue;
@@ -2689,7 +2786,7 @@ fn reverse_dir_converting(
             is_stub,
             ..config.clone()
         };
-        let converted = ruff_db::panic::catch_unwind(|| convert(&source, &file_config));
+        let converted = ruff_db::panic::catch_unwind(|| convert(&decoded.text, &file_config));
         let output = match converted {
             Ok(Ok(output)) => output,
             Ok(Err(e)) => {
@@ -2702,9 +2799,18 @@ fn reverse_dir_converting(
             }
         };
         let by = py.with_extension(if is_stub { "byi" } else { "by" });
-        fs::write(&by, output).with_context(|| format!("{}", by.display()))?;
+        match write_in_place(&by, &output, existing) {
+            InPlaceWrite::Written => written.push(by),
+            InPlaceWrite::Unchanged => {}
+            InPlaceWrite::Kept(reason) => {
+                skipped.push((py.as_path(), reason));
+                continue;
+            }
+        }
         fs::remove_file(py).with_context(|| format!("{}", py.display()))?;
-        written.push(by);
+        if let Some(from) = decoded.recoded_from {
+            recoded.push((py.as_path(), from));
+        }
         count += 1;
     }
 
@@ -2732,26 +2838,44 @@ fn reverse_dir_converting(
     Ok(ExitStatus::Failure)
 }
 
-/// Forward-transpile every `.by` under `dir` into a `.py` next to it, using one
-/// shared project db so cross-module types resolve (the same path as `by
+/// Forward-transpile every `.by` under `dir` into a `.py` next to it, and every `.byi` into a
+/// `.pyi`, using one shared project db so cross-module types resolve (the same path as `by
 /// build`, but written in place rather than to `build/`).
+///
+/// The whole project is transpiled, since what a module lowers to can depend on the others, and
+/// only what is under `dir` is written.
 #[allow(clippy::print_stderr)]
-fn forward_dir(project: &DiscoveredProject, config: &Config) -> anyhow::Result<ExitStatus> {
+fn forward_dir(
+    dir: &Path,
+    project: DiscoveredProject,
+    existing: ExistingFiles,
+    config: &Config,
+) -> anyhow::Result<ExitStatus> {
     let (db, handles, rebuilder, root) = build_project_db_for(
-        project,
+        &project.transpiled_in_place(),
         BY_SOURCES,
         None,
         None,
         Some(config.min_version),
         None,
     )?;
-    if handles.is_empty() {
+    let dir = dunce::canonicalize(dir).with_context(|| format!("{}", dir.display()))?;
+    // the output goes beside its source, so where that is decides, and not where a link leads
+    let is_in_dir = |source: &Path| {
+        source.starts_with(&dir)
+            || source
+                .parent()
+                .and_then(|parent| dunce::canonicalize(parent).ok())
+                .is_some_and(|parent| parent.starts_with(&dir))
+    };
+    if !handles.iter().any(|(source, _)| is_in_dir(source)) {
         eprintln!("no .by files found");
         return Ok(ExitStatus::Success);
     }
 
     let roots = module_roots(&db, &root);
     let mut transpiled: Vec<PathBuf> = Vec::new();
+    let mut skipped: Vec<(PathBuf, String)> = Vec::new();
     let status = render_check_and_transpile(
         &db,
         &handles,
@@ -2769,9 +2893,15 @@ fn forward_dir(project: &DiscoveredProject, config: &Config) -> anyhow::Result<E
             root: &root,
         },
         |emitted| {
-            let py = emitted.by_path.with_extension("py");
-            fs::write(&py, emitted.python).with_context(|| format!("{}", py.display()))?;
-            transpiled.push(emitted.by_path.to_path_buf());
+            if !is_in_dir(emitted.by_path) {
+                return Ok(());
+            }
+            let source = emitted.by_path.to_path_buf();
+            let destination = source.with_extension(transpiled_extension(&source));
+            match write_in_place(&destination, emitted.python, existing) {
+                InPlaceWrite::Written | InPlaceWrite::Unchanged => transpiled.push(source),
+                InPlaceWrite::Kept(reason) => skipped.push((source, reason)),
+            }
             Ok(())
         },
     )?;
@@ -2780,10 +2910,23 @@ fn forward_dir(project: &DiscoveredProject, config: &Config) -> anyhow::Result<E
     // `by transpile --reverse` converts it back to nothing. only the directories of the python
     // that was written get one
     for package in directory_packages(&db, &roots, transpiled.iter().map(PathBuf::as_path)) {
+        // an initializer that is there already makes the directory a package, whatever it holds
         let initializer = package.join("__init__.py");
-        fs::write(&initializer, "").with_context(|| format!("{}", initializer.display()))?;
+        if !initializer.is_file()
+            && let InPlaceWrite::Kept(reason) = write_in_place(&initializer, "", existing)
+        {
+            skipped.push((initializer, reason));
+        }
     }
-    Ok(status)
+
+    if skipped.is_empty() {
+        return Ok(status);
+    }
+    for (source, message) in &skipped {
+        eprintln!("skipped {}: {message}", source.display());
+    }
+    eprintln!("skipped {} file(s)", skipped.len());
+    Ok(ExitStatus::Failure)
 }
 
 /// Every first-party `.py`/`.pyi` file under `root`, skipping non-source
@@ -13337,9 +13480,9 @@ mod tests {
     use super::{
         BY_BOOT_PATH, BY_COLLECT_FILENAME, BY_COVERAGE_PLUGIN_FILENAME, BY_DJANGO_FILENAME,
         BY_PROJECT_FILENAME, BY_PYTEST_PLUGIN_FILENAME, BY_REPL_FILENAME, BY_RUNNER_FILENAME,
-        BY_TEAMCITY_FILENAME, COMPILABLE_SOURCES, DiscoveredProject, NoExtension, build_project_db,
-        compile_targets, compiled_module, dotted_module_name, in_place_module_name, reverse_dir,
-        reverse_dir_converting,
+        BY_TEAMCITY_FILENAME, COMPILABLE_SOURCES, DiscoveredProject, ExistingFiles, NoExtension,
+        build_project_db, compile_targets, compiled_module, dotted_module_name,
+        in_place_module_name, reverse_dir, reverse_dir_converting,
     };
     // the staging half of what these used to exercise lives in `by_stage` now,
     // because the language server needs the same answers and cannot depend on this
@@ -13521,7 +13664,7 @@ mod tests {
         let latin1 = dir.path().join("latin_1.py");
         std::fs::write(&latin1, b"# -*- coding: latin-1 -*-\ns = '\xdf'\n")?;
 
-        let status = reverse_dir(dir.path(), &Config::default())?;
+        let status = reverse_dir(dir.path(), ExistingFiles::Keep, &Config::default())?;
 
         assert!(matches!(status, ExitStatus::Success));
         assert!(!latin1.exists());
@@ -13549,7 +13692,7 @@ mod tests {
         let jis = dir.path().join("jis.py");
         std::fs::write(&jis, b"# coding: shift_jis\ns = '\x82\xa0'\n")?;
 
-        let status = reverse_dir(dir.path(), &Config::default())?;
+        let status = reverse_dir(dir.path(), ExistingFiles::Keep, &Config::default())?;
 
         assert!(matches!(status, ExitStatus::Failure));
         assert!(dir.path().join("good.by").is_file());
@@ -13570,13 +13713,18 @@ mod tests {
         let bad = dir.path().join("bad.py");
         std::fs::write(&bad, "y = 2\n")?;
 
-        let status = reverse_dir_converting(dir.path(), &Config::default(), |source, _| {
-            if source.starts_with('y') {
-                Err("nope".to_string())
-            } else {
-                Ok(source.to_string())
-            }
-        })?;
+        let status = reverse_dir_converting(
+            dir.path(),
+            ExistingFiles::Keep,
+            &Config::default(),
+            |source, _| {
+                if source.starts_with('y') {
+                    Err("nope".to_string())
+                } else {
+                    Ok(source.to_string())
+                }
+            },
+        )?;
 
         assert!(matches!(status, ExitStatus::Failure));
         assert!(dir.path().join("good.by").is_file());
@@ -13596,16 +13744,113 @@ mod tests {
         let exploding = dir.path().join("exploding.py");
         std::fs::write(&exploding, "y = 2\n")?;
 
-        let status = reverse_dir_converting(dir.path(), &Config::default(), |source, _| {
-            assert!(!source.starts_with('y'), "boom");
-            Ok(source.to_string())
-        })?;
+        let status = reverse_dir_converting(
+            dir.path(),
+            ExistingFiles::Keep,
+            &Config::default(),
+            |source, _| {
+                assert!(!source.starts_with('y'), "boom");
+                Ok(source.to_string())
+            },
+        )?;
 
         assert!(matches!(status, ExitStatus::Failure));
         assert!(dir.path().join("good.by").is_file());
         // left exactly as it was found: neither converted nor deleted
         assert!(exploding.is_file());
         assert!(!dir.path().join("exploding.by").exists());
+        Ok(())
+    }
+
+    /// a `.by` that is already there is one the author wrote, so neither it nor the `.py` that
+    /// would be converted over it is lost
+    #[test]
+    fn reversing_keeps_a_different_file_where_it_would_write() -> anyhow::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        for (name, text) in [
+            ("a.py", "x = 1\n"),
+            ("a.by", "# mine\n"),
+            ("b.pyi", "y: int\n"),
+            ("b.byi", "# mine\n"),
+            ("c.py", "z = 3\n"),
+            // what `d.py` converts to already
+            ("d.py", "w = 4\n"),
+            ("d.by", "w = 4\n"),
+        ] {
+            std::fs::write(dir.path().join(name), text)?;
+        }
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+
+        let status = reverse_dir(dir.path(), ExistingFiles::Keep, &Config::default())?;
+
+        assert!(matches!(status, ExitStatus::Failure));
+        assert_eq!(read("a.py").as_deref(), Some("x = 1\n"));
+        assert_eq!(read("a.by").as_deref(), Some("# mine\n"));
+        assert_eq!(read("b.pyi").as_deref(), Some("y: int\n"));
+        assert_eq!(read("b.byi").as_deref(), Some("# mine\n"));
+        assert_eq!((read("c.py"), read("c.by").is_some()), (None, true));
+        assert_eq!((read("d.py"), read("d.by").is_some()), (None, true));
+
+        let status = reverse_dir(dir.path(), ExistingFiles::Overwrite, &Config::default())?;
+
+        assert!(matches!(status, ExitStatus::Success));
+        assert_eq!(
+            (read("a.py"), read("a.by").as_deref()),
+            (None, Some("x = 1\n"))
+        );
+        Ok(())
+    }
+
+    /// what a link at the destination leads to can be the very source that is removed once it is
+    /// converted, so the link is replaced and never written through
+    #[cfg(unix)]
+    #[test]
+    fn reversing_never_writes_through_a_link() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::TempDir::new()?;
+        std::fs::write(dir.path().join("a.py"), "x = 1\n")?;
+        std::fs::write(dir.path().join("b.py"), "y = 2\n")?;
+        symlink("a.py", dir.path().join("a.by"))?;
+        symlink("a.py", dir.path().join("b.by"))?;
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+
+        let status = reverse_dir(dir.path(), ExistingFiles::Keep, &Config::default())?;
+
+        assert!(matches!(status, ExitStatus::Failure));
+        assert_eq!(read("a.py").as_deref(), Some("x = 1\n"));
+        assert_eq!(read("b.py").as_deref(), Some("y = 2\n"));
+
+        let status = reverse_dir(dir.path(), ExistingFiles::Overwrite, &Config::default())?;
+
+        assert!(matches!(status, ExitStatus::Success));
+        assert_eq!(read("a.by").as_deref(), Some("x = 1\n"));
+        assert_eq!(read("b.by").as_deref(), Some("y = 2\n"));
+        Ok(())
+    }
+
+    /// one destination that cannot be written costs no other file its conversion
+    #[test]
+    fn reversing_goes_on_past_a_file_it_cannot_write() -> anyhow::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        for name in ["a.py", "b.py", "c.py", "d.py"] {
+            std::fs::write(dir.path().join(name), "x = 1\n")?;
+        }
+        std::fs::create_dir(dir.path().join("b.by"))?;
+        let read_only = dir.path().join("c.by");
+        std::fs::write(&read_only, "# mine\n")?;
+        let mut permissions = std::fs::metadata(&read_only)?.permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&read_only, permissions)?;
+
+        let status = reverse_dir(dir.path(), ExistingFiles::Overwrite, &Config::default())?;
+
+        assert!(matches!(status, ExitStatus::Failure));
+        assert!(dir.path().join("a.by").is_file());
+        assert!(dir.path().join("b.py").is_file());
+        assert!(dir.path().join("c.py").is_file());
+        assert_eq!(std::fs::read_to_string(&read_only)?, "# mine\n");
+        assert!(dir.path().join("d.by").is_file());
         Ok(())
     }
 
@@ -13624,7 +13869,7 @@ mod tests {
         std::fs::write(package.join("__init__.py"), "x = 1\n")?;
         std::fs::write(package.join("a.py"), "y = 2\n")?;
 
-        let status = reverse_dir(dir.path(), &Config::default())?;
+        let status = reverse_dir(dir.path(), ExistingFiles::Keep, &Config::default())?;
 
         assert!(matches!(status, ExitStatus::Success));
         let configuration: toml::Table = std::fs::read_to_string(&pyproject)?.parse()?;
@@ -13658,7 +13903,7 @@ mod tests {
             std::fs::write(path, text)?;
         }
 
-        let status = reverse_dir(dir.path(), &Config::default())?;
+        let status = reverse_dir(dir.path(), ExistingFiles::Keep, &Config::default())?;
 
         assert!(matches!(status, ExitStatus::Success));
         assert!(!dir.path().join("src/empty/__init__.by").exists());
@@ -13692,7 +13937,7 @@ mod tests {
             std::fs::write(path, "x = 1\n")?;
         }
 
-        let status = reverse_dir(dir.path(), &Config::default())?;
+        let status = reverse_dir(dir.path(), ExistingFiles::Keep, &Config::default())?;
 
         assert!(matches!(status, ExitStatus::Success));
         let configuration: toml::Table = std::fs::read_to_string(&pyproject)?.parse()?;
@@ -13719,7 +13964,7 @@ mod tests {
         std::fs::write(package.join("__init__.pyi"), "")?;
         std::fs::write(package.join("a.py"), "x = 1\n")?;
 
-        let status = reverse_dir(dir.path(), &Config::default())?;
+        let status = reverse_dir(dir.path(), ExistingFiles::Keep, &Config::default())?;
 
         assert!(matches!(status, ExitStatus::Success));
         assert!(package.join("__init__.byi").is_file());
