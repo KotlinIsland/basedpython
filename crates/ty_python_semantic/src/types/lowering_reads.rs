@@ -58,7 +58,7 @@ impl<'ast> Visitor<'ast> for Spellings<'_, '_> {
                 let Some(annotation) = parameter.annotation() else {
                     continue;
                 };
-                if let Some(union) = self.model.erased_union(annotation) {
+                if let Some(union) = self.model.erased_union(function, annotation) {
                     self.read(&union.origin);
                     for arm in &union.arms {
                         self.read(arm);

@@ -2,18 +2,20 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprName, Stmt, UnaryOp};
+use ruff_python_ast::{Expr, ExprAttribute, ExprCall, ExprName, PythonVersion, Stmt, UnaryOp};
 use ruff_python_trivia::{SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
+use super::callee_wrap::CalleeWrap;
+use crate::runtime::Helper;
 use crate::transforms::ast_driver::{Fragment, PassContext, TypeAwarePass};
 use crate::transforms::extension::{
     backing_function_edit, extension_call_fragments, is_method, lone_generator_edit,
-    member_reference_fragments,
+    member_reference_fragments, reaches_extension_method,
 };
 use crate::transforms::operand::Operand;
 use crate::transforms::repeated_underscore::WrittenNames;
-use crate::transforms::source_util::temporary_name;
+use crate::transforms::source_util::{parenthesized_end, temporary_name};
 use crate::transforms::walrus_scope::WalrusRegions;
 use crate::type_info::TypeInfo;
 use ty_python_semantic::ExtensionAttributeInfo;
@@ -27,6 +29,7 @@ pub(crate) struct NoneChain<'src> {
     types: &'src dyn TypeInfo,
     regions: &'src WalrusRegions,
     written: WrittenNames<'src>,
+    min_version: PythonVersion,
     /// the name the `functools` module is imported under
     functools: String,
     template_edits: Vec<(TextRange, Vec<Fragment>)>,
@@ -35,8 +38,8 @@ pub(crate) struct NoneChain<'src> {
     imports: BTreeSet<String>,
     /// whether an extension member reference needs `functools.partial`
     needs_functools: bool,
-    /// whether an expansion wrote a `?!`'s `_force_unwrap`
-    forces: bool,
+    /// the runtime helpers the expansions read
+    helpers: BTreeSet<Helper>,
 }
 
 /// How many temporaries a single expansion may need before it starts reusing
@@ -188,7 +191,8 @@ impl NoneChain<'_> {
     /// once and stops at the first `None` the same way
     ///
     /// an extension member the chain reads, which the extension pass leaves to it, is written
-    /// as its backing function applied to the receiver the chain has there
+    /// as its backing function applied to the receiver the chain has there, and a callee is
+    /// written with its [`CalleeWrap`] around it
     fn build_expansion(
         &mut self,
         chain: &Chain<'_>,
@@ -286,6 +290,23 @@ impl NoneChain<'_> {
         }
         while let Some((layer, rest)) = layers.split_first() {
             layers = rest;
+            if let Expr::Call(call) = layer
+                && let Some(wrap) = CalleeWrap::of(call, self.types, self.written, self.min_version)
+            {
+                let callee_end =
+                    parenthesized_end(self.source, &call.func, call.arguments.range().start());
+                push_source(&mut value, written, callee_end);
+                let around_callee = left_parentheses(
+                    self.source,
+                    TextRange::new(call.range().start(), head.range().start()),
+                );
+                open_groups(&mut value, around_callee - opened);
+                opened = around_callee;
+                self.helpers.extend(&wrap.helpers);
+                value = wrap.around(value);
+                written = callee_end;
+                continue;
+            }
             let Expr::Attribute(attribute) = layer else {
                 continue;
             };
@@ -327,7 +348,7 @@ impl NoneChain<'_> {
     fn apply(&mut self, step: Step<'_>, mut receiver: Vec<Fragment>) -> Vec<Fragment> {
         match step {
             Step::Force { opens_wrapper } => {
-                self.forces = true;
+                self.helpers.insert(crate::runtime::FORCE_UNWRAP);
                 let mut forced = vec![Fragment::Lit("_force_unwrap(".to_owned())];
                 forced.append(&mut receiver);
                 forced.push(Fragment::Lit(
@@ -481,13 +502,24 @@ fn chain_head<'a>(expr: &'a Expr, types: &dyn TypeInfo) -> Option<(&'a Expr, Cha
     }
 }
 
+/// whether [`NoneChain`] writes what goes around `callee`, a link of an optional chain. an
+/// extension method's callee passes through the expansion as source, so the lowering that wraps
+/// it does so with an edit of its own
+pub(crate) fn chain_writes_callee(callee: &Expr, types: &dyn TypeInfo) -> bool {
+    chain_head(callee, types).is_some() && !reaches_extension_method(types, callee)
+}
+
 pub(crate) struct NoneChainPass<'src> {
     source: &'src str,
+    min_version: PythonVersion,
 }
 
 impl<'src> NoneChainPass<'src> {
-    pub(crate) fn new(source: &'src str) -> Self {
-        Self { source }
+    pub(crate) fn new(source: &'src str, min_version: PythonVersion) -> Self {
+        Self {
+            source,
+            min_version,
+        }
     }
 }
 
@@ -503,19 +535,18 @@ impl TypeAwarePass for NoneChainPass<'_> {
             types,
             regions: &ctx.walrus_regions,
             written,
+            min_version: self.min_version,
             functools: written.imported_module("functools"),
             template_edits: Vec::new(),
             errors: Vec::new(),
             imports: BTreeSet::new(),
             needs_functools: false,
-            forces: false,
+            helpers: BTreeSet::new(),
         };
         for stmt in stmts {
             inner.visit_stmt(stmt);
         }
-        if inner.forces {
-            ctx.runtime.insert(crate::runtime::FORCE_UNWRAP);
-        }
+        ctx.runtime.extend(inner.helpers);
         if inner.needs_functools {
             ctx.required_imports
                 .push(written.import_module("functools"));

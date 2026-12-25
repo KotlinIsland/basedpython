@@ -380,6 +380,22 @@ def caller() raises ValueError:
     g(ValueError(), True)
 ```
 
+## a call that may run one of several functions raises what each of them does
+
+Each function's type parameter is solved by itself:
+
+```by
+def fail[E: Exception](error: type[E]) -> int raises E:
+    raise error()
+
+def fail_twice[E: Exception](error: type[E]) -> int raises E | OSError:
+    raise error()
+
+def either(first: bool) raises ValueError:
+    # error: [undeclared-raise] "`either` can raise `OSError`, which its `raises` clause does not include"
+    (fail if first else fail_twice)(ValueError)
+```
+
 ## a closure names its enclosing function's type parameter
 
 A function nested in a generic one can raise a value of the enclosing function's type parameter.

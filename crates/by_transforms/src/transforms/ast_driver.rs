@@ -2255,7 +2255,7 @@ pub(crate) fn run_against_source<'a>(
     let flexible_keyword_pass = flexible_keyword::FlexibleKeywordPass;
     let some_ctor_pass = some_ctor::SomeCtorPass::new();
     let propagate_pass = propagate::PropagatePass::new(source_ref, written);
-    let none_chain_pass = none_chain::NoneChainPass::new(source_ref);
+    let none_chain_pass = none_chain::NoneChainPass::new(source_ref, config.min_version);
     let optional_type_pass =
         optional_type::OptionalTypePass::new(source_ref, written, config.min_version);
     let runtime_union_pass =

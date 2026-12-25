@@ -20,11 +20,12 @@
 use itertools::Either;
 
 use super::{
-    Binding, Bindings, BindingsElement, CallableBinding, CallableItem, CheckTypesMode,
-    ItemCombination, generic_context_has_parameter_pack,
+    Binding, BindingError, Bindings, BindingsElement, CallableBinding, CallableItem,
+    CheckTypesMode, ItemCombination, generic_context_has_parameter_pack,
 };
 use crate::Db;
 use crate::types::ProgramEnvironment;
+use crate::types::call::CallErrorKind;
 use crate::types::call::arguments::{CallArguments, DistributesOver, PickedAlternatives};
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::function::FunctionType;
@@ -119,6 +120,30 @@ impl<'db> BindingsElement<'db> {
 }
 
 impl<'db> DistributedCall<'db> {
+    /// whether the call binds for each alternative
+    pub(super) fn as_result(&self, db: &'db dyn Db) -> Result<(), CallErrorKind> {
+        self.cases
+            .iter()
+            .try_for_each(|case| case.element.as_result(db))
+    }
+
+    /// drop `errors` from each signature the call reaches for each alternative
+    pub(super) fn drop_errors(&mut self, errors: &[BindingError<'db>]) {
+        let mut elements = Vec::from_iter(self.cases.iter_mut().map(|case| &mut case.element));
+        while let Some(element) = elements.pop() {
+            for item in element.items_mut() {
+                for signature in &mut item.callable_mut().overloads {
+                    signature.errors.retain(|error| !errors.contains(error));
+                }
+                if let Some(constructor) = item.as_constructor_mut()
+                    && let Some(downstream) = constructor.downstream_constructor_mut()
+                {
+                    elements.extend(&mut downstream.elements);
+                }
+            }
+        }
+    }
+
     /// the union of what the call returns for each alternative
     pub(super) fn return_type(&self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
         UnionType::from_elements(
@@ -339,7 +364,33 @@ impl<'db> BindingsElement<'db> {
         call_expression_tcx: TypeContext<'db>,
         dataclass_field_specifiers: &[Type<'db>],
     ) {
-        let direct_succeeds = self.as_result(db).is_ok();
+        // an error about an argument that is not split is the same for each alternative. it is
+        // reported once, or made good by a conversion, whichever way the call is solved
+        let takes_part = |index: &usize| {
+            let [item] = template.items.as_slice() else {
+                return true;
+            };
+            called_signatures(item).iter().any(|(callable, signature)| {
+                signature
+                    .matched_argument_for_call_argument(callable, *index)
+                    .is_some_and(|matched| {
+                        matched.parameters.iter().any(|parameter| {
+                            let parameters = signature.signature.parameters();
+                            mentions_typevar(db, env, parameters[parameter.index].annotated_type())
+                        })
+                    })
+            })
+        };
+        let split = Vec::from_iter(
+            call_arguments
+                .split(db, env, template.distributes_over())
+                .filter(takes_part),
+        );
+        let direct_errors = self
+            .errors_beside(db, &split)
+            .map(|errors| Vec::from_iter(errors.into_iter().cloned()));
+        let direct_succeeds = direct_errors.is_some();
+        let mut shared_errors = direct_errors;
         let direct_solved = match template.items.as_slice() {
             [_] => self.solved_typevars(db, env),
             // an element that accepts the whole argument answers for every alternative
@@ -380,23 +431,7 @@ impl<'db> BindingsElement<'db> {
         let limit = MAX_DISTRIBUTED_CASES / callees.max(1);
         let Some(alternatives) =
             call_arguments.distributed(db, env, template.distributes_over(), limit, |index| {
-                let [item] = template.items.as_slice() else {
-                    return true;
-                };
-                called_signatures(item).iter().any(|(callable, signature)| {
-                    signature
-                        .matched_argument_for_call_argument(callable, index)
-                        .is_some_and(|matched| {
-                            matched.parameters.iter().any(|parameter| {
-                                let parameters = signature.signature.parameters();
-                                mentions_typevar(
-                                    db,
-                                    env,
-                                    parameters[parameter.index].annotated_type(),
-                                )
-                            })
-                        })
-                })
+                split.contains(&index)
             })
         else {
             return;
@@ -418,8 +453,13 @@ impl<'db> BindingsElement<'db> {
                 dataclass_field_specifiers,
                 CheckTypesMode::Finalize,
             );
-            if case.as_result(db).is_err() {
+            let Some(errors) = case.errors_beside(db, &split) else {
                 return;
+            };
+            match &shared_errors {
+                Some(shared) if !shared.iter().eq(errors.iter().copied()) => return,
+                Some(_) => {}
+                None => shared_errors = Some(errors.into_iter().cloned().collect()),
             }
             cases.push(DistributedCase {
                 arguments: alternatives.clone(),
@@ -466,6 +506,49 @@ impl<'db> BindingsElement<'db> {
             self.items.clone_from(&first.element.items);
         }
         self.distributed = Some(Box::new(distributed));
+    }
+
+    /// the errors of a call that fails for no reason but arguments that are not in `split`, which
+    /// are none where it succeeds, and `None` where it fails for another reason
+    fn errors_beside(&self, db: &'db dyn Db, split: &[usize]) -> Option<Vec<&BindingError<'db>>> {
+        if self.as_result(db).is_ok() {
+            return Some(Vec::new());
+        }
+        let [item] = self.items.as_slice() else {
+            return None;
+        };
+        let mut errors = Vec::new();
+        let is_beside = |error: &BindingError<'db>| {
+            matches!(
+                error,
+                BindingError::InvalidArgumentType {
+                    argument_index: Some(index),
+                    last_argument_index: None,
+                    ..
+                } if !split.contains(index)
+            )
+        };
+        let mut items = vec![item];
+        while let Some(item) = items.pop() {
+            let callable = item.callable();
+            let [signature] = callable.overloads() else {
+                return None;
+            };
+            if callable.dunder_call_is_possibly_unbound
+                || !callable.applications_not_evaluated(|_| true).is_empty()
+                || !signature.errors.iter().all(is_beside)
+            {
+                return None;
+            }
+            errors.extend(&signature.errors);
+            if let Some(downstream) = item
+                .as_constructor()
+                .and_then(|constructor| constructor.downstream_constructor())
+            {
+                items.extend(downstream.iter_callable_items());
+            }
+        }
+        Some(errors)
     }
 
     /// whether the results for the alternatives of an argument can be narrower than the result
@@ -540,7 +623,7 @@ impl<'db> BindingsElement<'db> {
                         .is_some_and(|class| class.inherits_reification(db))
                         || is_lowered && records_type_arguments(db, env, class)
                 }),
-            CallableItem::Regular(callable) => match callable.callable_type {
+            CallableItem::Regular(callable) => match callable.signature_type {
                 Type::FunctionLiteral(function) => takes_type_arguments(function),
                 Type::BoundMethod(method) => method.function(db).is_some_and(takes_type_arguments),
                 _ => false,

@@ -17,8 +17,8 @@ pub(super) use bind::{
     ArgumentParameter, Binding, Bindings, CallDiagnosticOverride, CallableBinding, MatchedArgument,
 };
 pub(crate) use bind::{
-    DistributedSolution, SolvedCallee, SolvedRow, are_specializations_of_one,
-    specializations_of_one, specialized_class,
+    CalledFunction, CalleeSolutions, DistributedSolution, SolvedCallee, SolvedRow,
+    are_specializations_of_one, specializations_of_one, specialized_class,
 };
 
 /// The return type and deprecations retained from operator resolution.

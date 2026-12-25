@@ -8,6 +8,7 @@
 //! have a `target` field, which is the name of the module the message appears in — in this case,
 //! `ty_python_semantic::types::call::bind`.
 
+mod callees;
 mod constructor;
 mod distribute;
 mod property;
@@ -27,6 +28,7 @@ use smallvec::{SmallVec, smallvec, smallvec_inline};
 
 use ty_python_core::scope::ScopeId;
 
+pub(crate) use self::callees::{CalledFunction, CalleeSolutions};
 use self::constructor::{ConstructorBinding, ConstructorContext};
 use self::distribute::DistributedCall;
 pub(crate) use self::distribute::{
@@ -55,6 +57,7 @@ use crate::types::context_params::{
     ContextDisagreement, ContextResolution, overload_fillable_context_parameters,
     resolve_context_argument,
 };
+use crate::types::conversions;
 use crate::types::cyclic::PairVisitor;
 use crate::types::dedicated::pydantic::{self, ConfigBoolean};
 use crate::types::dedicated::{attrs, django};
@@ -144,18 +147,6 @@ struct CallDiagnosticContext<'context, 'overrides, 'db, 'ast> {
     context: &'context InferContext<'db, 'ast>,
     overrides: Option<&'context CallDiagnosticOverride<'overrides>>,
     argument_index_offset: usize,
-    /// basedpython: the conversions that can make up for an argument the callee rejects, for a
-    /// call the transpiler converts the arguments of.
-    conversions: Option<&'context ArgumentConversions<'db>>,
-}
-
-/// basedpython: what the arguments of a call can be converted to.
-struct ArgumentConversions<'db> {
-    /// See [`Bindings::conversion_targets`].
-    targets: Vec<Option<Type<'db>>>,
-    /// The arguments whose conversion was accepted. An argument is converted once, however many
-    /// of the callables that have to accept it reject it as written.
-    accepted: RefCell<FxHashSet<usize>>,
 }
 
 impl<'db> CallDiagnosticContext<'_, '_, 'db, '_> {
@@ -744,8 +735,8 @@ impl<'db> BindingsElement<'db> {
     /// For intersections, if any binding succeeds, the element succeeds.
     /// When all bindings fail, returns the error from the highest-priority binding.
     fn as_result(&self, db: &'db dyn Db) -> Result<(), CallErrorKind> {
-        if self.distributed.is_some() {
-            return Ok(());
+        if let Some(distributed) = &self.distributed {
+            return distributed.as_result(db);
         }
 
         // If any binding succeeds, the element succeeds
@@ -2560,6 +2551,71 @@ impl<'db> Bindings<'db> {
             })
     }
 
+    /// basedpython: drop the error of each argument that a conversion makes acceptable, so that the
+    /// call binds as one whose arguments all fit. An implementation's conformance, a `__from__` or
+    /// an `__of__` of the parameter's type, or an `__into__` of the argument's own does. None of
+    /// them is a subtype relation, so only the positions that ask this question accept it (see the
+    /// `conversions` module), and the transpiler emits the conversion the checker resolved.
+    ///
+    /// This accepts only what the transpiler can wrap, as accepting more would emit python that
+    /// type-checks and never converts. That is an argument whose whole expression is addressable at
+    /// the call, where the callee has one type to convert it to: the transpiler reads
+    /// [`Self::conversion_targets`] too, which has none for an overloaded callee.
+    pub(crate) fn accept_conversions(
+        &mut self,
+        context: &InferContext<'db, '_>,
+        node: ast::AnyNodeRef,
+    ) {
+        let db = context.db();
+        if !context.file().source_type(db).is_basedpython() {
+            return;
+        }
+        let Some(call) = node.as_expr_call() else {
+            return;
+        };
+        let Some(targets) =
+            self.conversion_targets(db, context.program_environment(), call.arguments.len())
+        else {
+            return;
+        };
+        self.accept_conversions_to(context, node, &targets, &mut FxHashSet::default());
+    }
+
+    /// See [`Self::accept_conversions`]. This returns the errors it dropped. `converted` is the
+    /// arguments whose conversion was accepted already: an argument is converted once, however many
+    /// of the callables that have to accept it reject it as written.
+    fn accept_conversions_to(
+        &mut self,
+        context: &InferContext<'db, '_>,
+        node: ast::AnyNodeRef,
+        targets: &[Option<Type<'db>>],
+        converted: &mut FxHashSet<usize>,
+    ) -> Vec<BindingError<'db>> {
+        let mut dropped = Vec::new();
+        for element in &mut self.elements {
+            let mut accepted = Vec::new();
+            for callable in element.callables_mut() {
+                for signature in &mut callable.overloads {
+                    accepted.extend(signature.errors.extract_if(.., |error| {
+                        error.accept_by_conversion(context, node, targets, converted)
+                    }));
+                }
+            }
+            for constructor in element.iter_constructor_items_mut() {
+                if let Some(downstream) = constructor.downstream_constructor_mut() {
+                    accepted.extend(
+                        downstream.accept_conversions_to(context, node, targets, converted),
+                    );
+                }
+            }
+            if let Some(distributed) = &mut element.distributed {
+                distributed.drop_errors(&accepted);
+            }
+            dropped.append(&mut accepted);
+        }
+        dropped
+    }
+
     /// Report diagnostics for all of the errors that occurred when trying to match actual
     /// arguments to formal parameters. If the callable is a union, or has multiple overloads, we
     /// report a single diagnostic if we couldn't match any union element or overload.
@@ -2568,23 +2624,11 @@ impl<'db> Bindings<'db> {
         context: &InferContext<'db, '_>,
         node: ast::AnyNodeRef,
     ) {
-        let db = context.db();
-        let conversions = node
-            .as_expr_call()
-            .filter(|_| context.file().source_type(db).is_basedpython())
-            .and_then(|call| {
-                self.conversion_targets(db, context.program_environment(), call.arguments.len())
-            })
-            .map(|targets| ArgumentConversions {
-                targets,
-                accepted: RefCell::default(),
-            });
         self.report_diagnostics_impl(
             &CallDiagnosticContext {
                 context,
                 overrides: None,
                 argument_index_offset: 0,
-                conversions: conversions.as_ref(),
             },
             node,
         );
@@ -2601,7 +2645,6 @@ impl<'db> Bindings<'db> {
                 context,
                 overrides: Some(overrides),
                 argument_index_offset: 0,
-                conversions: None,
             },
             node,
         );
@@ -8666,7 +8709,7 @@ impl<'a, 'db> CallInference<'a, 'db> {
                             matched_parameter,
                             argument_type,
                         );
-                        let solving_type = crate::types::conversions::solving_type(
+                        let solving_type = conversions::solving_type(
                             db,
                             env,
                             call_file,
@@ -14581,38 +14624,6 @@ impl<'db> BindingError<'db> {
                     range = range.cover(context.get_range(node, Some(*last)));
                 }
 
-                // basedpython: a call argument is a conversion site — an in-scope
-                // a conformance, a `__from__` / `__of__` on the parameter
-                // type or an `__into__` on the argument's own type makes it
-                // acceptable, and the transpiler emits the conversion the checker
-                // resolved. None of them is a subtype relation, so only the positions
-                // that ask this question accept it (see the `conversions` module)
-                //
-                // accept only what the transpiler can actually wrap: a callee with one type to
-                // convert the argument to (see `Bindings::conversion_targets`, which it reads
-                // too, and which declines for an overloaded callee) and an argument whose
-                // whole expression is addressable at the call site. accepting more
-                // here would emit python that type-checks and never converts
-                if let Some(conversions) = context.conversions
-                    && let Some(argument_index) = argument_index
-                    && let Some(Some(conversion_target)) = conversions.targets.get(*argument_index)
-                    && Self::argument_is_wrappable(node, Some(*argument_index))
-                    && let Some(repair) = crate::types::conversions::repair_conversion(
-                        context.db(),
-                        env,
-                        context.file(),
-                        *provided_ty,
-                        *conversion_target,
-                        Self::get_argument_node(node, Some(*argument_index))
-                            .map(ArgOrKeyword::value),
-                    )
-                {
-                    if conversions.accepted.borrow_mut().insert(*argument_index) {
-                        crate::types::conversions::accept_conversion(context, range, &repair);
-                    }
-                    return;
-                }
-
                 // basedpython: what only some of the values get wrong fails where the `type def` whose
                 // body this is in is applied
                 if context.fails_where_applied()
@@ -15412,7 +15423,6 @@ impl<'db> BindingError<'db> {
                     context: context.context,
                     overrides: context.overrides,
                     argument_index_offset: error.argument_index_offset,
-                    conversions: None,
                 };
                 error.bindings.report_diagnostics_impl(&context, node);
             }
@@ -15508,6 +15518,51 @@ impl<'db> BindingError<'db> {
                 .unwrap_or(node),
             (None, _) => node,
         }
+    }
+
+    /// basedpython: accept the argument this is the error of, if a conversion to its type in
+    /// `targets` makes it fit, and answer whether one does. The first time an argument is accepted,
+    /// this adds it to `converted`, records the extensions the conversion uses, and reports it if
+    /// several conversions fit.
+    fn accept_by_conversion(
+        &self,
+        context: &InferContext<'db, '_>,
+        node: ast::AnyNodeRef,
+        targets: &[Option<Type<'db>>],
+        converted: &mut FxHashSet<usize>,
+    ) -> bool {
+        let Self::InvalidArgumentType {
+            argument_index: Some(argument_index),
+            provided_ty,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let Some(Some(target)) = targets.get(*argument_index) else {
+            return false;
+        };
+        if !Self::argument_is_wrappable(node, Some(*argument_index)) {
+            return false;
+        }
+        let Some(repair) = conversions::repair_conversion(
+            context.db(),
+            context.program_environment(),
+            context.file(),
+            *provided_ty,
+            *target,
+            Self::get_argument_node(node, Some(*argument_index)).map(ArgOrKeyword::value),
+        ) else {
+            return false;
+        };
+        if converted.insert(*argument_index) {
+            conversions::accept_conversion(
+                context,
+                Self::get_node(node, Some(*argument_index)),
+                &repair,
+            );
+        }
+        true
     }
 
     /// basedpython: can the argument at `argument_index` be wrapped in a witness

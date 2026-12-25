@@ -26,10 +26,13 @@ use ruff_text_size::{Ranged, TextRange};
 use ty_python_semantic::{AlternativeTest, DistributedCallee, DistributedRow, python_str_literal};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::callee_wrap::CalleeWrap;
 use super::extension::passes_receiver_first;
+use super::none_chain::chain_writes_callee;
 use super::parametric_is::{PredicateNeeds, PredicateRuntime, ProbeStrictness, fragments_for_plan};
 use super::repeated_underscore::WrittenNames;
 use crate::functions::FunctionRecord;
+use crate::runtime::Helper;
 use crate::type_info::TypeInfo;
 
 /// the parameters of the lambda that picks a row. a test reads only these and names of types
@@ -60,20 +63,10 @@ impl TypeAwarePass for DistributedCallPass<'_> {
             min_version: self.min_version,
             edits: Vec::new(),
             deletions: Vec::new(),
-            runtimes: BTreeSet::new(),
-            dispatches: false,
-            specializes: false,
+            helpers: BTreeSet::new(),
         };
         distributed.visit_body(stmts);
-        if distributed.dispatches {
-            ctx.runtime.insert(crate::runtime::OVERLOADED);
-        }
-        if distributed.specializes {
-            ctx.runtime.insert(crate::runtime::SPECIALIZED);
-        }
-        for runtime in distributed.runtimes {
-            ctx.runtime.extend(runtime.helpers().iter().copied());
-        }
+        ctx.runtime.extend(distributed.helpers);
         ctx.template_edits.extend(distributed.edits);
         ctx.text_edits.extend(distributed.deletions);
     }
@@ -85,9 +78,7 @@ struct DistributedCalls<'a> {
     min_version: PythonVersion,
     edits: Vec<(TextRange, Vec<Fragment>)>,
     deletions: Vec<(TextRange, String)>,
-    runtimes: BTreeSet<PredicateRuntime>,
-    dispatches: bool,
-    specializes: bool,
+    helpers: BTreeSet<Helper>,
 }
 
 /// the specializations a callee written `A[int] & A[str]` names
@@ -124,9 +115,10 @@ impl DistributedCalls<'_> {
             }
             return;
         }
-        self.dispatches = true;
 
-        let mut frags = vec![Fragment::Lit("_by_overloaded(".to_owned())];
+        let wrap = dispatch(call, rows, self.types, self.written);
+        self.helpers.extend(&wrap.helpers);
+        let mut frags = Vec::new();
         if explicit {
             frags.push(Fragment::Lit("(".to_owned()));
             for (index, operand) in operands.iter().enumerate() {
@@ -139,83 +131,109 @@ impl DistributedCalls<'_> {
         } else {
             frags.push(Fragment::argument(&call.func));
         }
-        frags.push(Fragment::Lit(", ".to_owned()));
-        frags.push(Fragment::Function(
-            "lambda".to_owned(),
-            FunctionRecord::Helper,
-        ));
-        frags.push(Fragment::Lit(format!(" {CALLEE}, ")));
-        if passes_receiver_first(self.types, &call.func) {
-            frags.push(Fragment::Lit(format!("{RECEIVER}, ")));
-        }
-        for index in 0..call.arguments.args.len() {
-            frags.push(Fragment::Lit(format!("_by_{index}, ")));
-        }
-        frags.push(Fragment::Lit(format!("/, **{KEYWORDS}: ")));
-        for row in rows {
-            match row.callee {
-                DistributedCallee::Operand(index) => {
-                    frags.push(Fragment::Lit(format!("{CALLEE}[{index}]")));
-                }
-                // every type argument is the default, which the callee supplies
-                DistributedCallee::Specialized(None) => {
+        self.edits.push((call.func.range(), wrap.around(frags)));
+    }
+}
+
+/// what is written around the callee of `call` where it is solved once for each alternative of an
+/// argument
+pub(super) fn callee_wrap(
+    call: &ExprCall,
+    types: &dyn TypeInfo,
+    written: WrittenNames<'_>,
+    min_version: PythonVersion,
+) -> Option<CalleeWrap> {
+    let rows = types.distributed_call(call, min_version)?;
+    Some(dispatch(call, rows, types, written))
+}
+
+/// the call of `_by_overloaded` that picks one of `rows` by the arguments of `call`
+fn dispatch(
+    call: &ExprCall,
+    rows: Vec<DistributedRow>,
+    types: &dyn TypeInfo,
+    written: WrittenNames<'_>,
+) -> CalleeWrap {
+    let mut helpers = BTreeSet::from([crate::runtime::OVERLOADED]);
+    let mut frags = vec![
+        Fragment::Lit(", ".to_owned()),
+        Fragment::Function("lambda".to_owned(), FunctionRecord::Helper),
+    ];
+    frags.push(Fragment::Lit(format!(" {CALLEE}, ")));
+    if passes_receiver_first(types, &call.func) {
+        frags.push(Fragment::Lit(format!("{RECEIVER}, ")));
+    }
+    for index in 0..call.arguments.args.len() {
+        frags.push(Fragment::Lit(format!("_by_{index}, ")));
+    }
+    frags.push(Fragment::Lit(format!("/, **{KEYWORDS}: ")));
+    for row in rows {
+        match row.callee {
+            DistributedCallee::Operand(index) => {
+                frags.push(Fragment::Lit(format!("{CALLEE}[{index}]")));
+            }
+            // every type argument is the default, which the callee supplies
+            DistributedCallee::Specialized(None) => {
+                frags.push(Fragment::Lit(CALLEE.to_owned()));
+            }
+            DistributedCallee::Specialized(Some(specialization)) => {
+                let suffix = written.spelled(&specialization.suffix);
+                if specialization.through_helper {
+                    helpers.insert(crate::runtime::SPECIALIZED);
+                    frags.push(Fragment::Lit(format!("_by_specialized({CALLEE}")));
+                } else {
                     frags.push(Fragment::Lit(CALLEE.to_owned()));
                 }
-                DistributedCallee::Specialized(Some(specialization)) => {
-                    let suffix = self.written.spelled(&specialization.suffix);
-                    if specialization.through_helper {
-                        self.specializes = true;
-                        frags.push(Fragment::Lit(format!("_by_specialized({CALLEE}")));
-                    } else {
-                        frags.push(Fragment::Lit(CALLEE.to_owned()));
-                    }
-                    frags.push(Fragment::Code(suffix));
-                }
+                frags.push(Fragment::Code(suffix));
             }
-            frags.push(Fragment::Lit(" if ".to_owned()));
-            for (index, (argument, test)) in row.tests.into_iter().enumerate() {
-                if index > 0 {
-                    frags.push(Fragment::Lit(" and ".to_owned()));
-                }
-                let plan = match test {
-                    AlternativeTest::Value(plan) => plan,
-                    AlternativeTest::TypeArgument {
-                        parameter,
-                        argument,
-                    } => {
-                        frags.push(Fragment::Lit(format!("{parameter} == ")));
-                        frags.push(Fragment::Code(self.written.spelled(&argument)));
-                        continue;
-                    }
-                };
-                let value = match argument.checked_sub(call.arguments.args.len()) {
-                    None => format!("_by_{argument}"),
-                    Some(keyword) => {
-                        let name = call
-                            .arguments
-                            .keywords
-                            .get(keyword)
-                            .and_then(|keyword| keyword.arg.as_ref())
-                            .map_or("", |name| name.as_str());
-                        format!("{KEYWORDS}[{}]", python_str_literal(name))
-                    }
-                };
-                let mut needs = PredicateNeeds::default();
-                frags.extend(fragments_for_plan(
-                    self.types,
-                    self.written,
-                    plan,
-                    &|_| Fragment::Code(value.clone()),
-                    &call.func,
-                    ProbeStrictness::Strict,
-                    &mut needs,
-                ));
-                self.runtimes.extend(PredicateRuntime::used(&needs));
-            }
-            frags.push(Fragment::Lit(" else ".to_owned()));
         }
-        frags.push(Fragment::Lit("None)".to_owned()));
-        self.edits.push((call.func.range(), frags));
+        frags.push(Fragment::Lit(" if ".to_owned()));
+        for (index, (argument, test)) in row.tests.into_iter().enumerate() {
+            if index > 0 {
+                frags.push(Fragment::Lit(" and ".to_owned()));
+            }
+            let plan = match test {
+                AlternativeTest::Value(plan) => plan,
+                AlternativeTest::TypeArgument {
+                    parameter,
+                    argument,
+                } => {
+                    frags.push(Fragment::Lit(format!("{parameter} == ")));
+                    frags.push(Fragment::Code(written.spelled(&argument)));
+                    continue;
+                }
+            };
+            let value = match argument.checked_sub(call.arguments.args.len()) {
+                None => format!("_by_{argument}"),
+                Some(keyword) => {
+                    let name = call
+                        .arguments
+                        .keywords
+                        .get(keyword)
+                        .and_then(|keyword| keyword.arg.as_ref())
+                        .map_or("", |name| name.as_str());
+                    format!("{KEYWORDS}[{}]", python_str_literal(name))
+                }
+            };
+            let mut needs = PredicateNeeds::default();
+            frags.extend(fragments_for_plan(
+                types,
+                written,
+                plan,
+                &|_| Fragment::Code(value.clone()),
+                &call.func,
+                ProbeStrictness::Strict,
+                &mut needs,
+            ));
+            helpers.extend(PredicateRuntime::used(&needs).flat_map(PredicateRuntime::helpers));
+        }
+        frags.push(Fragment::Lit(" else ".to_owned()));
+    }
+    frags.push(Fragment::Lit("None)".to_owned()));
+    CalleeWrap {
+        before: "_by_overloaded(".to_owned(),
+        after: frags,
+        helpers,
     }
 }
 
@@ -224,6 +242,7 @@ impl<'ast> Visitor<'ast> for DistributedCalls<'_> {
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
         if let Expr::Call(call) = expr
+            && !chain_writes_callee(&call.func, self.types)
             && let Some(rows) = self.types.distributed_call(call, self.min_version)
         {
             self.lower(call, rows);

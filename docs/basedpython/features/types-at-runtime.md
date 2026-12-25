@@ -300,6 +300,9 @@ the test is an `erased-type-check` error when:
     `dict[str, int] | dict[bool, str]`
 - the union has another member, as in `list[int] | list[str] | None`
 - the collections are different, as in `list[int] | set[int]`. test against `list` instead
+- python calls the function itself, as it does an `__init__` or an `__add__`
+- the function is a `classmethod`, a setter of a `property`, or the implementation of an overloaded
+    function, or a decorator such as `cache` replaces it
 
 when the type of the called function is not known, the type argument is not passed, and the test
 raises:
@@ -451,6 +454,40 @@ class K: ...
 def shadowed(v: K):
     K = 5
     g(v)  # error: `K` is another variable here
+```
+
+when the call may run one of several functions, each is passed the same type arguments. it is an
+error when they are solved differently:
+
+```by
+class Left:
+    def kind[T](self, data: list[T]) -> object:
+        return T
+
+class Right:
+    def kind[T](self, data: list[T]) -> object:
+        return T
+
+class Whole:
+    def kind[T](self, data: T) -> object:
+        return T
+
+def f(side: Left | Right):
+    side.kind([1])  # ok
+
+def g(side: Left | Whole):
+    side.kind([1])  # error: `T` is `int` for one and `list[int]` for the other
+```
+
+a function that has reified type parameters, or an instance whose `__call__` does, is not a plain
+callable, which is called without type arguments:
+
+```by
+def kind[T](data: list[T]) -> object:
+    return T
+
+a: (list[int]) -> object = kind  # error: invalid-assignment
+b: (list[int]) -> object = kind[int]  # ok
 ```
 
 when the argument is a union and the type parameter is part of the return type, the type argument is

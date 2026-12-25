@@ -1127,6 +1127,85 @@ print(outer(list[int]()))  # ints
 print(outer(list[str]()))  # strs
 ```
 
+## an erased union of a method answers from the call site
+
+A method's call carries the specialization as a function's does:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```by
+class Reader:
+    def read(self, data: list[int] | list[str]) -> str:
+        if data is list[int]:
+            return "ints"
+        return "strs"
+
+    static def made(data: list[int] | list[str]) -> str:
+        if data is list[int]:
+            return "ints"
+        return "strs"
+
+assert Reader().read([1]) == "ints"
+assert Reader().read(["a"]) == "strs"
+assert Reader.made([1]) == "ints"
+assert Reader.made(["a"]) == "strs"
+```
+
+## an erased union no call can answer for
+
+Python makes the call of an operator's method or a constructor itself, and a `classmethod` or a
+`property` hides the function it calls. None of them can be told which arm it was given, so the test
+is a test of a `list` alone, and is rejected:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```by
+class Reader:
+    init(data: list[int] | list[str]):
+        # error: [erased-type-check]
+        self.ints = data is list[int]
+
+    def __add__(self, data: list[int] | list[str]) -> bool:
+        # error: [erased-type-check]
+        return data is list[int]
+
+    class def read(cls, data: list[int] | list[str]) -> bool:
+        # error: [erased-type-check]
+        return data is list[int]
+
+    @property
+    def source(self) -> object:
+        return None
+
+    @source.setter
+    def source(self, data: list[int] | list[str]):
+        # error: [erased-type-check]
+        print(data is list[int])
+```
+
+The implementation of an overloaded function is called through its overloads, which don't say which
+arm either:
+
+```by
+from typing import overload
+
+@overload
+def kind(data: list[int]) -> int: ...
+@overload
+def kind(data: list[str]) -> str: ...
+def kind(data: list[int] | list[str]) -> int | str:
+    # error: [erased-type-check]
+    if data is list[int]:
+        return 1
+    return "a"
+```
+
 ## an erased union is answered where the parameter's binding is read
 
 The cell describes the argument the call passed, so a test reads it wherever the parameter still

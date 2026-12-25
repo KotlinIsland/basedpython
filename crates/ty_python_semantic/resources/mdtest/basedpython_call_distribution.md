@@ -123,6 +123,28 @@ def n(y: int | bytes):
     constrained(y)  # error: [invalid-argument-type]
 ```
 
+## a result that can only be worked out for each alternative
+
+a `type def` whose body fails for the union gives the call no result, so the call is solved for each
+alternative instead.
+
+```by
+type def Encoded[X] -> object:
+    if X <= int:
+        return bytes
+    if X <= str:
+        return str
+    raise ValueError("one of `int` and `str`")
+
+def encode[T](value: T) -> Encoded[T]:
+    raise NotImplementedError
+
+def f(value: int | str, other: int | bytes):
+    reveal_type(encode(value))  # revealed: bytes | str
+    # error: [invalid-argument-type] "`Encoded` could not be evaluated: "
+    reveal_type(encode(other))  # revealed: Unknown
+```
+
 ## a call that narrows its argument
 
 what the call says of `x` is said once, so a call that narrows is always solved once
@@ -357,12 +379,18 @@ def g(data: list[int] | list[str]):
     reveal_type(first(data))  # revealed: int | str
 ```
 
-a method's caller does not
+a method's caller does too, and python itself, which is what calls an `__init__`, does not
 
 ```by
 class Reader:
-    static def read(data: list[int] | list[str]):
+    init(data: list[int] | list[str]):
         first(data)  # error: [unspecialized-reified-generic]
+
+    static def read(data: list[int] | list[str]):
+        first(data)
+
+    def look(self, data: list[int] | list[str]):
+        first(data)
 ```
 
 what the caller says is the one type argument the alternatives differ in, so it says nothing of a
@@ -404,6 +432,66 @@ def kinds(x: int | str) -> list[object]:
 
 assert kinds(1) == [int, int, int]
 assert kinds("b") == [str, str, str]
+```
+
+## a converted argument beside a union
+
+an argument that is converted is converted the same way for each alternative of another
+
+```by
+class Meters:
+    init(value: int)
+
+    class def __from__(cls, value: int) -> Meters:
+        return Meters(value)
+
+def scaled[T](by: Meters, t: T) -> tuple[T, T]:
+    return t, t
+
+def f(x: int | str):
+    reveal_type(scaled(3, x))  # revealed: (int, int) | (str, str)
+
+def h(x: int | str, small: bool):
+    by: 3 | 4 = 3 if small else 4
+    reveal_type(scaled(by, x))  # revealed: (int, int) | (str, str)
+```
+
+an argument that does not fit is reported once, for the call
+
+```by
+def g(x: int | str):
+    # error: [invalid-argument-type] "Expected `Meters`, found `"a"`"
+    reveal_type(scaled("a", x))  # revealed: (int, int) | (str, str)
+```
+
+## a converted argument that several callables take
+
+a class converts the argument for its second constructor method too, and each member of a union
+takes it converted
+
+```by
+class Meters:
+    init(value: int)
+
+    class def __from__(cls, value: int) -> Meters:
+        return Meters(value)
+
+class Scaled[out T]:
+    def __new__(cls, by: object, t: object) -> Self:
+        return super().__new__(cls)
+
+    def __init__(self, by: Meters, t: T):
+        pass
+
+def scaled[T](by: Meters, t: T) -> tuple[T, T]:
+    return t, t
+
+def shrunk[T](by: Meters, t: T) -> tuple[T, T]:
+    return t, t
+
+def f(x: int | str, small: bool):
+    reveal_type(Scaled(3, x))  # revealed: final Scaled[int] | final Scaled[str]
+    reveal_type((shrunk if small else scaled)(3, x))  # revealed: (int, int) | (str, str)
 ```
 
 ## a type argument the callee passes on or records

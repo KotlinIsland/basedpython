@@ -1062,8 +1062,8 @@ class _by_static_property:
 #
 # `f[int]` produces a specialized `generic` carrying `args=(int,)`; calling it
 # rebuilds the function with a closure whose type-parameter cells hold the
-# type arguments, keyed by `co_freevars` name so unrelated cells (captured
-# locals, `__class__`) survive. parameter defaults, kwonly defaults and the
+# type arguments. a cell is known by the type parameter it holds, so unrelated cells
+# (captured locals, `__class__`) survive. parameter defaults, kwonly defaults and the
 # qualname carry over to the rebuilt function
 #
 # the supplied arguments are mapped onto the parameters by
@@ -1102,6 +1102,9 @@ class generic:
         # copy of this wrapper shares, and what the type arguments bind, where that is kept
         self._by_names = [None]
         self._by_bound = None
+        # the name of the type parameter each free variable of the function reads, where it is one,
+        # shared by every copy of this wrapper too
+        self._by_cells = [None]
 
     @classmethod
     def declared(cls, *, optional=(), keyword_only=()):
@@ -1111,7 +1114,27 @@ class generic:
     def _with(self, args, instance, fields):
         made = generic(self.fn, args, instance, fields, self.optional, self.keyword_only)
         made._by_names = self._by_names
+        made._by_cells = self._by_cells
         return made
+
+    # the type parameter each cell of the function's closure holds, by name, and `None` for any
+    # other cell. a cell is known by the parameter in it, not by the name of its variable: python
+    # mangles a private `__T` written in a class there, and not in `__type_params__`
+    def _parameters_read(self):
+        fn = self.fn
+        known = self._by_cells[0]
+        if known is not None:
+            return known
+        named = {id(param): param.__name__ for param in fn.__type_params__}
+        read = []
+        for cell in fn.__closure__ or ():
+            try:
+                read.append(named.get(id(cell.cell_contents)))
+            # a variable of an enclosing function that isn't bound yet
+            except ValueError:
+                read.append(None)
+        self._by_cells[0] = read
+        return read
 
     # what `items` and `fields` bind, and whether it can be kept for every call
     def _bind(self, items, fields):
@@ -1157,7 +1180,7 @@ class generic:
         )
 
     def __getattr__(self, name):
-        if name in ("fn", "optional", "keyword_only", "_by_names", "_by_bound"):
+        if name in ("fn", "optional", "keyword_only", "_by_names", "_by_bound", "_by_cells"):
             raise AttributeError(name)
         return getattr(self.fn, name)
 
@@ -1186,9 +1209,9 @@ class generic:
         values = self._by_bound
         if values is None:
             values, _ = self._bind(self.args or (), self.fields or {})
-        for param in fn.__type_params__:
-            name = param.__name__
-            if name not in values and name in code.co_freevars and name not in self.optional:
+        read = self._parameters_read()
+        for name in read:
+            if name is not None and name not in values and name not in self.optional:
                 # a synthesized parameter stands for an erased union the user
                 # never spelled, so naming it would leak the lowering
                 if name.startswith("__by_erased"):
@@ -1199,10 +1222,10 @@ class generic:
                     )
                 raise TypeError(f"{fn.__name__}() missing a type argument for {name!r}")
         closure = tuple([
-            _by_cell_type(values[name]) if name in values
-            else _by_cell_type(_ByNotRecorded) if name in self.optional
-            else cell
-            for name, cell in zip(code.co_freevars, fn.__closure__ or ())
+            cell if name is None
+            else _by_cell_type(values[name]) if name in values
+            else _by_cell_type(_ByNotRecorded)
+            for name, cell in zip(read, fn.__closure__ or ())
         ])
         temp_fn = _by_function_type(code, fn.__globals__, fn.__name__, fn.__defaults__, closure)
         temp_fn.__kwdefaults__ = fn.__kwdefaults__
@@ -1257,10 +1280,18 @@ def _by_specialization(origin, *args):
     return GenericAlias(origin, args[0] if len(args) == 1 else args)
 
 
-# a bare call of a method that only forwards its type parameters. an override may
-# forward none, which makes it a plain method with no specialization to take
+# a bare call of what may be a plain function, with no specialization to take: an override
+# of a method that forwards its type parameters may forward none, and one arm of a union may
+# have none, or may have been given its own already. an instance is called through the
+# `__call__` of its class
 def _by_specialized(callee, /, *items, **fields):
-    if getattr(callee, "__by_generic__", False):
+    if getattr(getattr(type(callee), "__call__", None), "__by_generic__", False) is True:
+        callee = callee.__call__
+    if (
+        getattr(callee, "__by_generic__", False) is True
+        and callee.args is None
+        and callee.fields is None
+    ):
         return callee.__getitem__(*items, **fields)
     return callee
 

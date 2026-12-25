@@ -3566,7 +3566,7 @@ impl<'db> FunctionType<'db> {
     /// basedpython: a function that takes a specialization only because its body forwards
     /// one, and has not been given it yet
     pub(crate) fn is_unspecialized_forwarding(self, db: &'db dyn Db) -> bool {
-        self.updated_signature(db).is_none() && !self.forwarded_type_params(db).names.is_empty()
+        self.is_unspecialized(db) && !self.forwarded_type_params(db).names.is_empty()
     }
 
     /// basedpython: whether the python generated for `min_version` keeps the native type
@@ -3579,12 +3579,25 @@ impl<'db> FunctionType<'db> {
         )
     }
 
-    /// basedpython: a *pristine* reified generic — reified and not yet put
-    /// through the `f[...]` specialization step (or any other type mapping).
-    /// only this form is the two-step callable; a specialized reified generic
-    /// behaves as a plain callable again
+    /// basedpython: a reified generic not yet put through the `f[...]`
+    /// specialization step. only this form is the two-step callable; a
+    /// specialized reified generic behaves as a plain callable again
     pub(crate) fn is_unspecialized_reified(self, db: &'db dyn Db) -> bool {
-        self.updated_signature(db).is_none() && self.is_reified(db)
+        self.is_reified(db) && self.is_unspecialized(db)
+    }
+
+    /// basedpython: whether the function's own type parameters are still to be given type
+    /// arguments. a method read off an `A[int]` has the class's in its signature, and keeps its own
+    fn is_unspecialized(self, db: &'db dyn Db) -> bool {
+        self.updated_signature(db).is_none_or(|signature| {
+            signature.overloads.iter().any(|overload| {
+                overload.generic_context.is_some_and(|context| {
+                    context
+                        .variables(db)
+                        .any(|variable| variable.typevar(db).takes_type_argument(db))
+                })
+            })
+        })
     }
 
     /// Whether this function acts as a classmethod after any descriptor override.

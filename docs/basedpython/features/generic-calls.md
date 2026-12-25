@@ -57,6 +57,9 @@ the call is solved once for the whole union when:
 - the function narrows its argument
 - the arguments combine in more than 64 ways
 
+the call is still solved once for each member when another argument is
+[converted](conversions.md)
+
 ### choosing between type arguments
 
 `&` between specializations of one class or function calls the first one that accepts the

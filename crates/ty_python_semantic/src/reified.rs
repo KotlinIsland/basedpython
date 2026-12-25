@@ -21,6 +21,15 @@ use ruff_python_ast::{self as ast, Expr, PySourceType, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+/// the start of the name of a type parameter the transpiler adds to a function, for a parameter
+/// that is a union of specializations of one class whose instances don't record theirs. nothing a
+/// user would write starts with it
+pub const SYNTHESIZED_TYPE_PARAM: &str = "__by_erased";
+
+pub(crate) fn is_synthesized_type_param(name: &str) -> bool {
+    name.starts_with(SYNTHESIZED_TYPE_PARAM)
+}
+
 /// names of the function's type parameters that are reified — declared
 /// `reified`, or referenced by the body in a value position — in declaration
 /// order. every kind of parameter can carry a runtime value: a plain `T` the

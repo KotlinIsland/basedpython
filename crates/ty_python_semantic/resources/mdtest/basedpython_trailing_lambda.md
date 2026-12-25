@@ -1255,6 +1255,39 @@ result = f:
     print(it)
 ```
 
+## a block's call is solved as any other
+
+The block doesn't change what the written arguments solve. Each alternative of a union argument is
+solved by itself, and a type parameter nothing solves has to be written:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```by
+def twice[T](t: T, block: () -> None) -> tuple[T, T]:
+    print(T)
+    block()
+    return t, t
+
+def f(x: int | str):
+    y = twice(x):
+        print("block")
+    reveal_type(y)  # revealed: (int, int) | (str, str)
+
+def kind[T](block: () -> None):
+    print(T)
+    block()
+
+kind[int]():
+    print("block")
+
+# error: [unspecialized-reified-generic]
+kind():
+    print("block")
+```
+
 ## a block's value cannot bind a chain of targets
 
 The block's value is inferred with the definition its target makes, and only one definition can own

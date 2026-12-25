@@ -5,6 +5,7 @@ pub(crate) mod auto_quote;
 pub(crate) mod build_stamps;
 pub(crate) mod call_site;
 pub(crate) mod callable;
+pub(crate) mod callee_wrap;
 pub(crate) mod character_type;
 pub(crate) mod checked_cast;
 pub(crate) mod checker_markers;

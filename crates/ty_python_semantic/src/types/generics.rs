@@ -1973,6 +1973,21 @@ impl<'db> Specialization<'db> {
         self.types(db).get(index).copied()
     }
 
+    /// basedpython: returns the type that the parameter `bound_typevar` is an occurrence of is
+    /// mapped to, whatever freshness each carries — see
+    /// [`BoundTypeVarInstance::is_occurrence_of_same_parameter`].
+    pub(crate) fn get_same_parameter(
+        self,
+        db: &'db dyn Db,
+        bound_typevar: BoundTypeVarInstance<'db>,
+    ) -> Option<Type<'db>> {
+        self.generic_context(db)
+            .variables(db)
+            .zip(self.types(db))
+            .find(|(variable, _)| variable.is_occurrence_of_same_parameter(db, bound_typevar))
+            .map(|(_, ty)| *ty)
+    }
+
     /// basedpython: returns the use-site variance projection recorded for
     /// `bound_typevar`, or `None` when the typevar carries no projection (or is
     /// not part of this specialization)

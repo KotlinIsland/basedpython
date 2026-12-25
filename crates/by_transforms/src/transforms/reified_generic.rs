@@ -23,8 +23,8 @@
 //! f[int](1)
 //! ```
 //!
-//! the wrapper rebuilds the function with a closure in which the cells named
-//! after type parameters hold the type arguments (pep 695 already compiles a
+//! the wrapper rebuilds the function with a closure in which the cells of the
+//! type parameters hold the type arguments (pep 695 already compiles a
 //! body-referenced type parameter into the function's `co_freevars`), so the
 //! body sees `T is int`. every other cell — captured outer locals, the
 //! implicit `__class__` of zero-arg `super()` — is carried over untouched.
@@ -54,12 +54,17 @@
 //! in an opaque bound method with no `__getitem__`), so a reified classmethod
 //! is a hard transpile error.
 
+use std::collections::BTreeSet;
+
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, PySourceType, PythonVersion, Stmt, StmtFunctionDef};
+use ruff_python_ast::{Expr, ExprCall, PySourceType, PythonVersion, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange};
+use ty_python_semantic::CallSpecialization;
 use ty_python_semantic::reified::{has_classmethod_binding, reified_type_param_names};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass};
+use super::callee_wrap::CalleeWrap;
+use super::none_chain::chain_writes_callee;
 use super::repeated_underscore::WrittenNames;
 use super::source_util::{accessed_end, definition_keyword, line_indent};
 use crate::type_info::TypeInfo;
@@ -218,6 +223,28 @@ impl<'ast> Visitor<'ast> for ReifiedGeneric<'_> {
     }
 }
 
+/// what is written around the callee of `call` where its specialization goes through the
+/// `_by_specialized` runtime helper
+pub(super) fn callee_wrap(
+    call: &ExprCall,
+    types: &dyn TypeInfo,
+    written: WrittenNames<'_>,
+    min_version: PythonVersion,
+) -> Option<CalleeWrap> {
+    types
+        .reified_call_specialization(call, min_version)
+        .filter(|specialization| specialization.through_helper)
+        .map(|specialization| helper_wrap(&specialization, written))
+}
+
+fn helper_wrap(specialization: &CallSpecialization, written: WrittenNames<'_>) -> CalleeWrap {
+    CalleeWrap {
+        before: "_by_specialized(".to_owned(),
+        after: vec![Fragment::Lit(written.spelled(&specialization.suffix))],
+        helpers: BTreeSet::from([crate::runtime::SPECIALIZED]),
+    }
+}
+
 /// inserts the inferred `[...]` specialization at bare reified call sites
 struct SpecializationInjector<'ti> {
     source: &'ti str,
@@ -234,23 +261,20 @@ struct SpecializationInjector<'ti> {
 impl<'ast> Visitor<'ast> for SpecializationInjector<'_> {
     fn visit_expr(&mut self, expr: &'ast Expr) {
         if let Expr::Call(call) = expr
-            // an explicit `f[int](…)` already carries its specialization
-            && !matches!(call.func.as_ref(), Expr::Subscript(_))
             && let Some(specialization) = self
                 .types
                 .reified_call_specialization(call, self.min_version)
         {
-            let suffix = self.written.spelled(&specialization.suffix);
             if specialization.through_helper {
-                self.helper_edits.push((
-                    call.func.range(),
-                    vec![
-                        Fragment::Lit("_by_specialized(".to_owned()),
-                        Fragment::argument(&call.func),
-                        Fragment::Lit(suffix),
-                    ],
-                ));
+                if !chain_writes_callee(&call.func, self.types) {
+                    self.helper_edits.push((
+                        call.func.range(),
+                        helper_wrap(&specialization, self.written)
+                            .around(vec![Fragment::argument(&call.func)]),
+                    ));
+                }
             } else {
+                let suffix = self.written.spelled(&specialization.suffix);
                 self.edits.push((
                     TextRange::empty(accessed_end(
                         self.source,

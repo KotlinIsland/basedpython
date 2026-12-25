@@ -572,7 +572,11 @@ pub(crate) trait TypeInfo {
     /// specializations of one erased origin (`list[int] | list[str]`), how the
     /// arms differ. `None` for every other annotation — the parameter then
     /// needs no reified type parameter to stand for the difference
-    fn erased_union(&self, annotation: &Expr) -> Option<ty_python_semantic::ErasedUnion>;
+    fn erased_union(
+        &self,
+        function: &StmtFunctionDef,
+        annotation: &Expr,
+    ) -> Option<ty_python_semantic::ErasedUnion>;
 
     /// how the keyword-form parametric type test `lhs is rhs` resolves
     /// (rust-style: statically folded, reified-cell token equality, witness
@@ -1473,8 +1477,12 @@ impl TypeInfo for LoweringModel<'_> {
         SemanticModel::restricted_member_name(self, attribute)
     }
 
-    fn erased_union(&self, annotation: &Expr) -> Option<ty_python_semantic::ErasedUnion> {
-        SemanticModel::erased_union(self, annotation)
+    fn erased_union(
+        &self,
+        function: &StmtFunctionDef,
+        annotation: &Expr,
+    ) -> Option<ty_python_semantic::ErasedUnion> {
+        SemanticModel::erased_union(self, function, annotation)
     }
 
     fn parametric_is_plan(

@@ -22,6 +22,7 @@ use crate::types::function::FunctionDecorators;
 use ruff_python_ast::helpers::TypeModifier;
 
 use crate::types::int_range::IntInterval;
+use crate::types::reified_infer;
 use crate::types::relation_error::ErrorRelation;
 use crate::types::restricted::{RestrictedType, restriction_admits};
 use crate::types::set_theoretic::RecursivelyDefined;
@@ -1828,6 +1829,11 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         target_callable: CallableType<'db>,
     ) -> ConstraintSet<'db, 'c> {
         let env = self.env;
+        // basedpython: a method or an instance's `__call__` that reifies its type parameters is a
+        // two-step callable as such a function is, with no slot in `target_callable` for the first
+        if reified_infer::awaits_type_arguments(db, env, source) {
+            return self.never();
+        }
         self.with_recursion_guard(db, source, Type::Callable(target_callable), || {
             // Bound methods can be assigned to inferred function-like callback types,
             // but are not nominal subtypes of functions.
@@ -3819,6 +3825,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 // Upcast the type variable directly rather than promoting it to its upper bound,
                 // such that `Self` in the callable signature refers back to the original type variable.
                 if let Type::Callable(target_callable) = target
+                    && !reified_infer::awaits_type_arguments(db, env, source)
                     && let Some(callables) = source.try_upcast_to_callable_with_policy(
                         db,
                         env,

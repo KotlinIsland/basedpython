@@ -48,6 +48,10 @@
 //! has a runtime spelling (ty's [`erased_union`] answers `None` otherwise) and
 //! the function is not one whose type parameters the user controls.
 //!
+//! nor is a parameter of a function no call can give a type argument to: a
+//! `classmethod`, a property's setter, the implementation of overloads, or a method python calls itself, as it
+//! does `__init__`. ty reports a test in one, which nothing could answer.
+//!
 //! [`erased_union`]: ty_python_semantic::ErasedUnion
 
 use std::borrow::Cow;
@@ -57,15 +61,11 @@ use ruff_python_ast::{Expr, PythonVersion, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange};
 
 use ty_python_semantic::RuntimeSpelling;
+use ty_python_semantic::reified::SYNTHESIZED_TYPE_PARAM;
 
 use crate::columns::Runs;
 use crate::source_map::Replacement;
 use crate::type_info::TypeInfo;
-
-/// the stem of a synthesized type parameter's name. dunder-ish and namespaced
-/// so it cannot collide with anything a user would write, and recognisable in
-/// generated python as machinery rather than intent
-const SYNTHESIZED_STEM: &str = "__by_erased";
 
 /// one parameter to rewrite, and the type parameter standing for its
 /// differing argument
@@ -87,7 +87,7 @@ fn plan(
     index: usize,
     taken: &[String],
 ) -> Option<Rewrite> {
-    let name = format!("{SYNTHESIZED_STEM}_{index}");
+    let name = format!("{SYNTHESIZED_TYPE_PARAM}_{index}");
     if taken.contains(&name) {
         return None;
     }
@@ -161,7 +161,7 @@ impl Reify<'_> {
             let Some(annotation) = parameter.annotation() else {
                 continue;
             };
-            let Some(union) = self.types.erased_union(annotation) else {
+            let Some(union) = self.types.erased_union(function, annotation) else {
                 continue;
             };
             if let Some(rewrite) = plan(&union, annotation, rewrites.len(), &taken) {

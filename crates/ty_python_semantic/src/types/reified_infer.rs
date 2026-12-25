@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 use itertools::Itertools;
 use ruff_db::files::File;
 use ruff_db::parsed::parsed_module;
+use ruff_python_ast::helpers::is_dunder;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, PythonVersion, name::Name};
 use ruff_text_size::{Ranged, TextRange};
@@ -35,12 +36,14 @@ use ty_python_core::{ProgramFile, semantic_index};
 
 use crate::Db;
 use crate::place::{RuntimeBinding, RuntimeRead, builtins_symbol, global_symbol, runtime_binding};
+use crate::reified::is_synthesized_type_param;
 use crate::semantic_model::{HasType, SemanticModel};
 use crate::types::ProgramEnvironment;
-use crate::types::call::{Argument, CallArguments, SolvedCallee, SolvedRow};
+use crate::types::call::{Argument, CallArguments, CalledFunction, SolvedCallee, SolvedRow};
 use crate::types::check_order::InferredInCheckOrder;
 use crate::types::class::{ClassLiteral, ClassType, GenericAlias};
 use crate::types::class_base::ClassBase;
+use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::exceptions::CallSolution;
 use crate::types::function::FunctionType;
 use crate::types::generics::{AliasPolicy, Specialization, combine_use_site_projections};
@@ -49,17 +52,20 @@ use crate::types::known_instance::{KnownInstanceType, SentinelInstance};
 use crate::types::literal::{LiteralValueType, LiteralValueTypeKind};
 use crate::types::newtype::NewType;
 use crate::types::protocol_class::ReifiedMember;
+use crate::types::runtime_reads::GenericUse;
 use crate::types::runtime_spelling::{RuntimeSite, RuntimeSpelling, SpellingHelper};
 use crate::types::signatures::Signature;
 use crate::types::told_classes::{told_classes_of_class, told_classes_of_type};
 use crate::types::tuple::Tuple;
 use crate::types::type_arguments::empty_slice_spells_an_empty_run;
-use crate::types::typevar::{BindingContext, BoundTypeVarInstance, TypeVarKind};
+use crate::types::typevar::{
+    BindingContext, BoundTypeVarInstance, TypeVarBoundOrConstraints, TypeVarKind,
+};
 use crate::types::variance::TypeVarVariance;
 use crate::types::visitor::any_over_type;
 use crate::types::{
-    CallableType, IntersectionType, KnownClass, MemberLookupPolicy, Type, TypeModifier, UnionType,
-    binding_type,
+    CallableType, IntersectionType, KnownClass, MemberLookupPolicy, Type, TypeContext,
+    TypeModifier, UnionType, binding_type,
 };
 
 /// why a bare call of a reified generic cannot be accepted
@@ -79,13 +85,11 @@ pub(crate) enum ReifiedInferenceError<'db> {
     Untestable(Type<'db>),
     /// as [`Self::Untestable`], where a test would tell if the type could be written in one
     UnspellableAlternative(Type<'db>),
+    /// the call may run one of several functions, and solves their type parameters differently
+    DifferentPerCallee,
 }
 
-/// The rendered type arguments for a bare call of the reified `function`
-/// with the given (already inferred) `arguments`, or the reason none exist.
-///
-/// `callee` is the called type — the function itself or its bound method —
-/// so `self` binding is accounted for.
+/// The rendered type arguments for the bare call `call`, or the reason none exist.
 pub(crate) fn inferred_call_type_arguments<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -95,6 +99,10 @@ pub(crate) fn inferred_call_type_arguments<'db>(
     cells: TypeParamCells<'_, 'db>,
 ) -> Result<Vec<TypeArgument>, ReifiedInferenceError<'db>> {
     let written_in = cells;
+    let min_version = match written_in {
+        TypeParamCells::Lowered(min_version) => min_version,
+        _ => None,
+    };
     let cells = match call.scope {
         Some((file, scope)) => TypeParamCells::Visible {
             cells: &written_in,
@@ -103,37 +111,54 @@ pub(crate) fn inferred_call_type_arguments<'db>(
         },
         None => written_in,
     };
-    let (resolved, last_solved) = call.resolved_parameters(db, env, cells)?;
-    rendered_type_arguments(db, env, file, &resolved, last_solved, site, cells)
+    call.type_arguments(db, env, file, site, min_version, cells)
 }
 
-/// what each plain type parameter of a bare call holds at runtime, as far as anything is solved:
-/// a default included, and promoted as [`inferred_call_type_arguments`] writes it
+/// what each plain type parameter of each function a bare call may run holds at runtime, as far as
+/// anything is solved: a default included, and promoted as [`inferred_call_type_arguments`] writes
+/// it
 pub(crate) fn solved_type_arguments<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     file: File,
     call: &BareGenericCall<'_, 'db>,
     cells: TypeParamCells<'_, 'db>,
-) -> Vec<(Name, Type<'db>)> {
-    let solutions = match (call.solution, &call.arguments) {
-        (Some(CallSolution::Distributed(solution)), Some(arguments)) => solution
-            .rows(db)
-            .iter()
-            .map(|row| call.parameters_solved_to(db, env, arguments, row.specialization, cells))
-            .collect(),
-        _ => vec![call.resolved_parameters(db, env, cells)],
+) -> Vec<(FunctionType<'db>, Vec<(Name, Type<'db>)>)> {
+    let solved = |(called, solution): &(CalledFunction<'db>, Option<CallSolution<'db>>)| {
+        let function = called.function?;
+        let solutions = match solution {
+            Some(CallSolution::Distributed(solution)) => solution
+                .rows(db)
+                .iter()
+                .map(|row| resolved_parameters(db, env, function, row.specialization, cells))
+                .collect(),
+            _ => vec![call.resolved_parameters(db, env, called.callee, function, *solution, cells)],
+        };
+        let arguments = solutions
+            .into_iter()
+            .filter_map(Result::ok)
+            .flat_map(|(resolved, _)| resolved)
+            .filter(|parameter| parameter.kind == ParameterKind::Single)
+            .filter_map(|parameter| {
+                let ty = parameter.value?.promote_keeping_literals_in(db, env, file);
+                Some((parameter.name.clone(), ty))
+            })
+            .collect();
+        Some((function, arguments))
     };
-    solutions
-        .into_iter()
-        .filter_map(Result::ok)
-        .flat_map(|(resolved, _)| resolved)
-        .filter(|parameter| parameter.kind == ParameterKind::Single)
-        .filter_map(|parameter| {
-            let ty = parameter.value?.promote_keeping_literals_in(db, env, file);
-            Some((parameter.name.clone(), ty))
-        })
-        .collect()
+    call.callees.iter().filter_map(solved).collect()
+}
+
+/// whether a call of `function` gives it type arguments: its body reifies them, or forwards them
+/// and `min_version` can give it the cells to hold them. without a version, any target can
+fn takes_type_arguments<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    min_version: Option<PythonVersion>,
+) -> bool {
+    function.is_unspecialized_reified(db)
+        || function.is_unspecialized_forwarding(db)
+            && min_version.is_none_or(|min_version| function.can_forward_at(db, min_version))
 }
 
 /// [`inferred_call_type_arguments`] for callers outside the `types` module:
@@ -151,15 +176,6 @@ pub(crate) fn injectable_call_specialization<'db>(
     site: Option<RuntimeSite<'db>>,
     min_version: PythonVersion,
 ) -> Option<CallSpecialization> {
-    let function = bare_call.function;
-    let hard = function.is_unspecialized_reified(db);
-    // a function that only forwards takes its type arguments where the target can give it
-    // the cells to hold them, and otherwise is left the plain function it was written as
-    if !(hard
-        || function.is_unspecialized_forwarding(db) && function.can_forward_at(db, min_version))
-    {
-        return None;
-    }
     let rendered = inferred_call_type_arguments(
         db,
         env,
@@ -387,19 +403,15 @@ pub(crate) fn distributed_call_rows<'db>(
 
     let operands = specialization_operands(&call.func);
     let bare_call = BareGenericCall::of(db, model, call);
-    let class = call.func.inferred_type(model)?.as_class_literal();
+    let class = model.chain_receiver_type(&call.func)?.as_class_literal();
     if operands.len() == 1 {
-        let takes_type_arguments = match (&bare_call, written_in) {
-            (Some(bare_call), TypeParamCells::Lowered(Some(min_version))) => {
-                bare_call.function.is_unspecialized_reified(db)
-                    || bare_call.function.is_unspecialized_forwarding(db)
-                        && bare_call.function.can_forward_at(db, min_version)
-            }
-            (Some(bare_call), _) => {
-                bare_call.function.is_unspecialized_reified(db)
-                    || bare_call.function.is_unspecialized_forwarding(db)
-            }
-            (None, _) => class.is_some(),
+        let min_version = match written_in {
+            TypeParamCells::Lowered(min_version) => min_version,
+            _ => None,
+        };
+        let takes_type_arguments = match &bare_call {
+            Some(bare_call) => bare_call.takes_type_arguments(db, min_version),
+            None => class.is_some(),
         };
         if !takes_type_arguments {
             return None;
@@ -436,12 +448,12 @@ pub(crate) fn distributed_call_rows<'db>(
             });
             DistributedCallee::Operand(position.ok_or(ReifiedInferenceError::NoBinding)?)
         } else if let Some(bare_call) = &bare_call {
-            let arguments = bare_call
-                .arguments
-                .as_ref()
-                .ok_or(ReifiedInferenceError::NoBinding)?;
+            let function = bare_call
+                .functions()
+                .exactly_one()
+                .map_err(|_| ReifiedInferenceError::NoBinding)?;
             let (resolved, last_solved) =
-                bare_call.parameters_solved_to(db, env, arguments, solved.specialization, cells)?;
+                resolved_parameters(db, env, function, solved.specialization, cells)?;
             let rendered =
                 rendered_type_arguments(db, env, file, &resolved, last_solved, site, cells)?;
             DistributedCallee::Specialized(bare_call.specialized(db, file, &rendered))
@@ -474,11 +486,8 @@ pub(crate) fn distributed_call_rows<'db>(
                 // the call this parameter is given by says which alternative it is, through a
                 // type parameter the lowering declares for it
                 if let Some(declared) = erased_union_parameter(db, env, file, argument) {
-                    // python mangles the name of that type parameter inside a class, where the
-                    // body then reads no type argument
-                    return if !is_written_in_class(db, env, file, argument)
-                        && (operands.len() > 1
-                            || holds_for_erased_union(db, env, declared, solution.rows(db), *index))
+                    return if operands.len() > 1
+                        || holds_for_erased_union(db, env, declared, solution.rows(db), *index)
                     {
                         Ok((*index, AlternativeTest::Value(ParametricIsPlan::Fold(true))))
                     } else {
@@ -514,14 +523,13 @@ pub(crate) fn distributed_call_rows<'db>(
     Some(solution.rows(db).iter().map(row).collect())
 }
 
-/// a call of a generic function that names no specialization, with its arguments as the
-/// inference of the module left them
+/// a call of generic functions that names no specialization, with its arguments as the inference
+/// of the module left them
 pub(crate) struct BareGenericCall<'a, 'db> {
-    callee: Type<'db>,
-    pub(crate) function: FunctionType<'db>,
+    /// each callable the call may run, with what it was solved to where that is recorded for each
+    callees: Vec<(CalledFunction<'db>, Option<CallSolution<'db>>)>,
     /// `None` when an argument is unpacked, so that which parameters it fills is not known
     pub(crate) arguments: Option<CallArguments<'a, 'db>>,
-    solution: Option<CallSolution<'db>>,
     /// the callee is looked up on something, a receiver or a module
     through_attribute: bool,
     /// the code the call is written in, which is what a spelling of it reads names from
@@ -536,21 +544,97 @@ impl<'a, 'db> BareGenericCall<'a, 'db> {
         model: &SemanticModel<'db>,
         call: &'a ast::ExprCall,
     ) -> Option<Self> {
-        if matches!(call.func.as_ref(), ast::Expr::Subscript(_)) {
+        if names_type_arguments(db, model, &call.func) {
             return None;
         }
-        let callee = call.func.inferred_type(model)?;
-        let function = generic_call_target(db, callee)?;
+        let callee = model.chain_receiver_type(&call.func)?;
+        let solution = model.call_solution(call);
+        let callees = match (callee, solution) {
+            (Type::ClassLiteral(_), _) => return None,
+            (_, Some(CallSolution::PerCallee(solutions))) => solutions
+                .callees(db)
+                .iter()
+                .map(|(called, specialization)| (*called, specialization.map(CallSolution::Solved)))
+                .collect(),
+            (Type::FunctionLiteral(_) | Type::BoundMethod(_), _) => {
+                vec![(CalledFunction::direct(db, callee), solution)]
+            }
+            _ => callee
+                .bindings(db, &model.program_environment())
+                .called_functions(db)
+                .into_iter()
+                .map(|called| (called, solution))
+                .collect(),
+        };
+        if callees.iter().all(|(called, _)| called.function.is_none()) {
+            return None;
+        }
         Some(Self {
-            callee,
-            function,
+            callees,
             arguments: Self::arguments(model, call),
-            solution: model.call_solution(call),
             through_attribute: call.func.is_attribute_expr(),
             scope: semantic_index(db, model.program_file())
                 .try_expression_scope_id(&*call.func)
                 .map(|scope| (model.program_file(), scope)),
         })
+    }
+
+    pub(crate) fn functions(&self) -> impl Iterator<Item = FunctionType<'db>> {
+        self.callees
+            .iter()
+            .filter_map(|(called, _)| called.function)
+    }
+
+    /// whether the call runs a function whose body needs its type arguments. one that only
+    /// writes them into what it builds runs without them, and records none
+    pub(crate) fn requires_type_arguments(&self, db: &'db dyn Db) -> bool {
+        self.functions().any(|function| {
+            function.is_unspecialized_reified(db)
+                || function.is_unspecialized_forwarding(db)
+                    && !function.forwarded_type_params(db).required.is_empty()
+        })
+    }
+
+    /// whether the call runs a function that is given type arguments, see
+    /// [`takes_type_arguments`]
+    fn takes_type_arguments(&self, db: &'db dyn Db, min_version: Option<PythonVersion>) -> bool {
+        self.functions()
+            .any(|function| takes_type_arguments(db, function, min_version))
+    }
+
+    /// the type arguments the call gives whichever function it runs
+    ///
+    /// nothing in the call says which function that is, so they have to be the same for each that
+    /// takes any
+    fn type_arguments(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        file: File,
+        site: Option<RuntimeSite<'db>>,
+        min_version: Option<PythonVersion>,
+        cells: TypeParamCells<'_, 'db>,
+    ) -> Result<Vec<TypeArgument>, ReifiedInferenceError<'db>> {
+        let mut given: Option<Vec<TypeArgument>> = None;
+        for (called, solution) in &self.callees {
+            let Some(function) = called
+                .function
+                .filter(|function| takes_type_arguments(db, *function, min_version))
+            else {
+                continue;
+            };
+            let (resolved, last_solved) =
+                self.resolved_parameters(db, env, called.callee, function, *solution, cells)?;
+            let rendered =
+                rendered_type_arguments(db, env, file, &resolved, last_solved, site, cells)?;
+            match &given {
+                Some(given) if *given != rendered => {
+                    return Err(ReifiedInferenceError::DifferentPerCallee);
+                }
+                _ => given = Some(rendered),
+            }
+        }
+        Ok(given.unwrap_or_default())
     }
 
     /// the callee given the type arguments `rendered`, or `None` where everything defaults, so
@@ -575,13 +659,30 @@ impl<'a, 'db> BareGenericCall<'a, 'db> {
                 .map(|argument| argument.text.clone()),
             ", ",
         );
+        let through_instance = self
+            .callees
+            .iter()
+            .all(|(called, _)| called.through_instance);
         // a method that only forwards is not bound to be what the receiver runs: an override may
         // forward nothing, and so be a plain method that takes no specialization. a function of
         // another file may be plain too: its `.py` was built on its own terms, for a target that
         // can't hold the cell or by a `by` that didn't forward. a reified callee has neither, which
-        // `reified_override_error` and its own file's build reject
-        let through_helper = !self.function.is_unspecialized_reified(db)
-            && (self.through_attribute || self.function.file(db) != file);
+        // `reified_override_error` and its own file's build reject. a type parameter the
+        // transpiler made is one nobody wrote, so there an override is not checked for it either.
+        // one of several callees may take no type arguments, or be called another way
+        let through_helper = self.callees.iter().any(|(called, _)| {
+            called.through_instance != through_instance
+                || called.function.is_none_or(|function| {
+                    let required = function.reified_type_params_requiring_argument(db);
+                    (!function.is_unspecialized_reified(db)
+                        || (!required.is_empty()
+                            && required.iter().all(|name| is_synthesized_type_param(name))))
+                        && (self.callees.len() > 1
+                            || self.through_attribute
+                            || through_instance
+                            || function.file(db) != file)
+                })
+        });
         let (open, close) = if through_helper {
             (", ", ")")
         } else if fields.is_empty() {
@@ -589,7 +690,11 @@ impl<'a, 'db> BareGenericCall<'a, 'db> {
         } else {
             (".__getitem__(", ")")
         };
-        let mut injected = RuntimeSpelling::text(open);
+        let mut injected = RuntimeSpelling::default();
+        if through_instance && !through_helper {
+            injected.push_str(".__call__");
+        }
+        injected.push_str(open);
         injected.push(&parts);
         injected.push_str(close);
         Some(CallSpecialization {
@@ -598,40 +703,46 @@ impl<'a, 'db> BareGenericCall<'a, 'db> {
         })
     }
 
+    /// what the call solves the type parameters of `function` to, which it runs through `callee`
     fn resolved_parameters(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
+        callee: Type<'db>,
+        function: FunctionType<'db>,
+        solution: Option<CallSolution<'db>>,
         cells: TypeParamCells<'_, 'db>,
     ) -> Result<(Vec<ResolvedParameter<'db, 'db>>, Option<usize>), ReifiedInferenceError<'db>> {
         let arguments = self
             .arguments
             .as_ref()
             .ok_or(ReifiedInferenceError::NoBinding)?;
-        let specialization = self.specialization(db, env, arguments)?;
-        self.parameters_solved_to(db, env, arguments, specialization, cells)
-    }
-
-    fn specialization(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        arguments: &CallArguments<'a, 'db>,
-    ) -> Result<Option<Specialization<'db>>, ReifiedInferenceError<'db>> {
         // what inference solved the call to, the expected type included, is what the rest of the
         // program takes the value to be: `y: Box[object] = make(1)` is a `make[object]`. inference
         // leaves out a solution that substitutes nothing, so only the arguments can say more
-        Ok(match self.solution {
+        let specialization = match solution {
             Some(CallSolution::Solved(specialization)) => Some(specialization),
             Some(CallSolution::Distributed(_)) => return Err(ReifiedInferenceError::NoBinding),
-            // a call whose argument is converted is recorded as one that did not bind: the
-            // checker accepts the conversion in place of reporting the argument's error, rather
-            // than making the argument assignable, so `kind(1)` for `def kind[T](t: T?)` binds
-            // with `1` not assignable to `1??`. its solution is read from the one overload either
-            // way, as the conversion's own parameter types are (see
-            // `conversions::call_parameter_types`), and a call the checker rejects is never run
-            Some(CallSolution::Unbound) | None => {
-                let bindings = match self.callee.try_call(db, env, arguments) {
+            // binding the call again rejects an argument that is converted, as the `1` of
+            // `kind(1)` for `def kind[T](t: T?)` is, which is not assignable to `1??`. the
+            // solution is read from the one overload either way, as the conversion's own parameter
+            // types are (see `conversions::call_parameter_types`), and a call the checker rejects
+            // is never run
+            Some(CallSolution::PerCallee(_) | CallSolution::Unbound) | None => {
+                let mut bindings = callee.bindings(db, env);
+                // a call in the body of the function it calls solves an occurrence of its own
+                if let Some((file, scope)) = self.scope {
+                    bindings = bindings.with_call_site_scope(scope.to_scope_id(db, file));
+                }
+                let checked = bindings.match_parameters(db, env, arguments).check_types(
+                    db,
+                    env,
+                    &ConstraintSetBuilder::new(),
+                    arguments,
+                    TypeContext::default(),
+                    &[],
+                );
+                let bindings = match checked {
                     Ok(bindings) => bindings,
                     Err(error) => error.into_bindings(),
                 };
@@ -641,34 +752,8 @@ impl<'a, 'db> BareGenericCall<'a, 'db> {
                     .ok_or(ReifiedInferenceError::NoBinding)?
                     .merged_specialization(db, env)
             }
-        })
-    }
-
-    fn parameters_solved_to(
-        &self,
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        arguments: &CallArguments<'a, 'db>,
-        specialization: Option<Specialization<'db>>,
-        cells: TypeParamCells<'_, 'db>,
-    ) -> Result<(Vec<ResolvedParameter<'db, 'db>>, Option<usize>), ReifiedInferenceError<'db>> {
-        // a recursive call handing on a value of the function's own type parameter has `T` on
-        // both sides of the constraint, which leaves the solver nothing to record. the answer
-        // is still `T`, as the call's return type already says
-        let handed_on = |bound_typevar: BoundTypeVarInstance<'db>| {
-            arguments.iter().any(|argument| {
-                argument.source_types().get_default().is_some_and(|ty| {
-                    any_over_type(
-                        db,
-                        env,
-                        ty,
-                        false,
-                        |ty| matches!(ty, Type::TypeVar(typevar) if typevar == bound_typevar),
-                    )
-                })
-            })
         };
-        resolved_parameters(db, env, self.function, specialization, cells, &handed_on)
+        resolved_parameters(db, env, function, specialization, cells)
     }
 
     fn arguments(
@@ -696,6 +781,19 @@ impl<'a, 'db> BareGenericCall<'a, 'db> {
     }
 }
 
+/// whether `callee` is written with its type arguments, as `f[int]` is. a subscript of a value that
+/// is not itself generic, `handlers[0]`, is where the callee is found
+pub(crate) fn names_type_arguments<'db>(
+    db: &'db dyn Db,
+    model: &SemanticModel<'db>,
+    callee: &ast::Expr,
+) -> bool {
+    matches!(callee, ast::Expr::Subscript(subscript)
+        if model
+            .chain_receiver_type(&subscript.value)
+            .is_some_and(|value| GenericUse::of(db, value).is_some()))
+}
+
 /// the function a call of `callee` runs, if a specialization could be given to it
 pub(crate) fn generic_call_target<'db>(
     db: &'db dyn Db,
@@ -705,6 +803,43 @@ pub(crate) fn generic_call_target<'db>(
         Type::FunctionLiteral(function) => (!function.is_classmethod(db)).then_some(function),
         Type::BoundMethod(method) if !method.binds_classmethod(db) => method.function(db),
         _ => None,
+    }
+}
+
+/// whether calling a value of type `ty` runs a reified function that is still to be given its type
+/// arguments, so that the value is not a callable to code that does not know of them
+pub(crate) fn awaits_type_arguments<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    match ty {
+        Type::FunctionLiteral(_) | Type::BoundMethod(_) => generic_call_target(db, ty)
+            .is_some_and(|function| function.is_unspecialized_reified(db)),
+        Type::NominalInstance(_) | Type::ProtocolInstance(_) | Type::NewTypeInstance(_) => ty
+            .member_lookup_with_policy(
+                db,
+                env,
+                "__call__",
+                MemberLookupPolicy::NO_INSTANCE_FALLBACK,
+            )
+            .place
+            .ignore_possibly_undefined()
+            .is_some_and(|call| {
+                matches!(call, Type::FunctionLiteral(_) | Type::BoundMethod(_))
+                    && awaits_type_arguments(db, env, call)
+            }),
+        Type::TypeVar(typevar) => match typevar.typevar(db).bound_or_constraints(db, env) {
+            Some(TypeVarBoundOrConstraints::UpperBound(bound)) => {
+                awaits_type_arguments(db, env, bound)
+            }
+            Some(TypeVarBoundOrConstraints::Constraints(constraints)) => constraints
+                .elements(db)
+                .iter()
+                .any(|constraint| awaits_type_arguments(db, env, *constraint)),
+            None => false,
+        },
+        _ => false,
     }
 }
 
@@ -980,7 +1115,7 @@ impl ForwardedCalls<'_, '_> {
         let (db, env, file, model) = (self.db, self.env, self.file, self.model);
         let reads = RefCell::new(Vec::new());
         let cells = TypeParamCells::Assumed(&reads);
-        let Some(callee) = call.func.inferred_type(model) else {
+        let Some(callee) = model.chain_receiver_type(&call.func) else {
             return;
         };
         let distributed =
@@ -1000,9 +1135,7 @@ impl ForwardedCalls<'_, '_> {
                 .as_static()
                 .is_some_and(|class| class.inherits_reification(db))
         } else if let Some(bare_call) = BareGenericCall::of(db, model, call) {
-            let function = bare_call.function;
-            let hard = function.is_unspecialized_reified(db);
-            if !hard && !function.is_unspecialized_forwarding(db) {
+            if !bare_call.takes_type_arguments(db, None) {
                 return;
             }
             if !distributed.unwrap_or_else(|| {
@@ -1010,7 +1143,7 @@ impl ForwardedCalls<'_, '_> {
             }) {
                 return;
             }
-            hard || !function.forwarded_type_params(db).required.is_empty()
+            bare_call.requires_type_arguments(db)
         } else {
             return;
         };
@@ -1041,7 +1174,7 @@ impl<'ast> Visitor<'ast> for ForwardedCalls<'_, '_> {
 
     fn visit_expr(&mut self, expr: &'ast ast::Expr) {
         if let ast::Expr::Call(call) = expr
-            && !matches!(call.func.as_ref(), ast::Expr::Subscript(_))
+            && !names_type_arguments(self.db, self.model, &call.func)
         {
             self.call(call);
         }
@@ -1049,7 +1182,7 @@ impl<'ast> Visitor<'ast> for ForwardedCalls<'_, '_> {
     }
 }
 
-/// each type parameter of `function` with the value the call's solved `specialization` gives it,
+/// each type parameter `function` declares with the value the call's solved `specialization` gives it,
 /// and the position of the last one the arguments solved
 fn resolved_parameters<'db>(
     db: &'db dyn Db,
@@ -1057,7 +1190,6 @@ fn resolved_parameters<'db>(
     function: FunctionType<'db>,
     specialization: Option<Specialization<'db>>,
     cells: TypeParamCells<'_, 'db>,
-    handed_on: &dyn Fn(BoundTypeVarInstance<'db>) -> bool,
 ) -> Result<(Vec<ResolvedParameter<'db, 'db>>, Option<usize>), ReifiedInferenceError<'db>> {
     let signature = function.signature(db);
     let generic_context = signature
@@ -1066,17 +1198,14 @@ fn resolved_parameters<'db>(
         .and_then(|overload| overload.generic_context)
         .ok_or(ReifiedInferenceError::NoBinding)?;
 
-    let solved: &[Type<'db>] = match specialization {
-        Some(specialization) if specialization.generic_context(db) == generic_context => {
-            specialization.types(db)
-        }
-        _ => &[],
-    };
-
     let mut last_solved = None;
     let mut resolved: Vec<ResolvedParameter<'db, 'db>> =
         Vec::with_capacity(generic_context.len(db));
-    for (index, bound_typevar) in generic_context.variables(db).enumerate() {
+    let written = generic_context
+        .variables(db)
+        .enumerate()
+        .filter(|(_, bound_typevar)| bound_typevar.typevar(db).takes_type_argument(db));
+    for (index, bound_typevar) in written {
         let typevar = bound_typevar.typevar(db);
         // the receiver's type is one of the signature's type variables, and none of the type
         // parameters the function declares
@@ -1084,14 +1213,9 @@ fn resolved_parameters<'db>(
             continue;
         }
         let kind = ParameterKind::of(typevar.kind(db));
-        let solution = solved
-            .get(index)
-            .copied()
-            .filter(|ty| kind.is_solution(db, env, *ty, cells))
-            .or_else(|| {
-                let own = Type::TypeVar(bound_typevar);
-                (handed_on(bound_typevar) && kind.is_solution(db, env, own, cells)).then_some(own)
-            });
+        let solution = specialization
+            .and_then(|specialization| specialization.get_same_parameter(db, bound_typevar))
+            .filter(|ty| kind.is_solution(db, env, *ty, cells));
         if solution.is_some() {
             last_solved = Some(resolved.len());
         }
@@ -1183,6 +1307,7 @@ fn rendered_type_arguments<'db>(
 }
 
 /// one rendered argument of an injected specialization
+#[derive(PartialEq, Eq)]
 pub(crate) struct TypeArgument {
     /// the spelling of this argument — `int`, the comma-joined run of a
     /// `*Ts`, or the `foo=int, bar=str` fields of a `**Kwargs` pack
@@ -2719,7 +2844,10 @@ fn erased_union_parameter<'db>(
                     || symbol.is_nonlocal())
                 .then_some((scope_id, symbol_id))
             })?;
-    if !matches!(index.scope(owner).node(), NodeWithScopeKind::Function(_)) {
+    let NodeWithScopeKind::Function(function) = index.scope(owner).node() else {
+        return None;
+    };
+    if !calls_give_type_arguments(db, index.expect_single_definition(db, function)) {
         return None;
     }
     let symbol = index.place_table(owner).symbol(symbol_id);
@@ -2746,6 +2874,21 @@ fn erased_union_parameter<'db>(
     erased_union(db, env, file, declared)
         .is_some()
         .then_some(declared)
+}
+
+/// whether a call of the function `definition` declares can give it type arguments. it can't where
+/// a decorator leaves something else in its place, as `property` or `cache` does, or where a call
+/// is made to one of its overloads, which declare parameters of their own. nor can it where python
+/// makes the call: `A(x)` runs `A.__init__`, and `a + x` runs `A.__add__`, with no place to write
+/// one. `a(x)` can be written `a.__call__[int](x)`
+pub(crate) fn calls_give_type_arguments<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+    let Type::FunctionLiteral(function) = binding_type(db, definition) else {
+        return false;
+    };
+    let name = function.name(db);
+    !function.is_classmethod(db)
+        && function.overloads_and_implementation(db).0.is_empty()
+        && (name == "__call__" || !is_dunder(name))
 }
 
 /// how `value is target` is tested where `value` reads a parameter declared with the
@@ -2798,23 +2941,6 @@ fn erased_union_parameter_plan<'db>(
         },
         Err(reason) => ParametricIsPlan::ErasedTarget(reason),
     })
-}
-
-/// whether `expression` is written in the body of a class, at any depth
-fn is_written_in_class<'db>(
-    db: &'db dyn Db,
-    env: &ProgramEnvironment<'db>,
-    file: File,
-    expression: &ast::Expr,
-) -> bool {
-    let index = semantic_index(db, ProgramFile::new(db, file, env.program(db)));
-    index
-        .try_expression_scope_id(expression)
-        .is_some_and(|scope| {
-            index
-                .ancestor_scopes(scope)
-                .any(|(_, scope)| matches!(scope.node(), NodeWithScopeKind::Class(_)))
-        })
 }
 
 /// the arms of an [`ErasedUnion`], as types

@@ -2220,15 +2220,24 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // one about the synthetic block, which has no node, on the whole call
         let bindings = match bindings_result {
             Ok(inferred) => inferred.into_bindings(),
-            Err(CallError(_, bindings)) => {
+            Err(CallError(_, mut bindings)) => {
                 let node: ast::AnyNodeRef<'_> = match marker_call {
                     Some(call) => call.into(),
                     None => decorator.into(),
                 };
+                bindings.accept_conversions(&self.context, node);
                 bindings.report_diagnostics(&self.context, node);
                 *bindings
             }
         };
+        if let Some(call) = marker_call {
+            if bindings.as_result(db).is_ok() {
+                self.record_call_solution(call, callee_ty, Some(&bindings));
+                self.record_reified_call(call, callee_ty, &bindings);
+            } else {
+                self.record_call_solution(call, callee_ty, None);
+            }
+        }
 
         let return_ty = bindings.return_type(db, env);
         if marker_call.is_some() {
@@ -14588,13 +14597,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let (bindings, revealed_type) = match bindings_result {
             Ok(inferred) => inferred,
-            Err(CallError(_, bindings)) => {
-                self.context.mark_failed_call(call_expression);
-                bindings.report_diagnostics(&self.context, call_expression.into());
-                self.record_call_solution(call_expression, callable_type, None);
-                let return_ty = bindings.return_type(self.db(), env);
-                self.record_unsolved_typevar_call(call_expression, return_ty, &bindings);
-                return return_ty;
+            Err(CallError(_, mut bindings)) => {
+                bindings.accept_conversions(&self.context, call_expression.into());
+                if bindings.as_result(db).is_err() {
+                    self.context.mark_failed_call(call_expression);
+                    bindings.report_diagnostics(&self.context, call_expression.into());
+                    self.record_call_solution(call_expression, callable_type, None);
+                    let return_ty = bindings.return_type(self.db(), env);
+                    self.record_unsolved_typevar_call(call_expression, return_ty, &bindings);
+                    return return_ty;
+                }
+                (*bindings, None)
             }
         };
         self.finish_bound_call(
@@ -14654,47 +14667,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         self.record_call_solution(call_expression, callable_type, Some(&bindings));
 
-        // basedpython: a reified generic must be specialized (`f[...]`) before
-        // it is called — the specialization is a runtime step. a bare call is
-        // accepted only when the transpiler can inject that step: every type
-        // parameter must solve, from the (fully spelled-out) arguments or its
-        // pep 696 default, to a type with a runtime spelling. the shared
-        // `reified_infer` query makes this decision and the injection from the
-        // same inputs, so the two cannot diverge. a reified *method*
-        // (`obj.m()`) is the same: its underlying function carries the reified
-        // type parameters. a reified classmethod is reported at the def site,
-        // so it is skipped here
-        if self.is_basedpython_file()
-            && matches!(&**func, ast::Expr::BinOp(_))
-            && are_specializations_of_one(self.db(), callable_type)
-        {
-            self.record_runtime_read(RuntimeReadSite::Reified {
-                call: call_expression.node_index().load(),
-                generic: ReifiedGeneric::Specializations,
-            });
-        }
-
-        if self.is_basedpython_file()
-            && let Some(function) = reified_infer::generic_call_target(self.db(), callable_type)
-            && function
-                .signature(self.db())
-                .overloads
-                .first()
-                .is_some_and(|overload| overload.generic_context.is_some())
-        {
-            self.record_runtime_read(RuntimeReadSite::Reified {
-                call: call_expression.node_index().load(),
-                // an anonymous `def` is named by the callee it is called through
-                generic: ReifiedGeneric::Function(function.written_name(self.db()).map_or_else(
-                    || {
-                        Name::new(
-                            &source_text(self.db(), self.file())[call_expression.func.range()],
-                        )
-                    },
-                    Clone::clone,
-                )),
-            });
-        }
+        self.record_reified_call(call_expression, callable_type, &bindings);
 
         // a classmethod reached through a class itself has no specialization to read
         if self.is_basedpython_file()
@@ -15327,6 +15300,56 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         });
     }
 
+    /// basedpython: record a call whose target may take its type arguments at runtime, to be
+    /// checked once the file is inferred.
+    ///
+    /// A reified generic must be specialized (`f[...]`) before it is called — the specialization is
+    /// a runtime step. A bare call is accepted only when the transpiler can inject that step: every
+    /// type parameter must solve, from the (fully spelled-out) arguments or its PEP 696 default, to
+    /// a type with a runtime spelling. The shared `reified_infer` query makes this decision and the
+    /// injection from the same inputs, so the two cannot diverge. A reified *method* (`obj.m()`) is
+    /// the same: its underlying function carries the reified type parameters. A reified classmethod
+    /// is reported at the def site, so it is skipped here.
+    fn record_reified_call(
+        &self,
+        call_expression: &ast::ExprCall,
+        callable_type: Type<'db>,
+        bindings: &Bindings<'db>,
+    ) {
+        if self.is_basedpython_file()
+            && matches!(&*call_expression.func, ast::Expr::BinOp(_))
+            && are_specializations_of_one(self.db(), callable_type)
+        {
+            self.record_runtime_read(RuntimeReadSite::Reified {
+                call: call_expression.node_index().load(),
+                generic: ReifiedGeneric::Specializations,
+            });
+        }
+
+        if self.is_basedpython_file()
+            && let Some(called) = bindings
+                .called_functions(self.db())
+                .into_iter()
+                .find(|called| called.is_generic(self.db()))
+        {
+            let source = source_text(self.db(), self.file());
+            let callee = &source[call_expression.func.range()];
+            let name = if called.through_instance {
+                Name::new(format!("{callee}.__call__"))
+            } else {
+                // an anonymous `def` is named by the callee it is called through
+                called
+                    .function
+                    .and_then(|function| function.written_name(self.db()))
+                    .map_or_else(|| Name::new(callee), Clone::clone)
+            };
+            self.record_runtime_read(RuntimeReadSite::Reified {
+                call: call_expression.node_index().load(),
+                generic: ReifiedGeneric::Function(name),
+            });
+        }
+    }
+
     /// basedpython: record what `call` solved its callee's own type parameters to, for the
     /// exception analysis to specialize the callee's `raises` clause by, and for narrowing to
     /// specialize the types the callee narrows by — see [`CallSolution`]. `bindings` is `None`
@@ -15356,6 +15379,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             callable_type,
             Type::FunctionLiteral(_) | Type::BoundMethod(_)
         ) {
+            if followed_for_exceptions
+                && let Some(solutions) = bindings.and_then(|bindings| {
+                    bindings.callee_solutions(self.db(), self.context.program_environment())
+                })
+            {
+                self.call_solutions.insert(
+                    ExpressionNodeKey::from(call),
+                    CallSolution::PerCallee(solutions),
+                );
+            }
             return;
         }
         let solution = match bindings {

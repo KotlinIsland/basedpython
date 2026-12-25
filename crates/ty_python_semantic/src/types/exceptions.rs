@@ -62,7 +62,7 @@ use crate::Db;
 use crate::place::builtins_symbol;
 use crate::reified::{method_receiver, reified_class_reads, reified_type_param_names};
 use crate::types::ProgramEnvironment;
-use crate::types::call::DistributedSolution;
+use crate::types::call::{CalleeSolutions, DistributedSolution};
 use crate::types::context::InferContext;
 use crate::types::context_manager::ExceptionSuppression;
 use crate::types::diagnostic::{
@@ -104,6 +104,9 @@ pub(crate) enum CallSolution<'db> {
     /// basedpython: the call bound once for each alternative of its union arguments, solving
     /// the callee's type parameters each time.
     Distributed(DistributedSolution<'db>),
+    /// basedpython: the call bound, and its callee is not one function by name: a union, or an
+    /// instance whose `__call__` runs. This is what it solved each to.
+    PerCallee(CalleeSolutions<'db>),
     /// The call did not bind, so nothing is known about what it solved.
     Unbound,
 }
@@ -126,8 +129,21 @@ impl<'db> CallSolution<'db> {
                         .map_or(ty, |solution| substitute_solution(db, env, ty, solution))
                 }),
             ),
-            Self::Unbound => ty,
+            // which of them `ty` is written in terms of is for [`Self::of_function`] to say
+            Self::PerCallee(_) | Self::Unbound => ty,
         }
+    }
+
+    /// What the call solved the type parameters of `function` to, one of those it may run.
+    fn of_function(self, db: &'db dyn Db, function: FunctionType<'db>) -> Option<Self> {
+        let Self::PerCallee(solutions) = self else {
+            return Some(self);
+        };
+        let (_, specialization) = solutions
+            .callees(db)
+            .iter()
+            .find(|(callee, _)| callee.function == Some(function))?;
+        specialization.map(Self::Solved)
     }
 }
 
@@ -1152,7 +1168,9 @@ fn skips_recursive_call<'db>(
     let changes_nothing = function.applied_specializations(db).is_empty()
         && !matches!(
             call.solution,
-            Some(CallSolution::Solved(_) | CallSolution::Distributed(_))
+            Some(
+                CallSolution::Solved(_) | CallSolution::Distributed(_) | CallSolution::PerCallee(_)
+            )
         );
     changes_nothing || !site.resolves_recursion
 }
@@ -1190,9 +1208,10 @@ fn call_raised_exceptions<'db>(
         |bound_typevar| !site.visible.contains(&bound_typevar.binding_context(db)),
         |bound_typevar| match call.solution {
             Some(CallSolution::Unbound) => Type::unknown(),
-            Some(CallSolution::Solved(_) | CallSolution::Distributed(_)) | None => {
-                bound_typevar.typevar(db).declared_ceiling(db, env)
-            }
+            Some(
+                CallSolution::Solved(_) | CallSolution::Distributed(_) | CallSolution::PerCallee(_),
+            )
+            | None => bound_typevar.typevar(db).declared_ceiling(db, env),
         },
     )
 }
@@ -1987,6 +2006,11 @@ where
                 if !callees.is_empty() {
                     let solution = (self.call_solution)(call);
                     for callee in callees {
+                        let solution = match callee {
+                            Callee::Function(function) => solution
+                                .and_then(|solution| solution.of_function(self.db, function)),
+                            Callee::Signature(_) => solution,
+                        };
                         self.record_call(callee, solution, call.range());
                     }
                 }

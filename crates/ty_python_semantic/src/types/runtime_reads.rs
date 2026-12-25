@@ -47,8 +47,9 @@ use crate::types::overrides::{OverrideStep, overridden_declarations};
 use crate::types::reified_infer::{
     BareGenericCall, ParametricIsPlan, ReifiedInferenceError, ReifiedOverrideError, TypeParamCells,
     WrittenTarget, constructor_specialization, distributed_call_rows, forwarded_override_error,
-    inferred_call_type_arguments, solved_type_arguments, type_test_plan, type_test_plan_of,
-    untestable_solved_type_argument, untestable_type_argument, written_unbound_read,
+    inferred_call_type_arguments, names_type_arguments, solved_type_arguments, type_test_plan,
+    type_test_plan_of, untestable_solved_type_argument, untestable_type_argument,
+    written_unbound_read,
 };
 use crate::types::runtime_spelling::RuntimeSite;
 use crate::types::soundness::{CastCheck, cast_check_plan, cast_is_redundant};
@@ -553,12 +554,22 @@ impl<'a, 'db> RuntimeReadChecker<'a, 'db> {
                 let Some(bare_call) = BareGenericCall::of(db, model, call) else {
                     return;
                 };
-                let function = bare_call.function;
-                if !function.is_unspecialized_reified(db)
-                    && function.forwarded_type_params(db).required.is_empty()
-                {
+                if !bare_call.requires_type_arguments(db) {
                     return;
                 }
+                let mut report_untestable = || {
+                    let cells = TypeParamCells::Lowered(None);
+                    for (function, arguments) in
+                        solved_type_arguments(db, env, file, &bare_call, cells)
+                    {
+                        self.report_untestable_solved_arguments(
+                            call,
+                            function_body_scope(db, function),
+                            callee,
+                            arguments,
+                        );
+                    }
+                };
                 if let Some(undecided) = undecided() {
                     if let Some(failure) = undecided {
                         if let Some(context) = self.context(&call.func) {
@@ -571,18 +582,7 @@ impl<'a, 'db> RuntimeReadChecker<'a, 'db> {
                         }
                         return;
                     }
-                    self.report_untestable_solved_arguments(
-                        call,
-                        function_body_scope(db, function),
-                        callee,
-                        solved_type_arguments(
-                            db,
-                            env,
-                            file,
-                            &bare_call,
-                            TypeParamCells::Lowered(None),
-                        ),
-                    );
+                    report_untestable();
                     return;
                 }
                 // a reason of the call's own comes ahead of a name the spelling reads not being
@@ -611,17 +611,13 @@ impl<'a, 'db> RuntimeReadChecker<'a, 'db> {
                     }
                     return;
                 }
-                self.report_untestable_solved_arguments(
-                    call,
-                    function_body_scope(db, function),
-                    callee,
-                    solved_type_arguments(db, env, file, &bare_call, TypeParamCells::Lowered(None)),
-                );
+                report_untestable();
             }
             ReifiedGeneric::Class(class) => {
-                let (Some(callee), Some(constructed)) =
-                    (call.func.inferred_type(model), call.inferred_type(model))
-                else {
+                let (Some(callee), Some(constructed)) = (
+                    model.chain_receiver_type(&call.func),
+                    call.inferred_type(model),
+                ) else {
                     return;
                 };
                 let Some(class_literal) = callee.as_class_literal() else {
@@ -899,7 +895,7 @@ fn tests_more_than_base<'db>(
 }
 
 /// a function or class a specialization is being made of
-struct GenericUse<'db> {
+pub(super) struct GenericUse<'db> {
     /// the body that decides what the type arguments are used for
     scope: ScopeId<'db>,
     context: GenericContext<'db>,
@@ -909,7 +905,7 @@ struct GenericUse<'db> {
 }
 
 impl<'db> GenericUse<'db> {
-    fn of(db: &'db dyn Db, ty: Type<'db>) -> Option<Self> {
+    pub(super) fn of(db: &'db dyn Db, ty: Type<'db>) -> Option<Self> {
         let function = match ty {
             Type::ClassLiteral(class) => {
                 let class = class.as_static()?;
@@ -1209,7 +1205,7 @@ impl<'db> TestedCells<'_, 'db> {
 
     fn call(&mut self, call: &ast::ExprCall) {
         let (db, env, file, model) = (self.db, self.env, self.file, self.model);
-        let Some(callee) = call.func.inferred_type(model) else {
+        let Some(callee) = model.chain_receiver_type(&call.func) else {
             return;
         };
         if let Some(class) = callee.as_class_literal().and_then(ClassLiteral::as_static) {
@@ -1223,16 +1219,15 @@ impl<'db> TestedCells<'_, 'db> {
                 );
             }
         } else if let Some(bare_call) = BareGenericCall::of(db, model, call) {
-            let tested = tested_type_params(db, function_body_scope(db, bare_call.function));
-            if !tested.is_empty() {
-                let reads = std::cell::RefCell::new(Vec::new());
-                let arguments = solved_type_arguments(
-                    db,
-                    env,
-                    file,
-                    &bare_call,
-                    TypeParamCells::Assumed(&reads),
-                );
+            if bare_call.functions().all(|function| {
+                tested_type_params(db, function_body_scope(db, function)).is_empty()
+            }) {
+                return;
+            }
+            let reads = std::cell::RefCell::new(Vec::new());
+            let cells = TypeParamCells::Assumed(&reads);
+            for (function, arguments) in solved_type_arguments(db, env, file, &bare_call, cells) {
+                let tested = tested_type_params(db, function_body_scope(db, function));
                 self.handed_on(tested, arguments);
             }
         }
@@ -1298,7 +1293,7 @@ impl<'ast> Visitor<'ast> for TestedCells<'_, '_> {
                     return;
                 }
                 _ => {
-                    if !matches!(call.func.as_ref(), ast::Expr::Subscript(_)) {
+                    if !names_type_arguments(self.db, self.model, &call.func) {
                         self.call(call);
                     }
                 }

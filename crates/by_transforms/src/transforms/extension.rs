@@ -680,6 +680,14 @@ fn accessed_extension_method<'ast>(
     is_method(&info).then_some((attribute, info))
 }
 
+/// whether `callee` reaches an extension method, through an optional chain or not. what wraps the
+/// callee of such a call is written where the callee passes through as source
+pub(super) fn reaches_extension_method(types: &dyn TypeInfo, callee: &Expr) -> bool {
+    method_access(callee)
+        .and_then(|attribute| types.extension_attribute_info(attribute))
+        .is_some_and(|info| is_method(&info))
+}
+
 /// whether a call of `callee` is lowered to one that passes a receiver ahead of the arguments
 /// the source writes, so that each of those is one position further on
 pub(super) fn passes_receiver_first(types: &dyn TypeInfo, callee: &Expr) -> bool {

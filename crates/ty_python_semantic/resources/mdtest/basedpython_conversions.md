@@ -578,6 +578,55 @@ cs: list[Celsius] = []
 report(*cs)  # error: [invalid-argument-type]
 ```
 
+## a class keyword is not a conversion site
+
+`__init_subclass__` is given the keywords of a class statement by Python, which passes them on as
+they are written:
+
+```by
+class Meters:
+    init(value: int)
+
+    class def __from__(cls, value: int) -> Meters:
+        return Meters(value)
+
+class Base:
+    class def __init_subclass__(cls, size: Meters): ...
+
+# error: [invalid-argument-type]
+class Sub(Base, size=3): ...
+```
+
+## a call with a converted argument is checked as any other
+
+The conversion makes the argument fit, and the rest of what the call says is still checked:
+
+```toml
+[environment]
+python-version = "3.13"
+```
+
+```by
+from warnings import deprecated
+
+class Meters:
+    init(value: int)
+
+    class def __from__(cls, value: int) -> Meters:
+        return Meters(value)
+
+@deprecated("use `long`")
+def size(m: Meters): ...
+
+size(3)  # error: [deprecated]
+
+def kind[T](m: Meters):
+    print(T)
+
+kind[int](3)
+kind(3)  # error: [unspecialized-reified-generic]
+```
+
 ## conversions do not apply in `.py` files
 
 ```py

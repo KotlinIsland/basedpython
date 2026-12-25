@@ -1117,7 +1117,7 @@ impl<'db> SemanticModel<'db> {
         if !self.file.file(db).source_type(db).is_basedpython() {
             return Vec::new();
         }
-        let Some(callable_ty) = call.func.inferred_type(self) else {
+        let Some(callable_ty) = self.chain_receiver_type(&call.func) else {
             return Vec::new();
         };
         if !self.call_may_convert(call, callable_ty) {
@@ -1797,16 +1797,25 @@ impl<'db> SemanticModel<'db> {
         }
     }
 
-    /// basedpython: when `annotation` is a type expression denoting a union of
+    /// basedpython: when `annotation`, of a parameter of `function`, denotes a union of
     /// specializations of one erased origin (`list[int] | list[str]`), how the
     /// arms differ. the transpiler uses this to give the parameter a reified
     /// type parameter, so the specialization travels with the call instead of
-    /// being asked of a value that cannot answer
+    /// being asked of a value that cannot answer. `None` where a call has no way
+    /// to give `function` a type argument
     pub fn erased_union(
         &self,
+        function: &ast::StmtFunctionDef,
         annotation: &ast::Expr,
     ) -> Option<crate::types::reified_infer::ErasedUnion> {
         let env = &self.program_environment();
+        let index = semantic_index(self.db, self.program_file());
+        if !crate::types::reified_infer::calls_give_type_arguments(
+            self.db,
+            index.expect_single_definition(self.db, function),
+        ) {
+            return None;
+        }
         crate::types::reified_infer::erased_union(
             self.db,
             env,
@@ -3245,8 +3254,7 @@ impl<'db> LoweringModel<'db> {
         min_version: PythonVersion,
     ) -> Option<RuntimeSpelling> {
         let env = &self.program_environment();
-        let callee_ty = call.func.inferred_type(self)?;
-        let class_literal = callee_ty.as_class_literal()?;
+        let class_literal = self.chain_receiver_type(&call.func)?.as_class_literal()?;
         let constructed = call.inferred_type(self)?;
         crate::types::reified_infer::constructor_specialization_display(
             self.db,

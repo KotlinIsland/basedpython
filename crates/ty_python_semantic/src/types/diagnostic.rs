@@ -6221,6 +6221,10 @@ pub(crate) fn report_unspecialized_reified_call<'db>(
             "the specialization cannot be inferred from this call — specialize with \
              `{name}[...]`"
         )),
+        Some(ReifiedInferenceError::DifferentPerCallee) => diagnostic.info(
+            "the call may run one of several functions, and their type parameters are not \
+             solved to the same types — call each of them by itself",
+        ),
         Some(ReifiedInferenceError::Untestable(ty)) => {
             report_untestable_alternative(context, &mut diagnostic, ty);
         }
@@ -6287,6 +6291,7 @@ pub(crate) fn report_undecided_specialization<'db>(
                 }
                 ReifiedInferenceError::Unsolved(_)
                 | ReifiedInferenceError::Unspellable(..)
+                | ReifiedInferenceError::DifferentPerCallee
                 | ReifiedInferenceError::NoBinding => {
                     diagnostic.info("the arguments decide it, so none of them can be unpacked");
                 }
@@ -6323,10 +6328,11 @@ pub(crate) fn report_unspecialized_reified_construction<'db>(
         ReifiedInferenceError::NotAtRuntime(read, binding) => {
             diagnostic.info(binding.describe(&read));
         }
-        ReifiedInferenceError::NoBinding => diagnostic.info(format_args!(
-            "the specialization cannot be inferred from this call — construct one, as in \
+        ReifiedInferenceError::DifferentPerCallee | ReifiedInferenceError::NoBinding => diagnostic
+            .info(format_args!(
+                "the specialization cannot be inferred from this call — construct one, as in \
              `{name}[int](...)`"
-        )),
+            )),
         ReifiedInferenceError::Untestable(ty) => {
             report_untestable_alternative(context, &mut diagnostic, ty);
         }

@@ -1127,6 +1127,12 @@ impl<'db> TypeVarInstance<'db> {
         }
     }
 
+    /// basedpython: whether this is a type parameter someone wrote in a `[...]` list, which a type
+    /// argument can be given to. `Self` is bound by the receiver, and a hole by its parameter.
+    pub(crate) fn takes_type_argument(self, db: &'db dyn Db) -> bool {
+        !self.is_self(db) && !self.is_some_hole(db)
+    }
+
     fn lazy_bound(self, db: &'db dyn Db, _env: &ProgramEnvironment<'db>) -> Option<Type<'db>> {
         let bound = self.lazy_bound_unchecked(db)?;
 

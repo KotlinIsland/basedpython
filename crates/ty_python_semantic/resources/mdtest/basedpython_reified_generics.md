@@ -1778,6 +1778,186 @@ assert kinds(Box()) == (bytes, int)
 assert kinds(None) is None
 ```
 
+A bare call through the chain is given what its arguments solve, as any other call is:
+
+```by
+class Named:
+    def kind[T](self, data: list[T]) -> object:
+        return T
+
+def kind(named: Named?) -> object:
+    return named?.kind([1])
+
+assert kind(Named()) == int
+assert kind(None) is None
+```
+
+## a method of a generic class
+
+The class's type arguments are part of the receiver, and the method keeps type parameters of its own
+to be given:
+
+```by
+class Box[T]:
+    init(value: T)
+
+    def beside[U](self, other: list[U]) -> object:
+        return U
+
+assert Box("a").beside([1]) == int
+assert Box[str]("a").beside[int]([1]) == int
+
+# error: [unspecialized-reified-generic] "Cannot call reified generic function `beside` without explicit specialization"
+Box("a").beside([])
+```
+
+## a method that names `Self`
+
+`Self` is what the receiver is, so it takes none of the type arguments:
+
+```by
+class Box:
+    def kind[T](self, other: Self, data: list[T]) -> object:
+        return T
+
+assert Box().kind(Box(), [1]) == int
+```
+
+## a private type parameter of a method
+
+Python mangles a name with two leading underscores inside a class, and the type parameter is still
+the one the call gives:
+
+```toml
+[rules]
+used-underscore-name = "ignore"
+```
+
+```by
+class Box:
+    def kind[__T](self, data: list[__T]) -> object:
+        return __T
+
+    static def made[__T](data: list[__T]) -> object:
+        return __T
+
+assert Box().kind([1]) == int
+assert Box.made(["a"]) == str
+```
+
+## an instance with a reified `__call__`
+
+Calling an instance runs the `__call__` of its class, which is given the type arguments:
+
+```by
+class Kind:
+    def __call__[T](self, data: list[T]) -> object:
+        return T
+
+kind = Kind()
+assert kind([1]) == int
+assert Kind()(["a"]) == str
+assert kind.__call__[bytes]([]) == bytes
+
+# error: [unspecialized-reified-generic] "Cannot call reified generic function `kind.__call__` without explicit specialization"
+kind([])
+```
+
+## an instance typed by a type parameter
+
+A value whose type is a type parameter is called as an instance of the bound is:
+
+```by
+class Kind:
+    def __call__[T](self, data: list[T]) -> object:
+        return T
+
+def called[K: Kind](k: K) -> object:
+    return k([1])
+
+assert called(Kind()) == int
+```
+
+## a call that may run one of several functions
+
+Where the callee is a union, nothing in the call says which function it runs. Each is given the same
+type arguments:
+
+```by
+class Left:
+    def kind[T](self, data: list[T]) -> object:
+        return ("left", T)
+
+class Right:
+    def kind[T](self, data: list[T]) -> object:
+        return ("right", T)
+
+def kind(side: Left | Right) -> object:
+    return side.kind([1])
+
+assert kind(Left()) == ("left", int)
+assert kind(Right()) == ("right", int)
+```
+
+## one of several functions takes no type arguments
+
+A function that is not generic, or that erases its type parameters, is called as it is:
+
+```by
+class Generic:
+    def kind[T](self, data: list[T]) -> object:
+        return T
+
+class Plain:
+    def kind(self, data: list[int]) -> object:
+        return "plain"
+
+def kind(value: Generic | Plain) -> object:
+    return value.kind([1])
+
+assert kind(Generic()) == int
+assert kind(Plain()) == "plain"
+```
+
+## a callee found by a subscript
+
+The subscript of `handlers[0]` finds the function to call. It doesn't specialize one, as the
+subscript of `kind[int]` does:
+
+```by
+class Handler:
+    def __call__[T](self, data: list[T]) -> object:
+        return T
+
+def kind[T](data: list[T]) -> object:
+    return T
+
+handlers = [Handler()]
+kinds = (kind, 1)
+
+assert handlers[0]([1]) == int
+assert kinds[0]([1]) == int
+assert kind[object]([1]) == object
+```
+
+## functions that would be given different type arguments
+
+Two functions may solve the same arguments differently, and then no one specialization fits both:
+
+```by
+class Element:
+    def kind[T](self, data: list[T]) -> object:
+        return T
+
+class Whole:
+    def kind[T](self, data: T) -> object:
+        return T
+
+def kind(value: Element | Whole) -> object:
+    # error: [unspecialized-reified-generic] "Cannot call reified generic function `kind` without explicit specialization"
+    return value.kind([1])
+```
+
 ## reified and erased are distinct
 
 A reified generic is structurally a two-step callable (`f[...]` then `(...)`). A plain callable has
@@ -1789,6 +1969,25 @@ def f[T]():
 
 # error: [invalid-assignment]
 c: () -> None = f
+```
+
+Neither is a method that reifies, nor an instance whose `__call__` does:
+
+```by
+class Box:
+    def kind[T](self, data: list[T]) -> object:
+        return T
+
+    def __call__[T](self, data: list[T]) -> object:
+        return T
+
+# error: [invalid-assignment]
+method: (list[int]) -> object = Box().kind
+# error: [invalid-assignment]
+instance: (list[int]) -> object = Box()
+
+specialized: (list[int]) -> object = Box().kind[int]
+assert specialized([1]) == int
 ```
 
 An erased generic (type parameter used only in annotations) keeps its PEP 695 assignability and
@@ -2290,6 +2489,25 @@ def count[reified T](t: T, n: int) -> int:
     return n if n == 0 else count(t, n - 1)  # no diagnostic
 
 assert count(int(1), 2) == 0
+```
+
+## a recursive call may solve the type parameter to something else
+
+The call inside `depth` is a call like any other, so its `T` is what its own arguments solve:
+
+```by
+from typing import Literal
+
+def depth[T](data: T, n: int) -> object:
+    return depth([data], n - 1) if n else T
+
+assert depth("a", 0) == Literal["a"]
+assert depth("a", 1) == list[Literal["a"]]
+
+def swapped[T, U](a: T, b: U, n: int) -> object:
+    return swapped(b, a, n - 1) if n else (T, U)
+
+assert swapped(int("1"), str(2), 1) == (str, int)
 ```
 
 ## a type parameter holds the literal it was solved to
