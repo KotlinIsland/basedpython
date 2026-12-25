@@ -649,6 +649,8 @@ impl<'src> Parser<'src> {
     /// - <https://docs.python.org/3/reference/compound_stmts.html>
     /// - <https://docs.python.org/3/reference/simple_stmts.html>
     pub(super) fn parse_statement(&mut self) -> Stmt {
+        // it says how the statement before this one ended, and nothing about this one
+        self.expr_consumed_suite = false;
         let mut stmt = self.parse_statement_impl();
         // basedpython: a compound statement has no value position of its own, so a
         // statement expression written in one — in a `for` iterable, an `if` test —
@@ -6515,8 +6517,7 @@ impl<'src> Parser<'src> {
                         // single-expression accessor: `get() = field * 2`
                         let expr = self.parse_conditional_expression_or_higher().expr;
                         let expr_range = expr.range();
-                        self.eat(TokenKind::Semi);
-                        self.eat(TokenKind::Newline);
+                        self.eat_declaration_terminator();
                         if is_get {
                             vec![Stmt::Return(ast::StmtReturn {
                                 value: Some(Box::new(expr)),
@@ -6578,8 +6579,7 @@ impl<'src> Parser<'src> {
                     } else {
                         None
                     };
-                    self.eat(TokenKind::Semi);
-                    self.eat(TokenKind::Newline);
+                    self.eat_declaration_terminator();
                     let decl_range = TextRange::new(kw_range.start(), self.prev_token_end);
                     if field_decl.is_some() {
                         self.add_error(
@@ -10515,6 +10515,30 @@ mod property_tests {
             backing.value.is_some(),
             "backing field keeps its initialiser"
         );
+    }
+
+    /// a value that ends with a suite takes the line break of its accessor or field with it, and
+    /// leaves the statements after the property alone
+    #[test]
+    fn a_match_as_a_property_value_ends_the_accessor() {
+        for property in [
+            "    let x: int\n        get() = match k:\n            case 0: 0\n            case _: 1\n",
+            "    var x: int\n        field: int = match k:\n            case 0: 0\n            case _: 1\n        get() = field\n",
+        ] {
+            let (body, errors) = parse_by(&format!(
+                "class A:\n{property}    def f(self, a: int, b: int) -> int:\n        return a - b\n"
+            ));
+            assert!(errors.is_empty(), "{errors:?}");
+            let Some(Stmt::FunctionDef(function)) = body.last() else {
+                panic!("expected a method, got {body:?}");
+            };
+            assert_eq!(function.body.len(), 1, "{:?}", function.body);
+            assert!(
+                matches!(&function.body[0], Stmt::Return(ret) if ret.value.as_deref().is_some_and(Expr::is_bin_op_expr)),
+                "{:?}",
+                function.body
+            );
+        }
     }
 
     /// `var` with only a getter gains a pass-through setter

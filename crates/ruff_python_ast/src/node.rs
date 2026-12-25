@@ -2,6 +2,7 @@ use crate::visitor::source_order::SourceOrderVisitor;
 use crate::{
     self as ast, Alias, AnyNodeRef, AnyParameterRef, ArgOrKeyword, MatchCase, PatternKeyword,
 };
+use ruff_text_size::Ranged;
 
 impl ast::ElifElseClause {
     pub(crate) fn visit_source_order<'a, V>(&'a self, visitor: &mut V)
@@ -651,6 +652,13 @@ impl<'a> AnyNodeRef<'a> {
             return AnyNodeRef::from(&*statement.stmt).last_child_in_body();
         }
 
+        // basedpython: the body of a property's getter is a part of the property's source
+        if let AnyNodeRef::StmtFunctionDef(function) = self
+            && function.property_construct().is_some()
+        {
+            return None;
+        }
+
         let body =
             match self {
                 AnyNodeRef::StmtFunctionDef(ast::StmtFunctionDef { body, .. })
@@ -703,7 +711,17 @@ impl<'a> AnyNodeRef<'a> {
                 _ => return None,
             };
 
-        body.last().map(AnyNodeRef::from)
+        let last = body.last()?;
+
+        // basedpython: a property is parsed to several statements. its getter, which has the range
+        // of all of it, stands for them
+        let property = body.iter().rev().find(|statement| {
+            statement
+                .as_function_def_stmt()
+                .and_then(ast::StmtFunctionDef::property_construct_range)
+                .is_some_and(|construct| construct.contains_range(last.range()))
+        });
+        Some(AnyNodeRef::from(property.unwrap_or(last)))
     }
 
     /// Check if the given statement is the first statement after the colon of a branch, be it in if

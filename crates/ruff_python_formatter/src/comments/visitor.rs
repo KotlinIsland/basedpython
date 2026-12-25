@@ -1,10 +1,11 @@
 use std::fmt::Debug;
 use std::iter::Peekable;
 
+use itertools::Itertools;
 use ruff_formatter::{SourceCode, SourceCodeSlice};
 use ruff_python_ast::token::Tokens;
 use ruff_python_ast::{AnyNodeRef, Identifier};
-use ruff_python_ast::{Mod, Stmt};
+use ruff_python_ast::{Expr, Mod, Stmt, TypeParam, TypeParams};
 // The interface is designed to only export the members relevant for iterating nodes in
 // pre-order.
 #[allow(clippy::wildcard_imports)]
@@ -15,6 +16,9 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use crate::comments::node_key::NodeRefEqualityKey;
 use crate::comments::placement::{CommentPlacementContext, place_comment};
 use crate::comments::{CommentsMap, SourceComment};
+use crate::expression::expr_call::cast_operands;
+use crate::statement::suite::property_construct_range;
+use crate::type_param::type_params::is_some_hole;
 
 /// Collect the preceding, following and enclosing node for each comment without applying
 /// [`place_comment`] for debugging.
@@ -68,20 +72,53 @@ impl<'a, 'builder> CommentsVisitor<'a, 'builder> {
             .peek()
             .is_none_or(|next_comment| next_comment.start() >= node_end)
     }
-}
 
-impl<'ast> SourceOrderVisitor<'ast> for CommentsVisitor<'ast, '_> {
-    fn enter_node(&mut self, node: AnyNodeRef<'ast>) -> TraversalSignal {
-        let node_range = node.range();
+    /// Visits `statement`, or the property accessor block it is the first member of.
+    ///
+    /// basedpython: the members an accessor block is parsed to are written as the source of the
+    /// whole block, with the comments in it, so none of those is placed. the comments around
+    /// the block are placed around its members
+    fn visit_statement_or_property(
+        &mut self,
+        statement: &'a Stmt,
+        rest: &mut std::slice::Iter<'a, Stmt>,
+    ) {
+        let Some(construct) = self.property_range(statement) else {
+            self.visit_stmt(statement);
+            return;
+        };
 
+        self.push_comments_before(construct.start(), statement.into());
+        rest.peeking_take_while(|member| construct.contains_range(member.range()))
+            .for_each(drop);
+        self.leave_property(construct, statement);
+    }
+
+    /// The range of the property accessor block that `statement` is the getter of
+    fn property_range(&self, statement: &Stmt) -> Option<TextRange> {
+        property_construct_range(statement.as_function_def_stmt()?, self.source_code.as_str())
+    }
+
+    /// Moves past the property accessor block `construct`, which its `getter` stands for
+    fn leave_property(&mut self, construct: TextRange, getter: &'a Stmt) {
+        while self
+            .comment_ranges
+            .next_if(|comment| comment.start() < construct.end())
+            .is_some()
+        {}
+        self.preceding_node = Some(getter.into());
+    }
+
+    /// Process all remaining comments that end before `start`, where `node` begins.
+    ///
+    /// If the `preceding` node is set, then it process all comments ending after the `preceding`
+    /// node and ending before `start`
+    fn push_comments_before(&mut self, start: TextSize, node: AnyNodeRef<'a>) {
         let enclosing_node = self.parents.last().copied().unwrap_or(node);
 
-        // Process all remaining comments that end before this node's start position.
-        // If the `preceding` node is set, then it process all comments ending after the `preceding` node
-        // and ending before this node's start position
         while let Some(comment_range) = self.comment_ranges.peek().copied() {
-            // Exit if the comment is enclosed by this node or comes after it
-            if comment_range.end() > node_range.start() {
+            // Exit if the comment is enclosed by the node or comes after it
+            if comment_range.end() > start {
                 break;
             }
 
@@ -100,12 +137,18 @@ impl<'ast> SourceOrderVisitor<'ast> for CommentsVisitor<'ast, '_> {
             self.builder.push_comment(comment);
             self.comment_ranges.next();
         }
+    }
+}
+
+impl<'ast> SourceOrderVisitor<'ast> for CommentsVisitor<'ast, '_> {
+    fn enter_node(&mut self, node: AnyNodeRef<'ast>) -> TraversalSignal {
+        self.push_comments_before(node.start(), node);
 
         // From here on, we're inside of `node`, meaning, we're passed the preceding node.
         self.preceding_node = None;
         self.parents.push(node);
 
-        if self.can_skip(node_range.end()) {
+        if self.can_skip(node.end()) {
             TraversalSignal::Skip
         } else {
             TraversalSignal::Traverse
@@ -149,20 +192,63 @@ impl<'ast> SourceOrderVisitor<'ast> for CommentsVisitor<'ast, '_> {
     }
 
     fn visit_body(&mut self, body: &'ast [Stmt]) {
-        let Some((first, rest)) = body.split_first() else {
+        let mut statements = body.iter();
+        let Some(first) = statements.next() else {
             return;
         };
 
         // Skip traversing the body when there's no comment between the first and last statement.
         // It is still necessary to visit the first statement to process all comments between
         // the previous node and the first statement.
-        self.visit_stmt(first);
-        if let Some(last) = rest.last()
+        self.visit_statement_or_property(first, &mut statements);
+        if let Some(last) = statements.as_slice().last()
             && self.can_skip(last.end())
         {
             self.preceding_node = Some(last.into());
+            if let Some((construct, getter)) = body
+                .iter()
+                .rev()
+                .find_map(|statement| Some((self.property_range(statement)?, statement)))
+                .filter(|(construct, _)| construct.contains_range(last.range()))
+            {
+                self.leave_property(construct, getter);
+            }
         } else {
-            walk_body(self, rest);
+            while let Some(statement) = statements.next() {
+                self.visit_statement_or_property(statement, &mut statements);
+            }
+        }
+    }
+
+    /// basedpython: a cast stores its operands in `typing.cast` order, `[type, value]`, but
+    /// comments attach to the nodes as they are written, `<value> cast <type>`. the arguments
+    /// are no node of the source, so they enclose no comment
+    fn visit_expr(&mut self, expr: &'ast Expr) {
+        let Some((value, operator, target)) = expr.as_call_expr().and_then(cast_operands) else {
+            walk_expr(self, expr);
+            return;
+        };
+
+        let node = AnyNodeRef::from(expr);
+        if self.enter_node(node).is_traverse() {
+            self.visit_expr(value);
+            self.visit_expr(operator);
+            self.visit_expr(target);
+        }
+        self.leave_node(node);
+    }
+
+    /// basedpython: a `some T` hole is written in the parameter list, not in the type
+    /// parameters it is a part of, so the comments around it belong to the parameters
+    fn visit_type_params(&mut self, type_params: &'ast TypeParams) {
+        if !type_params.iter().all(is_some_hole) {
+            walk_type_params(self, type_params);
+        }
+    }
+
+    fn visit_type_param(&mut self, type_param: &'ast TypeParam) {
+        if !is_some_hole(type_param) {
+            walk_type_param(self, type_param);
         }
     }
 

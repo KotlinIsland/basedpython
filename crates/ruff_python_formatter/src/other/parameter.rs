@@ -1,5 +1,7 @@
+use crate::comments::{leading_comments, trailing_comments};
 use crate::pattern::maybe_parenthesize_pattern;
 use crate::prelude::*;
+use crate::verbatim::write_verbatim_node;
 use ruff_python_ast::Parameter;
 use ruff_python_ast::helpers::parameter_modifiers;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -47,8 +49,9 @@ impl FormatNodeRule<Parameter> for FormatParameter {
         if let Some(annotation) = annotation.as_deref() {
             token(":").fmt(f)?;
 
+            // the parentheses of a bound, `some (A | B)`, are left out
             if f.context().comments().has_leading(annotation)
-                && !f.context().is_expression_parenthesized(annotation.into())
+                && (*is_some || !f.context().is_expression_parenthesized(annotation.into()))
             {
                 hard_line_break().fmt(f)?;
             } else {
@@ -59,9 +62,12 @@ impl FormatNodeRule<Parameter> for FormatParameter {
             // so the written bound survives only as that node's range — read it back rather than
             // formatting the reference, which would print the parameter's own name
             if *is_some {
+                let comments = f.context().comments().clone();
+                leading_comments(comments.leading(annotation)).fmt(f)?;
                 token("some").fmt(f)?;
                 space().fmt(f)?;
-                source_text_slice(annotation.range()).fmt(f)?;
+                write_verbatim_node(annotation, annotation.range(), f)?;
+                trailing_comments(comments.trailing(annotation)).fmt(f)?;
             } else {
                 annotation.format().fmt(f)?;
             }

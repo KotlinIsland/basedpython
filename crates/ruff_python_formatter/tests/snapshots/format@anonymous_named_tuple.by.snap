@@ -10,6 +10,32 @@ y = (name="hi", age=1)
 
 def f(p: (a: int, b: str)) -> (c: bool, d: int):
     return (c=True, d=0)
+
+# comments on the fields
+Point = (
+    # the abscissa
+    x=1,
+    y=2,  # the ordinate
+    # nothing more
+)
+
+
+def commented() -> (
+    # how many
+    count: int,
+    name: str,  # who
+): ...
+
+
+between = (
+    x  # before the separator
+    =1,
+    y=  # after the separator
+    2,
+)
+
+y = (  # opening
+    a=1, b=2)
 ```
 
 ## Output
@@ -20,4 +46,33 @@ y = (name="hi", age=1)
 
 def f(p: (a: int, b: str)) -> (c: bool, d: int):
     return (c=True, d=0)
+
+
+# comments on the fields
+Point = (
+    # the abscissa
+    x=1,
+    y=2,  # the ordinate
+    # nothing more
+)
+
+
+def commented() -> (
+    # how many
+    count: int,
+    name: str,  # who
+): ...
+
+
+between = (
+    x  # before the separator
+    =1,
+    y=  # after the separator
+    2,
+)
+
+y = (  # opening
+    a=1,
+    b=2,
+)
 ```

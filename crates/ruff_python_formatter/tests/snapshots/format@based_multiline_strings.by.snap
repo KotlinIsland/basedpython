@@ -76,6 +76,19 @@ class C:
 
     a second paragraph, indented to the member.
     """
+
+# a part of an implicit concatenation is not dedented, so its lines are its value
+def concatenated(name: str) -> str:
+    if name:
+        return ("""
+            select *
+            from t
+        """ "where 1")
+    return """
+usage: %s [options]
+""" "\n" """
+  -h  help
+""" % name
 ```
 
 ## Output
@@ -159,4 +172,25 @@ class C:
 
     a second paragraph, indented to the member.
     """
+
+
+# a part of an implicit concatenation is not dedented, so its lines are its value
+def concatenated(name: str) -> str:
+    if name:
+        return (
+            """
+            select *
+            from t
+        """
+            "where 1"
+        )
+    return (
+        """
+usage: %s [options]
+"""
+        "\n"
+        """
+  -h  help
+""" % name
+    )
 ```

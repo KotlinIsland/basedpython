@@ -27,6 +27,74 @@ def h(v: object) -> int:
 def i(v: object):
     n = v cast? int
     return n
+
+# comments in and around the operands stay where they are
+o = make(
+    1,  # the width
+    2,
+) cast int
+p = [
+    1,  # one
+    # two
+    2,
+] cast! list[int]
+q = (
+    x  # the value
+    cast int
+)
+r = (
+    x
+    # why it is checked
+    cast! int
+)
+s = (
+    x cast  # the operator
+    int
+)
+t = (
+    x cast
+    # the target
+    int
+)
+
+# a cast is an infix operator: a comment anywhere in it keeps the parentheses it needs
+y = (f
+    # why
+    (x) cast int)
+y = (x.a()
+    # one
+    .b() cast! list[int])
+if (f
+    # one
+    (x) cast bool):
+    pass
+y = (x
+    # one
+    .real cast int)
+y = (x cast int  # one
+    cast! str)
+y = (1 +
+    # one
+    x cast int)
+y = (x cast int
+    # one
+    + 1)
+y = (a and
+    # one
+    x cast bool or b)
+y = (not
+    # one
+    x cast bool)
+y = (x is
+    # one
+    int cast bool)
+y = x cast (  # one
+    int)
+y = (x cast
+    # one
+    (int) -> str)
+some_long_value_name = some_long_function_name(argument_one, argument_two) cast some_module.SomeLongTypeName[int]
+some_long_value_name = some_long_value_name_number_one + some_long_value_name_number_two cast SomeLongTypeName
 ```
 
 ## Output
@@ -54,4 +122,108 @@ def h(v: object) -> int:
 def i(v: object):
     n = v cast? int
     return n
+
+
+# comments in and around the operands stay where they are
+o = (
+    make(
+        1,  # the width
+        2,
+    ) cast int
+)
+p = [
+    1,  # one
+    # two
+    2,
+] cast! list[int]
+q = (
+    x  # the value
+    cast int
+)
+r = (
+    x
+    # why it is checked
+    cast! int
+)
+s = (
+    x cast  # the operator
+    int
+)
+t = (
+    x cast
+    # the target
+    int
+)
+
+# a cast is an infix operator: a comment anywhere in it keeps the parentheses it needs
+y = (
+    f
+    # why
+    (x) cast int
+)
+y = (
+    x.a()
+    # one
+    .b() cast! list[int]
+)
+if (
+    f
+    # one
+    (x) cast bool
+):
+    pass
+y                    = (
+    x
+    # one
+    .real cast int
+)
+y                    = (
+    x cast int  # one
+    cast! str
+)
+y                    = (
+    1
+    +
+    # one
+    x cast int
+)
+y                    = (
+    x cast int
+    # one
+    + 1
+)
+y                    = (
+    a
+    and
+    # one
+    x cast bool or b
+)
+y                    = (
+    not
+    # one
+    x cast bool
+)
+y                    = (
+    x
+    is
+    # one
+    int cast bool
+)
+y                    = x cast (  # one
+    int
+)
+y                    = (
+    x cast
+    # one
+    (int) -> str
+)
+some_long_value_name = (
+    some_long_function_name(
+        argument_one, argument_two
+    ) cast some_module.SomeLongTypeName[int]
+)
+some_long_value_name = (
+    some_long_value_name_number_one
+    + some_long_value_name_number_two cast SomeLongTypeName
+)
 ```

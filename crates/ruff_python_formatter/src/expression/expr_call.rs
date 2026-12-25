@@ -1,9 +1,10 @@
-use ruff_formatter::FormatRuleWithOptions;
+use ruff_formatter::{FormatRuleWithOptions, write};
 use ruff_python_ast::AnyNodeRef;
+use ruff_python_ast::token::parentheses_iterator;
 use ruff_python_ast::{Expr, ExprCall};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 
-use crate::comments::dangling_comments;
+use crate::comments::{dangling_comments, leading_comments, trailing_comments};
 use crate::expression::CallChainLayout;
 use crate::expression::parentheses::{NeedsParentheses, OptionalParentheses, Parentheses};
 use crate::prelude::*;
@@ -49,13 +50,31 @@ impl FormatNodeRule<ExprCall> for FormatExprCall {
         // keyword — and with it the operator's runtime semantics — is lost on
         // reformat
         if let Some(cast_kind) = cast_kind
-            && let [type_arg, value_arg] = arguments.args.as_ref()
+            && let Some((value, operator, target)) = cast_operands(item)
         {
-            value_arg.format().fmt(f)?;
-            space().fmt(f)?;
-            token(cast_kind.as_str()).fmt(f)?;
-            space().fmt(f)?;
-            return type_arg.format().fmt(f);
+            let comments = f.context().comments().clone();
+            let (breaks_before, breaks_after) = cast_breaks(item, f.context());
+            let separator = |breaks: bool| {
+                format_with(move |f: &mut PyFormatter| {
+                    if breaks {
+                        hard_line_break().fmt(f)
+                    } else {
+                        space().fmt(f)
+                    }
+                })
+            };
+            return write!(
+                f,
+                [
+                    value.format(),
+                    separator(breaks_before),
+                    leading_comments(comments.leading(operator)),
+                    token(cast_kind.as_str()),
+                    trailing_comments(comments.trailing(operator)),
+                    separator(breaks_after),
+                    target.format()
+                ]
+            );
         }
 
         let comments = f.context().comments().clone();
@@ -100,12 +119,53 @@ impl FormatNodeRule<ExprCall> for FormatExprCall {
     }
 }
 
+/// basedpython: the operands of a cast as they are written, `<value> cast <type>`, with the
+/// operator between them
+pub(crate) fn cast_operands(call: &ExprCall) -> Option<(&Expr, &Expr, &Expr)> {
+    call.cast_kind?;
+    match call.arguments.args.as_ref() {
+        [target, value] => Some((value, &call.func, target)),
+        _ => None,
+    }
+}
+
+/// basedpython: whether a comment keeps a cast from being written on one line, before its
+/// operator and after it
+fn cast_breaks(call: &ExprCall, context: &PyFormatContext) -> (bool, bool) {
+    let Some((value, operator, target)) = cast_operands(call) else {
+        return (false, false);
+    };
+    let comments = context.comments();
+    // a comment inside the target's own parentheses is written there
+    let target_start = parentheses_iterator(target.into(), None, context.tokens())
+        .last()
+        .map_or(target.start(), TextRange::start);
+    (
+        comments.has_trailing(value) || comments.has_leading(operator),
+        comments.has_trailing(operator)
+            || comments
+                .leading(target)
+                .iter()
+                .any(|comment| comment.start() < target_start),
+    )
+}
+
 impl NeedsParentheses for ExprCall {
     fn needs_parentheses(
         &self,
-        _parent: AnyNodeRef,
+        parent: AnyNodeRef,
         context: &PyFormatContext,
     ) -> OptionalParentheses {
+        // a cast is an infix operator, and has no parentheses of its own
+        if self.cast_kind.is_some() {
+            let (breaks_before, breaks_after) = cast_breaks(self, context);
+            return if breaks_before || breaks_after || parent.is_expr_await() {
+                OptionalParentheses::Always
+            } else {
+                OptionalParentheses::Multiline
+            };
+        }
+
         if CallChainLayout::from_expression(self.into(), context).is_fluent() {
             OptionalParentheses::Multiline
         } else if context.comments().has_dangling(self) {

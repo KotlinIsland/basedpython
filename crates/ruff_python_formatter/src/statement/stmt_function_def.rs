@@ -1,12 +1,14 @@
 use crate::comments::format::{
-    empty_lines_after_leading_comments, empty_lines_before_trailing_comments,
+    empty_lines_after_leading_comments, empty_lines_before_trailing_comments, end_of_line_comments,
 };
+use crate::comments::trailing_comments;
 use crate::expression::maybe_parenthesize_expression;
 use crate::expression::parentheses::{Parentheses, Parenthesize};
 use crate::prelude::*;
 use crate::statement::clause::{ClauseHeader, clause};
 use crate::statement::stmt_class_def::FormatDecorators;
 use crate::statement::suite::SuiteKind;
+use crate::type_param::type_params::is_some_hole;
 use crate::verbatim::{is_printed_verbatim, verbatim_node_range, write_verbatim_node};
 use ruff_formatter::write;
 use ruff_python_ast::{Expr, NodeKind, StmtFunctionDef};
@@ -74,7 +76,8 @@ impl FormatNodeRule<StmtFunctionDef> for FormatStmtFunctionDef {
                         leading_definition_comments,
                     },
                     format_with(|f| format_function_header(f, item)),
-                    hard_line_break(),
+                    // a comment on the line of the definition stays there
+                    trailing_comments(end_of_line_comments(comments.trailing(item))),
                 ]
             )?;
         } else {
@@ -145,11 +148,7 @@ fn format_function_header(f: &mut PyFormatter, item: &StmtFunctionDef) -> Format
     // basedpython: a list made only of `some T` holes was never written, so emitting it would
     // invent an empty `[]`
     if let Some(type_params) = type_params.as_ref()
-        && !type_params.iter().all(|type_param| {
-            type_param
-                .as_type_var()
-                .is_some_and(|type_var| type_var.is_some_hole)
-        })
+        && !type_params.iter().all(is_some_hole)
     {
         type_params.format().fmt(f)?;
     }

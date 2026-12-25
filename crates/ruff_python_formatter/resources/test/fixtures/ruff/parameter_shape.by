@@ -58,3 +58,23 @@ Callback[(int, str)]()
 Callback[(int,)]()
 Pair[(int, str), bool]()
 Pair[(int,), bool]()
+
+# comments on the parameters
+commented: W[(
+    # the first
+    int,
+    name: str,  # the name
+    *: int,  # the rest
+    # the options
+    **options: str,
+)]
+between: W[(
+    name  # before the colon
+    : str,
+    *args:  # after the colon
+    int,
+)]
+
+y: W[(  # opening
+    int, *, a: str, **  # star
+    : (int))]

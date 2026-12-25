@@ -14,6 +14,7 @@ use ruff_text_size::Ranged;
 use crate::builders::parenthesize_if_expands;
 use crate::comments::{LeadingDanglingTrailingComments, leading_comments, trailing_comments};
 use crate::context::{NodeLevel, WithNodeLevel};
+use crate::expression::expr_call::cast_operands;
 use crate::expression::parentheses::{
     NeedsParentheses, OptionalParentheses, Parentheses, Parenthesize, optional_parentheses,
     parenthesized,
@@ -115,9 +116,9 @@ impl FormatRule<Expr, PyFormatContext<'_>> for FormatExpr {
             Expr::Tuple(expr) => expr.format().fmt(f),
             Expr::Slice(expr) => expr.format().fmt(f),
             Expr::IpyEscapeCommand(expr) => expr.format().fmt(f),
-            Expr::CallableType(expr) => format_verbatim_expr(expr, f),
-            Expr::ProtocolType(expr) => format_verbatim_expr(expr, f),
-            Expr::ProtocolMethod(expr) => format_verbatim_expr(expr, f),
+            Expr::CallableType(expr) => expr.format().fmt(f),
+            Expr::ProtocolType(expr) => expr.format().fmt(f),
+            Expr::ProtocolMethod(expr) => expr.format().fmt(f),
             Expr::PredicateElse(expr) => expr.format().fmt(f),
             Expr::Statement(expr) => expr.format().fmt(f),
         });
@@ -753,6 +754,13 @@ impl<'input> CanOmitOptionalParenthesesVisitor<'input> {
                     ops.len() as u32,
                 );
             }
+            // basedpython: `<value> cast <type>` is an infix operator
+            Expr::Call(call) if let Some((value, _, target)) = cast_operands(call) => {
+                self.update_max_precedence(OperatorPrecedence::Cast);
+                self.visit_expr(value);
+                self.visit_expr(target);
+                return;
+            }
             Expr::Call(ast::ExprCall {
                 range_start: _,
                 node_index: _,
@@ -1282,6 +1290,11 @@ pub(crate) fn has_own_parentheses(
                 Some(OwnParentheses::Empty)
             }
         }
+        // basedpython: the parentheses in `<value> cast <type>` are those of its operands
+        Expr::Call(ast::ExprCall {
+            cast_kind: Some(_), ..
+        }) => None,
+
         Expr::Call(ast::ExprCall { arguments, .. }) => {
             if !arguments.is_empty() || context.comments().has_dangling(AnyNodeRef::from(expr)) {
                 Some(OwnParentheses::NonEmpty)
@@ -1387,6 +1400,7 @@ enum OperatorPrecedence {
     Comparator,
     BooleanOperation,
     Conditional,
+    Cast,
 }
 
 impl From<Operator> for OperatorPrecedence {
@@ -1445,6 +1459,13 @@ pub(crate) fn is_splittable_expression(expr: &Expr, context: &PyFormatContext) -
         Expr::UnaryOp(unary) => is_splittable_expression(unary.operand.as_ref(), context),
         Expr::Yield(ast::ExprYield { value, .. }) => value.is_some(),
 
+        Expr::Call(call) if let Some((value, _, target)) = cast_operands(call) => {
+            [value, target].into_iter().any(|operand| {
+                context.is_expression_parenthesized(operand.into())
+                    || is_splittable_expression(operand, context)
+            })
+        }
+
         Expr::Call(ast::ExprCall {
             arguments, func, ..
         }) => !arguments.is_empty() || context.is_expression_parenthesized(func.as_ref().into()),
@@ -1500,6 +1521,7 @@ pub(crate) fn left_most<'expr>(expression: &'expr Expr, trivia: &TriviaRanges) -
     let mut current = expression;
     loop {
         let left = match current {
+            Expr::Call(call) if let Some((value, _, _)) = cast_operands(call) => Some(value),
             Expr::BinOp(ast::ExprBinOp { left, .. })
             | Expr::If(ast::ExprIf { body: left, .. })
             | Expr::Call(ast::ExprCall { func: left, .. })

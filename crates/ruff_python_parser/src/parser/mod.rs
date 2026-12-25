@@ -146,7 +146,8 @@ pub(crate) struct Parser<'src> {
     /// every simple-statement parser then clears it with [`std::mem::take`]. So
     /// it is set by exactly two places, read by the expression parser through
     /// [`Parser::expression_ended_with_suite`], and cleared by whichever
-    /// statement parser terminates the statement the suite ended.
+    /// statement parser terminates the statement the suite ended, or else when
+    /// the next statement starts.
     expr_consumed_suite: bool,
 
     /// basedpython: how many destructuring binders have been named so far.

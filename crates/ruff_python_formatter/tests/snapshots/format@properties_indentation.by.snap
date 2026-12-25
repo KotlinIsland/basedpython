@@ -1,0 +1,65 @@
+---
+source: crates/ruff_python_formatter/tests/fixtures.rs
+input_file: crates/ruff_python_formatter/resources/test/fixtures/ruff/properties_indentation.by
+---
+## Input
+```bython
+# the accessors move with their declaration
+class TwoSpaces:
+  def before(self):
+    pass
+  var x: int
+    get():
+      if self.known:
+        return """
+  text
+"""
+
+      return (1,
+   2)
+    set(value):
+      pass
+  y = 1
+
+class AfterAnotherStatement:
+  x = 1; let y: int
+    get():
+      return 1
+      # in the getter
+  # in the class
+  z = 1
+```
+
+## Output
+```bython
+# the accessors move with their declaration
+class TwoSpaces:
+    def before(self):
+        pass
+
+    var x: int
+      get():
+        if self.known:
+          return """
+  text
+"""
+
+        return (1,
+   2)
+      set(value):
+        pass
+
+    y = 1
+
+
+class AfterAnotherStatement:
+    x = 1
+
+    let y: int
+      get():
+        return 1
+        # in the getter
+
+    # in the class
+    z = 1
+```

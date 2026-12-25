@@ -28,6 +28,8 @@ pub enum StringLiteralKind {
     String,
     /// A string literal used as a docstring.
     Docstring,
+    /// A part of an implicit concatenation, `"foo" "bar"`, which basedpython never dedents
+    ConcatenatedPart,
 }
 
 impl StringLiteralKind {
@@ -55,6 +57,7 @@ impl FormatNodeRule<StringLiteral> for FormatStringLiteral {
         if self.layout.is_docstring() {
             docstring::format(&normalized, f)
         } else if f.context().options().is_basedpython()
+            && !matches!(self.layout, StringLiteralKind::ConcatenatedPart)
             && normalized.flags().is_triple_quoted()
             && matches!(
                 f.context().interpolated_string_state(),

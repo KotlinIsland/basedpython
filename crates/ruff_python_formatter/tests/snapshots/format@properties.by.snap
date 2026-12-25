@@ -32,6 +32,93 @@ class Anon:
         get() = field
         set(value):
             field = value
+
+class BlockValue:
+    let sign: int
+        get() = match self.cents:
+            case 0: 0
+            case _: 1
+
+    def after_fee(self, total: int, fee: int) -> int:
+        return total - fee
+
+class BlockField:
+    var x: int
+        field: int = match kind:
+            case 0: 0
+            case _: 1
+        get() = field
+
+    def after(self, a: int, b: int) -> int:
+        return a - b
+
+# a comment around an accessor block stays where it is
+class Commented:
+    # before
+    var a: int  # declaration
+        # in the block
+        get() = field  # getter
+        set(value):  # setter
+            # in the setter
+            field = value  # assignment
+
+    # between
+    let b: int
+        get() = 1  # b
+
+    if DEBUG:
+        let c: int
+            get():
+                return 1  # c
+
+    let d: int
+        get() = 1  # d
+# after
+
+class OrderAndComments:
+    var x: int
+        set(value):
+            field = value
+        get() = field  # written last
+    let y: int
+        get():
+            return 1
+            # the last thing in the getter
+    let z: int
+        get():
+            return 1
+            # the last thing in the class
+# after the class
+
+class SetFirstAndLast:
+    var x: int
+        set(value):
+            field = value  # written first
+        get() = field  # ends the class
+    # still in the class
+# not in the class
+class InBranches:
+    if fast:
+        let x: int
+            get() = 1
+            # in the property
+        # in the branch
+    else:
+        # in the other branch
+        let x: int
+            get() = 2
+
+
+            # in the last property
+
+class AfterAnotherStatement:
+    x = 1; let y: int
+        get() = 1  # the getter
+        # in the property
+    # in the class
+    z = 1; private let w: int
+        get():
+            return 2
 ```
 
 ## Output
@@ -69,4 +156,112 @@ class Anon:
         get() = field
         set(value):
             field = value
+
+
+class BlockValue:
+    let sign: int
+        get() = match self.cents:
+            case 0: 0
+            case _: 1
+
+    def after_fee(self, total: int, fee: int) -> int:
+        return total - fee
+
+
+class BlockField:
+    var x: int
+        field: int = match kind:
+            case 0: 0
+            case _: 1
+        get() = field
+
+    def after(self, a: int, b: int) -> int:
+        return a - b
+
+
+# a comment around an accessor block stays where it is
+class Commented:
+    # before
+    var a: int  # declaration
+        # in the block
+        get() = field  # getter
+        set(value):  # setter
+            # in the setter
+            field = value  # assignment
+
+    # between
+    let b: int
+        get() = 1  # b
+
+    if DEBUG:
+
+        let c: int
+            get():
+                return 1  # c
+
+    let d: int
+        get() = 1  # d
+
+
+# after
+
+
+class OrderAndComments:
+    var x: int
+        set(value):
+            field = value
+        get() = field  # written last
+
+    let y: int
+        get():
+            return 1
+            # the last thing in the getter
+
+    let z: int
+        get():
+            return 1
+            # the last thing in the class
+
+
+# after the class
+
+
+class SetFirstAndLast:
+    var x: int
+        set(value):
+            field = value  # written first
+        get() = field  # ends the class
+    # still in the class
+
+
+# not in the class
+class InBranches:
+    if fast:
+
+        let x: int
+            get() = 1
+            # in the property
+        # in the branch
+    else:
+        # in the other branch
+        let x: int
+            get() = 2
+
+
+            # in the last property
+
+
+class AfterAnotherStatement:
+    x = 1
+
+    let y: int
+        get() = 1  # the getter
+        # in the property
+
+    # in the class
+    z = 1
+
+    private let w: int
+        get():
+            return 2
 ```

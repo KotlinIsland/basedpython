@@ -4,7 +4,7 @@ use ruff_python_trivia::lines_after_ignoring_end_of_line_trivia;
 use ruff_text_size::Ranged;
 
 use crate::comments::format::{
-    empty_lines_after_leading_comments, empty_lines_before_trailing_comments,
+    empty_lines_after_leading_comments, empty_lines_before_trailing_comments, end_of_line_comments,
 };
 use crate::comments::{SourceComment, leading_comments, trailing_comments};
 use crate::prelude::*;
@@ -164,7 +164,8 @@ impl FormatNodeRule<StmtClassDef> for FormatStmtClassDef {
                         leading_definition_comments,
                     },
                     &format_header,
-                    hard_line_break(),
+                    // a comment on the line of the definition stays there
+                    trailing_comments(end_of_line_comments(comments.trailing(item))),
                 ]
             )?;
         } else {

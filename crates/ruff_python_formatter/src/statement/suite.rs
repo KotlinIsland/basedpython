@@ -3,12 +3,13 @@ use ruff_formatter::{
 };
 use ruff_python_ast::helpers::is_compound_statement;
 use ruff_python_ast::{self as ast, Expr, PySourceType, Stmt, Suite};
-use ruff_python_ast::{AnyNodeRef, StmtExpr};
+use ruff_python_ast::{AnyNodeRef, StmtExpr, StmtFunctionDef};
 use ruff_python_trivia::{
-    SimpleTokenKind, SimpleTokenizer, lines_after, lines_after_ignoring_end_of_line_trivia,
-    lines_before,
+    PythonWhitespace, SimpleTokenKind, SimpleTokenizer, lines_after,
+    lines_after_ignoring_end_of_line_trivia, lines_before,
 };
-use ruff_text_size::{Ranged, TextRange};
+use ruff_source_file::LineRanges;
+use ruff_text_size::{Ranged, TextLen, TextRange};
 
 use crate::comments::{
     Comments, LeadingDanglingTrailingComments, has_skip_comment, leading_comments,
@@ -282,6 +283,10 @@ impl FormatRule<Suite, PyFormatContext<'_>> for FormatSuite {
                                 empty_line().fmt(f)?;
                             }
                         }
+                    } else {
+                        // a definition without a body, or one written verbatim, ends without a
+                        // line break
+                        hard_line_break().fmt(f)?;
                     }
                 }
             } else if is_import_definition(preceding)
@@ -967,11 +972,34 @@ impl Format<PyFormatContext<'_>> for SuiteChildStatement<'_> {
 /// — their `self` parameters and backing attributes are synthetic and zero-width —
 /// so the suite formatter emits the construct's source verbatim and swallows the
 /// rest of the group, exactly as it does for a `# fmt: skip` region
-fn property_construct_range(stmt: &Stmt) -> Option<TextRange> {
-    match stmt {
-        Stmt::FunctionDef(function) => function.property_construct_range(),
-        _ => None,
+///
+/// the comments at the end of the block that are indented more than its declaration are a part
+/// of it
+pub(crate) fn property_construct_range(
+    function: &StmtFunctionDef,
+    source: &str,
+) -> Option<TextRange> {
+    let construct = function.property_construct_range()?;
+    let declaration_line = source.line_str(construct.start());
+    let declaration_indentation =
+        declaration_line.text_len() - declaration_line.trim_whitespace_start().text_len();
+
+    let mut end = construct.end();
+    let mut line_start = source.full_line_end(end);
+    while line_start < source.text_len() {
+        let line = source.line_str(line_start);
+        let content = line.trim_whitespace_start();
+        if content.starts_with('#') {
+            if line.text_len() - content.text_len() <= declaration_indentation {
+                break;
+            }
+            end = source.line_end(line_start);
+        } else if !content.trim_whitespace().is_empty() {
+            break;
+        }
+        line_start = source.full_line_end(line_start);
     }
+    Some(TextRange::new(construct.start(), end))
 }
 
 pub(crate) fn skip_range(
@@ -981,7 +1009,10 @@ pub(crate) fn skip_range(
 ) -> Option<TextRange> {
     // basedpython property accessor blocks have no surface printer; emit the whole
     // construct verbatim and let the caller consume the members synthesised with it
-    if let Some(construct) = property_construct_range(first) {
+    if let Some(construct) = first
+        .as_function_def_stmt()
+        .and_then(|function| property_construct_range(function, context.source()))
+    {
         return Some(construct);
     }
 

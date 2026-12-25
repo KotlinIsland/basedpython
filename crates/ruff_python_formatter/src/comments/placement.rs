@@ -11,6 +11,7 @@ use std::debug_assert_matches;
 
 use crate::comments::visitor::{CommentPlacement, DecoratedComment};
 use crate::other::parameters::find_parameter_separators;
+use crate::statement::suite::property_construct_range;
 
 /// Manually attach comments to nodes that the default placement gets wrong.
 pub(super) fn place_comment<'a>(
@@ -244,7 +245,7 @@ fn handle_enclosed_comment<'a>(
         }
         AnyNodeRef::Alias(alias) => handle_alias_comment(comment, alias, context),
         AnyNodeRef::StmtWith(with_) => handle_with_comment(comment, with_),
-        AnyNodeRef::ExprCall(_) => handle_call_comment(comment),
+        AnyNodeRef::ExprCall(call) if call.cast_kind.is_none() => handle_call_comment(comment),
         AnyNodeRef::ExprStringLiteral(_) => match comment.enclosing_parent() {
             Some(AnyNodeRef::FString(fstring)) => CommentPlacement::dangling(fstring, comment),
             Some(AnyNodeRef::TString(tstring)) => CommentPlacement::dangling(tstring, comment),
@@ -278,9 +279,6 @@ fn handle_enclosed_comment<'a>(
         | AnyNodeRef::ExprSetComp(_) => handle_bracketed_end_of_line_comment(comment, context),
         AnyNodeRef::ExprTuple(ast::ExprTuple {
             parenthesized: true,
-            is_anon_named_tuple: false,
-            is_anon_named_tuple_value: false,
-            callable_shape: None,
             ..
         }) => handle_bracketed_end_of_line_comment(comment, context),
         AnyNodeRef::ExprGenerator(generator) if generator.parenthesized => {
@@ -383,11 +381,37 @@ fn handle_end_of_line_comment_around_body<'a>(
                 std::iter::successors(Some(last_child), AnyNodeRef::last_child_in_body)
                     .last()
                     .unwrap_or(last_child);
-            return CommentPlacement::trailing(innermost_child, comment);
+            return if is_in_property(&comment, innermost_child, context) {
+                CommentPlacement::dangling(innermost_child, comment)
+            } else {
+                CommentPlacement::trailing(innermost_child, comment)
+            };
         }
     }
 
     CommentPlacement::Default(comment)
+}
+
+/// basedpython: whether `comment` is a part of the property accessor block that `node` is the
+/// getter of, and so is written with it
+fn is_in_property(
+    comment: &DecoratedComment,
+    node: AnyNodeRef,
+    context: &CommentPlacementContext,
+) -> bool {
+    node.as_stmt_function_def()
+        .and_then(|function| property_construct_range(function, context.source))
+        .is_some_and(|construct| construct.contains_range(comment.range()))
+}
+
+/// Where the source of `statement` starts and ends
+///
+/// basedpython: a property's getter stands for all of the property
+fn statement_range(statement: AnyNodeRef) -> TextRange {
+    statement
+        .as_stmt_function_def()
+        .and_then(|function| function.property_construct_range())
+        .unwrap_or(statement.range())
 }
 
 /// Handles own-line comments around a body (at the end of the body, at the end of the header
@@ -544,7 +568,7 @@ fn handle_own_line_comment_between_branches<'a>(
     let source = context.source;
     let comment_indentation = context.min_indentation;
 
-    let preceding_indentation = indentation(source, &preceding).map_or_else(
+    let preceding_indentation = indentation(source, &statement_range(preceding)).map_or_else(
         // If `indentation` returns `None`, then there is leading
         // content before the preceding node. In this case, we
         // always treat the comment as being less-indented than the
@@ -707,7 +731,7 @@ fn handle_own_line_comment_after_branch<'a>(
     let mut last_child_in_parent = last_child;
 
     loop {
-        let child_indentation = indentation(source, &last_child_in_parent)
+        let child_indentation = indentation(source, &statement_range(last_child_in_parent))
             .unwrap_or_default()
             .text_len();
 
@@ -747,6 +771,8 @@ fn handle_own_line_comment_after_branch<'a>(
                     // The comment belongs to the inner block.
                     parent = Some(last_child_in_parent);
                     last_child_in_parent = nested_child;
+                } else if is_in_property(&comment, last_child_in_parent, context) {
+                    return CommentPlacement::dangling(last_child_in_parent, comment);
                 } else {
                     // The comment is overindented, we assign it to the most indented child we have.
                     // ```python
@@ -2234,7 +2260,7 @@ impl<'s> CommentPlacementContext<'s> {
         let enclosing = comment.enclosing_node();
         let start = comment
             .preceding_node()
-            .map_or(enclosing.start(), |node| node.end());
+            .map_or(enclosing.start(), |node| statement_range(node).end());
         let end = comment
             .following_node()
             .map_or(enclosing.end().max(comment.end()), |node| node.start());

@@ -17,6 +17,7 @@ use crate::context::WithInterpolatedStringState;
 use crate::expression::parentheses::in_parentheses_only_soft_line_break_or_space;
 use crate::other::interpolated_string::{InterpolatedStringContext, InterpolatedStringLayout};
 use crate::other::interpolated_string_element::FormatInterpolatedElement;
+use crate::other::string_literal::StringLiteralKind;
 use crate::prelude::*;
 use crate::string::docstring::needs_chaperone_space;
 use crate::string::normalize::{
@@ -99,7 +100,10 @@ impl Format<PyFormatContext<'_>> for FormatImplicitConcatenatedStringExpanded<'_
 
         for part in self.string.parts() {
             let format_part = format_with(|f: &mut PyFormatter| match part {
-                StringLikePart::String(part) => part.format().fmt(f),
+                StringLikePart::String(part) => part
+                    .format()
+                    .with_options(StringLiteralKind::ConcatenatedPart)
+                    .fmt(f),
                 StringLikePart::Bytes(bytes_literal) => bytes_literal.format().fmt(f),
                 StringLikePart::FString(part) => part.format().fmt(f),
                 StringLikePart::TString(part) => part.format().fmt(f),

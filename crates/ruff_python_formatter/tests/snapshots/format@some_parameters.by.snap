@@ -1,0 +1,69 @@
+---
+source: crates/ruff_python_formatter/tests/fixtures.rs
+input_file: crates/ruff_python_formatter/resources/test/fixtures/ruff/some_parameters.by
+---
+## Input
+```bython
+def f(a: some   str, b: some list[int]): ...
+
+
+def comments(
+    a: some str,  # the first one
+    # the second one
+    b: int,
+): ...
+
+
+def mixed[T](
+    a: int,  # plain
+    b: some str,  # hole
+    # generic
+    c: T,
+) -> T: ...
+
+
+def inside(
+    a: some dict[
+        str,  # the key
+        int,
+    ],
+): ...
+
+def f(x: some (  # bound
+    int | str)): ...
+```
+
+## Output
+```bython
+def f(a: some str, b: some list[int]): ...
+
+
+def comments(
+    a: some str,  # the first one
+    # the second one
+    b: int,
+): ...
+
+
+def mixed[T](
+    a: int,  # plain
+    b: some str,  # hole
+    # generic
+    c: T,
+) -> T: ...
+
+
+def inside(
+    a: some dict[
+        str,  # the key
+        int,
+    ],
+): ...
+
+
+def f(
+    x:
+    # bound
+    some int | str,
+): ...
+```

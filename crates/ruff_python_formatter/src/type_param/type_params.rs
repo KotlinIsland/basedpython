@@ -1,5 +1,5 @@
 use ruff_formatter::FormatResult;
-use ruff_python_ast::TypeParams;
+use ruff_python_ast::{TypeParam, TypeParams};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::builders::PyFormatterExtensions;
@@ -9,7 +9,7 @@ use crate::prelude::*;
 #[derive(Default)]
 pub struct FormatTypeParams;
 
-/// Formats a sequence of [`TypeParam`](ruff_python_ast::TypeParam) nodes.
+/// Formats a sequence of [`TypeParam`] nodes.
 impl FormatNodeRule<TypeParams> for FormatTypeParams {
     fn fmt_fields(&self, item: &TypeParams, f: &mut PyFormatter) -> FormatResult<()> {
         // A dangling comment indicates a comment on the same line as the opening bracket, e.g.:
@@ -48,10 +48,7 @@ impl FormatNodeRule<TypeParams> for FormatTypeParams {
             for (index, type_param) in item.type_params.iter().enumerate() {
                 // basedpython: a `some T` hole was never written in the list — the parameter it
                 // came from re-emits it
-                if type_param
-                    .as_type_var()
-                    .is_some_and(|type_var| type_var.is_some_hole)
-                {
+                if is_some_hole(type_param) {
                     continue;
                 }
                 for sep in separators_at(index) {
@@ -69,6 +66,14 @@ impl FormatNodeRule<TypeParams> for FormatTypeParams {
             .with_dangling_comments(dangling_comments)
             .fmt(f)
     }
+}
+
+/// basedpython: whether `type_param` is the hole of a `some T` parameter, which the source
+/// writes in the parameter list and not among the type parameters
+pub(crate) fn is_some_hole(type_param: &TypeParam) -> bool {
+    type_param
+        .as_type_var()
+        .is_some_and(|type_var| type_var.is_some_hole)
 }
 
 /// basedpython: a bare `/` or `*` separator token positioned inside a type parameter list.

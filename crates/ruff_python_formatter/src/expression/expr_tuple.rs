@@ -5,11 +5,13 @@ use ruff_python_ast::{CallableParameterModifiers, Expr, ExprTuple};
 use ruff_text_size::{Ranged, TextRange};
 
 use crate::builders::parenthesize_if_expands;
+use crate::comments::{leading_comments, trailing_comments};
 use crate::expression::parentheses::{
     NeedsParentheses, OptionalParentheses, empty_parenthesized, optional_parentheses, parenthesized,
 };
 use crate::other::commas::has_trailing_comma;
 use crate::prelude::*;
+use crate::verbatim::write_verbatim_node;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
 pub enum TupleParentheses {
@@ -125,24 +127,30 @@ impl FormatNodeRule<ExprTuple> for FormatExprTuple {
             is_parameter_shape: _,
         } = item;
 
+        let comments = f.context().comments().clone();
+        let dangling = comments.dangling(item);
+
         // basedpython: anonymous named tuple type — `(name: T, name: T, ...)`.
         // Always parenthesized; format each `ExprNamed` element as `name: type`.
         if item.is_anon_named_tuple {
-            return parenthesized("(", &AnonNamedTupleFields::new(item, ":"), ")").fmt(f);
+            return parenthesized("(", &AnonNamedTupleFields::new(item, ":"), ")")
+                .with_dangling_comments(dangling)
+                .fmt(f);
         }
         // basedpython: anonymous named tuple value — `(name=expr, ...)`.
         if item.is_anon_named_tuple_value {
-            return parenthesized("(", &AnonNamedTupleFields::new(item, "="), ")").fmt(f);
+            return parenthesized("(", &AnonNamedTupleFields::new(item, "="), ")")
+                .with_dangling_comments(dangling)
+                .fmt(f);
         }
         // basedpython: Parameters spec — `(int, str, /, name: T)`,
         // `(*: T)`, `(**: T)`, etc. dedicated formatter handles slash/star
         // markers + variadic / kwargs encodings
         if item.has_parameter_shape() {
-            return parenthesized("(", &ParameterShapeFields::new(item), ")").fmt(f);
+            return parenthesized("(", &ParameterShapeFields::new(item), ")")
+                .with_dangling_comments(dangling)
+                .fmt(f);
         }
-
-        let comments = f.context().comments().clone();
-        let dangling = comments.dangling(item);
 
         // Handle the edge cases of an empty tuple and a tuple with one element
         //
@@ -312,37 +320,105 @@ impl Format<PyFormatContext<'_>> for AnonNamedTupleFields<'_> {
             // field and renders verbatim. An `Expr::Named` node carries the
             // field name and value with the form-appropriate separator.
             if let Expr::Named(named) = elt {
-                joiner.entry(
-                    elt,
-                    &format_with(|f| {
-                        modifiers.fmt(f)?;
-                        if needs_space_after {
-                            ruff_formatter::write!(
-                                f,
-                                [
-                                    named.target.format(),
-                                    token(sep_token),
-                                    space(),
-                                    named.value.format()
-                                ]
-                            )
-                        } else {
-                            ruff_formatter::write!(
-                                f,
-                                [
-                                    named.target.format(),
-                                    token(sep_token),
-                                    named.value.format()
-                                ]
-                            )
-                        }
-                    }),
-                );
+                let label = format_with(|f| {
+                    ruff_formatter::write!(f, [named.target.format(), token(sep_token)])?;
+                    if needs_space_after {
+                        space().fmt(f)?;
+                    }
+                    Ok(())
+                });
+                joiner.entry(elt, &TupleField::new(elt, modifiers, &label));
             } else {
                 joiner.entry(elt, &format_args![modifiers, elt.format()]);
             }
         }
         joiner.finish()
+    }
+}
+
+/// basedpython: a labelled field of a named tuple or of a parameter list, `name: T`, `name=v`,
+/// `*: T` or `**name: T`, with the comments of its node
+///
+/// `label` writes the field up to its value. a comment written before the value has no place in
+/// that, so a field holding one is written as it is in the source
+struct TupleField<'a, 'ast> {
+    field: &'a Expr,
+    modifiers: ParameterModifiers,
+    label: &'a dyn Format<PyFormatContext<'ast>>,
+}
+
+impl<'a, 'ast> TupleField<'a, 'ast> {
+    const fn new(
+        field: &'a Expr,
+        modifiers: ParameterModifiers,
+        label: &'a dyn Format<PyFormatContext<'ast>>,
+    ) -> Self {
+        Self {
+            field,
+            modifiers,
+            label,
+        }
+    }
+
+    /// the value after the label, which the bare star `*: *` has none of
+    fn value(&self) -> Option<&'a Expr> {
+        match self.field {
+            Expr::Named(named) => Some(&named.value),
+            Expr::Starred(starred) if is_top_star_marker(&starred.value) => None,
+            Expr::Starred(starred) => match starred.value.as_ref() {
+                Expr::Starred(inner) => Some(&inner.value),
+                value => Some(value),
+            },
+            _ => None,
+        }
+    }
+
+    fn has_comment_before_value(&self, context: &PyFormatContext) -> bool {
+        let comments = context.comments();
+        let mut label = match self.field {
+            Expr::Named(named) => Some(named.target.as_ref()),
+            Expr::Starred(starred) => Some(starred.value.as_ref()),
+            _ => None,
+        };
+        let value = self.value();
+        while let Some(part) =
+            label.filter(|part| !value.is_some_and(|value| std::ptr::eq(value, *part)))
+        {
+            if comments.has_leading(part)
+                || comments.has_dangling(part)
+                || comments.has_trailing(part)
+            {
+                return true;
+            }
+            label = part.as_starred_expr().map(|starred| starred.value.as_ref());
+        }
+        comments.has_dangling(self.field)
+            || value.is_some_and(|value| {
+                comments.has_leading(value) && !context.is_expression_parenthesized(value.into())
+            })
+    }
+}
+
+impl<'ast> Format<PyFormatContext<'ast>> for TupleField<'_, 'ast> {
+    fn fmt(&self, f: &mut Formatter<PyFormatContext<'ast>>) -> FormatResult<()> {
+        let comments = f.context().comments().clone();
+        // a comment after the star of `**  # c` leads the field, and is in it
+        let leading = comments.leading(self.field);
+        let (before, inside) = leading
+            .split_at(leading.partition_point(|comment| comment.start() < self.field.start()));
+        ruff_formatter::write!(f, [leading_comments(before), self.modifiers])?;
+        if !inside.is_empty() || self.has_comment_before_value(f.context()) {
+            for comment in inside {
+                comment.mark_formatted();
+            }
+            write_verbatim_node(self.field, self.field.range(), f)?;
+        } else {
+            self.label.fmt(f)?;
+            if let Some(value) = self.value() {
+                value.format().fmt(f)?;
+            }
+        }
+        trailing_comments(comments.trailing(self.field)).fmt(f)
     }
 }
 
@@ -378,109 +454,52 @@ impl Format<PyFormatContext<'_>> for ParameterShapeFields<'_> {
                 joiner.entry(elt, &format_with(|f| token("*").fmt(f)));
             }
             let modifiers = ParameterModifiers::of(self.tuple, i);
-            match elt {
-                Expr::Named(named) => match named.target.as_ref() {
-                    Expr::Starred(starred) => match starred.value.as_ref() {
-                        // `**name: T`
-                        Expr::Starred(inner_inner) => {
-                            joiner.entry(
-                                elt,
-                                &format_with(|f| {
-                                    modifiers.fmt(f)?;
-                                    token("**").fmt(f)?;
-                                    inner_inner.value.format().fmt(f)?;
-                                    token(":").fmt(f)?;
-                                    space().fmt(f)?;
-                                    named.value.format().fmt(f)
-                                }),
-                            );
-                        }
-                        // `*name: T`, and the anonymous `*: *Ts` — whose name is
-                        // the empty marker, so there is nothing to write between
-                        // the star and the colon
-                        _ => {
-                            let anonymous = matches!(
-                                starred.value.as_ref(),
-                                Expr::Name(name)
-                                    if name.id.is_empty() && name.ctx.is_invalid()
-                            );
-                            joiner.entry(
-                                elt,
-                                &format_with(|f| {
-                                    modifiers.fmt(f)?;
-                                    token("*").fmt(f)?;
-                                    if !anonymous {
-                                        starred.value.format().fmt(f)?;
-                                    }
-                                    token(":").fmt(f)?;
-                                    space().fmt(f)?;
-                                    named.value.format().fmt(f)
-                                }),
-                            );
-                        }
-                    },
-                    // `name: T`
-                    _ => {
-                        joiner.entry(
-                            elt,
-                            &format_with(|f| {
-                                modifiers.fmt(f)?;
-                                named.target.format().fmt(f)?;
-                                token(":").fmt(f)?;
-                                space().fmt(f)?;
-                                named.value.format().fmt(f)
-                            }),
-                        );
+            let label = format_with(|f| match elt {
+                Expr::Named(named) => {
+                    let (stars, name) = match named.target.as_ref() {
+                        Expr::Starred(starred) => match starred.value.as_ref() {
+                            // `**name: T`
+                            Expr::Starred(inner) => ("**", inner.value.as_ref()),
+                            // `*name: T`
+                            name => ("*", name),
+                        },
+                        // `name: T`
+                        name => ("", name),
+                    };
+                    if !stars.is_empty() {
+                        token(stars).fmt(f)?;
                     }
-                },
+                    // the anonymous `*: *Ts` has the empty marker for a name, so there is
+                    // nothing to write between the star and the colon
+                    if !matches!(name, Expr::Name(name) if name.id.is_empty() && name.ctx.is_invalid())
+                    {
+                        name.format().fmt(f)?;
+                    }
+                    ruff_formatter::write!(f, [token(":"), space()])
+                }
                 // an anonymous variadic whose annotation is the bare star
                 // (`*: *`) encodes as `Starred(Starred(Name("")))` — the same
                 // outer shape as the kwargs catch-all `**: T`. the empty
                 // `Invalid`-context name is unique to the bare-star synthesis,
                 // so test for it before reading the shape as a double star
-                Expr::Starred(s) if is_top_star_marker(&s.value) => {
-                    joiner.entry(
-                        elt,
-                        &format_with(|f| {
-                            modifiers.fmt(f)?;
-                            token("*").fmt(f)?;
-                            token(":").fmt(f)?;
-                            space().fmt(f)?;
-                            token("*").fmt(f)
-                        }),
-                    );
+                Expr::Starred(starred) if is_top_star_marker(&starred.value) => {
+                    ruff_formatter::write!(f, [token("*"), token(":"), space(), token("*")])
                 }
-                Expr::Starred(s) => match s.value.as_ref() {
-                    // `**: T`
-                    Expr::Starred(inner) => {
-                        joiner.entry(
-                            elt,
-                            &format_with(|f| {
-                                modifiers.fmt(f)?;
-                                token("**").fmt(f)?;
-                                token(":").fmt(f)?;
-                                space().fmt(f)?;
-                                inner.value.format().fmt(f)
-                            }),
-                        );
-                    }
-                    // `*: T`
-                    _ => {
-                        joiner.entry(
-                            elt,
-                            &format_with(|f| {
-                                modifiers.fmt(f)?;
-                                token("*").fmt(f)?;
-                                token(":").fmt(f)?;
-                                space().fmt(f)?;
-                                s.value.format().fmt(f)
-                            }),
-                        );
-                    }
-                },
-                _ => {
-                    joiner.entry(elt, &format_args![modifiers, elt.format()]);
+                // `**: T`, and `*: T`
+                Expr::Starred(starred) => {
+                    let stars = if starred.value.is_starred_expr() {
+                        "**"
+                    } else {
+                        "*"
+                    };
+                    ruff_formatter::write!(f, [token(stars), token(":"), space()])
                 }
+                _ => Ok(()),
+            });
+            if matches!(elt, Expr::Named(_) | Expr::Starred(_)) {
+                joiner.entry(elt, &TupleField::new(elt, modifiers, &label));
+            } else {
+                joiner.entry(elt, &format_args![modifiers, elt.format()]);
             }
         }
         // markers can also appear at the very end (after last elt)

@@ -85,6 +85,46 @@ class Empty:
 # enclosing rule, so the verbatim range must not swallow it as well
 class LastInBody:
     init(self, let a: int)  # trailing comment
+
+
+class NothingBetweenDefinitions:
+    init()
+    def f(self) -> int:
+        return 1
+
+
+class Overloads:
+    init(a: int): ...
+    init(a: str): ...
+    init(a: object):
+        print(a)
+    private init()
+    def g(self): ...
+
+
+class Suppressed:
+    def f(self): ...  # fmt: skip
+    def g(self)  # fmt: skip
+    def h(self): ...
+
+# the comment after a declaration without a body stays on its line
+def parse(s: str) -> int  # text
+def parse(s: bytes) -> int  # bytes
+def parse(s: object) -> int:
+    return 1
+
+class Shape:
+    abstract def area(self) -> int  # area
+    abstract def name(self) -> str
+    # sides
+    sides = 1
+
+class Last:
+    abstract def f(self) -> int  # f
+    # after f
+class Bodyless  # comment
+class Other  # other
+# after other
 ```
 
 ## Output
@@ -170,4 +210,56 @@ class Empty:
 # enclosing rule, so the verbatim range must not swallow it as well
 class LastInBody:
     init(self, let a: int)  # trailing comment
+
+
+class NothingBetweenDefinitions:
+    init()
+    def f(self) -> int:
+        return 1
+
+
+class Overloads:
+    init(a: int): ...
+    init(a: str): ...
+    init(a: object):
+        print(a)
+
+    private init()
+    def g(self): ...
+
+
+class Suppressed:
+    def f(self): ...  # fmt: skip
+    def g(self)  # fmt: skip
+    def h(self): ...
+
+
+# the comment after a declaration without a body stays on its line
+def parse(s: str) -> int  # text
+def parse(s: bytes) -> int  # bytes
+def parse(s: object) -> int:
+    return 1
+
+
+class Shape:
+    abstract def area(self) -> int  # area
+    abstract def name(self) -> str
+
+    # sides
+    sides = 1
+
+
+class Last:
+    abstract def f(self) -> int  # f
+
+    # after f
+
+
+class Bodyless  # comment
+
+
+class Other  # other
+
+
+# after other
 ```

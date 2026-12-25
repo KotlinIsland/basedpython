@@ -467,23 +467,44 @@ pub(crate) fn write_skipped_statements<'a>(
 
     while let Some(prec) = statements.peeking_next(|next| next.end() <= verbatim_range.end()) {
         comments.mark_verbatim_node_comments_formatted(prec.into());
-        preceding = prec;
+        // the accessors of a property can be written in any order
+        if prec.end() >= preceding.end() {
+            preceding = prec;
+        }
     }
 
     let first_leading = comments.leading(first_skipped);
-    let preceding_trailing = comments.trailing(preceding);
+    let is_property = first_skipped
+        .as_function_def_stmt()
+        .is_some_and(|function| function.property_construct().is_some());
+    // the comments after a property are its getter's, wherever in the property that is written
+    let preceding_trailing = comments.trailing(if is_property {
+        first_skipped
+    } else {
+        preceding
+    });
 
     // Write the outer comments and format the node as verbatim
-    write!(
-        f,
-        [
-            leading_comments(first_leading),
-            source_position(verbatim_range.start()),
-            verbatim_text(verbatim_range),
-            source_position(verbatim_range.end()),
-            trailing_comments(preceding_trailing)
-        ]
-    )?;
+    leading_comments(first_leading).fmt(f)?;
+    if is_property {
+        // the lines of a property's accessors are indented relative to its declaration
+        let indentation = Indentation::from_offset(verbatim_range.start(), f.context().source());
+        FormatVerbatimStatementRange {
+            verbatim_range,
+            indentation,
+        }
+        .fmt(f)?;
+    } else {
+        write!(
+            f,
+            [
+                source_position(verbatim_range.start()),
+                verbatim_text(verbatim_range),
+                source_position(verbatim_range.end()),
+            ]
+        )?;
+    }
+    trailing_comments(preceding_trailing).fmt(f)?;
     Ok(preceding)
 }
 
@@ -683,10 +704,15 @@ struct Indentation(u32);
 
 impl Indentation {
     fn from_stmt(stmt: &Stmt, source: &str) -> Indentation {
-        let line_start = source.line_start(stmt.start());
+        Self::from_offset(stmt.start(), source)
+    }
+
+    /// The indentation of the line `offset` is on
+    fn from_offset(offset: TextSize, source: &str) -> Indentation {
+        let line_start = source.line_start(offset);
 
         let mut indentation = 0u32;
-        for c in source[TextRange::new(line_start, stmt.start())].chars() {
+        for c in source[TextRange::new(line_start, offset)].chars() {
             if is_indent_whitespace(c) {
                 indentation += 1;
             } else {

@@ -409,7 +409,9 @@ impl Format<PyFormatContext<'_>> for FormatBody<'_> {
         //     ),
         // )
         // ```
-        else if matches!(body, Expr::Call(_) | Expr::Subscript(_)) {
+        else if matches!(body, Expr::Call(call) if call.cast_kind.is_none())
+            || body.is_subscript_expr()
+        {
             let unparenthesized = body.format().with_options(Parentheses::Never).memoized();
             if unparenthesized.inspect(f)?.will_break() {
                 expand_parent().fmt(f)?;

@@ -584,6 +584,16 @@ impl Format<PyFormatContext<'_>> for FormatEmptyLinesBeforeTrailingComments<'_> 
     }
 }
 
+/// The trailing `comments` of a node that are on its last line, which come before the ones on
+/// lines of their own.
+pub(crate) fn end_of_line_comments(comments: &[SourceComment]) -> &[SourceComment] {
+    let count = comments
+        .iter()
+        .take_while(|comment| comment.line_position().is_end_of_line())
+        .count();
+    &comments[..count]
+}
+
 /// Format the empty lines between a node and its leading comments.
 ///
 /// For example, given:
