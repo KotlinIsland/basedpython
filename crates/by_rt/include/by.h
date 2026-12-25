@@ -17803,12 +17803,22 @@ static inline PyObject *By_AwaitIter(PyObject *awaitable) {
      * wrong object */
     if (PyCoro_CheckExact(iterator)) {
         Py_DECREF(iterator);
+#if PY_VERSION_HEX >= 0x030F0000
+        PyErr_Format(PyExc_TypeError, "%T.__await__() must return an iterator, not coroutine",
+                     awaitable);
+#else
         PyErr_SetString(PyExc_TypeError, "__await__() returned a coroutine");
+#endif
         return NULL;
     }
     if (!PyIter_Check(iterator)) {
+#if PY_VERSION_HEX >= 0x030F0000
+        PyErr_Format(PyExc_TypeError, "%T.__await__() must return an iterator, not %T",
+                     awaitable, iterator);
+#else
         PyErr_Format(PyExc_TypeError, "__await__() returned non-iterator of type '%.100s'",
                      Py_TYPE(iterator)->tp_name);
+#endif
         Py_DECREF(iterator);
         return NULL;
     }
