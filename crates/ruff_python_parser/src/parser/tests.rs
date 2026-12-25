@@ -811,26 +811,18 @@ fn basedpython_param_modifier_before_a_soft_keyword_name() {
     // a soft keyword lexes as its own token kind, but after a parameter modifier it
     // is the parameter's name like any other identifier
     for keyword in ["match", "case", "type", "lazy", "cast"] {
-        for modifier in [
-            "let",
-            "var",
-            "private",
-            "private let",
-            "local",
-            "once",
-            "once local",
-            "context",
-            "context local",
-        ] {
+        for modifier in ["local", "once", "once local", "context", "context local"] {
             let source = format!("def f({modifier} {keyword}: int, {modifier} b: int): ...\n");
             let parsed = parse_basedpython_module_with_errors(&source);
             assert_eq!(parsed.errors(), &[], "expected a clean parse of `{source}`");
             assert_eq!(parameter_names(&parsed), [keyword, "b"], "{source}");
         }
-        let source = format!("class A:\n    init(let {keyword}: int, var b: int = 1)\n");
-        let parsed = parse_basedpython_module_with_errors(&source);
-        assert_eq!(parsed.errors(), &[], "expected a clean parse of `{source}`");
-        assert_eq!(parameter_names(&parsed), ["self", keyword, "b"], "{source}");
+        for modifier in ["let", "var", "private let"] {
+            let source = format!("class A:\n    init({modifier} {keyword}: int, var b: int = 1)\n");
+            let parsed = parse_basedpython_module_with_errors(&source);
+            assert_eq!(parsed.errors(), &[], "expected a clean parse of `{source}`");
+            assert_eq!(parameter_names(&parsed), ["self", keyword, "b"], "{source}");
+        }
     }
 
     // a modifier keyword followed by a separator is the parameter itself, whether or
@@ -839,7 +831,7 @@ fn basedpython_param_modifier_before_a_soft_keyword_name() {
         ("def f(let, match): ...\n", &["let", "match"][..]),
         ("def f(local, type): ...\n", &["local", "type"]),
         ("def f(match, let): ...\n", &["match", "let"]),
-        ("def f(let let): ...\n", &["let"]),
+        ("def f(local let): ...\n", &["let"]),
         (
             "def f(context: int, cast: int): ...\n",
             &["context", "cast"],
@@ -5549,6 +5541,31 @@ fn a_meaningless_init_parameter_modifier_is_reported() {
             "context",
             "`context` is not a valid modifier on an `init` parameter",
         ),
+        (
+            "let var a: int",
+            "var",
+            "`init` parameter `a` cannot be both `let` and `var`",
+        ),
+        (
+            "private protected let a: int",
+            "protected",
+            "`init` parameter `a` cannot be both `private` and `protected`",
+        ),
+        (
+            "let let a: int",
+            "let",
+            "`let` is repeated on parameter `a`",
+        ),
+        (
+            "private private let a: int",
+            "private",
+            "`private` is repeated on parameter `a`",
+        ),
+        (
+            "once local once a: () -> None",
+            "once",
+            "`once` is repeated on parameter `a`",
+        ),
     ] {
         let source = format!("class A:\n    init({parameter})\n");
         let parsed = parse_basedpython_module_with_errors(&source);
@@ -5558,6 +5575,65 @@ fn a_meaningless_init_parameter_modifier_is_reported() {
             .map(|error| (error.error.to_string(), &source[error.location]))
             .collect();
         assert_eq!(errors, [(message.to_string(), keyword)], "{source}");
+    }
+}
+
+/// a parameter of anything but `init(...)` takes `local`, `once` and `context`, and each other
+/// modifier keyword is reported wherever a parameter list can be written
+#[test]
+fn a_meaningless_parameter_modifier_is_reported() {
+    let attribute = |keyword: &str| {
+        format!("`{keyword}` declares an attribute, which only an `init` parameter does")
+    };
+    let invalid = |keyword: &str| format!("`{keyword}` is not a valid modifier on a parameter");
+    for (parameter, expected) in [
+        ("let a", vec![("let", attribute("let"))]),
+        ("*var a", vec![("var", attribute("var"))]),
+        ("**private a", vec![("private", attribute("private"))]),
+        ("b, /, public a", vec![("public", attribute("public"))]),
+        (
+            "*, protected a",
+            vec![("protected", attribute("protected"))],
+        ),
+        ("final a", vec![("final", invalid("final"))]),
+        ("static local a", vec![("static", invalid("static"))]),
+        (
+            "private let a",
+            vec![("private", attribute("private")), ("let", attribute("let"))],
+        ),
+        (
+            "local local a",
+            vec![("local", "`local` is repeated on parameter `a`".to_string())],
+        ),
+    ] {
+        for source in [
+            format!("def f({parameter}): ...\n"),
+            format!("class A:\n    def __init__(self, {parameter}): ...\n"),
+            format!("f = def ({parameter}):\n    pass\n"),
+            format!("f = lambda {parameter}: 1\n"),
+            format!("f = lambda ({parameter}): 1\n"),
+        ] {
+            let parsed = parse_basedpython_module_with_errors(&source);
+            let errors: Vec<(&str, String)> = parsed
+                .errors()
+                .iter()
+                .map(|error| (&source[error.location], error.error.to_string()))
+                .collect();
+            assert_eq!(errors, expected, "{source}");
+        }
+    }
+}
+
+/// `local` and `once` on every kind of parameter, in either order, with a comment among them
+#[test]
+fn lifetime_modifiers_are_accepted_on_every_parameter() {
+    for parameters in [
+        "local a, /, once b, *local c, local once d, **once e",
+        "*, once local a",
+        "context local a",
+        "* # rest\n    local # borrowed\n    a",
+    ] {
+        parse_basedpython_module(&format!("def f({parameters}): ...\n"));
     }
 }
 

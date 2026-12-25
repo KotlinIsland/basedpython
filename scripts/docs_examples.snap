@@ -517,13 +517,16 @@ features/init-method.md example 3
   4 error[invalid-assignment]: A(1).a = 2  # error: [invalid-assignment]
 
 features/init-method.md example 7
+  1 error[invalid-syntax]: def f(let a: int): ...  # error: [invalid-syntax]
+
+features/init-method.md example 8
   7 warning[unused-return-value]: Fight(last=1)
 
-features/init-method.md example 9
+features/init-method.md example 10
   8 error[private-constructor]: Id("x")  # error: [private-constructor]
   8 warning[unused-return-value]: Id("x")  # error: [private-constructor]
 
-features/init-method.md example 10
+features/init-method.md example 11
   9 error[private-constructor]: Shape(3)  # error: [private-constructor]
   9 warning[unused-return-value]: Shape(3)  # error: [private-constructor]
 
@@ -605,13 +608,16 @@ features/local-lifetimes.md example 2
     not in the output: def run(fn: Callable[[], None]):
     not in the output: fn()
 
-features/local-lifetimes.md example 5
-  8 error[escaping-local]: borrow(done)  # error: [escaping-local]
+features/local-lifetimes.md example 4
+  6 error[escaping-local]: return callbacks[0]  # error: [escaping-local]
 
 features/local-lifetimes.md example 6
+  8 error[escaping-local]: borrow(done)  # error: [escaping-local]
+
+features/local-lifetimes.md example 7
   6 error[escaping-local]: result = it  # error: [escaping-local]
 
-features/local-lifetimes.md example 8
+features/local-lifetimes.md example 9
   5 error[escaping-loop-variable]: print(i)  # error: [escaping-loop-variable]
 
 features/main-function.md example 2

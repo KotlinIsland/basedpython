@@ -53,6 +53,18 @@ def f(local items: Iterable[str]):
     log_each(items)
 ```
 
+`*args` and `**kwargs` can be `local` too. it applies to every argument they collect, so an item
+of one cannot be kept either:
+
+```by
+def run_all(*local callbacks: () -> None):
+    for callback in callbacks:
+        callback()
+
+def first(*local callbacks: () -> None) -> () -> None:
+    return callbacks[0]  # error: [escaping-local]
+```
+
 ### builtins
 
 these builtin functions have `local` parameters, so a `local` value can be passed to them:
@@ -142,3 +154,6 @@ for i in range(3):
 - a `local` value that is captured by a function that is returned, as in `return lambda: fn()`
 - a `local` value that is returned through another variable, as in `y = fn` and `return y`
 - a `local` value that is passed to a function whose type is not known
+- an argument of a `*local` or `**local` parameter that is kept through a loop variable, as in
+    `for fn in fns` and `handlers.append(fn)`, or passed on by unpacking, as in `schedule(**fns)`
+- how often the callbacks of a `*once` or `**once` parameter are called

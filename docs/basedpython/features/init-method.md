@@ -90,6 +90,13 @@ class A:
 see [modifiers](visibility.md). a visibility modifier without `let` or
 `var` is an error, and so is any other modifier on a parameter
 
+a parameter of any other function creates no attribute, so `let`, `var` and the visibility
+modifiers are errors there, including in a `__init__` written with `def`:
+
+```by
+def f(let a: int): ...  # error: [invalid-syntax]
+```
+
 ## defaults
 
 a default that is not a constant is [evaluated on every call](mutable-defaults.md), and a

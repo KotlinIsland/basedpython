@@ -36,6 +36,9 @@ def soft_keyword_names(local type: int, once  match: () -> None, context cast: i
 def positions(local a: int, *, once cb: () -> None = print) -> None: ...
 
 
+def variadic(*local  args: int, **once kwargs: () -> None) -> None: ...
+
+
 # in a callable type the modifier borrows the parameter it precedes, which may be
 # named by a soft keyword
 def borrows(make: (local type[int], once str) -> int) -> int: ...
@@ -85,6 +88,9 @@ def soft_keyword_names(
 
 # keyword-only, variadic and defaulted parameters
 def positions(local a: int, *, once cb: () -> None = print) -> None: ...
+
+
+def variadic(*local args: int, **once kwargs: () -> None) -> None: ...
 
 
 # in a callable type the modifier borrows the parameter it precedes, which may be

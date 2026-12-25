@@ -1858,61 +1858,27 @@ pub fn is_declaration_marker(annotation: &Expr) -> bool {
 /// basedpython: detect `local` / `once` modifiers on `param`, read from `source`
 /// (the file the parameter was parsed from).
 ///
-/// The prefix between `param.range().start()` and the parameter name holds a run
-/// of `let` / `local` / `once` keywords. This records the `local` / `once` ones
-/// (a `let` is left in place for the init-method transform) along with the
-/// ranges to strip when lowering.
+/// The keywords sit between `param.range().start()` and the parameter name, among other modifiers
+/// (the `let` of an `init` parameter), the `*` or `**` of a variadic parameter, and comments. This
+/// records the `local` / `once` ones along with the ranges to strip when lowering.
 pub fn parameter_modifiers(source: &str, param: &ast::Parameter) -> ParameterModifiers {
     let mut mods = ParameterModifiers::default();
-    let prefix_start = param.range().start();
-    let name_start = param.name.range().start();
-    if prefix_start >= name_start {
-        return mods;
-    }
-    let base = usize::from(prefix_start);
-    // a parameter parsed from a string annotation's sub-AST is ranged against the
-    // string's contents rather than `source`
-    let Some(prefix) = source.get(base..usize::from(name_start)) else {
-        return mods;
-    };
-
-    // walk the whitespace-separated keyword run left to right
-    let mut rel = 0usize;
-    while rel < prefix.len() {
-        let after_ws = rel + leading_whitespace_len(&prefix[rel..]);
-        if after_ws >= prefix.len() {
-            break;
+    let prefix = TextRange::new(
+        param.range().start(),
+        param.name.range().start().max(param.range().start()),
+    );
+    for keyword in word_token_ranges(source, prefix) {
+        match &source[keyword] {
+            "local" => mods.local = true,
+            "once" => mods.once = true,
+            _ => continue,
         }
-        let word_end = prefix[after_ws..]
-            .find(char::is_whitespace)
-            .map_or(prefix.len(), |p| after_ws + p);
-        let is_modifier = match &prefix[after_ws..word_end] {
-            "local" => {
-                mods.local = true;
-                true
-            }
-            "once" => {
-                mods.once = true;
-                true
-            }
-            _ => false,
-        };
-        if is_modifier {
-            // strip the keyword plus the whitespace up to the next token
-            let del_end = word_end + leading_whitespace_len(&prefix[word_end..]);
-            mods.strip_ranges.push(TextRange::new(
-                TextSize::try_from(base + after_ws).expect("offset fits u32"),
-                TextSize::try_from(base + del_end).expect("offset fits u32"),
-            ));
-        }
-        rel = word_end;
+        let after = &source[TextRange::new(keyword.end(), prefix.end())];
+        let whitespace = after.text_len() - after.trim_start().text_len();
+        mods.strip_ranges
+            .push(TextRange::new(keyword.start(), keyword.end() + whitespace));
     }
     mods
-}
-
-/// byte length of the leading run of whitespace in `s`
-fn leading_whitespace_len(s: &str) -> usize {
-    s.len() - s.trim_start().len()
 }
 
 /// whether `text` reads as one word — an identifier or a keyword, as opposed to

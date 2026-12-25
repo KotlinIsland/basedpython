@@ -6021,7 +6021,7 @@ impl<'src> Parser<'src> {
             self.error_if_not_basedpython(
                 "typed lambda `lambda (...) -> ...:` is not valid in .py files".to_string(),
             );
-            let params = self.parse_parameters(FunctionKind::FunctionDef);
+            let params = self.parse_function_parameters(FunctionKind::FunctionDef);
             let returns = if self.eat(TokenKind::Rarrow) {
                 Some(Box::new(
                     self.parse_expression_list(ExpressionContext::default())
@@ -6037,7 +6037,9 @@ impl<'src> Parser<'src> {
             (None, None)
         } else {
             (
-                Some(Box::new(self.parse_parameters(FunctionKind::Lambda))),
+                Some(Box::new(
+                    self.parse_function_parameters(FunctionKind::Lambda),
+                )),
                 None,
             )
         };

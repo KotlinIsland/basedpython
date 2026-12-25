@@ -51,6 +51,51 @@ def f(local fn: () -> None):
     kw(cb=fn)  # error: [escaping-local]
 ```
 
+## a variadic parameter can be `local`
+
+`local` on `*args` or `**kwargs` borrows every argument it collects, so a `local` value can be
+passed for one.
+
+```by
+def sink(*local cbs: () -> None, **local named: () -> None):
+    for cb in cbs:
+        cb()
+
+def f(local fn: () -> None):
+    sink(fn, named=fn)  # ok
+```
+
+The function can keep neither the tuple or the dict nor an argument it takes out of one.
+
+```by
+def schedule(fn: () -> None): ...
+
+def keep(*local cbs: () -> None) -> object:
+    return cbs  # error: [escaping-local]
+
+def keep_named(**local cbs: () -> None) -> object:
+    return cbs  # error: [escaping-local]
+
+def keep_one(*local cbs: () -> None) -> object:
+    return cbs[0]  # error: [escaping-local]
+
+def keep_one_named(**local cbs: () -> None) -> object:
+    return [cbs["a"]]  # error: [escaping-local]
+
+def pass_one(*local cbs: () -> None, **once named: () -> None):
+    schedule(cbs[0])  # error: [escaping-local]
+    sink(cbs[0])  # ok
+    sink(named["a"])  # error: [escaping-local]
+    cbs[0]()  # ok
+```
+
+An item of any other `local` parameter is not itself borrowed.
+
+```by
+def first(local cbs: list[() -> None]) -> object:
+    return cbs[0]  # ok
+```
+
 ## passing a local to a `local` parameter is fine
 
 ```by

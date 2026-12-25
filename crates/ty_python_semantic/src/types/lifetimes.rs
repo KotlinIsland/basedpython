@@ -53,14 +53,19 @@ struct BorrowDeclaration {
     /// own parameter is synthetic and has an empty range, so `range` points at
     /// the callee instead
     inherited: bool,
+    /// true when the parameter is a `*args` or `**kwargs`, whose items are the
+    /// arguments that were borrowed. an item of any other parameter is something
+    /// the argument holds, which is not itself borrowed
+    variadic: bool,
 }
 
 impl BorrowDeclaration {
     /// declared by a modifier on the parameter itself
-    fn own(range: TextRange) -> Self {
+    fn own(parameter: ast::AnyParameterRef) -> Self {
         Self {
-            range,
+            range: parameter.name().range(),
             inherited: false,
+            variadic: parameter.is_variadic(),
         }
     }
 
@@ -119,6 +124,7 @@ impl<'ast> InheritedBorrow<'_, '_, 'ast> {
         let declaration = BorrowDeclaration {
             range: self.declaration,
             inherited: true,
+            variadic: false,
         };
         match self.borrow {
             ParameterBorrow::None => {}
@@ -165,19 +171,12 @@ fn borrowed_parameters<'db, 'ast>(
     let mut locals: FxHashMap<&'ast str, BorrowDeclaration> = FxHashMap::default();
     let mut once: FxHashMap<&'ast str, BorrowDeclaration> = FxHashMap::default();
     for param in &function.parameters {
-        let param = param.as_parameter();
-        let modifiers = parameter_modifiers(&source, param);
+        let modifiers = parameter_modifiers(&source, param.as_parameter());
         if modifiers.local || modifiers.once {
-            locals.insert(
-                param.name.as_str(),
-                BorrowDeclaration::own(param.name.range()),
-            );
+            locals.insert(param.name().as_str(), BorrowDeclaration::own(param));
         }
         if modifiers.once {
-            once.insert(
-                param.name.as_str(),
-                BorrowDeclaration::own(param.name.range()),
-            );
+            once.insert(param.name().as_str(), BorrowDeclaration::own(param));
         }
     }
     if let Some(inherited) = inherited {
@@ -313,7 +312,8 @@ impl<'ast> StatementVisitor<'ast> for EscapeChecker<'_, '_, 'ast> {
 
 impl<'ast> EscapeChecker<'_, '_, 'ast> {
     /// If `value` hands a `local` binding straight to its consumer — the bare
-    /// name, or a name held directly in a container literal — returns that name.
+    /// name, an argument a variadic collected, or either held directly in a
+    /// container literal — returns its name.
     /// Deliberately shallow: a value routed through a call (`g(fn)`) is not
     /// assumed to escape, since the callee may not retain it.
     fn surface_local(&self, value: &'ast Expr) -> Option<&'ast ExprName> {
@@ -382,14 +382,20 @@ fn root_name(expr: &Expr) -> Option<&str> {
 }
 
 /// If `value` hands a `local` binding straight to its consumer — the bare name,
-/// or a name held directly in a container literal — returns that name. Shallow
-/// on purpose: a value routed through a call is handled by the caller.
+/// an argument a variadic collected (`args[0]`), or either held directly in a
+/// container literal — returns its name. Shallow on purpose: a value routed
+/// through a call is handled by the caller.
 fn surface_local<'ast>(
     value: &'ast Expr,
     locals: &FxHashMap<&str, BorrowDeclaration>,
 ) -> Option<&'ast ExprName> {
     match value {
         Expr::Name(name) if locals.contains_key(name.id.as_str()) => Some(name),
+        Expr::Subscript(subscript) => subscript.value.as_name_expr().filter(|name| {
+            locals
+                .get(name.id.as_str())
+                .is_some_and(|declaration| declaration.variadic)
+        }),
         Expr::List(list) => list.elts.iter().find_map(|e| surface_local(e, locals)),
         Expr::Tuple(tuple) => tuple.elts.iter().find_map(|e| surface_local(e, locals)),
         Expr::Set(set) => set.elts.iter().find_map(|e| surface_local(e, locals)),
@@ -434,28 +440,7 @@ pub(super) fn check_local_argument_passing<'db, 'ast>(
     inherited: Option<InheritedBorrow<'_, 'db, 'ast>>,
     callee_type: impl Fn(&'ast Expr) -> Option<Type<'db>>,
 ) {
-    let source = source_text(context.db(), context.file());
-    let mut locals: FxHashMap<&'ast str, BorrowDeclaration> = FxHashMap::default();
-    let mut once: FxHashMap<&'ast str, BorrowDeclaration> = FxHashMap::default();
-    for param in &function.parameters {
-        let param = param.as_parameter();
-        let modifiers = parameter_modifiers(&source, param);
-        if modifiers.local || modifiers.once {
-            locals.insert(
-                param.name.as_str(),
-                BorrowDeclaration::own(param.name.range()),
-            );
-        }
-        if modifiers.once {
-            once.insert(
-                param.name.as_str(),
-                BorrowDeclaration::own(param.name.range()),
-            );
-        }
-    }
-    if let Some(inherited) = inherited {
-        inherited.seed(&mut locals, &mut once);
-    }
+    let (locals, once) = borrowed_parameters(context, function, inherited);
     if locals.is_empty() {
         return;
     }

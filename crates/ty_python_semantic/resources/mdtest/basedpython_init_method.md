@@ -183,6 +183,18 @@ class B:
 class C:
     # error: [invalid-syntax] "`init` parameter `a` cannot be both `private` and `public`"
     init(private public let a: int)
+
+class D:
+    # error: [invalid-syntax] "`init` parameter `a` cannot be both `let` and `var`"
+    init(let var a: int)
+```
+
+A modifier is written once.
+
+```by
+class A:
+    # error: [invalid-syntax] "`let` is repeated on parameter `a`"
+    init(let let a: int)
 ```
 
 ## a modifier that means nothing on a parameter is rejected
@@ -195,6 +207,26 @@ class A:
 class B:
     # error: [invalid-syntax] "`context` is not a valid modifier on an `init` parameter"
     init(context a: int)
+```
+
+## a parameter of any other function declares no attribute
+
+`let`, `var` and a visibility keyword are for a parameter of `init`. A function written with `def`
+assigns its own attributes, `__init__` included, so there they are an error rather than ignored.
+
+```by
+class A:
+    # error: [invalid-syntax] "`let` declares an attribute, which only an `init` parameter does"
+    def __init__(self, let a: int): ...
+
+# error: [invalid-syntax] "`private` declares an attribute, which only an `init` parameter does"
+def f(private a: int): ...
+
+# error: [invalid-syntax] "`final` is not a valid modifier on a parameter"
+def g(final a: int): ...
+
+# error: [invalid-syntax] "`var` declares an attribute, which only an `init` parameter does"
+h = lambda var a: a
 ```
 
 ## a modifier chain may precede `init`

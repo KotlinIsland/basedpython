@@ -205,8 +205,8 @@ fn definition_modifier_target(marker: &str) -> ModifierTarget {
 /// basedpython modifier keywords that may prefix a parameter name — the
 /// [`is_modifier_kw`] set plus the binding keywords `let` / `var`. inside an
 /// `init(...)` shorthand these mark the parameter for auto-attribute assignment
-/// (`self.<name> = <name>`), and [`Parser::check_init_parameter_modifiers`] reports the ones
-/// that say nothing there; elsewhere the chain is consumed but inert
+/// (`self.<name> = <name>`). [`Parser::check_init_parameter_modifiers`] reports the ones that say
+/// nothing there, and [`Parser::check_parameter_modifiers`] reports every one of them elsewhere
 fn is_param_modifier_kw(text: &str) -> bool {
     // `context` prefixes a *declaration*, and on a parameter it means something else
     // entirely — the implicit argument — which the parameter parser reads for itself
@@ -233,9 +233,9 @@ fn words_visibility<'a>(words: impl IntoIterator<Item = &'a str>) -> MemberVisib
         .unwrap_or_default()
 }
 
-/// The modifier keywords written ahead of an `init(...)` parameter's name, in source order.
-/// The parser consumes them without recording them on the [`ast::Parameter`]
-fn init_parameter_modifiers<'src>(
+/// The modifier keywords written ahead of a parameter's name, in source order. The parser consumes
+/// them without recording all of them on the [`ast::Parameter`]
+fn parameter_modifier_keywords<'src>(
     source: &'src str,
     parameter: &ast::Parameter,
 ) -> impl Iterator<Item = TextRange> + 'src {
@@ -5725,7 +5725,7 @@ impl<'src> Parser<'src> {
         //     return 42
         // def foo(a: int, b: str
         // x = 10
-        let mut parameters = self.parse_parameters(FunctionKind::FunctionDef);
+        let mut parameters = self.parse_function_parameters(FunctionKind::FunctionDef);
         // basedpython: each `some T` parameter contributes an anonymous type parameter named after
         // it. synthesizing a real `TypeParamTypeVar` here means the hole is scoped, resolved,
         // solved, and lowered by the machinery a written `[...]` entry already goes through
@@ -6030,19 +6030,23 @@ impl<'src> Parser<'src> {
     /// basedpython: reports the modifiers of an `init(...)` parameter that say nothing there.
     ///
     /// `let` and `var` declare an attribute, a visibility keyword says who may reach it, and
-    /// `local` and `once` say what becomes of the argument. The parameter parser reads every
-    /// modifier keyword, so that any other is named here rather than mistaken for the
-    /// parameter's name
+    /// `local` and `once` say what becomes of the argument. The parameter parser reads the other
+    /// modifier keywords too, where they come before those, so that they are named here rather
+    /// than mistaken for the parameter's name
     fn check_init_parameter_modifiers(&mut self, parameter: &ast::Parameter) {
         let source = self.source;
-        let mut declares_attribute = false;
-        let mut hidden = None;
-        let mut public = None;
-        for keyword in init_parameter_modifiers(source, parameter) {
+        let mut binding = None;
+        let mut visibility = None;
+        for keyword in self.report_repeated_modifiers(parameter) {
             match &source[keyword] {
-                "let" | "var" => declares_attribute = true,
-                "private" | "protected" => hidden = hidden.or(Some(keyword)),
-                "public" => public = public.or(Some(keyword)),
+                "let" | "var" => {
+                    self.report_modifier_conflict(parameter, binding, keyword);
+                    binding = binding.or(Some(keyword));
+                }
+                "private" | "protected" | "public" => {
+                    self.report_modifier_conflict(parameter, visibility, keyword);
+                    visibility = visibility.or(Some(keyword));
+                }
                 "local" | "once" => {}
                 word => self.add_error(
                     ParseErrorType::BasedPythonOnly(format!(
@@ -6052,24 +6056,98 @@ impl<'src> Parser<'src> {
                 ),
             }
         }
-        let name = parameter.name.as_str();
-        if let (Some(hidden), Some(public)) = (hidden, public) {
-            self.add_error(
-                ParseErrorType::BasedPythonOnly(format!(
-                    "`init` parameter `{name}` cannot be both `{keyword}` and `public`",
-                    keyword = &source[hidden]
-                )),
-                public,
-            );
-        } else if let Some(visibility) = hidden.or(public)
-            && !declares_attribute
+        if let Some(visibility) = visibility
+            && binding.is_none()
         {
             self.add_error(
                 ParseErrorType::BasedPythonOnly(format!(
-                    "a visibility keyword on `init` parameter `{name}` requires `let` or `var`"
+                    "a visibility keyword on `init` parameter `{name}` requires `let` or `var`",
+                    name = parameter.name.as_str()
                 )),
                 visibility,
             );
+        }
+    }
+
+    /// Reports `keyword`, a modifier of the `init(...)` parameter `parameter`, if an `earlier` one
+    /// already says something else about the same thing
+    fn report_modifier_conflict(
+        &mut self,
+        parameter: &ast::Parameter,
+        earlier: Option<TextRange>,
+        keyword: TextRange,
+    ) {
+        let Some(earlier) = earlier else {
+            return;
+        };
+        self.add_error(
+            ParseErrorType::BasedPythonOnly(format!(
+                "`init` parameter `{name}` cannot be both `{earlier}` and `{keyword}`",
+                name = parameter.name.as_str(),
+                earlier = &self.source[earlier],
+                keyword = &self.source[keyword],
+            )),
+            keyword,
+        );
+    }
+
+    /// Reports each modifier written again on `parameter`, and returns the modifiers it has, each
+    /// where it is first written
+    fn report_repeated_modifiers(&mut self, parameter: &ast::Parameter) -> Vec<TextRange> {
+        let source = self.source;
+        let mut keywords: Vec<TextRange> = Vec::new();
+        for keyword in parameter_modifier_keywords(source, parameter) {
+            if keywords
+                .iter()
+                .any(|earlier| source[*earlier] == source[keyword])
+            {
+                self.add_error(
+                    ParseErrorType::BasedPythonOnly(format!(
+                        "`{word}` is repeated on parameter `{name}`",
+                        word = &source[keyword],
+                        name = parameter.name.as_str(),
+                    )),
+                    keyword,
+                );
+            } else {
+                keywords.push(keyword);
+            }
+        }
+        keywords
+    }
+
+    /// Parses the parameter list of a function other than an `init(...)`, and reports the modifiers
+    /// its parameters do not take.
+    pub(super) fn parse_function_parameters(
+        &mut self,
+        function_kind: FunctionKind,
+    ) -> ast::Parameters {
+        let parameters = self.parse_parameters(function_kind);
+        // in a `.py` file no parameter takes a modifier, and each one is already reported
+        if self.options.is_basedpython {
+            for parameter in &parameters {
+                self.check_parameter_modifiers(parameter.as_parameter());
+            }
+        }
+        parameters
+    }
+
+    /// basedpython: reports the modifiers of a parameter that say nothing outside `init(...)`.
+    ///
+    /// `local` and `once` say what becomes of the argument, and `context` where it comes from. The
+    /// parameter parser reads the other modifier keywords too, where they come before those, so
+    /// that they are named here rather than mistaken for the parameter's name
+    fn check_parameter_modifiers(&mut self, parameter: &ast::Parameter) {
+        let source = self.source;
+        for keyword in self.report_repeated_modifiers(parameter) {
+            let message = match &source[keyword] {
+                "local" | "once" | "context" => continue,
+                word @ ("let" | "var" | "private" | "protected" | "public") => {
+                    format!("`{word}` declares an attribute, which only an `init` parameter does")
+                }
+                word => format!("`{word}` is not a valid modifier on a parameter"),
+            };
+            self.add_error(ParseErrorType::BasedPythonOnly(message), keyword);
         }
     }
 
@@ -6111,7 +6189,7 @@ impl<'src> Parser<'src> {
         out: &mut Vec<Stmt>,
     ) {
         let source = self.source;
-        let keywords: Vec<TextRange> = init_parameter_modifiers(source, param).collect();
+        let keywords: Vec<TextRange> = parameter_modifier_keywords(source, param).collect();
         if !keywords
             .iter()
             .any(|keyword| matches!(&source[*keyword], "let" | "var"))
@@ -8442,9 +8520,9 @@ impl<'src> Parser<'src> {
         // shorthand these mark the parameter for auto-attribute-assignment; the
         // chain is detected from the source span between `start` and the
         // parameter name by the `init_method` transform and by
-        // `synthesize_let_assignments` — no AST field needed. every modifier is
-        // read here; `check_init_parameter_modifiers` reports the ones an
-        // `init(...)` parameter does not take
+        // `synthesize_let_assignments` — no AST field needed. each one that
+        // is not read below is read here, and `check_init_parameter_modifiers` and
+        // `check_parameter_modifiers` report the ones the parameter does not take
         while self.at(TokenKind::Identifier)
             && declares_a_name(self.peek())
             && is_param_modifier_kw(self.src_text(self.current_token_range()))
@@ -8743,7 +8821,7 @@ impl<'src> Parser<'src> {
     /// Parses a parameter list for the given function kind.
     ///
     /// See: <https://docs.python.org/3/reference/compound_stmts.html#grammar-token-python-grammar-parameter_list>
-    pub(super) fn parse_parameters(&mut self, function_kind: FunctionKind) -> ast::Parameters {
+    fn parse_parameters(&mut self, function_kind: FunctionKind) -> ast::Parameters {
         let start = self.node_start();
 
         if matches!(function_kind, FunctionKind::FunctionDef) {

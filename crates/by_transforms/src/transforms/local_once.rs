@@ -173,6 +173,22 @@ mod tests {
     }
 
     #[test]
+    fn variadic_and_keyword_only_params() {
+        check(
+            "def f(*local a: int, once b: () -> None, **local c: int):\n    b()\n",
+            indoc! {"
+                from typing import Callable
+                def f(*a: int, b: Callable[[], None], **c: int):
+                    b()
+            "},
+        );
+        check(
+            "f = lambda *once a, **once b: 1\n",
+            "f = lambda *a, **b: 1\n",
+        );
+    }
+
+    #[test]
     fn bare_local_param_name_untouched() {
         // a parameter literally named `local` is not a modifier
         check("def f(local): ...\n", "def f(local): ...\n");
