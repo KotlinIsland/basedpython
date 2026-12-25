@@ -16489,7 +16489,10 @@ static inline PyObject *By_ThrowIntoDelegate(PyObject *self, PyObject **sent, Py
  * all: python leaves a generator resumable after a `throw` it refused to make sense of. a
  * machine with no suspension point does not reach the frame either, but a throw does
  * finish it — see below. otherwise it is the resumption that decides, and a body that
- * catches what was thrown leaves the machine usable */
+ * catches what was thrown leaves the machine usable
+ *
+ * from 3.15 python asks the frame first: one that is running or a spent coroutine refuses
+ * whatever it was given, and a frame counts as running while the exception is built */
 #if PY_VERSION_HEX < 0x030C0000
 /* the exception a throw is raising at a delegation the inner iterator had no `throw` for,
  * which 3.11 does not take as the delegation finishing — see `By_StopIterationValue`.
@@ -16514,7 +16517,15 @@ static inline PyObject *By_ThrowInto(PyObject *self, PyObject **sent, PyObject *
                                                 args, nargs, inner, resume, &forwarded);
         if (forwarded) return answer;
     }
+#if PY_VERSION_HEX >= 0x030F0000
+    int64_t standing = *state;
+    if (By_RefuseResumption(standing, frame, NULL) < 0) return NULL;
+    if (standing >= 0) *state = BY_FRAME_RUNNING;
+#endif
     PyObject *instance = By_ThrownException(args, nargs);
+#if PY_VERSION_HEX >= 0x030F0000
+    *state = standing;
+#endif
     if (instance == NULL) return NULL;
     /* a spent coroutine refuses a throw for the same reason it refuses a send: python
      * answers the reuse rather than whatever was being thrown. no sent value rides in on
