@@ -13591,6 +13591,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         "Model `{model}` has no field `{segment}` (in lookup `{key}`)"
                     ));
                 }
+                django::LookupFailure::UnsupportedLookup { lookups, field } => {
+                    builder.into_diagnostic(format_args!(
+                        "Unsupported lookup `{lookups}` for `{field}` or join on the field not \
+                         permitted (in lookup `{key}`)"
+                    ));
+                }
+                django::LookupFailure::JoinNotPermitted { segment, field } => {
+                    builder.into_diagnostic(format_args!(
+                        "Cannot resolve keyword `{segment}` into field. Join on `{field}` not \
+                         permitted (in lookup `{key}`)"
+                    ));
+                }
                 django::LookupFailure::Value {
                     model,
                     value_ty,
@@ -13654,7 +13666,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             let value_ty = self.try_expression_type(&field_keyword.keyword.value);
             match field_keyword.read {
                 django::KeywordRead::Lookup => {
-                    let resolve = |model| django::resolve_lookup(db, env, model, key);
+                    let resolve = |model| {
+                        django::resolve_lookup(db, env, model, key, django::PathEnd::Lookup)
+                    };
                     if let Some(failure) =
                         django::lookup_failure(db, env, &models, resolve, value_ty, true)
                     {
@@ -13719,7 +13733,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     if is_added(&lookup.key) {
                         continue;
                     }
-                    let resolve = |model| django::resolve_lookup(db, env, model, &lookup.key);
+                    let resolve = |model| {
+                        django::resolve_lookup(db, env, model, &lookup.key, django::PathEnd::Lookup)
+                    };
                     let value_ty = self.expression_type(lookup.value);
                     if let Some(failure) =
                         django::lookup_failure(db, env, &models, resolve, Some(value_ty), true)
@@ -13829,7 +13845,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     }) => Some(format!(
                         "Model `{model}` has no field `{segment}` (in `{method}`)"
                     )),
-                    django::UpdateTarget::Field(django::FieldResolution::Resolved { .. }) => None,
+                    django::UpdateTarget::Field(
+                        django::FieldResolution::Resolved { .. }
+                        | django::FieldResolution::UnsupportedLookup { .. }
+                        | django::FieldResolution::JoinNotPermitted { .. },
+                    ) => None,
                 }
             });
             if let Some(message) = message

@@ -86,11 +86,17 @@ const MOCK_DJANGO: &[(&str, &str)] = &[
          \x20       self.recorded = recorded or {}\n",
     ),
     (
+        "django/db/models/query_utils.pyi",
+        "class RegisterLookupMixin: ...\n",
+    ),
+    (
         "django/db/models/fields/__init__.pyi",
         "from typing import Any\n\
          \n\
+         from django.db.models.query_utils import RegisterLookupMixin\n\
          \n\
-         class Field[_ST, _GT]:\n\
+         \n\
+         class Field[_ST, _GT](RegisterLookupMixin):\n\
          \x20   _pyi_private_set_type: Any\n\
          \x20   _pyi_private_get_type: Any\n\
          \n\
@@ -141,7 +147,10 @@ const MOCK_DJANGO: &[(&str, &str)] = &[
 /// the modules [`MOCK_DJANGO`] describes, generic through `typing.Generic` so
 /// that they run on every version the transpiler targets: the lowering writes a
 /// field's construction as the specialization it checked, `CharField[str, str]`.
-/// a manager records the keywords a lookup call is handed
+/// a manager records the keywords a lookup call is handed. the lookup registry
+/// beside them is what the check reads a field's lookups and transforms from: a
+/// json key is spelled after the field only where the names the field reads as
+/// lookups, which it registers none of, can be read
 const MOCK_DJANGO_RUNTIME: &[(&str, &str)] = &[
     ("django/__init__.py", ""),
     (
@@ -205,14 +214,64 @@ const MOCK_DJANGO_RUNTIME: &[(&str, &str)] = &[
          \x20       self.recorded = recorded or {}\n",
     ),
     (
+        "django/db/models/query_utils.py",
+        "class RegisterLookupMixin:\n\
+         \x20   def get_class_lookups(cls): ...\n\
+         \x20   def get_instance_lookups(self): ...\n\
+         \x20   def get_lookups(self): ...\n\
+         \x20   def get_lookup(self, lookup_name): ...\n\
+         \x20   def get_transform(self, lookup_name): ...\n\
+         \x20   def _get_lookup(self, lookup_name): ...\n\
+         \x20   def merge_dicts(dicts): ...\n\
+         \x20   @classmethod\n\
+         \x20   def register_class_lookup(cls, lookup, lookup_name=None):\n\
+         \x20       return lookup\n\
+         \x20   def register_instance_lookup(self, lookup, lookup_name=None): ...\n\
+         \x20   register_lookup = register_class_lookup\n",
+    ),
+    (
+        "django/db/models/expressions.py",
+        "class BaseExpression: ...\n",
+    ),
+    (
+        "django/db/models/lookups.py",
+        "from django.db.models.expressions import BaseExpression\n\
+         from django.db.models.fields import Field\n\
+         from django.db.models.query_utils import RegisterLookupMixin\n\
+         \n\
+         \n\
+         class Lookup:\n\
+         \x20   lookup_name = None\n\
+         \n\
+         \n\
+         class Transform(RegisterLookupMixin, BaseExpression): ...\n\
+         \n\
+         \n\
+         @Field.register_lookup\n\
+         class Exact(Lookup):\n\
+         \x20   lookup_name = \"exact\"\n\
+         \n\
+         \n\
+         @Field.register_lookup\n\
+         class In(Lookup):\n\
+         \x20   lookup_name = \"in\"\n\
+         \n\
+         \n\
+         @Field.register_lookup\n\
+         class GreaterThan(Lookup):\n\
+         \x20   lookup_name = \"gt\"\n",
+    ),
+    (
         "django/db/models/fields/__init__.py",
         "from typing import Generic, TypeVar\n\
+         \n\
+         from django.db.models.query_utils import RegisterLookupMixin\n\
          \n\
          _ST = TypeVar(\"_ST\")\n\
          _GT = TypeVar(\"_GT\")\n\
          \n\
          \n\
-         class Field(Generic[_ST, _GT]):\n\
+         class Field(RegisterLookupMixin, Generic[_ST, _GT]):\n\
          \x20   def __init__(self, **kwargs):\n\
          \x20       pass\n\
          \n\
@@ -227,10 +286,14 @@ const MOCK_DJANGO_RUNTIME: &[(&str, &str)] = &[
     (
         "django/db/models/fields/json.py",
         "from django.db.models.fields import Field, _GT, _ST\n\
+         from django.db.models.lookups import Transform\n\
          \n\
          \n\
          class JSONField(Field[_ST, _GT]):\n\
-         \x20   pass\n",
+         \x20   def get_transform(self, name): ...\n\
+         \n\
+         \n\
+         class KeyTransform(Transform): ...\n",
     ),
     (
         "django/db/models/fields/related.py",

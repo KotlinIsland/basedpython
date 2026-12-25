@@ -21,6 +21,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
+use super::lookups::field_answers;
 use super::{
     AddedNamesRead, KeywordRead, MetaFieldsDeclarer, QuerysetMethodKind, RelationPathFailure,
     SourceString, UpdateTarget, added_names, added_names_read, django_queryset_method,
@@ -40,7 +41,7 @@ use super::{
     meta_fields_declarer, meta_model, metaclass_has_base_named, model_class, own_binding,
     property_constructor_parameters, queryset_or_manager_model, resolve_local_field, walk_lookup,
 };
-use super::{collect_q_lookup_keywords, is_q_instance, is_relation_lookup};
+use super::{PathEnd, collect_q_lookup_keywords, field_class_key, is_q_instance};
 use crate::Db;
 use crate::place::Place;
 use crate::types::class::CodeGeneratorKind;
@@ -302,6 +303,10 @@ pub(in crate::types) struct FieldPath<'db> {
 pub(in crate::types) enum FieldFailure {
     /// `segment` names no field of `model`
     Unknown { model: Box<str>, segment: Box<str> },
+    /// see [`FieldResolution::UnsupportedLookup`]
+    UnsupportedLookup { lookups: Box<str>, field: Box<str> },
+    /// see [`FieldResolution::JoinNotPermitted`]
+    JoinNotPermitted { segment: Box<str>, field: Box<str> },
     /// `name` is a many-to-many field of `model`, which the option can't name
     ManyToMany { model: Box<str>, name: Box<str> },
     /// `path` goes on from a relation of `model` to a field of the model it points at, which a
@@ -402,10 +407,11 @@ impl<'db> FieldString<'db> {
         model: StaticClassLiteral<'db>,
     ) -> FieldPath<'db> {
         let value = &*self.value;
+        let end = self.path_end();
         match self.reading {
-            FieldReading::Lookup => lookup_path(db, env, model, value, 0),
+            FieldReading::Lookup => lookup_path(db, env, model, value, 0, end),
             FieldReading::ObjectLookup => {
-                let mut read = lookup_path(db, env, model, value, 0);
+                let mut read = lookup_path(db, env, model, value, 0, end);
                 if read.failure.is_none() && !has_attribute(db, env, model, value) {
                     read.failure = Some(FieldFailure::NotAttribute {
                         model: model.name(db).as_str().into(),
@@ -419,15 +425,15 @@ impl<'db> FieldString<'db> {
                     return FieldPath::nothing();
                 }
                 let path = value.strip_prefix('-').unwrap_or(value);
-                lookup_path(db, env, model, path, value.len() - path.len())
+                lookup_path(db, env, model, path, value.len() - path.len(), end)
             }
             FieldReading::ExpressionOrdering => {
                 let path = self.path();
-                lookup_path(db, env, model, path, value.len() - path.len())
+                lookup_path(db, env, model, path, value.len() - path.len(), end)
             }
-            FieldReading::FieldName => lookup_path(db, env, model, value, 0),
+            FieldReading::FieldName => lookup_path(db, env, model, value, 0, end),
             FieldReading::LoadedField => {
-                let mut read = lookup_path(db, env, model, value, 0);
+                let mut read = lookup_path(db, env, model, value, 0, end);
                 if read.failure.is_none() {
                     read.failure = loaded_field_failure(db, env, &read, value);
                 }
@@ -438,7 +444,7 @@ impl<'db> FieldString<'db> {
                 if path.is_empty() {
                     return FieldPath::nothing();
                 }
-                lookup_path(db, env, model, path, value.len() - path.len())
+                lookup_path(db, env, model, path, value.len() - path.len(), end)
             }
             FieldReading::MetaFields { declaring } => {
                 let field = field_ref(db, env, model, value);
@@ -574,7 +580,7 @@ impl<'db> FieldString<'db> {
                 let mut read = if path.is_empty() || path == "?" {
                     FieldPath::nothing()
                 } else {
-                    lookup_path(db, env, model, path, value.len() - path.len())
+                    lookup_path(db, env, model, path, value.len() - path.len(), end)
                 };
                 // `list_display` and `readonly_fields` take an attribute of the model's as well, and
                 // `list_display_links`, `fields` and `fieldsets` an entry of one of them
@@ -615,7 +621,7 @@ impl<'db> FieldString<'db> {
                 read
             }
             FieldReading::SelectRelated => {
-                let mut read = lookup_path(db, env, model, value, 0);
+                let mut read = lookup_path(db, env, model, value, 0, end);
                 read.failure =
                     resolve_select_related(db, env, model, value).map(|failure| match failure {
                         RelationPathFailure::Unknown { model, segment } => {
@@ -644,7 +650,7 @@ impl<'db> FieldString<'db> {
                 }
             }
             FieldReading::ConcreteField => {
-                let mut read = lookup_path(db, env, model, value, 0);
+                let mut read = lookup_path(db, env, model, value, 0, end);
                 read.failure = match resolve_update_kwarg(db, env, model, value) {
                     UpdateTarget::NotConcrete { model, segment } => {
                         Some(FieldFailure::NotConcrete { model, segment })
@@ -652,7 +658,11 @@ impl<'db> FieldString<'db> {
                     UpdateTarget::Field(FieldResolution::Unknown { model, segment }) => {
                         Some(FieldFailure::Unknown { model, segment })
                     }
-                    UpdateTarget::Field(FieldResolution::Resolved { .. }) => None,
+                    UpdateTarget::Field(
+                        FieldResolution::Resolved { .. }
+                        | FieldResolution::UnsupportedLookup { .. }
+                        | FieldResolution::JoinNotPermitted { .. },
+                    ) => None,
                 };
                 read
             }
@@ -667,7 +677,9 @@ impl<'db> FieldString<'db> {
                     FieldResolution::Unknown { model, segment } => {
                         Some(FieldFailure::Unknown { model, segment })
                     }
-                    FieldResolution::Resolved { .. } => None,
+                    FieldResolution::Resolved { .. }
+                    | FieldResolution::UnsupportedLookup { .. }
+                    | FieldResolution::JoinNotPermitted { .. } => None,
                 };
                 FieldPath::single(
                     model,
@@ -692,7 +704,7 @@ impl<'db> FieldString<'db> {
                 FieldPath::single(model, names, 0..value.len(), failure)
             }
             FieldReading::DateField { datetime } => {
-                let mut read = lookup_path(db, env, model, value, 0);
+                let mut read = lookup_path(db, env, model, value, 0, end);
                 if read.failure.is_none() {
                     read.failure = date_field_failure(db, env, &read, value, datetime);
                 }
@@ -768,6 +780,16 @@ impl<'db> FieldString<'db> {
                 ),
                 _ => format!("Model `{named}` has no field `{segment}` (in `{owner}`)"),
             },
+            FieldFailure::UnsupportedLookup { lookups, field } => format!(
+                "Unsupported lookup `{lookups}` for `{field}` or join on the field not permitted \
+                 (in lookup `{}`)",
+                self.path()
+            ),
+            FieldFailure::JoinNotPermitted { segment, field } => format!(
+                "Cannot resolve keyword `{segment}` into field. Join on `{field}` not permitted \
+                 ({})",
+                self.within_path()
+            ),
             FieldFailure::NotFollowable { model, segment } => format!(
                 "`{segment}` of model `{model}` is not a foreign key or a one-to-one field ({})",
                 self.within_path()
@@ -847,6 +869,21 @@ impl<'db> FieldString<'db> {
 }
 
 impl FieldString<'_> {
+    /// how the code reading the string reads the names after the field its path reaches
+    fn path_end(&self) -> PathEnd {
+        match (self.reading, self.site) {
+            (FieldReading::Lookup, FieldSite::QuerysetLookup) => PathEnd::Lookup,
+            (
+                FieldReading::Lookup | FieldReading::ExpressionOrdering,
+                FieldSite::Expression | FieldSite::OuterReference,
+            )
+            | (FieldReading::Ordering | FieldReading::FieldName, FieldSite::QuerysetFieldNames) => {
+                PathEnd::Transform
+            }
+            _ => PathEnd::Unchecked,
+        }
+    }
+
     /// the path the string's reading reads, with the prefix of an expression's ordering left out
     fn path(&self) -> &str {
         match self.reading {
@@ -934,12 +971,19 @@ fn lookup_path<'db>(
     model: StaticClassLiteral<'db>,
     path: &str,
     prefix: usize,
+    end: PathEnd,
 ) -> FieldPath<'db> {
-    let walk = walk_lookup(db, env, model, path);
+    let walk = walk_lookup(db, env, model, path, end);
     let spans = segment_spans(path, prefix);
     let failure = match walk.resolution {
         FieldResolution::Unknown { model, segment } => {
             Some(FieldFailure::Unknown { model, segment })
+        }
+        FieldResolution::UnsupportedLookup { lookups, field } => {
+            Some(FieldFailure::UnsupportedLookup { lookups, field })
+        }
+        FieldResolution::JoinNotPermitted { segment, field } => {
+            Some(FieldFailure::JoinNotPermitted { segment, field })
         }
         FieldResolution::Resolved { .. } => None,
     };
@@ -966,7 +1010,9 @@ fn joined_failure<'db>(
 ) -> Option<FieldFailure> {
     let field = field_ref(db, env, model, name)?;
     let next = rest.split("__").next()?;
-    (field.is_relation && !is_relation_lookup(next)).then(|| FieldFailure::Joined {
+    let class = field_class_key(db, env, &field)?;
+    let answers = field_answers(db, env.resolver_environment(db), class, next);
+    (field.is_relation && answers == Some(false)).then(|| FieldFailure::Joined {
         model: model.name(db).as_str().into(),
         path: path.into(),
     })

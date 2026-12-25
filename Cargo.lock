@@ -5117,6 +5117,8 @@ dependencies = [
  "ty_site_packages",
  "ty_static",
  "ty_vendored",
+ "unicode-ident",
+ "unicode-normalization",
  "unicode-segmentation",
 ]
 

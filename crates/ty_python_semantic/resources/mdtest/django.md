@@ -2300,23 +2300,20 @@ Author.objects.filter(nam="x")
 # django's pattern lookups make a string of their value with `str()`
 Author.objects.filter(name__startswith=1)  # ok
 
-# error: [invalid-field-lookup] "Value for `age__gt` has type `list[int]`"
-Author.objects.filter(age__gt=[1])
-
 # error: [invalid-field-lookup] "Model `Author` has no field `nope`"
 Author.objects.create(nope="x")
 
 # error: [invalid-field-lookup] "Model `Author` has no field `bogus`"
 Author.objects.order_by("bogus")
 
-# error: [invalid-field-lookup] "Model `Author` has no field `missing` (in lookup `author__missing`)"
-Book.objects.filter(author__missing="x")
-
 # `distinct()`'s field names are resolved as `order_by()`'s are
 Book.objects.distinct("author__name")  # ok
 
-# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
-Book.objects.distinct("author__nme")
+# the stubs alone don't say which lookups and transforms a field takes, so without django's
+# source the names after a field are left alone
+Author.objects.filter(age__gt=[1])  # ok
+Book.objects.filter(author__missing="x")  # ok
+Book.objects.distinct("author__nme")  # ok
 ```
 
 ## Values given through the primary key and a relation's attname
@@ -2541,14 +2538,14 @@ def _(author: Author, book: Book):
     Book.objects.filter(author_id__name="x")  # ok
     Book.objects.update(author_id=author)  # ok
 
-    # error: [invalid-field-lookup] "Model `Author` has no field `nme` (in lookup `author_id__nme`)"
-    Book.objects.filter(author_id__nme="x")
+    # the stubs alone don't say which lookups a relation takes, so without django's source the
+    # names after one are left alone
+    Book.objects.filter(author_id__nme="x")  # ok
 
     Cover.objects.filter(pk=book)  # ok
     Cover.objects.filter(pk__title="x")  # ok
 
-    # error: [invalid-field-lookup] "Model `Book` has no field `titel` (in lookup `pk__titel`)"
-    Cover.objects.filter(pk__titel="x")
+    Cover.objects.filter(pk__titel="x")  # ok
 ```
 
 Assigned, an attname holds the key of the row the relation points at, so it takes what that key
@@ -3572,8 +3569,9 @@ class PostAdmin(admin.ModelAdmin):
 class TypoAdmin(admin.ModelAdmin):
     # error: [invalid-field-lookup] "`titel` is not a field of model `Post`, nor an attribute of it or of admin `TypoAdmin` (in `list_display`)"
     list_display = ["title", "titel"]
-    # error: [invalid-field-lookup] "Model `Author` has no field `nme` (in `list_filter`)"
-    list_filter = ["author__nme"]
+    # the stubs alone don't say which lookups a relation takes, so without django's source the
+    # names after one are left alone
+    list_filter = ["author__nme"]  # ok
     # error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `search_fields`)"
     search_fields = ["^titel"]
     # error: [invalid-field-lookup] "Model `Post` has no field `titel` (in `ordering`)"
@@ -5363,8 +5361,9 @@ def f(names: dict[str, Count]):
     named_by_mapping.filter(n=1)  # ok
     named_by_mapping.select_related("n")  # ok
 
-# error: [invalid-field-lookup] "Model `Author` has no field `nme`"
-named_by_expression.order_by("author__nme")
+# the stubs alone don't say which transforms a relation takes, so without django's source the
+# names after one are left alone
+named_by_expression.order_by("author__nme")  # ok
 # error: [invalid-field-lookup] "Model `Post` has no field `total`"
 named_by_expression.only("total")
 ```

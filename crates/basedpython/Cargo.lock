@@ -3885,6 +3885,8 @@ dependencies = [
  "ty_python_core",
  "ty_site_packages",
  "ty_static",
+ "unicode-ident",
+ "unicode-normalization",
  "unicode-segmentation",
 ]
 

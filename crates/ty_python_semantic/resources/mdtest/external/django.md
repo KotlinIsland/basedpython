@@ -4311,6 +4311,354 @@ Spec.objects.filter(gadget__range=(1, 2))
 Gadget.objects.filter(spec__iexact=1)
 ```
 
+## The lookups and transforms of a field
+
+The names after the field a filter's keyword reaches are lookups and transforms of the field: those
+registered on its class, or on a class it inherits from. django raises `FieldError` for any other:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Book(models.Model):
+    title = models.CharField(max_length=10)
+    published = models.DateField()
+
+Book.objects.filter(title__iexact="a", published__year__gt=2000, published__year=2000)  # ok
+
+# error: [invalid-field-lookup] "Unsupported lookup `startwith` for `CharField` or join on the field not permitted (in lookup `title__startwith`)"
+Book.objects.filter(title__startwith="a")
+```
+
+A transform's lookups are read off its own class, then off its output field, which for `year` is an
+`IntegerField`. django names the lookups from the first it refuses on:
+
+`transforms.py`:
+
+```py
+from mdtest_snippet import Book
+
+# error: [invalid-field-lookup] "Unsupported lookup `bogus` for `IntegerField` or join on the field not permitted (in lookup `published__year__bogus`)"
+Book.objects.filter(published__year__bogus=1)
+
+# error: [invalid-field-lookup] "Unsupported lookup `lower__startswith` for `CharField` or join on the field not permitted (in lookup `title__lower__startswith`)"
+Book.objects.filter(title__lower__startswith="a")
+```
+
+`values()`, `order_by()` and `F()` read the names after a field as transforms alone, and name the
+first of them when they refuse one:
+
+`reads.py`:
+
+```py
+from django.db.models import F
+from mdtest_snippet import Book
+
+Book.objects.values("published__year")  # ok
+Book.objects.order_by("-published__year")  # ok
+
+# error: [invalid-field-lookup] "Cannot resolve keyword `iexact` into field. Join on `title` not permitted (in `values` path `title__iexact`)"
+Book.objects.values("title__iexact")
+
+# error: [invalid-field-lookup] "Cannot resolve keyword `year` into field. Join on `published` not permitted (in `order_by` path `published__year__gt`)"
+Book.objects.order_by("published__year__gt")
+
+# error: [invalid-field-lookup] "Cannot resolve keyword `bogus` into field. Join on `title` not permitted (in `annotate` path `title__bogus`)"
+Book.objects.annotate(n=F("title__bogus"))
+```
+
+## Lookups the project registers
+
+A lookup or a transform registered on a field class by any module the project may import is one of
+the field's, and of every field class inheriting from it, whether it is registered with a decorator,
+by a call, or by a function the class is handed to:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+`lookups.py`:
+
+```py
+from django.db import models
+
+@models.CharField.register_lookup
+class NotEqual(models.Lookup):
+    lookup_name = "ne"
+
+class Reversed(models.Transform):
+    lookup_name = "reversed"
+
+def install(field, lookup):
+    field.register_lookup(lookup)
+
+@models.ForeignKey.register_lookup
+class Within(models.Lookup):
+    lookup_name = "within"
+```
+
+```py
+from django.db import models
+from lookups import Reversed, install
+
+class Code(models.CharField): ...
+class Hidden(models.TextField): ...
+
+install(Hidden, Reversed)
+
+class Shelf(models.Model):
+    name = models.CharField(max_length=10)
+
+class Item(models.Model):
+    code = Code(max_length=10)
+    hidden = Hidden()
+    body = models.TextField()
+    shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE)
+
+Item.objects.filter(code__ne="a", hidden__reversed="a", hidden__reversed__startswith="a")  # ok
+Item.objects.filter(shelf__within=1)  # ok
+
+# error: [invalid-field-lookup] "Unsupported lookup `ne` for `TextField` or join on the field not permitted (in lookup `body__ne`)"
+Item.objects.filter(body__ne="a")
+
+# error: [invalid-field-lookup] "Unsupported lookup `reversed` for `TextField` or join on the field not permitted (in lookup `body__reversed`)"
+Item.objects.filter(body__reversed="a")
+```
+
+## A lookup renamed outside its class
+
+A registration given no name keys the lookup by the `lookup_name` it has when the registration runs.
+A module that writes the `lookup_name` of a lookup class outside its body may run before or after a
+registration of that class, or of a class inheriting the name, so the lookups of the field classes
+they are registered on are left alone. A write to an instance's `lookup_name`, as django's own
+`Extract` makes in `__init__`, renames nothing:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+`lookups.py`:
+
+```py
+from django.db import models
+
+class Renamed(models.Transform):
+    lookup_name = "before"
+
+class Inheriting(Renamed): ...
+
+class Kept(models.Transform):
+    lookup_name = "kept"
+
+    def __init__(self, expression):
+        super().__init__(expression)
+        self.lookup_name = "instance"
+
+models.DecimalField.register_lookup(Renamed)
+models.FloatField.register_lookup(Inheriting)
+models.IntegerField.register_lookup(Kept)
+```
+
+`rename.py`:
+
+```py
+from lookups import Renamed
+
+Renamed.lookup_name = "after"
+```
+
+```py
+from django.db import models
+
+class Item(models.Model):
+    price = models.DecimalField(max_digits=5, decimal_places=2)
+    weight = models.FloatField()
+    count = models.IntegerField()
+
+Item.objects.filter(price__after=1, price__before=1)  # ok
+Item.objects.filter(weight__after=1, weight__before=1)  # ok
+Item.objects.filter(count__kept=1)  # ok
+
+# error: [invalid-field-lookup] "Unsupported lookup `instance` for `IntegerField` or join on the field not permitted (in lookup `count__instance`)"
+Item.objects.filter(count__instance=1)
+```
+
+## Lookups through a many-to-many relation
+
+A path through a many-to-many relation ends on a relation of its through model, which django reads
+the lookups after the path from: the one to the model the path reaches. A through model django makes
+for a field given none relates to each side with a `ForeignKey`, and so does this one:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Tag(models.Model):
+    name = models.CharField(max_length=10)
+
+class Tagging(models.Model):
+    item = models.ForeignKey("Item", on_delete=models.CASCADE)
+    tag = models.ForeignKey(Tag, on_delete=models.CASCADE)
+
+class Item(models.Model):
+    tags = models.ManyToManyField(Tag, through=Tagging)
+
+Item.objects.filter(tags__isnull=True)  # ok
+Tag.objects.filter(item__in=[1])  # ok
+
+# error: [invalid-field-lookup] "Model `Tag` has no field `nme` (in lookup `tags__nme`)"
+Item.objects.filter(tags__nme=1)
+
+# error: [invalid-field-lookup] "Model `Item` has no field `nme` (in lookup `item__nme`)"
+Tag.objects.filter(item__nme=1)
+```
+
+## Lookups that can't be read are left alone
+
+A field class that answers lookups or transforms itself, as `JSONField` answers any key with a
+transform, may take any name, and so may one whose lookups a registration that can't be read
+changes:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Picky(models.IntegerField):
+    def get_lookup(self, lookup_name):
+        return super().get_lookup(lookup_name)
+
+class Loose(models.IntegerField): ...
+
+def made() -> type[models.Lookup]:
+    raise NotImplementedError
+
+Loose.register_lookup(made())
+
+class Item(models.Model):
+    picky = Picky()
+    loose = Loose()
+    data = models.JSONField()
+
+Item.objects.filter(picky__anything=1, loose__anything=1, data__anything=1)  # ok
+Item.objects.values("data__anything")  # ok
+```
+
+## Lookups an installed app's `ready()` registers
+
+django runs the `ready()` of the config of each installed app, so what it registers there is a
+lookup only where the app is installed. `django.contrib.postgres` registers `unaccent` on
+`CharField` so:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Book(models.Model):
+    title = models.CharField(max_length=10)
+
+# error: [invalid-field-lookup] "Unsupported lookup `unaccent` for `CharField` or join on the field not permitted (in lookup `title__unaccent`)"
+Book.objects.filter(title__unaccent="a")
+```
+
+## Lookups the `ready()` of an installed app registers
+
+With `django.contrib.postgres` installed, `unaccent` is a lookup of `CharField`:
+
+`manage.py`:
+
+```py
+import os
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
+```
+
+`settings.py`:
+
+```py
+INSTALLED_APPS = ["django.contrib.postgres", "mdtest_snippet"]
+```
+
+```py
+from django.db import models
+
+class Book(models.Model):
+    title = models.CharField(max_length=10)
+
+Book.objects.filter(title__unaccent="a")  # ok
+```
+
 ## `None` as the value of a lookup
 
 django builds `exact` and `iexact` given `None` as `isnull=True`, and raises `ValueError` for `None`
@@ -12012,9 +12360,9 @@ class Book(models.Model):
 Book.objects.filter(author.name == "x")
 Book.objects.filter(published.year == 1970)
 
-# a segment after a concrete field is a lookup or a transform, and an unrecognized one is left
-# alone rather than reported — exactly as `filter(published__nonmember=1970)` is today, since
-# django lets a project register lookups of its own
+# a segment after a concrete field is a lookup or a transform of the field, as it is for
+# `filter(published__nonmember=1970)`
+# error: [invalid-field-lookup] "Unsupported lookup `nonmember` for `DateField` or join on the field not permitted (in lookup `published__nonmember`)"
 Book.objects.filter(published.nonmember == 1970)
 ```
 
@@ -12309,6 +12657,26 @@ class Doc(models.Model):
 
 # error: [unresolved-reference] "Name `data` used when not defined"
 Doc.objects.filter(data["gt"] == 1)
+```
+
+A lookup or a transform the project registers on `JSONField` is one of these too:
+
+`registered.by`:
+
+```by
+from django.db import models
+
+@models.JSONField.register_lookup
+class Near(models.Lookup):
+    lookup_name = "near"
+
+class Note(models.Model):
+    data = models.JSONField()
+
+Note.objects.filter(data["far"] == 1)  # ok
+
+# error: [unresolved-reference] "Name `data` used when not defined"
+Note.objects.filter(data["near"] == 1)
 ```
 
 ## A json key with no keyword spelling is left alone

@@ -4502,6 +4502,119 @@ def show(request):
         django_lookup_builder(queries).build()
     }
 
+    /// [`django_lookup_builder`], with the source of django's lookup registry, which registers
+    /// `exact` and `icontains` on every field and the transform `year` on a date field
+    pub(crate) fn django_lookup_registry_builder(queries: &str) -> SitePackagesCursorTestBuilder {
+        let mut builder = django_lookup_builder(queries);
+        builder
+            .site_packages(
+                "django/db/models/query_utils.pyi",
+                "class RegisterLookupMixin: ...",
+            )
+            .site_packages(
+                "django/db/models/query_utils.py",
+                "class RegisterLookupMixin:\n\
+                 \x20   def get_class_lookups(cls): ...\n\
+                 \x20   def get_instance_lookups(self): ...\n\
+                 \x20   def get_lookups(self): ...\n\
+                 \x20   def get_lookup(self, lookup_name): ...\n\
+                 \x20   def get_transform(self, lookup_name): ...\n\
+                 \x20   def _get_lookup(self, lookup_name): ...\n\
+                 \x20   def merge_dicts(dicts): ...\n\
+                 \x20   def register_class_lookup(cls, lookup, lookup_name=None): ...\n\
+                 \x20   def register_instance_lookup(self, lookup, lookup_name=None): ...\n\
+                 \x20   def register_lookup(self, lookup, lookup_name=None): ...",
+            )
+            .site_packages(
+                "django/db/models/expressions.pyi",
+                "class BaseExpression: ...\n\
+                 \n\
+                 class F:\n\
+                 \x20   def __init__(self, name: str) -> None: ...",
+            )
+            .site_packages(
+                "django/db/models/expressions.py",
+                "class BaseExpression: ...\n\
+                 \n\
+                 class F:\n\
+                 \x20   def __init__(self, name): ...",
+            )
+            .site_packages(
+                "django/db/models/lookups.pyi",
+                "from django.db.models.expressions import BaseExpression\n\
+                 from django.db.models.query_utils import RegisterLookupMixin\n\
+                 \n\
+                 class Lookup: ...\n\
+                 class Transform(RegisterLookupMixin, BaseExpression): ...",
+            )
+            .site_packages(
+                "django/db/models/lookups.py",
+                "from django.db.models.expressions import BaseExpression\n\
+                 from django.db.models.fields import DateField, Field\n\
+                 from django.db.models.query_utils import RegisterLookupMixin\n\
+                 \n\
+                 class Lookup:\n\
+                 \x20   lookup_name = None\n\
+                 \n\
+                 class Transform(RegisterLookupMixin, BaseExpression): ...\n\
+                 \n\
+                 @Field.register_lookup\n\
+                 class Exact(Lookup):\n\
+                 \x20   lookup_name = \"exact\"\n\
+                 \n\
+                 @Field.register_lookup\n\
+                 class IContains(Lookup):\n\
+                 \x20   lookup_name = \"icontains\"\n\
+                 \n\
+                 @DateField.register_lookup\n\
+                 class ExtractYear(Transform):\n\
+                 \x20   lookup_name = \"year\"",
+            )
+            .site_packages(
+                "django/db/models/fields/__init__.pyi",
+                "from datetime import date\n\
+                 from typing import Any, Generic, TypeVar\n\
+                 from django.db.models.query_utils import RegisterLookupMixin\n\
+                 \n\
+                 _ST = TypeVar(\"_ST\")\n\
+                 _GT = TypeVar(\"_GT\")\n\
+                 \n\
+                 class Field(RegisterLookupMixin, Generic[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: Any\n\
+                 \x20   _pyi_private_get_type: Any\n\
+                 \x20   def __init__(self, **kwargs: Any) -> None: ...\n\
+                 \x20   def __get__(self, instance: Any, owner: Any = None) -> _GT: ...\n\
+                 \x20   def __set__(self, instance: Any, value: _ST) -> None: ...\n\
+                 \n\
+                 class CharField(Field[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: str\n\
+                 \x20   _pyi_private_get_type: str\n\
+                 \n\
+                 class DateField(Field[_ST, _GT]):\n\
+                 \x20   _pyi_private_set_type: date\n\
+                 \x20   _pyi_private_get_type: date",
+            )
+            .site_packages(
+                "django/db/models/fields/json.py",
+                "from django.db.models.fields import Field\n\
+                 from django.db.models.lookups import Transform\n\
+                 \n\
+                 class JSONField(Field):\n\
+                 \x20   def get_transform(self, name): ...\n\
+                 \n\
+                 class KeyTransform(Transform): ...",
+            )
+            .site_packages(
+                "django/db/models/fields/__init__.py",
+                "from django.db.models.query_utils import RegisterLookupMixin\n\
+                 \n\
+                 class Field(RegisterLookupMixin): ...\n\
+                 class CharField(Field): ...\n\
+                 class DateField(Field): ...",
+            );
+        builder
+    }
+
     /// [`django_lookup_test`], before it is built
     pub(crate) fn django_lookup_builder(queries: &str) -> SitePackagesCursorTestBuilder {
         let mut builder = CursorTest::builder().with_site_packages();
@@ -5037,14 +5150,17 @@ def q[B: Book](books: models.Manager[B]):
 
     #[test]
     fn goto_definition_django_lookup_json_field() {
-        let test = django_lookup_test(
+        // a key is spelled after the field only where the lookups the field reads a key as can
+        // be read
+        let test = django_lookup_registry_builder(
             r#"
 from blog.models import Doc
 
 def q():
     return Doc.objects.get(da<CURSOR>ta["key"] == 1)
 "#,
-        );
+        )
+        .build();
 
         assert_snapshot!(test.goto_definition(), @r#"
         info[goto-definition]: Go to definition

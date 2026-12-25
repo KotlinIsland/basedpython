@@ -81,6 +81,7 @@ use crate::types::{
 use crate::{Db, FxIndexMap, FxIndexSet, ImportAliasResolution, ResolvedDefinition, SemanticModel};
 
 mod field_strings;
+mod lookups;
 mod setting_paths;
 mod setting_values;
 
@@ -480,14 +481,6 @@ pub(in crate::types) fn is_many_to_many_instance(
 ) -> bool {
     instance_static_class(db, env, ty)
         .is_some_and(|class| has_base(db, class, KnownClass::DjangoManyToManyField))
-}
-
-/// `ty` is an instance of `JSONField` — the one built-in field whose `__`
-/// segments are arbitrary object keys and array indices rather than a closed set
-/// of lookups
-fn is_json_field_instance(db: &dyn Db, env: &ProgramEnvironment<'_>, ty: Type<'_>) -> bool {
-    instance_static_class(db, env, ty)
-        .is_some_and(|class| has_base_named(db, class, "django.db.models.fields.json", "JSONField"))
 }
 
 /// the nominal class of an instance type, with a basedpython use-site modifier
@@ -9896,7 +9889,7 @@ pub(in crate::types) fn resolves_added_name<'db>(
     has.unwrap_or_else(|| {
         models.iter().all(|model| {
             matches!(
-                resolve_lookup(db, env, *model, root),
+                resolve_lookup(db, env, *model, root, PathEnd::Unchecked),
                 FieldResolution::Unknown { .. }
             )
         })
@@ -11251,6 +11244,12 @@ fn added_expression_q_keywords<'a, 'db>(
 pub(in crate::types) enum FieldResolution<'db> {
     /// the leading segment names no field of `model`
     Unknown { model: Box<str>, segment: Box<str> },
+    /// `Query.build_lookup` refuses `lookups`, the names after a field from the first it refuses,
+    /// applied to an expression whose output field is of the class `field`
+    UnsupportedLookup { lookups: Box<str>, field: Box<str> },
+    /// `Query.setup_joins` refuses the transforms after the field `field`, which it names by
+    /// `segment`, the first of them
+    JoinNotPermitted { segment: Box<str>, field: Box<str> },
     /// resolved; `operand` is what the lookup expects of its value, or `None`
     /// when the lookup has no statically-checkable operand (relations,
     /// chained transforms, custom lookups)
@@ -11278,6 +11277,10 @@ pub(in crate::types) enum LookupOperand<'db> {
 pub(in crate::types) enum LookupFailure<'db> {
     /// the segment names no field of `model`
     Unknown { model: Box<str>, segment: Box<str> },
+    /// see [`FieldResolution::UnsupportedLookup`]
+    UnsupportedLookup { lookups: Box<str>, field: Box<str> },
+    /// see [`FieldResolution::JoinNotPermitted`]
+    JoinNotPermitted { segment: Box<str>, field: Box<str> },
     /// the value, of type `value_ty`, isn't assignable to the `operand` the lookup on `model`
     /// expects
     Value {
@@ -11323,6 +11326,12 @@ pub(in crate::types) fn lookup_failure<'db>(
     models.iter().find_map(|model| match resolve(*model) {
         FieldResolution::Unknown { model, segment } => {
             Some(LookupFailure::Unknown { model, segment })
+        }
+        FieldResolution::UnsupportedLookup { lookups, field } => {
+            Some(LookupFailure::UnsupportedLookup { lookups, field })
+        }
+        FieldResolution::JoinNotPermitted { segment, field } => {
+            Some(LookupFailure::JoinNotPermitted { segment, field })
         }
         FieldResolution::Resolved {
             operand: Some(LookupOperand::Iterable),
@@ -11378,6 +11387,7 @@ pub(in crate::types) fn lookup_failure<'db>(
 }
 
 /// a field reachable by name from a model, for path walking
+#[derive(Clone)]
 struct FieldRef<'db> {
     relation_model: Option<StaticClassLiteral<'db>>,
     is_relation: bool,
@@ -11754,26 +11764,197 @@ impl ContainmentLookups {
     }
 }
 
-/// the lookups django registers on a relation: `ForeignObject.get_class_lookups` reads only the
-/// classes of the mro up to `ForeignObject`, which registers `RelatedExact`, `RelatedIn`,
-/// `RelatedIsNull` and the four comparisons, so `Field`'s own (`iexact`, `range`, `contains`, …)
-/// raise `FieldError` on one. a reverse relation's `ForeignObjectRel` and a many-to-many relation,
-/// whose lookup ends on the `ForeignKey` of its through model, ask a `ForeignObject` too
-fn is_relation_lookup(name: &str) -> bool {
+/// how the code reading a field path reads the names after the field the path reaches
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::types) enum PathEnd {
+    /// as `Query.build_lookup` reads those of a filter's keyword: transforms, then a lookup
+    Lookup,
+    /// as `Query.setup_joins` reads those of `values()`, `order_by()` and `F()`: transforms alone
+    Transform,
+    /// as the reading of a lookup's names that django's checks or a library do, which only a
+    /// relation's are read for
+    Unchecked,
+}
+
+impl PathEnd {
+    fn chain_end(self) -> lookups::ChainEnd {
+        match self {
+            Self::Transform => lookups::ChainEnd::Transform,
+            Self::Lookup | Self::Unchecked => lookups::ChainEnd::Lookup,
+        }
+    }
+}
+
+/// the class of the field whose lookups and transforms django reads the names after a relation
+/// of `model`, `found` by `name`, with, as `end` reads them. a forward relation answers them
+/// itself, a reverse one asks the forward field for a lookup, and `setup_joins` applies a
+/// transform to the key of the model the reverse relation reaches. a many-to-many relation ends
+/// on the foreign key of its through model, which for one django makes is a `ForeignKey`. `None`
+/// where the class can't be told
+fn relation_names_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+    found: &LookupField<'db>,
+    end: PathEnd,
+) -> Option<lookups::ClassKey> {
+    let field_class = |field: &FieldRef<'db>| instance_static_class(db, env, field.declared_type?);
+    // the link multi-table inheritance adds is a `OneToOneField`, whose reverse relation asks it
+    let one_to_one = || lookups::ClassKey::named("django.db.models.fields.related.OneToOneField");
+    match found {
+        LookupField::Field(field) if field.declared_type.is_none() => {
+            let is_parent_link = known(db, env, model).is_some_and(|known| {
+                matches!(parent_link_name(db, known, name), ParentLinkName::Link(_))
+            });
+            is_parent_link.then(one_to_one).flatten()
+        }
+        LookupField::Field(field) => {
+            let class = field_class(field)?;
+            if has_base(db, class, KnownClass::DjangoManyToManyField) {
+                return many_to_many_link_class(db, env, model, name, false);
+            }
+            lookups::ClassKey::of(db, class)
+        }
+        LookupField::Reverse { source, field } => {
+            // the forward field's class, `None` for a parent link django adds
+            let class = match field {
+                Some(field_name) => {
+                    let class = field_class(&field_ref(db, env, *source, field_name)?)?;
+                    if has_base(db, class, KnownClass::DjangoManyToManyField) {
+                        return many_to_many_link_class(db, env, *source, field_name, true);
+                    }
+                    Some(class)
+                }
+                None => None,
+            };
+            match end {
+                PathEnd::Transform => {
+                    let key = match model_key(db, env, *source) {
+                        ModelKey::Field(_, key) => instance_static_class(db, env, key.declared_ty),
+                        ModelKey::Auto => auto_key_field_class(db, env, *source),
+                        ModelKey::ParentLink(_) | ModelKey::None => None,
+                    }?;
+                    lookups::ClassKey::of(db, key)
+                }
+                // the reverse relation django makes, a `ManyToOneRel` or a `OneToOneRel`, asks
+                // the forward field
+                PathEnd::Lookup | PathEnd::Unchecked => match class {
+                    Some(class) => member_definer_is_djangos(db, class, "rel_class")
+                        .then(|| lookups::ClassKey::of(db, class))
+                        .flatten(),
+                    None => one_to_one(),
+                },
+            }
+        }
+        LookupField::Undetermined | LookupField::Unknown => None,
+    }
+}
+
+/// the class of the field a path through the many-to-many field `name` of `model` ends on, which
+/// django reads the lookups after the path from: the through model's relation to the model the
+/// field points at, or for a path from that model (`reverse`), to `model`. django makes the
+/// through model of a field given none with a `ForeignKey` to each side
+fn many_to_many_link_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+    reverse: bool,
+) -> Option<lookups::ClassKey> {
+    if !many_to_many_gives(db, env, model, name, "through")? {
+        return lookups::ClassKey::named("django.db.models.fields.related.ForeignKey");
+    }
+    // with `through_fields` the through model may relate to a side more than once
+    if many_to_many_gives(db, env, model, name, "through_fields")? {
+        return None;
+    }
+    let field = field_ref(db, env, model, name)?;
+    let target = field.followed_model(db, env)?.model()?;
+    // a field relating a model to itself relates the through model to it twice
+    if target == model {
+        return None;
+    }
+    let linked = if reverse { model } else { target };
+    let (_, through) = m2m_target_and_through(db, env, field.declared_type?)?;
+    let through = as_model(db, env, through)?;
+    let fields = through.fields(db, None, CodeGeneratorKind::Django);
+    let mut links = Vec::new();
+    for name in fields.keys() {
+        let field = field_ref(db, env, through, name.as_str())?;
+        match field.relation_model {
+            Some(model) if field.is_relation && model == linked => links.push(field),
+            // a relation to a model that can't be told may be the link
+            None if field.is_relation => return None,
+            _ => {}
+        }
+    }
+    // django refuses a through model relating to the side more than once
+    match links.as_slice() {
+        [link] => field_class_key(db, env, link),
+        _ => None,
+    }
+}
+
+/// whether the call declaring the many-to-many field `name` of `model` gives `argument`, read
+/// only where django's field class contributes the field
+fn many_to_many_gives<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    model: StaticClassLiteral<'db>,
+    name: &str,
+    argument: &str,
+) -> Option<bool> {
+    let fields = model.fields(db, None, CodeGeneratorKind::Django);
+    let field = fields.get(name)?;
+    let definition = field.first_declaration?;
+    let class = instance_static_class(db, env, field.declared_ty)?;
+    if !member_definer_is_djangos(db, class, "contribute_to_class") {
+        return None;
+    }
+    let module = parsed_module(db, definition.python_file(db)).load(db);
+    let value = match definition.kind(db) {
+        DefinitionKind::Assignment(assignment) => Some(assignment.value(&module)),
+        DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(&module),
+        _ => None,
+    };
+    let call = value.and_then(ast::Expr::as_call_expr)?;
+    Some(!matches!(
+        FieldConstructorArguments::bind(db, definition, call, ArgumentReading::Ordinary)
+            .get(argument),
+        BoundArgument::Absent
+    ))
+}
+
+/// the field class `field` is an instance of, as the reading of lookups keys it
+fn field_class_key<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    field: &FieldRef<'db>,
+) -> Option<lookups::ClassKey> {
+    lookups::ClassKey::of(db, instance_static_class(db, env, field.declared_type?)?)
+}
+
+/// whether each class `chain` finds the last name as is one of django's own, which the operand of
+/// a lookup is read off by its name for
+fn found_djangos(chain: &lookups::Chain) -> bool {
     matches!(
-        name,
-        "exact" | "in" | "isnull" | "gt" | "gte" | "lt" | "lte"
+        chain,
+        lookups::Chain::Taken { lookup: Some(classes) }
+            if classes.iter().all(lookups::ClassKey::is_djangos)
     )
 }
 
-/// resolve a lookup key (`author__name__startswith`) against `model`
+/// resolve a lookup key (`author__name__startswith`) against `model`, the names after its field
+/// read as `end` reads them
 pub(in crate::types) fn resolve_lookup<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     model: StaticClassLiteral<'db>,
     key: &str,
+    end: PathEnd,
 ) -> FieldResolution<'db> {
-    walk_lookup(db, env, model, key).resolution
+    walk_lookup(db, env, model, key, end).resolution
 }
 
 /// what one `__`-separated segment of a field path names, on the model it is read on
@@ -11843,13 +12024,16 @@ impl<'db> SegmentNames<'db> {
 }
 
 /// read a lookup key (`author__name__startswith`) against `model` segment by segment: the fields
-/// it names through relations, then the lookups and transforms applied to the last of them
+/// it names through relations, then the lookups and transforms applied to the last of them, as
+/// `end` reads them
 pub(in crate::types) fn walk_lookup<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     model: StaticClassLiteral<'db>,
     key: &str,
+    end: PathEnd,
 ) -> LookupWalk<'db> {
+    let environment = env.resolver_environment(db);
     let segments: Vec<&str> = key.split("__").collect();
     let mut walked = Vec::new();
     let mut model = model;
@@ -11866,14 +12050,18 @@ pub(in crate::types) fn walk_lookup<'db>(
         // only the leading segment is unambiguously a field position; a later
         // unknown segment was already classified as a lookup below
         let (found, names) = LookupField::resolve_segment_named(db, env, model, segment);
+        let declared_name = match &names {
+            SegmentNames::Field(name) | SegmentNames::Attname(name) => Some(name.clone()),
+            _ => None,
+        };
         walked.push(WalkedSegment {
             index,
             model,
             names,
         });
-        let field = match found {
-            LookupField::Field(field) => field,
-            LookupField::Reverse { source, .. } => FieldRef::reverse(source),
+        let field = match &found {
+            LookupField::Field(field) => field.clone(),
+            LookupField::Reverse { source, .. } => FieldRef::reverse(*source),
             LookupField::Undetermined => {
                 return done(FieldResolution::Resolved { operand: None }, walked);
             }
@@ -11913,16 +12101,34 @@ pub(in crate::types) fn walk_lookup<'db>(
                     names,
                 });
             };
-            // otherwise it must be a relation-level lookup (`author__isnull`);
-            // a final segment that is neither a field nor a recognized lookup
-            // is almost certainly a typo
-            if index + 2 == segments.len() && is_relation_lookup(next) {
-                next_segment(SegmentNames::Lookup);
-                let operand = match next {
-                    "isnull" => Some(LookupOperand::Value(KnownClass::Bool.to_instance(db, env))),
-                    "in" => Some(LookupOperand::Iterable),
+            // otherwise the names after it are the relation's lookups and transforms
+            // (`author__isnull`)
+            let rest = segments.get(index + 1..).unwrap_or_default();
+            let chain = declared_name
+                .as_deref()
+                .or(Some(segment))
+                .and_then(|name| relation_names_class(db, env, model, name, &found, end))
+                .map_or(lookups::Chain::Open, |class| {
+                    lookups::read_chain(db, environment, class, rest, end.chain_end())
+                });
+            // what the relation's lookups answer can't be read, so the name may be one of them
+            if matches!(chain, lookups::Chain::Open) {
+                next_segment(SegmentNames::Undetermined);
+                return done(FieldResolution::Resolved { operand: None }, walked);
+            }
+            if matches!(chain, lookups::Chain::Taken { .. }) {
+                walked.extend((index + 1..segments.len()).map(|index| WalkedSegment {
+                    index,
+                    model: target,
+                    names: SegmentNames::Lookup,
+                }));
+                let operand = match (rest, found_djangos(&chain)) {
+                    (["isnull"], true) => {
+                        Some(LookupOperand::Value(KnownClass::Bool.to_instance(db, env)))
+                    }
+                    (["in"], true) => Some(LookupOperand::Iterable),
                     // a relation's lookups prepare their value with the field it points at
-                    "gt" | "gte" | "lt" | "lte" => Some(LookupOperand::NotNone),
+                    (["gt" | "gte" | "lt" | "lte"], true) => Some(LookupOperand::NotNone),
                     _ => None,
                 };
                 return done(FieldResolution::Resolved { operand }, walked);
@@ -11955,6 +12161,47 @@ pub(in crate::types) fn walk_lookup<'db>(
             model,
             names: SegmentNames::Lookup,
         }));
+        let rest = segments.get(index + 1..).unwrap_or_default();
+        let chain = match end {
+            PathEnd::Unchecked => None,
+            PathEnd::Lookup | PathEnd::Transform => Some(
+                field_class_key(db, env, &field).map_or(lookups::Chain::Open, |class| {
+                    lookups::read_chain(db, environment, class, rest, end.chain_end())
+                }),
+            ),
+        };
+        match (&chain, end) {
+            (
+                Some(lookups::Chain::Refused {
+                    index: refused,
+                    field,
+                }),
+                PathEnd::Lookup,
+            ) => {
+                return done(
+                    FieldResolution::UnsupportedLookup {
+                        lookups: rest.get(*refused..).unwrap_or_default().join("__").into(),
+                        field: field.name().into(),
+                    },
+                    walked,
+                );
+            }
+            (Some(lookups::Chain::Refused { .. }), _) => {
+                return done(
+                    FieldResolution::JoinNotPermitted {
+                        segment: rest.first().copied().unwrap_or_default().into(),
+                        field: segment.into(),
+                    },
+                    walked,
+                );
+            }
+            (Some(lookups::Chain::Taken { .. } | lookups::Chain::Open), PathEnd::Lookup)
+                if !chain.as_ref().is_some_and(found_djangos) =>
+            {
+                return done(FieldResolution::Resolved { operand: None }, walked);
+            }
+            _ => {}
+        }
         let containment = ContainmentLookups::of(db, env, &field);
         let prepares_none = field
             .declared_type
@@ -12119,42 +12366,6 @@ fn accepts_lookup_expressions(method: &str) -> bool {
     matches!(method, "filter" | "exclude" | "get" | "aget")
 }
 
-/// django's lookups on a `JSONField`, which decide when a `__` segment on one is
-/// read as a lookup rather than as an object key
-///
-/// django resolves the *final* segment of a key as a lookup when the field has
-/// one by that name, and as a key otherwise, with nothing reported either way. a
-/// subscript says "key" outright, so a key that collides with one of these has no
-/// `__` spelling at all and is refused — emitting `data__gt=1` for `data["gt"]`
-/// would silently ask for `data > 1` instead
-///
-/// this is the set `JSONField.get_lookups()` answers with, measured against
-/// django 6.0. a project that registers a lookup of its own on `JSONField` widens
-/// it, which is not visible from here
-const JSON_FIELD_LOOKUPS: &[&str] = &[
-    "contained_by",
-    "contains",
-    "endswith",
-    "exact",
-    "gt",
-    "gte",
-    "has_any_keys",
-    "has_key",
-    "has_keys",
-    "icontains",
-    "iendswith",
-    "iexact",
-    "in",
-    "iregex",
-    "isnull",
-    "istartswith",
-    "lt",
-    "lte",
-    "range",
-    "regex",
-    "startswith",
-];
-
 /// one positional argument that spells a field lookup as an expression
 pub(crate) struct LookupExpression<'a, 'db> {
     /// the whole argument — the comparison the keyword replaces
@@ -12199,13 +12410,17 @@ fn field_path(expr: &ast::Expr) -> Option<Vec<&ast::Expr>> {
 }
 
 /// the `__` segment a subscript spells on a json field: an object key or an array
-/// index. `None` for every subscript django's transforms cannot spell
+/// index. `None` for every subscript django's transforms cannot spell, and for a key
+/// `takes_key` says django reads otherwise
 ///
 /// django builds its json path by trying `int()` on each segment, so a segment
 /// that reads as an integer is an *index* and anything else is a key. that leaves
 /// the string `"0"` with no spelling of its own — `data__0` is the index — and a
 /// negative index with none either, since `data__-1` is not a keyword name
-fn subscript_segment(subscript: &ast::ExprSubscript) -> Option<Cow<'_, str>> {
+fn subscript_segment<'a>(
+    subscript: &'a ast::ExprSubscript,
+    takes_key: &dyn Fn(&str) -> bool,
+) -> Option<Cow<'a, str>> {
     match &*subscript.slice {
         ast::Expr::NumberLiteral(number) => {
             let ast::Number::Int(index) = &number.value else {
@@ -12221,7 +12436,7 @@ fn subscript_segment(subscript: &ast::ExprSubscript) -> Option<Cow<'_, str>> {
             if !ruff_python_stdlib::identifiers::is_identifier(key) {
                 return None;
             }
-            if JSON_FIELD_LOOKUPS.contains(&key) {
+            if !takes_key(key) {
                 return None;
             }
             Some(Cow::Borrowed(key))
@@ -12622,7 +12837,7 @@ pub(crate) fn lookup_call_lowering<'db>(
         .filter(|lookup| {
             models.iter().all(|model| {
                 matches!(
-                    resolve_lookup(db, env, *model, &lookup.key),
+                    resolve_lookup(db, env, *model, &lookup.key, PathEnd::Unchecked),
                     FieldResolution::Resolved { .. }
                 )
             })
@@ -12663,24 +12878,38 @@ fn lookup_expression<'a, 'db>(
     // the dotted part of the path names the field; the subscripts after it index
     // into it, so a dot *after* a subscript names nothing django can spell
     let mut names = vec![root.id.as_str()];
-    let mut keys = Vec::new();
+    let mut subscripts = Vec::new();
     for node in &path[1..] {
         match node {
-            ast::Expr::Attribute(attribute) if keys.is_empty() => {
+            ast::Expr::Attribute(attribute) if subscripts.is_empty() => {
                 names.push(attribute.attr.as_str());
             }
-            ast::Expr::Subscript(subscript) => keys.push(subscript_segment(subscript)?),
+            ast::Expr::Subscript(subscript) => subscripts.push(subscript),
             _ => return None,
         }
     }
 
-    if !keys.is_empty() {
+    let mut keys = Vec::new();
+    if !subscripts.is_empty() {
         // only a json field carries the key and index transforms a subscript
         // spells. on anything else django rejects the keyword at runtime, so a
         // subscript there is left as written
         let field = path_field(db, env, model, &names)?;
-        if !is_json_field_instance(db, env, field.declared_type?) {
+        let class = instance_static_class(db, env, field.declared_type?)?;
+        if !has_base_named(db, class, "django.db.models.fields.json", "JSONField") {
             return None;
+        }
+        // a key the field reads as one of its lookups or transforms has no `__` spelling
+        let registered = lookups::ClassKey::of(db, class).and_then(|class| {
+            lookups::json_registered_names(db, env.resolver_environment(db), class)
+        });
+        let takes_key = |key: &str| {
+            registered
+                .as_ref()
+                .is_some_and(|registered| !registered.iter().any(|name| name == key))
+        };
+        for subscript in subscripts {
+            keys.push(subscript_segment(subscript, &takes_key)?);
         }
     }
 
@@ -13773,11 +14002,13 @@ impl AdminOption {
             })
         };
         // `get_fields_from_path`, which follows relations to a field
-        let path = |name: &str| match resolve_lookup(db, env, model, name) {
+        let path = |name: &str| match resolve_lookup(db, env, model, name, PathEnd::Unchecked) {
             FieldResolution::Unknown { model, segment } => {
                 Some(AdminMiss::Field { model, segment })
             }
-            FieldResolution::Resolved { .. } => None,
+            FieldResolution::Resolved { .. }
+            | FieldResolution::UnsupportedLookup { .. }
+            | FieldResolution::JoinNotPermitted { .. } => None,
         };
         let attribute = |name: &str| {
             instance_may_have_attribute(db, admin, name, "django.")
@@ -15434,10 +15665,7 @@ mod tests {
     use ruff_python_ast as ast;
     use ruff_python_parser::{Mode, ParseOptions, parse};
 
-    use super::{
-        ALTERS_DATA_METHODS, JSON_FIELD_LOOKUPS, assemble_key, field_path, lookup_suffix,
-        subscript_segment,
-    };
+    use super::{ALTERS_DATA_METHODS, assemble_key, field_path, lookup_suffix, subscript_segment};
 
     #[test]
     fn the_marked_methods_are_sorted() {
@@ -15481,7 +15709,7 @@ mod tests {
                 .map(|node| match node {
                     ast::Expr::Name(name) => name.id.to_string(),
                     ast::Expr::Attribute(attribute) => attribute.attr.to_string(),
-                    ast::Expr::Subscript(subscript) => subscript_segment(subscript)
+                    ast::Expr::Subscript(subscript) => subscript_segment(subscript, &|_| true)
                         .map_or_else(|| "[?]".to_owned(), |segment| format!("[{segment}]")),
                     _ => unreachable!("a field path is names, attributes and subscripts"),
                 })
@@ -15520,7 +15748,9 @@ mod tests {
         let subscript = expression
             .as_subscript_expr()
             .expect("the source is a subscript");
-        subscript_segment(subscript).map(Cow::into_owned)
+        // the field reads these names as its lookups
+        let takes_key = |key: &str| !["gt", "exact", "contains"].contains(&key);
+        subscript_segment(subscript, &takes_key).map(Cow::into_owned)
     }
 
     #[test]
@@ -15577,23 +15807,5 @@ mod tests {
         // a segment holding the separator is two segments to django
         assert_eq!(key_of(&["data", "a__b"]), None);
         assert_eq!(key_of(&["published", "__class__"]), None);
-    }
-
-    #[test]
-    fn the_json_lookup_names_are_the_ones_django_registers() {
-        // measured with `JSONField.get_lookups()` against django 6.0; the whole
-        // point of the list is to refuse a key it holds, so a stale *extra* entry
-        // is safe and a missing one is not
-        assert_eq!(JSON_FIELD_LOOKUPS.len(), 21);
-        assert!(
-            JSON_FIELD_LOOKUPS.windows(2).all(|pair| pair[0] < pair[1]),
-            "kept sorted so a diff against django's own list reads"
-        );
-        for spelled in ["exact", "gt", "gte", "lt", "lte", "in"] {
-            assert!(
-                JSON_FIELD_LOOKUPS.contains(&spelled),
-                "the operators the dsl spells must all be refused as keys: {spelled}"
-            );
-        }
     }
 }
