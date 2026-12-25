@@ -5469,6 +5469,31 @@ fn a_decorated_class_variable_needs_a_type_and_a_value() {
     }
 }
 
+/// a `\` between two modifiers joins their lines, and is no modifier itself
+#[test]
+fn modifiers_on_lines_of_their_own_are_read_as_on_one() {
+    use ruff_python_ast::helpers::DeclarationMarker;
+
+    for keywords in [
+        &["private", "class", "let"][..],
+        &["private", "class"],
+        &["protected", "class", "var"],
+        &["private", "let"],
+        &["final", "protected"],
+    ] {
+        let marker = |separator: &str| {
+            let (declaration, errors) =
+                class_body_declaration(&format!("{}{separator}x = 1", keywords.join(separator)));
+            assert!(errors.is_empty(), "{keywords:?}: {errors:?}");
+            DeclarationMarker::of(&declaration.annotation).map(|(marker, _)| marker)
+        };
+        let on_one_line = marker(" ");
+        assert!(on_one_line.is_some(), "{keywords:?}");
+        assert_eq!(marker(" \\\n"), on_one_line, "{keywords:?}");
+        assert_eq!(marker("\\\n"), on_one_line, "{keywords:?}");
+    }
+}
+
 /// `class` followed by two names is a declaration whose binding keyword is not one, under a
 /// decorator or a modifier as well as without either
 #[test]

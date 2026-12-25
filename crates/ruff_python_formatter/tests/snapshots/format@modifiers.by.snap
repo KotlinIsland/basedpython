@@ -110,6 +110,34 @@ class J:
     init(protected let base: int, private let tag: str)
 
 
+# keywords on lines of their own join up, and a comment between a decorator and a binding stays
+# above the keywords
+class K:
+    let \
+        joined: int = 1
+    private \
+        class \
+        let every: int = 2
+    final override\
+        tight: str = "x"
+    var \
+        untyped = 3
+    class \
+        inferred = 4
+
+    @print
+    # why
+    let explained: int = 5
+
+    @print
+    # between
+    @print  # trailing
+    # one
+
+    # two
+    private class var spaced: int = 6
+
+
 # `private type` aliases — the modifier has no decorator slot to ride on, so it
 # lives on the node itself and must survive the round trip
 private type Alias = int | str
@@ -170,10 +198,10 @@ class ClassVars:
     class var total: int = 0
     class var kind: str
     class let ORIGIN: tuple[int, int] = (0, 0)
-    class   let limit                 = 1
-    class   var seen                  = 2
-    private  class let hidden         = 3
-    class  let unbound
+    class let limit                   = 1
+    class var seen                    = 2
+    private class let hidden          = 3
+    class let unbound
 
 
 # `final` annotations (Final in every scope), including a modifier chain where the
@@ -225,13 +253,35 @@ class J:
     private class var registry: int = 0
     protected class let CAP: int    = 9
     @print
-    class   var decorated: int = 9
+    class var decorated: int = 9
     private class hits              = 0
 
     protected def helper(self) -> int:
         return self.step
 
     init(protected let base: int, private let tag: str)
+
+
+# keywords on lines of their own join up, and a comment between a decorator and a binding stays
+# above the keywords
+class K:
+    let joined: int              = 1
+    private class let every: int = 2
+    final override tight: str    = "x"
+    var untyped                  = 3
+    class inferred               = 4
+
+    @print
+    # why
+    let explained: int = 5
+
+    @print
+    # between
+    @print  # trailing
+    # one
+
+    # two
+    private class var spaced: int = 6
 
 
 # `private type` aliases — the modifier has no decorator slot to ride on, so it

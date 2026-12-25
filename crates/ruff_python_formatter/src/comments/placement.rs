@@ -296,6 +296,24 @@ fn handle_enclosed_comment<'a>(
         {
             handle_trailing_implicit_concatenated_string_comment(comment, context)
         }
+        // the keywords of a basedpython binding are no node, so a comment above them would lead the
+        // name after them:
+        // ```by
+        // @decorator
+        // # comment
+        // let x: int = 1
+        // ```
+        AnyNodeRef::StmtAnnAssign(_)
+            if comment.line_position().is_own_line()
+                && comment
+                    .preceding_node()
+                    .is_some_and(|node| node.is_decorator())
+                && !comment
+                    .following_node()
+                    .is_some_and(|node| node.is_decorator()) =>
+        {
+            CommentPlacement::dangling(comment.enclosing_node(), comment)
+        }
         AnyNodeRef::StmtAnnAssign(assignment)
             if comment.preceding_node().is_some_and(|preceding| {
                 assignment

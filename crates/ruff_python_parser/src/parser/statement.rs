@@ -214,9 +214,15 @@ fn is_param_modifier_kw(text: &str) -> bool {
     (is_modifier_kw(text) && text != "context") || matches!(text, "let" | "var")
 }
 
-/// The visibility a modifier prefix declares for the member it binds.
-fn prefix_visibility(prefix: &str) -> MemberVisibility {
-    words_visibility(prefix.split_whitespace())
+/// The words written in `range` of `source`, where a declaration has its modifier keywords. They
+/// may be on different lines, joined by a `\`, which is no word
+fn modifier_words(source: &str, range: TextRange) -> impl Iterator<Item = &str> {
+    word_token_ranges(source, range).map(move |word| &source[word])
+}
+
+/// The visibility that the modifiers written in `range` declare for the member they bind.
+fn prefix_visibility(source: &str, range: TextRange) -> MemberVisibility {
+    words_visibility(modifier_words(source, range))
 }
 
 /// The visibility a chain of modifier keywords declares for the member it binds. On a
@@ -1371,9 +1377,8 @@ impl<'src> Parser<'src> {
                 // anything else parses on as a nested class named by the binding
                 // keyword
                 if self.class_declares_variable_at(0) {
-                    let only_visibility = self
-                        .src_text(TextRange::new(start, self.current_token_range().start()))
-                        .split_whitespace()
+                    let modifiers = TextRange::new(start, self.current_token_range().start());
+                    let only_visibility = modifier_words(self.source, modifiers)
                         .all(|word| matches!(word, "private" | "protected"));
                     if only_visibility {
                         return self.parse_class_variable(start);
@@ -1567,7 +1572,8 @@ impl<'src> Parser<'src> {
         // a visibility keyword ahead of `class` (`private class count = 0`) was
         // consumed by the modifier chain, so it is read back from the source
         let visibility = prefix_visibility(
-            self.src_text(TextRange::new(start, self.current_token_range().start())),
+            self.source,
+            TextRange::new(start, self.current_token_range().start()),
         );
         // consume "class"
         self.bump(TokenKind::Class);
@@ -1733,7 +1739,7 @@ impl<'src> Parser<'src> {
                 DeclarationMarkerKind::ClassVar
             };
             let visibility =
-                prefix_visibility(self.src_text(TextRange::new(start, binding_range.start())));
+                prefix_visibility(self.source, TextRange::new(start, binding_range.start()));
             self.parse_untyped_class_var(start, marker, visibility)
         };
 
@@ -1816,7 +1822,8 @@ impl<'src> Parser<'src> {
         // with — and a visibility keyword in there renames the member the `let`
         // binds, so it rides in the marker the same way it does elsewhere
         let visibility = prefix_visibility(
-            self.src_text(TextRange::new(start, self.current_token_range().start())),
+            self.source,
+            TextRange::new(start, self.current_token_range().start()),
         );
         self.bump(TokenKind::Identifier); // consume "let"
         let name = self.parse_identifier();
@@ -2121,7 +2128,8 @@ impl<'src> Parser<'src> {
         // `private class var x: T` arrives here past its `class` — is read back
         // from the source; the loop below adds whatever is still ahead
         let mut visibility = prefix_visibility(
-            self.src_text(TextRange::new(start, self.current_token_range().start())),
+            self.source,
+            TextRange::new(start, self.current_token_range().start()),
         );
         loop {
             if self.peek() == TokenKind::Colon {
@@ -6394,16 +6402,17 @@ impl<'src> Parser<'src> {
 
         // the modifier prefix ahead of the name carries `let` / `var` and any
         // modifier keywords; the parser consumed them without recording them
-        let prefix = &self.source[usize::from(start)..usize::from(prop_name_range.start())];
-        let is_let = prefix.split_whitespace().any(|word| word == "let");
-        let is_var = prefix.split_whitespace().any(|word| word == "var");
-        let is_late = prefix.split_whitespace().any(|word| word == "late");
+        let source = self.source;
+        let prefix = TextRange::new(start, prop_name_range.start());
+        let is_let = modifier_words(source, prefix).any(|word| word == "let");
+        let is_var = modifier_words(source, prefix).any(|word| word == "var");
+        let is_late = modifier_words(source, prefix).any(|word| word == "late");
         // `static let x: T` + `get()` is a *class-level* computed property. python
         // has no such thing (chaining `classmethod` onto `property` was removed in
         // 3.13), so it lowers to a small descriptor instead of `property`. that
         // descriptor can only implement `__get__`: assigning through `A.x = v`
         // bypasses any `__set__`, which is why the mutable forms are rejected below
-        let is_static = prefix.split_whitespace().any(|word| word == "static");
+        let is_static = modifier_words(source, prefix).any(|word| word == "static");
         if !is_let && !is_var {
             self.add_error(
                 ParseErrorType::OtherError(
@@ -6422,7 +6431,7 @@ impl<'src> Parser<'src> {
         // a visibility keyword renames the property the way it renames any member:
         // the AST keeps the name the author wrote, so ty resolves in-class accesses
         // to it and checks the rest, and the lowering spells it `__x` or `_x`
-        let visibility = prefix_visibility(prefix);
+        let visibility = prefix_visibility(source, prefix);
         let prop_name = public_name.clone();
         // storage is an implementation detail, so it gets a dunder name python's
         // name mangling hides — see `property_backing_name`
@@ -6435,42 +6444,24 @@ impl<'src> Parser<'src> {
         // the result is still a property. each keeps its real source range, so the
         // `modifiers` pass's own narrow edit for it lands inside the span this
         // construct's lowering claims and is superseded there
-        let modifier_markers: Vec<ast::Decorator> = {
-            let base = usize::from(start);
-            let mut markers = Vec::new();
-            let mut offset = 0usize;
-            for word in prefix.split_whitespace() {
-                let Some(relative) = prefix[offset..].find(word) else {
-                    continue;
-                };
-                let word_start = offset + relative;
-                offset = word_start + word.len();
-                if !matches!(
-                    word,
+        let modifier_markers: Vec<ast::Decorator> = word_token_ranges(source, prefix)
+            .filter(|word| {
+                matches!(
+                    &source[*word],
                     "override" | "final" | "abstract" | "private" | "protected"
-                ) {
-                    continue;
-                }
-                let (Ok(from), Ok(to)) = (
-                    TextSize::try_from(base + word_start),
-                    TextSize::try_from(base + offset),
-                ) else {
-                    continue;
-                };
-                let range = TextRange::new(from, to);
-                markers.push(ast::Decorator {
-                    expression: Expr::Name(ast::ExprName {
-                        id: Name::new(word),
-                        ctx: ExprContext::Invalid,
-                        range,
-                        node_index: AtomicNodeIndex::NONE,
-                    }),
+                )
+            })
+            .map(|range| ast::Decorator {
+                expression: Expr::Name(ast::ExprName {
+                    id: Name::new(&source[range]),
+                    ctx: ExprContext::Invalid,
                     range,
                     node_index: AtomicNodeIndex::NONE,
-                });
-            }
-            markers
-        };
+                }),
+                range,
+                node_index: AtomicNodeIndex::NONE,
+            })
+            .collect();
 
         // ---- parse the accessor suite -------------------------------------
         self.bump(TokenKind::Indent);

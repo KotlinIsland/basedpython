@@ -2865,6 +2865,14 @@ error[final-on-variable]: `final` on variable `a` has no effect; use `let` inste
 info: a final variable is declared with `let`, which lowers to `Final`
 ```
 
+the modifier may be on a line of its own, joined to the name by a `\`:
+
+```by
+# error: [final-on-variable]
+final\
+    c = 1
+```
+
 ### `final override` on a variable is allowed
 
 `final override` is a legitimate assignment marker, so it is not flagged:

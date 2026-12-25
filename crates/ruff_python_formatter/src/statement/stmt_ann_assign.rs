@@ -1,7 +1,7 @@
 use ruff_formatter::write;
-use ruff_python_ast::helpers::{DeclarationMarker, DeclarationMarkerKind};
+use ruff_python_ast::helpers::{DeclarationMarker, DeclarationMarkerKind, word_token_ranges};
 use ruff_python_ast::{Expr, StmtAnnAssign};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::expression::is_splittable_expression;
 use crate::expression::parentheses::{NeedsParentheses, OptionalParentheses, Parentheses};
@@ -77,34 +77,37 @@ fn synthetic_classvar(ann: &Expr) -> bool {
         .is_some_and(|declared| declared.is_none())
 }
 
-/// the keyword prefix a declaration was written with, read straight from the source
-/// between the declaration's keywords and the name it binds.
+/// the keywords written in a range of the source, each followed by one space.
 ///
-/// Every declaration form the parser rewrites into a marker keeps its keywords there —
-/// `let`, `final override`, `context let` — and there is no other record of the order they
-/// were written in, so re-emitting this text verbatim is what makes the form round-trip
-fn declaration_prefix<'src>(
-    item: &StmtAnnAssign,
-    target: &Expr,
-    src: &'src str,
-) -> Option<&'src str> {
-    // a decorated binding's statement begins at its first decorator, and the decorators
-    // are written separately above — the keywords are only what follows the last of them
-    let start = item
-        .decorator_list
-        .last()
-        .map_or(item.range().start(), Ranged::end);
-    let start = u32::from(start) as usize;
-    let end = u32::from(target.range().start()) as usize;
-    let prefix = src.get(start..end)?;
-    // a comment may sit between the decorators and the keywords, and the formatter's own
-    // comment handling writes it, so the prefix starts after the last one
-    let prefix = prefix
-        .rfind('#')
-        .and_then(|hash| prefix[hash..].find('\n').map(|end| &prefix[hash + end..]))
-        .unwrap_or(prefix)
-        .trim();
-    (!prefix.is_empty()).then_some(prefix)
+/// Every declaration form the parser rewrites into a marker keeps its keywords only in the source —
+/// `let`, `final override`, `context let` — and there is no other record of the order they were
+/// written in. A line continuation between two of them is layout, and is not written
+#[derive(Clone, Copy)]
+struct DeclarationKeywords(TextRange);
+
+impl DeclarationKeywords {
+    /// the keywords of `item`, between its decorators and the name it binds. `None` if it has none
+    fn of(item: &StmtAnnAssign, target: &Expr, source: &str) -> Option<Self> {
+        // a decorated binding's statement begins at its first decorator, and the decorators
+        // are written separately above — the keywords are only what follows the last of them
+        let start = item
+            .decorator_list
+            .last()
+            .map_or(item.range().start(), Ranged::end);
+        let range = TextRange::new(start, target.start().max(start));
+        word_token_ranges(source, range).next()?;
+        Some(Self(range))
+    }
+}
+
+impl Format<PyFormatContext<'_>> for DeclarationKeywords {
+    fn fmt(&self, f: &mut PyFormatter) -> FormatResult<()> {
+        let source = f.context().source();
+        for keyword in word_token_ranges(source, self.0) {
+            write!(f, [source_text_slice(keyword), space()])?;
+        }
+        Ok(())
+    }
 }
 
 /// detect a synthetic basedpython annotation marker name (classvar / newtype / sentinel). the
@@ -131,10 +134,7 @@ fn synthetic_marker(ann: &Expr) -> Option<&'static str> {
 /// any other modifier chain that carries no meaning to ty (`override a: T`).
 /// Mirrors [`synthetic_final`]: the annotation is `Subscript(Name(<marker>), T)`,
 /// the surface keyword text lives at the marker's range, and the type is the slice
-fn synthetic_modifier_annot<'ast, 'src>(
-    ann: &'ast Expr,
-    src: &'src str,
-) -> Option<(&'src str, &'ast Expr)> {
+fn synthetic_modifier_annot(ann: &Expr) -> Option<(DeclarationKeywords, &Expr)> {
     let (marker, Some(declared)) = DeclarationMarker::of(ann)? else {
         return None;
     };
@@ -147,24 +147,16 @@ fn synthetic_modifier_annot<'ast, 'src>(
     let Expr::Subscript(s) = ann else {
         return None;
     };
-    let start = u32::from(s.value.start()) as usize;
-    let end = u32::from(s.value.end()) as usize;
-    Some((src.get(start..end)?.trim(), declared))
+    Some((DeclarationKeywords(s.value.range()), declared))
 }
 
 /// detect the synthetic marker the parser emits for a declaration keyword on an
 /// unannotated assignment — `var a = 1`, `override a = 1`, `final override a = 1`.
 /// the annotation is a bare `Name("__modifier_assign__")` whose range spans the
-/// surface keyword prefix, so the prefix is recovered from source like
-/// [`synthetic_final`] does
-fn synthetic_modifier_assign<'src>(ann: &Expr, src: &'src str) -> Option<&'src str> {
-    let Expr::Name(name) = ann else {
-        return None;
-    };
+/// surface keyword prefix, so the keywords are recovered from the source
+fn synthetic_modifier_assign(ann: &Expr) -> Option<DeclarationKeywords> {
     declaration_marker(ann, DeclarationMarkerKind::Assign)?;
-    let start = u32::from(name.range.start()) as usize;
-    let end = u32::from(name.range.end()) as usize;
-    Some(src.get(start..end)?.trim())
+    Some(DeclarationKeywords(ann.range()))
 }
 
 impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
@@ -177,16 +169,18 @@ impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
             value,
             simple: _,
             decorator_list,
-            // the `context` keyword sits in the source prefix that the marker paths below
-            // re-emit verbatim, so nothing extra is written for it here
+            // the `context` keyword is one of the keywords that the marker paths below
+            // write from the source, so nothing extra is written for it here
             is_context: _,
         } = item;
+
+        let comments = f.context().comments().clone();
 
         // basedpython: a binding may carry decorators, which are written above it
         // exactly as they are on a `def`
         FormatDecorators {
             decorators: decorator_list,
-            leading_definition_comments: &[],
+            leading_definition_comments: comments.dangling(item),
         }
         .fmt(f)?;
 
@@ -194,10 +188,13 @@ impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
 
         // basedpython synthetic annotations — format back to the surface syntax
         if let Some(type_ann) = synthetic_let(annotation) {
-            // `[modifiers] let NAME [: T] [= v]` — the keyword prefix is rendered verbatim
-            // from source, so a sibling modifier (`context let`, `private let`) survives
-            let prefix = declaration_prefix(item, target, f.context().source()).unwrap_or("let");
-            write!(f, [text(prefix), space(), target.format()])?;
+            // `[modifiers] let NAME [: T] [= v]` — the keywords are written from the
+            // source, so a sibling modifier (`context let`, `private let`) survives
+            match DeclarationKeywords::of(item, target, f.context().source()) {
+                Some(keywords) => keywords.fmt(f)?,
+                None => write!(f, [token("let"), space()])?,
+            }
+            target.format().fmt(f)?;
             if let Some(t) = type_ann {
                 write!(f, [token(":"), space(), t.format()])?;
             }
@@ -208,12 +205,12 @@ impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
         }
         if f.options().is_basedpython()
             && let Some(type_ann) = synthetic_final(annotation)
-            && let Some(prefix) = declaration_prefix(item, target, f.context().source())
+            && let Some(keywords) = DeclarationKeywords::of(item, target, f.context().source())
         {
             // `[modifiers] final [modifiers] NAME: T [= v]`, `class let NAME [: T] [= v]` —
-            // the surface modifier prefix is rendered verbatim from source (it may carry a
-            // stripped sibling modifier, e.g. `final override`), then the recovered type
-            write!(f, [text(prefix), space(), target.format()])?;
+            // the keywords are written from the source (they may carry a stripped sibling
+            // modifier, e.g. `final override`), then the recovered type
+            write!(f, [keywords, target.format()])?;
             if let Some(t) = type_ann {
                 write!(f, [token(":"), space(), t.format()])?;
             }
@@ -223,11 +220,11 @@ impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
             return Ok(());
         }
         if f.options().is_basedpython()
-            && let Some(prefix) = synthetic_modifier_assign(annotation, f.context().source())
+            && let Some(keywords) = synthetic_modifier_assign(annotation)
         {
-            // `<keyword chain> <target> = <value>` — the keyword prefix is
-            // rendered verbatim from source; the statement carries no annotation
-            write!(f, [text(prefix), space(), target.format()])?;
+            // `<keyword chain> <target> = <value>` — the keywords are
+            // written from the source; the statement carries no annotation
+            write!(f, [keywords, target.format()])?;
             if let Some(v) = value {
                 assigned_value(v, padding).fmt(f)?;
             }
@@ -235,12 +232,12 @@ impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
         }
         if f.options().is_basedpython()
             && synthetic_classvar(annotation)
-            && let Some(prefix) = declaration_prefix(item, target, f.context().source())
+            && let Some(keywords) = DeclarationKeywords::of(item, target, f.context().source())
         {
-            // `[visibility] class [var] NAME = value` — the keyword prefix is rendered
-            // verbatim from source, so a visibility keyword ahead of `class`
+            // `[visibility] class [var] NAME = value` — the keywords are written
+            // from the source, so a visibility keyword ahead of `class`
             // survives the round trip
-            write!(f, [text(prefix), space(), target.format()])?;
+            write!(f, [keywords, target.format()])?;
             if let Some(v) = value {
                 assigned_value(v, padding).fmt(f)?;
             }
@@ -254,17 +251,14 @@ impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
             return Ok(());
         }
         if f.options().is_basedpython()
-            && let Some((modifier_kw, type_ann)) =
-                synthetic_modifier_annot(annotation, f.context().source())
+            && let Some((keywords, type_ann)) = synthetic_modifier_annot(annotation)
         {
-            // `<modifier> <target>: <T> [= value]` — the surface modifier prefix is
-            // rendered verbatim from source (it may be a chain, e.g. `private
-            // override`), then the declared type
+            // `<modifier> <target>: <T> [= value]` — the keywords are written
+            // from the source (they may be a chain, e.g. `private override`), then the declared type
             write!(
                 f,
                 [
-                    text(modifier_kw),
-                    space(),
+                    keywords,
                     target.format(),
                     token(":"),
                     space(),
@@ -277,7 +271,6 @@ impl FormatNodeRule<StmtAnnAssign> for FormatStmtAnnAssign {
             return Ok(());
         }
 
-        let comments = f.context().comments().clone();
         let annotation_parentheses = annotation
             .as_ref()
             .needs_parentheses(item.into(), f.context());

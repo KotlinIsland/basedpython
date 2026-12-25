@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::rc::Rc;
 
-use ruff_python_ast::helpers::{MemberVisibility, property_backing_name};
+use ruff_python_ast::helpers::{MemberVisibility, property_backing_name, word_token_ranges};
 use ruff_python_ast::token::{Tokens, parenthesized_range};
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
 use ruff_python_ast::{
@@ -544,9 +544,10 @@ impl PropertiesPass<'_> {
             // modifier keywords written ahead of the declaration compose with the
             // property. the getter's name node keeps the declaration name's real
             // source range, so the prefix is the span before it
-            let prefix = &self.source
-                [usize::from(construct.start())..usize::from(getter.name.range().start())];
-            let modifiers: Vec<&str> = prefix.split_whitespace().collect();
+            let prefix = TextRange::new(construct.start(), getter.name.range().start());
+            let modifiers: Vec<&str> = word_token_ranges(self.source, prefix)
+                .map(|word| &self.source[word])
+                .collect();
             let has = |word: &str| modifiers.contains(&word);
             // a visibility keyword renames the property the way it renames any
             // member, and decides the name of its storage
@@ -1268,6 +1269,24 @@ mod tests {
                         self.__x = value
             "},
         );
+    }
+
+    /// a `\` that joins the lines the modifiers are on is not one of them
+    #[test]
+    fn modifiers_on_lines_of_their_own_are_read_as_on_one() {
+        let lowered = |separator: &str| {
+            transpile(
+                &format!(
+                    "class A:\n    private{separator}var{separator}x: int = 0\n        get() = field\n"
+                ),
+                &Config::test_default(),
+            )
+            .unwrap()
+        };
+        let on_one_line = lowered(" ");
+        assert!(on_one_line.contains("def __x(self)"), "{on_one_line}");
+        assert_eq!(lowered(" \\\n    "), on_one_line);
+        assert_eq!(lowered("\\\n    "), on_one_line);
     }
 
     /// `private` renames the property to the `__x` python mangles, moves its

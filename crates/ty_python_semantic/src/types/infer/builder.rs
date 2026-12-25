@@ -15,7 +15,7 @@ use ruff_diagnostics::{Applicability, Edit, Fix};
 use ruff_python_ast::helpers::{
     BindingKeyword, MemberVisibility, TypeModifier, is_declaration_marker, is_dotted_name,
     is_let_marker_id, is_optional_chain_link, is_untyped_declaration_marker,
-    statement_expression_values, untyped_declaration_context,
+    statement_expression_values, untyped_declaration_context, word_token_ranges,
 };
 use ruff_python_ast::name::Name;
 use ruff_python_ast::{
@@ -6512,9 +6512,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 != ScopeKind::Class
         {
             let source = source_text(self.db(), self.file());
-            let modifiers = &source[ann_name.range()];
-            let has_final = modifiers.split_whitespace().any(|kw| kw == "final");
-            let has_override = modifiers.split_whitespace().any(|kw| kw == "override");
+            let has_modifier = |modifier: &str| {
+                word_token_ranges(&source, ann_name.range()).any(|word| &source[word] == modifier)
+            };
+            let has_final = has_modifier("final");
+            let has_override = has_modifier("override");
             if has_final
                 && !has_override
                 && let Some(builder) = self.context.report_lint(&FINAL_ON_VARIABLE, ann_name)
