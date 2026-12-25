@@ -15160,7 +15160,8 @@ fn run_django_tests_reports_what_cannot_be_loaded_in_its_file() {
     };
     fs::write(
         dir.path().join("polls/tests/test_bad.by"),
-        "import not_installed  # ty: ignore[unresolved-import]\n",
+        // from python 3.15 the import is lazy, and fails where the name is read
+        "import not_installed  # ty: ignore[unresolved-import]\n\nnot_installed\n",
     )
     .unwrap();
 
@@ -16900,7 +16901,7 @@ fn run_in_place_asks_again_of_a_directory_a_module_was_added_to() {
          import sys\n\
          \n\
          first = importlib.import_module(\"extra\")\n\
-         kind = type(first.__path__).__name__\n\
+         kind = type(first.__path__).__name__.lstrip(\"_\")\n\
          del sys.modules[\"extra\"]\n\
          here = pathlib.Path(__file__ ?? \"\").parent / \"src\" / \"extra\"\n\
          (here / \"late.by\").write_text(\"NAME: str = 'late'\\n\")\n\
@@ -16914,7 +16915,8 @@ fn run_in_place_asks_again_of_a_directory_a_module_was_added_to() {
     let stdout = output_text(&output.stdout);
     let stderr = output_text(&output.stderr);
     assert!(output.status.success(), "by run failed:\n{stderr}");
-    assert_eq!(stdout, "_NamespacePath list\n", "{stderr}");
+    // python 3.15 names it without the underscore
+    assert_eq!(stdout, "NamespacePath list\n", "{stderr}");
 }
 
 /// the import support imports nothing while it answers an import: asked about a directory named as
@@ -19147,16 +19149,19 @@ fn run_profile_names_the_runtime_s_helpers_by_the_runtime() {
         "{callers:?}"
     );
 
-    // two methods of a helper written into `main.py` are two functions, each at its own line
+    // two methods of a helper written into `main.py` are two functions, each at its own line. the
+    // helper is the one that defers an import, which python 3.15 does itself
+    let deferring = !is_at_least(&python, 15);
     for (name, text) in [
         ("__init__", "    def __init__(self, namespace, names):"),
         ("__getattr__", "    def __getattr__(self, name):"),
     ] {
-        assert!(
+        assert_eq!(
             helper(name)
                 .iter()
                 .any(|function| runtime[function.line as usize - 1] == text),
-            "no {name} at {text:?}: {functions:#?}"
+            deferring,
+            "{name} at {text:?}: {functions:#?}"
         );
     }
 
@@ -19616,12 +19621,13 @@ fn repl_starts_in_a_file_given_by_its_path_as_a_script() {
     let (status, stdout, stderr) = repl_session(
         dir.path(),
         "(__name__, __package__, __spec__, here, sys.argv[0])\n\
-         __file__ == os.path.join(os.getcwd(), 'scripts', 'start.by')\n",
+         __file__ == os.path.join(os.getcwd(), 'scripts', 'start.by')\n\
+         ('__cached__' in globals()) == (sys.version_info < (3, 15))\n",
         &["--module", "scripts/start.by"],
     );
     assert_eq!(status, Some(0), "{stderr}");
     assert_eq!(
-        stdout, "started\n('__main__', None, None, 'scripts', 'scripts/start.by')\nTrue\n",
+        stdout, "started\n('__main__', None, None, 'scripts', 'scripts/start.by')\nTrue\nTrue\n",
         "{stderr}"
     );
 }
@@ -21446,9 +21452,10 @@ def main():
     );
     // a compiled function is installed behind a forwarder, so the answer came from the
     // extension rather than from the source it embeds
+    let doubled = if is_at_least(&python, 15) { "3.0" } else { "4" };
     assert_eq!(
         output_text(&output.stdout).trim(),
-        "4 <by native forwarder>",
+        format!("{doubled} <by native forwarder>"),
         "stderr:\n{stderr}"
     );
 }
@@ -21588,9 +21595,10 @@ def doubled() -> object:
         .expect("failed to spawn python");
     // a compiled function is installed behind a forwarder, so the answer came from the
     // extension rather than from the source it embeds
+    let doubled = if is_at_least(&python, 15) { "3.0" } else { "4" };
     assert_eq!(
         output_text(&imported.stdout).trim(),
-        "4 <by native forwarder>",
+        format!("{doubled} <by native forwarder>"),
         "stderr:\n{}",
         output_text(&imported.stderr)
     );
@@ -23942,6 +23950,16 @@ fn the_launcher_starts_the_program_as_plain_python_with_the_search_paths_does() 
         "import sys\nif len(sys.argv) > 1:\n    raise ValueError(sys.argv[1])\nsys.exit(3)\n",
     )
     .unwrap();
+    // a script has `__cached__` where python gives it one
+    fs::write(
+        dir.path().join("build").join("cached.py"),
+        "print('__cached__' in globals())\n",
+    )
+    .unwrap();
+    assert_eq!(
+        output_text(&launch(&["_by_launch.py", "cached.py"]).stdout),
+        output_text(&launch(&["cached.py"]).stdout)
+    );
     assert_eq!(
         launch(&["_by_launch.py", "exits.py"]).status.code(),
         Some(3)
@@ -25153,8 +25171,10 @@ fn a_namespace_package_is_shipped_from_the_root_that_declares_it() {
     for (kind, install) in [("wheel", &wheel), ("editable", &editable)] {
         assert_eq!(install.run("import app"), "1\n", "{kind}");
         for module in ["acme.two", "acme.script"] {
+            // python 3.15 goes on to suggest a module that is there
+            let refused = install.run(&format!("import {module}"));
             assert_eq!(
-                install.run(&format!("import {module}")),
+                refused.trim_end_matches(". Did you mean: 'acme.one'?"),
                 format!("ModuleNotFoundError: No module named '{module}'"),
                 "{kind}"
             );
@@ -26161,6 +26181,17 @@ fn transpile_directory_round_trips_through_build() {
     );
 }
 
+/// whether the interpreter `python` is python 3.`minor` or later
+fn is_at_least(python: &str, minor: u8) -> bool {
+    Command::new(python)
+        .args([
+            "-c",
+            &format!("import sys; sys.exit(sys.version_info < (3, {minor}))"),
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 /// an interpreter of python `3.minor` or later, for a test whose program needs it: `needs` says
 /// why. none is a skip, said so
 ///
@@ -26173,15 +26204,7 @@ fn transpile_directory_round_trips_through_build() {
     reason = "a skipped test must say why it skipped, or it reads as a pass"
 )]
 fn python_at_least(minor: u8, needs: &str) -> Option<String> {
-    let new_enough = |python: &str| {
-        Command::new(python)
-            .args([
-                "-c",
-                &format!("import sys; sys.exit(sys.version_info < (3, {minor}))"),
-            ])
-            .output()
-            .is_ok_and(|out| out.status.success())
-    };
+    let new_enough = |python: &str| is_at_least(python, minor);
     let found = match std::env::var("PYTHON") {
         Ok(pinned) => Some(pinned).filter(|pinned| new_enough(pinned)),
         Err(_) => ["python3.13", "python3.12", "python3"]
@@ -26585,21 +26608,11 @@ f[int]()
 }
 
 #[test]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped test prints why it was skipped"
-)]
 fn declared_reified_generic_runs() {
     // the specialization step is a real runtime operation, so `f[int]()` only
     // works because the keyword put the wrapper there — a plain `def f[T]` is
     // not subscriptable
-    let Some(python) = ["python3.13"].into_iter().find(|p| {
-        Command::new(p)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }) else {
-        eprintln!("skipping: no python 3.13 interpreter available");
+    let Some(python) = python_at_least(13, "the default of a type parameter needs") else {
         return;
     };
 
@@ -26627,21 +26640,11 @@ fn declared_reified_generic_runs() {
 }
 
 #[test]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped test prints why it was skipped"
-)]
 fn reified_generic_infers_specialization_from_arguments() {
     // bare calls of a reified generic reify through inference: the transpiler
     // injects the statically inferred type argument, so `1 is T` observes the
     // argument's class at runtime
-    let Some(python) = ["python3.13"].into_iter().find(|p| {
-        Command::new(p)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }) else {
-        eprintln!("skipping: no python 3.13 interpreter available");
+    let Some(python) = python_at_least(13, "the default of a type parameter needs") else {
         return;
     };
 
@@ -26825,21 +26828,11 @@ print(C[int]().read())
 }
 
 #[test]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped test prints why it was skipped"
-)]
 fn reified_generic_runs_value_position() {
     // run only on a 3.13+ interpreter — the source's `def g[T = int]()` uses a
     // PEP 696 type-param default, which parses natively only from 3.13 (a 3.12
-    // interpreter rejects it). probe `python3.13`; skip cleanly when it's absent
-    let Some(python) = ["python3.13"].into_iter().find(|p| {
-        Command::new(p)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }) else {
-        eprintln!("skipping: no python 3.13 interpreter available");
+    // interpreter rejects it)
+    let Some(python) = python_at_least(13, "the default of a type parameter needs") else {
         return;
     };
 
@@ -26916,21 +26909,11 @@ d = {\"k\": 1}
 }
 
 #[test]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped test prints why it was skipped"
-)]
 fn type_reification_observable_at_runtime() {
     // `A[int](…)` routes through `GenericAlias.__call__`, which stamps
     // `__orig_class__` on the instance — the specialization becomes a runtime
     // value. wrapped collection literals construct identical values
-    let Some(python) = ["python3.13"].into_iter().find(|p| {
-        Command::new(p)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }) else {
-        eprintln!("skipping: no python 3.13 interpreter available");
+    let Some(python) = python_at_least(13, "the default of a type parameter needs") else {
         return;
     };
 
@@ -27050,22 +27033,12 @@ x(A(True))
 }
 
 #[test]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped test prints why it was skipped"
-)]
 fn parametric_is_observable_at_runtime() {
     // a user-generic probe reads `__orig_class__` (stamped by `A[int](…)`); a
     // reified type parameter carries the exact specialization even against a
     // builtin target; a user-generic union is discriminated per arm by the
     // probe (an invariant field keeps the union from collapsing)
-    let Some(python) = ["python3.13"].into_iter().find(|p| {
-        Command::new(p)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }) else {
-        eprintln!("skipping: no python 3.13 interpreter available");
+    let Some(python) = python_at_least(13, "the default of a type parameter needs") else {
         return;
     };
 
@@ -27119,21 +27092,11 @@ print(h(A(\"x\")))
 }
 
 #[test]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped test prints why it was skipped"
-)]
 fn parametric_is_respects_variance_at_runtime() {
     // `a is C[args]` means `type(a) <: C[args]`, so the runtime probe follows
     // the target's variance: a covariant `A[int]` is an `A[object]`, an
     // invariant one is not, and a contravariant `A[object]` is an `A[int]`
-    let Some(python) = ["python3.13"].into_iter().find(|p| {
-        Command::new(p)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }) else {
-        eprintln!("skipping: no python 3.13 interpreter available");
+    let Some(python) = python_at_least(13, "the default of a type parameter needs") else {
         return;
     };
 
@@ -34725,6 +34688,9 @@ fn a_module_a_stub_describes_can_not_upset_a_test() {
             "calls = []\n",
             "class Weird: pass\n",
             "def __getattr__(name):\n",
+            // python asks a module it imports a name from for its `__path__`
+            "    if name == \"__path__\":\n",
+            "        raise AttributeError(name)\n",
             "    calls.append(name)\n",
             "    raise ImportError(\"lazy thing cannot load \" + name)\n",
         ),

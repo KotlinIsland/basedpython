@@ -206,7 +206,8 @@ def run_path(path, arguments):
     main = _fresh_main()
     main.__file__ = path
     main.__loader__ = loader
-    main.__cached__ = None
+    if sys.version_info < (3, 15):
+        main.__cached__ = None
     sys.argv = arguments
     with open(path, "rb") as source:
         code = compile(source.read(), path, "exec", dont_inherit=True)

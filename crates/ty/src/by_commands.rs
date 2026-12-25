@@ -3281,7 +3281,8 @@ def _start_in(session, main_module, start):
         sys.stderr.write(_by_runner.format_exception(*sys.exc_info()))
         return
     if "script" in start:
-        main_module.__cached__ = None
+        if sys.version_info < (3, 15):
+            main_module.__cached__ = None
         # as python gives a script them: the path as it was typed, and that path made absolute,
         # which through a symbolic link names the link
         sys.argv = [start["argument"]]
@@ -12642,7 +12643,8 @@ def _script_module(loader, file, argv0):
     sys.argv[0] = argv0
     main_module = _script_main(_SCRIPT_NAMES)
     main_module.__file__ = file
-    main_module.__cached__ = None
+    if sys.version_info < (3, 15):
+        main_module.__cached__ = None
     main_module.__loader__ = loader
     sys.modules["__main__"] = main_module
     return main_module
