@@ -14803,29 +14803,34 @@ fn run_in_place_pytest_starts_no_more_xdist_workers_than_named_tests() {
     );
 
     // the workers a run that names a module that fails to collect starts stop it as they stop
-    // a run of `-n 2`
+    // a run of `-n 2`. what that exits with is pytest-xdist's: 2 up to 3.8, and 4 from 3.9, as
+    // pytest exits without it
     fs::write(dir.path().join("tests/test_broken.py"), "def test_bad(:\n").unwrap();
-    let (code, stdout) = in_place_pytest(
-        dir.path(),
-        cache.path(),
-        &python,
-        &[],
-        &[
-            "-p",
-            "no:cacheprovider",
-            "-n",
-            "8",
-            "-x",
-            "tests/test_broken.py::test_bad",
-            "tests/test_where.py::test_one",
-        ],
-    );
-    assert_eq!(code, Some(2), "{stdout}");
-    assert_eq!(xdist_workers(&stdout), Some(2), "{stdout}");
-    assert!(
-        stdout.contains("xdist.dsession.Interrupted: stopping after 1 failures"),
-        "{stdout}"
-    );
+    let [eight, two] = ["8", "2"].map(|asked| {
+        let (code, stdout) = in_place_pytest(
+            dir.path(),
+            cache.path(),
+            &python,
+            &[],
+            &[
+                "-p",
+                "no:cacheprovider",
+                "-n",
+                asked,
+                "-x",
+                "tests/test_broken.py::test_bad",
+                "tests/test_where.py::test_one",
+            ],
+        );
+        assert_eq!(xdist_workers(&stdout), Some(2), "-n {asked}: {stdout}");
+        assert!(
+            stdout.contains("stopping after 1 failures"),
+            "-n {asked}: {stdout}"
+        );
+        assert!(matches!(code, Some(2 | 4)), "-n {asked}: {code:?} {stdout}");
+        code
+    });
+    assert_eq!(eight, two);
 }
 
 /// a run that does not name its tests by node id, of the whole project, of a directory or of a
@@ -14856,8 +14861,8 @@ fn run_in_place_pytest_leaves_xdist_alone_for_a_run_that_names_no_tests() {
         (&["tests/test_where.py"], "8 workers [3 items]"),
         (&["tests", "-k", "one or two"], "8 workers [2 items]"),
         (
-            &["tests/test_where.py::test_one", "tests"],
-            "8 workers [5 items]",
+            &["tests/test_where.py::test_one", "tests/test_calc.by"],
+            "8 workers [3 items]",
         ),
         (
             &[
@@ -32931,8 +32936,10 @@ fn the_server_lists_what_pytest_collected_before_a_k_it_cannot_read() {
 
 #[test]
 fn the_server_lists_what_pytest_collected_before_strict_config_refused_it() {
+    // pytest 9.0 does not read the flag from `addopts`, and 8 has no `strict_config` option
     lists_what_pytest_collected_before_it_stopped(
-        "addopts = \"--strict-config\"\nno_such_key_of_the_collection_test = 1\n",
+        "addopts = \"--strict-config\"\nstrict_config = true\n\
+         no_such_key_of_the_collection_test = 1\n",
         Some("Unknown config option: no_such_key_of_the_collection_test"),
     );
 }
