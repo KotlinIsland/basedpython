@@ -13710,6 +13710,65 @@ print(unread('Bound'), app.Named.__value__.__name__, unread('Bound'))
 }
 
 #[test]
+fn a_class_annotation_that_names_a_lazy_import_is_not_read_at_import() {
+    // a class statement evaluates none of its annotations from 3.14, so nothing imports what
+    // one names until something asks for them. the compiled type answers then with its own
+    // module's classes, and one the body itself asked is answered with what it got
+    let Some((project, lazy)) = lazy_project(
+        "lazyannotation",
+        "\
+from marks import Mark
+from read import Read
+
+class Node:
+    mark: Mark | None = None
+
+    def tag(self) -> str:
+        return \"node\"
+
+class Tree:
+    root: Node
+    marks: list[Mark]
+
+    def tag(self) -> str:
+        return \"tree\"
+
+class Asked:
+    read: Read | None = None
+
+ASKED = Asked.__annotations__
+
+class Plain:
+    def tag(self) -> str:
+        return \"plain\"
+",
+        &[
+            ("marks", "class Mark:\n    pass\n"),
+            ("read", "class Read:\n    pass\n"),
+        ],
+    ) else {
+        return;
+    };
+    let unread = if lazy { "True" } else { "False" };
+    project.agree(
+        &format!(
+            "{LAZY_HELPERS}\
+print(unread('Mark'), unread('Read'), (type(app.Tree.tag).__name__ == 'method_descriptor') == native)
+print(app.Asked.__annotations__, app.Plain.__annotations__)
+print(unread('Mark'), app.Tree.__annotations__['root'] is app.Node)
+print(app.Tree.__annotations__, app.Node.__annotations__, unread('Mark'))
+print(app.Tree.__annotations__ is app.Tree.__annotations__)
+"
+        ),
+        &format!(
+            "{unread} False True\n{{'read': read.Read | None}} {{}}\n{unread} True\n\
+             {{'root': <class 'app.Node'>, 'marks': list[marks.Mark]}} {{'mark': marks.Mark | None}} False\n\
+             True"
+        ),
+    );
+}
+
+#[test]
 fn a_lazy_import_that_fails_raises_from_every_compiled_read_until_it_succeeds() {
     // the placeholder is left where it is by an import that fails, so the next read imports
     // again. the traceback has the function that read the name and then the module's own

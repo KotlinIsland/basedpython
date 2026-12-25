@@ -7262,6 +7262,45 @@ static inline PyObject *By_LostAnnotations(void) {
 #define BY_ANNOTATIONS "__annotations__"
 #endif
 
+#if PY_VERSION_HEX >= 0x030F0000
+/* the function python works a class's annotations out with, borrowed out of the class's
+ * dict, or NULL where the body left none or put something else in its place */
+static PyObject *By_AnnotateFunction(PyObject *dict) {
+    static const char *const keys[] = {"__annotate__", "__annotate_func__"};
+    size_t at;
+    for (at = 0; dict != NULL && at < sizeof(keys) / sizeof(keys[0]); at++) {
+        PyObject *held = PyDict_GetItemString(dict, keys[at]);
+        if (held == NULL) {
+            PyErr_Clear();
+        } else {
+            return PyFunction_Check(held) ? held : NULL;
+        }
+    }
+    return NULL;
+}
+
+/* whether `code`, or a scope written inside it, names what a lazy import binds and nothing
+ * has read yet. what a name reaches once it is read is not followed */
+static int By_AnnotationsNameUnread(PyObject *code, PyObject *globals) {
+    PyObject *names = ((PyCodeObject *)code)->co_names;
+    PyObject *consts = ((PyCodeObject *)code)->co_consts;
+    Py_ssize_t at;
+    for (at = 0; at < PyTuple_GET_SIZE(names); at++) {
+        PyObject *held = PyDict_GetItemWithError(globals, PyTuple_GET_ITEM(names, at));
+        if (held == NULL) {
+            PyErr_Clear();
+        } else if (By_IsLazyImport(held)) {
+            return 1;
+        }
+    }
+    for (at = 0; at < PyTuple_GET_SIZE(consts); at++) {
+        PyObject *held = PyTuple_GET_ITEM(consts, at);
+        if (PyCode_Check(held) && By_AnnotationsNameUnread(held, globals)) return 1;
+    }
+    return 0;
+}
+#endif
+
 /* make a class's annotations a mapping now, while the names in them still mean what the
  * body meant
  *
@@ -7272,6 +7311,11 @@ static inline PyObject *By_LostAnnotations(void) {
  * know that the two are different. reading here settles them against the definitions the
  * body wrote, exactly as every version below 3.14 settles them at the `class` statement.
  *
+ * from 3.15 an annotation may name what a lazy import binds, and reading it is what imports
+ * it. a class statement reads none, so a class whose annotations name one nothing has read
+ * is left as it is (see `By_AnnotationsNameUnread`), and the type standing for it works
+ * them out when it is asked, as python's does: by the function `By_CarryAnnotate` carries
+ *
  * deferring is also what lets an annotation name something that never gets defined, and
  * such a class has no mapping at all — so what goes in is the refusal, which
  * `By_CarryAnnotations` will carry across as one. an empty mapping would be the wrong
@@ -7279,7 +7323,16 @@ static inline PyObject *By_LostAnnotations(void) {
 static inline void By_SettleAnnotations(PyObject *cls) {
 #if PY_VERSION_HEX >= 0x030E0000
     PyObject *dict = ((PyTypeObject *)cls)->tp_dict;
-    PyObject *settled = PyObject_GetAttrString(cls, "__annotations__");
+    PyObject *settled;
+#if PY_VERSION_HEX >= 0x030F0000
+    PyObject *annotate = By_AnnotateFunction(dict);
+    if (annotate != NULL
+        && By_AnnotationsNameUnread(PyFunction_GET_CODE(annotate),
+                                    PyFunction_GET_GLOBALS(annotate))) {
+        return;
+    }
+#endif
+    settled = PyObject_GetAttrString(cls, "__annotations__");
     if (settled == NULL) {
         PyErr_Clear();
         settled = By_LostAnnotations();
@@ -9159,6 +9212,10 @@ static inline int By_CarryAnnotations(PyObject *source, PyObject *target,
     rebuilding.rebuilds = 1;
     if (written == NULL) {
         PyErr_Clear();
+#if PY_VERSION_HEX >= 0x030F0000
+        /* left for the first read: see `By_SettleAnnotations` */
+        if (By_AnnotateFunction(source) != NULL) return 0;
+#endif
         /* a body that wrote no annotation still answers an empty mapping */
         carried = PyDict_New();
     } else if (PyDict_CheckExact(written)) {

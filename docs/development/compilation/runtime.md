@@ -1050,6 +1050,12 @@ with no known way into what it holds still leaves its class with no `__annotatio
 whether or not it holds a class of the module: a type variable defined in a class body is
 one, and so is an `Annotated` whose metadata is an instance of a class
 
+from python 3.15 the annotations of a class can name what a lazy import binds, and making
+them again at import would import it there. a class whose annotations name one nothing has
+read yet is left to work them out when it is first asked, as python does. each name in them
+means then what the module's names do, so one written through a module-level alias
+is the alias itself, and still names the interpreted class
+
 a `property` cannot be written, and a copy of one is not the same value: it would lose the
 name a class body gave it, which its no-setter error quotes, and whether its doc came off
 the getter. so a compiled class holds the very `property` the body made, and a getter or
