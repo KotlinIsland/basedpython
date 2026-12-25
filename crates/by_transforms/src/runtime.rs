@@ -109,6 +109,7 @@ helpers! {
     GENERIC = "generic",
     SPECIALIZED = "_by_specialized",
     OVERLOADED = "_by_overloaded",
+    INHERITED_INIT = "_by_inherited_init",
     TYPE_DEFAULT = "_ByTypeDefault",
     SUBSCRIPT = "_by_subscript",
     SPECIALIZATION = "_by_specialization",

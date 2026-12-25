@@ -1207,6 +1207,14 @@ def _by_specialized(callee, /, *items, **fields):
 # a call that solves its type parameters differently for each alternative of a union argument.
 # `pick` is given `callee` and the arguments, and answers the callee as the alternative they are
 # specializes it, or `None` where they record too little to tell
+def _by_inherited_init(init, self, args, kwargs):
+    if getattr(init, "__objclass__", None) is object and type(self).__new__ is not object.__new__:
+        # `__new__` took the arguments, and `object.__init__` refuses them from a class that
+        # overrides it
+        init()
+    else:
+        init(*args, **kwargs)
+
 def _by_overloaded(callee, pick):
     def call(*args, **kwargs):
         chosen = pick(callee, *args, **kwargs)

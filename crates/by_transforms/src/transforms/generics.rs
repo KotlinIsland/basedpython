@@ -1913,7 +1913,7 @@ fn bound_names(stmt: &Stmt) -> impl Iterator<Item = String> {
 }
 
 /// the names `expr` reads
-fn names_read(expr: &Expr) -> Vec<&ExprName> {
+pub(super) fn names_read(expr: &Expr) -> Vec<&ExprName> {
     struct Reads<'a>(Vec<&'a ExprName>);
     impl<'a> Visitor<'a> for Reads<'a> {
         fn visit_expr(&mut self, expr: &'a Expr) {

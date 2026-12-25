@@ -33,6 +33,7 @@ use super::callable::lower_type_expr_full;
 use super::mutable_defaults::{
     DefaultMarkers, define_markers, parameter_guards, undeclarable_error,
 };
+use super::properties::bodyless_init_with_initial_values;
 use super::quotes::WrittenQuotes;
 use super::repeated_underscore::WrittenNames;
 use super::source_util::{
@@ -85,6 +86,7 @@ impl TypeAwarePass for InitMethod<'_> {
             errors: RefCell::new(Vec::new()),
             markers: self.markers,
             definitions: RefCell::new(Vec::new()),
+            holds_initial_values: Vec::new(),
         };
         for stmt in stmts {
             state.visit_stmt(stmt);
@@ -145,6 +147,9 @@ struct State<'src> {
     markers: &'src DefaultMarkers,
     /// the lines binding the `_MISSING` markers the generated signatures name
     definitions: RefCell<Vec<String>>,
+    /// each `init(...)` without a body that the properties of its class write their initial
+    /// values in
+    holds_initial_values: Vec<TextRange>,
 }
 
 impl State<'_> {
@@ -365,7 +370,11 @@ impl State<'_> {
             let header_indent = self.line_indent(func.range.start()).to_owned();
             let body_indent = format!("{header_indent}    ");
             let mut frags = vec![Fragment::Lit(":".to_owned())];
-            if let_assignments.is_empty() && guards.is_empty() {
+            // the initial values of the class's properties are written under this body
+            if let_assignments.is_empty()
+                && guards.is_empty()
+                && !self.holds_initial_values.contains(&func.range())
+            {
                 frags.push(Fragment::Lit(" ...".to_owned()));
             } else {
                 for guard in &guards {
@@ -399,8 +408,12 @@ impl State<'_> {
 
 impl<'ast> Visitor<'ast> for State<'_> {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
-        if let Stmt::FunctionDef(f) = stmt {
-            self.process_function(f);
+        match stmt {
+            Stmt::FunctionDef(f) => self.process_function(f),
+            Stmt::ClassDef(class) if !self.config.is_stub => self
+                .holds_initial_values
+                .extend(bodyless_init_with_initial_values(class).map(Ranged::range)),
+            _ => {}
         }
         walk_stmt(self, stmt);
     }

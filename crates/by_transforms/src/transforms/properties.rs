@@ -38,16 +38,15 @@
 //!
 //! A backing field's initialiser is emitted into `__init__` (synthesized when the
 //! class has none) so each instance gets its own storage — a class-body
-//! `_items: list[int] = []` would be one list shared by every instance. See
-//! [`InitPlacement`] for the shapes that are not injected into yet.
+//! `_items: list[int] = []` would be one list shared by every instance.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::rc::Rc;
 
 use ruff_python_ast::helpers::{MemberVisibility, property_backing_name, word_token_ranges};
 use ruff_python_ast::token::{Tokens, parenthesized_range};
-use ruff_python_ast::visitor::{Visitor, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{
     AnyNodeRef, Expr, ExprRef, PropertyConstruct, Stmt, StmtClassDef, StmtFunctionDef,
 };
@@ -55,8 +54,13 @@ use ruff_python_stdlib::basedpython::visibility_rename;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::ast_driver::{Fragment, PassContext, TypeAwarePass, render_stmt};
+use super::generics::names_read;
+use super::operand::Operand;
 use super::repeated_underscore::WrittenNames;
-use super::source_util::{line_indent, line_start};
+use super::source_util::{
+    PrologueStatement, body_prologue, first_body_statement, line_indent, line_start,
+    parenthesized_value_range,
+};
 use crate::functions::FunctionRecord;
 use crate::type_info::TypeInfo;
 
@@ -475,71 +479,257 @@ fn render_body(body: &[Stmt], indent: &str) -> String {
 /// A class-body `_x: T = <init>` would share one object across every instance —
 /// fatal for the mutable implementation an explicit backing field usually holds
 /// (`field: list[int] = []`). The initialiser therefore belongs in `__init__`.
-enum InitPlacement {
+enum InitPlacement<'a> {
     /// The class has no `__init__`; synthesise one ahead of the first property.
     Synthesize,
-    /// Insert before this offset — the first statement of an existing `__init__`
-    /// whose body is on its own line.
-    Existing(TextSize),
-    /// A shape this pass can't inject into safely: an `__init__` whose body is
-    /// inline (`def __init__(self): ...`, or a bodyless `init(...)` the
-    /// `init_method` pass completes). Keep the class-level declaration rather
-    /// than emit wrongly indented code — those classes keep the older shared-storage
-    /// behaviour until the two passes negotiate a single body
+    /// At the top of an existing `__init__`, which has a body the source wrote.
+    Existing(&'a StmtFunctionDef),
+    /// Under the body [`init_method`](super::init_method) writes for an `init(...)`
+    /// that has none.
+    Bodyless(&'a StmtFunctionDef),
+    /// In a stub, which is never run: the storage is only declared.
     ClassLevel,
+}
+
+/// One `self.<backing>: <ann> = <value>` line, moved out of the class body.
+struct BackingAssignment(Vec<Fragment>);
+
+impl PrologueStatement for BackingAssignment {
+    fn push(&self, frags: &mut Vec<Fragment>, _indent: &str) {
+        frags.extend(self.0.iter().cloned());
+    }
+}
+
+/// The `__init__` a class runs: the last one its body binds, since the ones ahead of it are its
+/// `@overload` signatures.
+fn constructor(class: &StmtClassDef) -> Option<&StmtFunctionDef> {
+    class.body.iter().rev().find_map(|member| match member {
+        Stmt::FunctionDef(func) if func.name.as_str() == "__init__" => Some(func),
+        _ => None,
+    })
+}
+
+/// What the `__init__` that initial values are written in calls its instance, and the names it
+/// binds, which would hide what an initial value reads.
+struct ConstructorScope {
+    receiver: String,
+    names: BTreeSet<String>,
+}
+
+impl ConstructorScope {
+    fn of(init: &StmtFunctionDef) -> Self {
+        let parameters = &init.parameters;
+        let first = parameters.posonlyargs.iter().chain(&parameters.args).next();
+        let receiver = match (first, &parameters.vararg) {
+            (Some(first), _) => first.parameter.name.to_string(),
+            (None, Some(vararg)) => format!("{}[0]", vararg.name),
+            (None, None) => "self".to_owned(),
+        };
+        let names = parameters
+            .iter()
+            .map(|parameter| parameter.name().to_string())
+            .chain(
+                init.body
+                    .iter()
+                    .flat_map(|stmt| crate::runtime::bindings(stmt).into_keys()),
+            )
+            .collect();
+        Self { receiver, names }
+    }
+
+    /// The scope of an `__init__` this pass writes.
+    fn synthesized() -> Self {
+        Self {
+            receiver: "self".to_owned(),
+            names: BTreeSet::from(["self".to_owned()]),
+        }
+    }
+}
+
+/// Whether the `__init__` of `class`, which has none of its own, stands in for one that takes
+/// arguments: a base's, or the one python passes the arguments of the class's `__new__` to.
+fn stands_in_for_a_constructor(class: &StmtClassDef) -> bool {
+    !class.bases().is_empty()
+        || class.body.iter().any(
+            |member| matches!(member, Stmt::FunctionDef(func) if func.name.as_str() == "__new__"),
+        )
+}
+
+/// The names the lambdas and comprehensions in `value` bind for themselves.
+fn names_bound(value: &Expr) -> BTreeSet<&str> {
+    struct Bound<'a>(BTreeSet<&'a str>);
+    impl<'a> Visitor<'a> for Bound<'a> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Name(name) if name.ctx.is_store() => {
+                    self.0.insert(name.id.as_str());
+                }
+                Expr::Lambda(lambda) => {
+                    let parameters = lambda.parameters.iter().flat_map(|all| all.iter());
+                    self.0
+                        .extend(parameters.map(|parameter| parameter.name().as_str()));
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut bound = Bound(BTreeSet::new());
+    bound.visit_expr(value);
+    bound.0
+}
+
+/// Whether `value` binds a name with `:=` in the scope it stands in, which one inside a lambda
+/// does not.
+fn binds_a_name(value: &Expr) -> bool {
+    struct Bindings(bool);
+    impl<'a> Visitor<'a> for Bindings {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Named(_) => self.0 = true,
+                Expr::Lambda(_) => {}
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut bindings = Bindings(false);
+    bindings.visit_expr(value);
+    bindings.0
+}
+
+/// The property constructs of `class`, each with the member that is its getter.
+fn property_getters(
+    class: &StmtClassDef,
+) -> impl Iterator<Item = (&StmtFunctionDef, PropertyConstruct)> {
+    class.body.iter().filter_map(|member| {
+        let getter = member.as_function_def_stmt()?;
+        Some((getter, getter.property_construct()?))
+    })
+}
+
+/// The `init(...)` without a body whose generated body the initial values of `class`'s
+/// properties are written in.
+pub(crate) fn bodyless_init_with_initial_values(class: &StmtClassDef) -> Option<&StmtFunctionDef> {
+    let init = constructor(class).filter(|init| first_body_statement(init).is_none())?;
+    property_getters(class)
+        .any(|(_, construct)| {
+            class.body.iter().any(|member| {
+                let stored = match member {
+                    Stmt::AnnAssign(assign) => assign.value.is_some(),
+                    Stmt::Assign(_) => true,
+                    _ => false,
+                };
+                stored && construct.range.contains(member.range().start())
+            })
+        })
+        .then_some(init)
 }
 
 impl PropertiesPass<'_> {
     /// Decides where `class`'s backing-field initialisers can be emitted.
-    fn init_placement(&self, class: &StmtClassDef) -> InitPlacement {
-        let Some(init) = class.body.iter().find_map(|member| match member {
-            Stmt::FunctionDef(func) if func.name.as_str() == "__init__" => Some(func),
-            _ => None,
-        }) else {
-            return InitPlacement::Synthesize;
-        };
-        // a bodyless `init(...)` has only the statements the parser synthesised for
-        // its `let` parameters, which sit inside the parameter list's span
-        let params_end = init.parameters.range().end();
-        let Some(first) = init
-            .body
-            .iter()
-            .find(|stmt| stmt.range().start() >= params_end)
-        else {
-            return InitPlacement::ClassLevel;
-        };
-        // an inline body (`def __init__(self): ...`) shares the header's line, so
-        // there is no body line to insert before
-        let header_line = line_start(self.source, init.range().start());
-        if line_start(self.source, first.range().start()) == header_line {
+    fn init_placement<'a>(&self, class: &'a StmtClassDef) -> InitPlacement<'a> {
+        if self.is_stub {
             return InitPlacement::ClassLevel;
         }
-        InitPlacement::Existing(first.range().start())
+        match constructor(class) {
+            None => InitPlacement::Synthesize,
+            Some(init) if first_body_statement(init).is_none() => InitPlacement::Bodyless(init),
+            Some(init) => InitPlacement::Existing(init),
+        }
+    }
+
+    /// The value a backing field starts with, as the constructor reads it, and the class-body
+    /// statement that goes with it.
+    ///
+    /// The value is written in the class body and runs in the constructor. One that reads a name
+    /// the class body binds, or one the constructor binds as well, would find something else
+    /// there, so it becomes a function of the class: `__x_initial = lambda self, A=A: A + 1`.
+    fn initial_value(
+        &self,
+        name: &str,
+        value: &Expr,
+        written_before: TextSize,
+        scope: &ConstructorScope,
+        types: &dyn TypeInfo,
+        errors: &mut Vec<String>,
+    ) -> (Vec<Fragment>, Option<Vec<Fragment>>) {
+        let range = parenthesized_value_range(self.source, value.range(), written_before);
+        let reads = names_read(value);
+        // each member under the name the class body has it by. only the reads in the value are
+        // the source's, which a lowering may wrap in a check
+        let members: BTreeMap<&str, String> = reads
+            .iter()
+            .filter(|read| types.reads_class_scope_binding(read) == Some(true))
+            .map(|read| {
+                let emitted = types
+                    .class_body_member_name(read)
+                    .unwrap_or_else(|| read.id.to_string());
+                (read.id.as_str(), emitted)
+            })
+            .collect();
+        // a scope nested in the class body doesn't see its names, and would see the parameter,
+        // unless it binds the name itself
+        let bound = names_bound(value);
+        if let Some(read) = reads.iter().find(|read| {
+            members.contains_key(read.id.as_str())
+                && !bound.contains(read.id.as_str())
+                && types.reads_class_scope_binding(read) != Some(true)
+        }) {
+            errors.push(format!(
+                "the initial value of a property reads `{0}` both as a member of the class and, in \
+                 a function or comprehension, as a name from outside it. rename one of them",
+                read.id
+            ));
+        }
+        let hidden = reads
+            .iter()
+            .any(|read| scope.names.contains(read.id.as_str()));
+        if members.is_empty() && !hidden {
+            return (vec![Fragment::Src(range)], None);
+        }
+        let mut function = vec![
+            Fragment::Lit(format!("{name} = ")),
+            Fragment::Function("lambda".to_owned(), FunctionRecord::Helper),
+            Fragment::Lit(format!(" {}", self.written.fresh("_by_self"))),
+        ];
+        for member in members.into_values() {
+            function.push(Fragment::Lit(format!(", {member}={member}")));
+        }
+        function.push(Fragment::Lit(": ".to_owned()));
+        function.push(if range == value.range() {
+            Fragment::Operand(Operand::value(value))
+        } else {
+            Fragment::Src(range)
+        });
+        let call = Fragment::Lit(format!("{}.{name}()", scope.receiver));
+        (vec![call], Some(function))
     }
 
     fn process_class(&self, class: &StmtClassDef, types: &dyn TypeInfo, ctx: &mut PassContext) {
         let placement = self.init_placement(class);
+        let scope = match placement {
+            InitPlacement::Existing(init) | InitPlacement::Bodyless(init) => {
+                ConstructorScope::of(init)
+            }
+            InitPlacement::Synthesize | InitPlacement::ClassLevel => {
+                ConstructorScope::synthesized()
+            }
+        };
         // assignment templates for every backing field whose initialiser moved into
         // `__init__`, in class-body order
-        let mut moved: Vec<Vec<Fragment>> = Vec::new();
+        let mut moved: Vec<BackingAssignment> = Vec::new();
         // each construct's replacement, held back until the constructor is known:
         // a synthesised `__init__` has to be prepended *inside* the first
         // construct's template, because the driver absorbs a zero-width insertion
         // sharing a template's start rather than emitting it alongside
         let mut pending: Vec<(TextRange, Vec<Fragment>)> = Vec::new();
 
-        for member in &class.body {
-            let Stmt::FunctionDef(getter) = member else {
-                continue;
-            };
+        for (getter, construct) in property_getters(class) {
             // `static let` lowers to the runtime's `_by_static_property` rather than to `property`
-            let Some(PropertyConstruct {
+            let PropertyConstruct {
                 range: construct,
                 is_static,
-            }) = getter.property_construct()
-            else {
-                continue;
-            };
+            } = construct;
             let prop = getter.name.as_str();
             // modifier keywords written ahead of the declaration compose with the
             // property. the getter's name node keeps the declaration name's real
@@ -655,16 +845,48 @@ impl PropertiesPass<'_> {
                 let moves =
                     backing.value.is_some() && !matches!(placement, InitPlacement::ClassLevel);
                 if moves {
-                    let mut assign = vec![Fragment::Lit(format!("self.{backing_name}"))];
+                    let mut assign =
+                        vec![Fragment::Lit(format!("{}.{backing_name}", scope.receiver))];
                     if let Some(annotation) = backing.annotation_fragment() {
                         assign.push(Fragment::Lit(": ".to_owned()));
                         assign.push(annotation);
                     }
                     if let Some(value) = backing.value {
+                        // the checker reads the name a `:=` binds as a member of the class,
+                        // which a value that runs in the constructor can't make it
+                        if binds_a_name(value) {
+                            ctx.errors.push(format!(
+                                "the initial value of the property `{prop}` cannot use `:=`, \
+                                 since it runs once for each instance"
+                            ));
+                        }
+                        // the last thing written ahead of the value, bar its own parentheses
+                        let written_before = backing
+                            .annotation
+                            .map(|annotation| annotation.range().end())
+                            .filter(|end| *end <= value.range().start())
+                            .map_or(construct.start(), |end| end.max(construct.start()));
+                        let (value, function) = self.initial_value(
+                            // the storage of another property is named the same way
+                            &self
+                                .written
+                                .fresh_outside(&format!("__{prop}_initial"), |name| {
+                                    self.written.taken(name.trim_start_matches('_'))
+                                }),
+                            value,
+                            written_before,
+                            &scope,
+                            types,
+                            &mut ctx.errors,
+                        );
                         assign.push(Fragment::Lit(" = ".to_owned()));
-                        assign.push(Fragment::Src(value.range()));
+                        assign.extend(value);
+                        if let Some(function) = function {
+                            frags.extend(function);
+                            frags.push(Fragment::Lit(format!("\n{indent}")));
+                        }
                     }
-                    moved.push(assign);
+                    moved.push(BackingAssignment(assign));
                 } else {
                     frags.push(Fragment::Lit(backing_name.clone()));
                     if let Some(annotation) = backing.annotation_fragment() {
@@ -751,38 +973,65 @@ impl PropertiesPass<'_> {
             pending.push((construct, frags));
         }
 
-        if !moved.is_empty()
-            && let Some((first, frags)) = pending.first_mut()
-        {
-            let indent = line_indent(self.source, first.start()).to_owned();
-            match placement {
-                // prepend the constructor inside the first construct's own
-                // replacement — the driver absorbs a separate insertion here
-                InitPlacement::Synthesize => {
+        if moved.is_empty() {
+            ctx.template_edits.extend(pending);
+            return;
+        }
+        match placement {
+            // prepend the constructor inside the first construct's own
+            // replacement — the driver absorbs a separate insertion here
+            InitPlacement::Synthesize => {
+                if let Some((first, frags)) = pending.first_mut() {
+                    let indent = line_indent(self.source, first.start()).to_owned();
                     let body_indent = format!("{indent}    ");
+                    let stands_in = stands_in_for_a_constructor(class);
+                    let signature = if stands_in {
+                        "(self, *_by_args, **_by_kwargs) -> None:"
+                    } else {
+                        "(self) -> None:"
+                    };
                     let mut head = vec![
                         Fragment::Lit("def ".to_owned()),
                         Fragment::Function("__init__".to_owned(), FunctionRecord::Helper),
-                        Fragment::Lit(format!("(self) -> None:\n{body_indent}")),
+                        Fragment::Lit(signature.to_owned()),
                     ];
-                    join_assignments(&mut head, moved, &body_indent);
+                    if stands_in {
+                        let inherited = crate::runtime::INHERITED_INIT;
+                        ctx.runtime.insert(inherited);
+                        // zero-argument `super()` only works under the name `super`
+                        let base = match self.written.builtin("super") {
+                            name if name == "super" => "super()".to_owned(),
+                            name => format!("{name}(__class__, self)"),
+                        };
+                        moved.push(BackingAssignment(vec![Fragment::Lit(format!(
+                            "{}({base}.__init__, self, _by_args, _by_kwargs)",
+                            inherited.name()
+                        ))]));
+                    }
+                    append_statements(&mut head, &moved, &body_indent);
                     head.push(Fragment::Lit(format!("\n{indent}")));
                     head.append(frags);
                     *frags = head;
                 }
-                // insert ahead of the existing constructor's first statement. the
-                // `init_method` pass inserts its `let`-parameter self-assignments at
-                // the same offset and runs earlier, so those land first — matching
-                // the documented order
-                InitPlacement::Existing(at) => {
-                    let stmt_indent = line_indent(self.source, at).to_owned();
-                    let mut edit = Vec::new();
-                    join_assignments(&mut edit, moved, &stmt_indent);
-                    edit.push(Fragment::Lit(format!("\n{stmt_indent}")));
-                    ctx.template_edits.push((TextRange::empty(at), edit));
-                }
-                InitPlacement::ClassLevel => {}
             }
+            // the `init_method` pass writes its `let`-parameter self-assignments at the same
+            // offset and runs earlier, so those land first — matching the documented order
+            InitPlacement::Existing(init) => {
+                ctx.template_edits.extend(
+                    body_prologue(self.source, init, &moved)
+                        .into_iter()
+                        .flatten()
+                        .map(|(at, frags)| (TextRange::empty(at), frags)),
+                );
+            }
+            InitPlacement::Bodyless(init) => {
+                let indent = line_indent(self.source, init.range().start());
+                let mut frags = Vec::new();
+                append_statements(&mut frags, &moved, &format!("{indent}    "));
+                ctx.template_edits
+                    .push((TextRange::empty(init.range().end()), frags));
+            }
+            InitPlacement::ClassLevel => {}
         }
         ctx.template_edits.extend(pending);
     }
@@ -800,13 +1049,11 @@ pub(super) fn accessor_record(accessor: &StmtFunctionDef) -> FunctionRecord {
     }
 }
 
-/// Appends each assignment template, separated by a newline at `indent`.
-fn join_assignments(out: &mut Vec<Fragment>, assignments: Vec<Vec<Fragment>>, indent: &str) {
-    for (idx, assignment) in assignments.into_iter().enumerate() {
-        if idx > 0 {
-            out.push(Fragment::Lit(format!("\n{indent}")));
-        }
-        out.extend(assignment);
+/// Appends each statement on a line of its own at `indent`.
+fn append_statements(out: &mut Vec<Fragment>, statements: &[BackingAssignment], indent: &str) {
+    for statement in statements {
+        out.push(Fragment::Lit(format!("\n{indent}")));
+        statement.push(out, indent);
     }
 }
 
@@ -1244,11 +1491,9 @@ mod tests {
         );
     }
 
-    /// a constructor this pass can't inject into safely (a bodyless `init(...)`,
-    /// whose body the `init_method` pass completes) falls back to the class-level
-    /// declaration rather than emitting wrongly indented code
+    /// the body an `init(...)` without one gets is where the initial value goes
     #[test]
-    fn bodyless_init_falls_back_to_class_level() {
+    fn an_initial_value_goes_in_the_body_of_a_bodyless_init() {
         check(
             indoc! {"
                 class A:
@@ -1260,7 +1505,7 @@ mod tests {
                 class A:
                     def __init__(self, a: int):
                         self.a: int = a
-                    __x: int = 0
+                        self.__x: int = 0
                     @property
                     def x(self) -> int:
                         return self.__x
@@ -1287,6 +1532,185 @@ mod tests {
         assert!(on_one_line.contains("def __x(self)"), "{on_one_line}");
         assert_eq!(lowered(" \\\n    "), on_one_line);
         assert_eq!(lowered("\\\n    "), on_one_line);
+    }
+
+    /// an `init()` that would otherwise be written as `...`
+    #[test]
+    fn an_initial_value_is_the_body_of_an_empty_init() {
+        check(
+            indoc! {"
+                class A:
+                    init()
+                    var x: int = 0
+                        get() = field
+            "},
+            indoc! {"
+                class A:
+                    def __init__(self):
+                        self.__x: int = 0
+                    @property
+                    def x(self) -> int:
+                        return self.__x
+                    @x.setter
+                    def x(self, value: int) -> None:
+                        self.__x = value
+            "},
+        );
+    }
+
+    /// a body on the clause's line moves to a line of its own
+    #[test]
+    fn an_initial_value_goes_ahead_of_a_one_line_body() {
+        check(
+            indoc! {"
+                class A:
+                    def __init__(self): ...
+                    var x: int = 0
+                        get() = field
+            "},
+            indoc! {"
+                class A:
+                    def __init__(self): 
+                        self.__x: int = 0
+                        ...
+                    @property
+                    def x(self) -> int:
+                        return self.__x
+                    @x.setter
+                    def x(self, value: int) -> None:
+                        self.__x = value
+            "},
+        );
+    }
+
+    /// a docstring stays the first statement of the constructor
+    #[test]
+    fn an_initial_value_follows_the_docstring() {
+        check(
+            indoc! {"
+                class A:
+                    def __init__(self):
+                        'doc'
+                        self.n = 1
+                    var x: int = 0
+                        get() = field
+            "},
+            indoc! {"
+                class A:
+                    def __init__(self):
+                        'doc'
+                        self.__x: int = 0
+                        self.n = 1
+                    @property
+                    def x(self) -> int:
+                        return self.__x
+                    @x.setter
+                    def x(self, value: int) -> None:
+                        self.__x = value
+            "},
+        );
+    }
+
+    /// the signatures ahead of an overloaded constructor never run
+    #[test]
+    fn an_initial_value_goes_in_the_implementation_of_an_overload() {
+        check(
+            indoc! {"
+                from typing import overload
+                class A:
+                    @overload
+                    def __init__(self, n: int): ...
+                    @overload
+                    def __init__(self, n: str): ...
+                    def __init__(self, n: object):
+                        self.n = n
+                    var x: int = 0
+                        get() = field
+            "},
+            indoc! {"
+                from typing import overload
+                class A:
+                    @overload
+                    def __init__(self, n: int): ...
+                    @overload
+                    def __init__(self, n: str): ...
+                    def __init__(self, n: object):
+                        self.__x: int = 0
+                        self.n = n
+                    @property
+                    def x(self) -> int:
+                        return self.__x
+                    @x.setter
+                    def x(self, value: int) -> None:
+                        self.__x = value
+            "},
+        );
+    }
+
+    /// the constructor a class inherits still runs, with the arguments of the call
+    #[test]
+    fn a_synthesized_constructor_runs_the_inherited_one() {
+        let out = crate::transpile(
+            "class A(int):\n    var x: int = 0\n        get() = field\n",
+            &crate::Config::test_default(),
+        )
+        .unwrap();
+        let expected = "    def __init__(self, *_by_args, **_by_kwargs) -> None:\n        \
+                        self.__x: int = 0\n        \
+                        _by_inherited_init(super().__init__, self, _by_args, _by_kwargs)\n";
+        assert!(out.contains(expected), "got:\n{out}");
+    }
+
+    /// a value that reads a member of the class runs where the class body's names are still
+    /// known
+    #[test]
+    fn an_initial_value_that_reads_a_member_is_a_function_of_the_class() {
+        check(
+            indoc! {"
+                class A:
+                    LIMIT = 10
+                    let x: int = LIMIT
+                        get() = field
+            "},
+            indoc! {"
+                class A:
+                    LIMIT: int = 10
+                    def __init__(self) -> None:
+                        self.__x: int = self.__x_initial()
+                    __x_initial = lambda _by_self, LIMIT=LIMIT: LIMIT
+                    @property
+                    def x(self) -> int:
+                        return self.__x
+            "},
+        );
+    }
+
+    /// the lambda's parameter would hide the module's `LIMIT` from the comprehension
+    #[test]
+    fn a_value_that_reads_a_name_in_two_scopes_is_refused() {
+        let refused = crate::transpile(
+            "LIMIT = 1\nclass A:\n    LIMIT = 3\n    var x: list[int] = [LIMIT for _ in range(LIMIT)]\n        \
+             get() = field\n",
+            &crate::Config::test_default(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("reads `LIMIT` both as a member"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn an_initial_value_that_binds_a_name_is_refused() {
+        let refused = crate::transpile(
+            "class A:\n    var x: int = (k := 3)\n        get() = field\n",
+            &crate::Config::test_default(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("the property `x` cannot use `:=`"),
+            "{refused}"
+        );
     }
 
     /// `private` renames the property to the `__x` python mangles, moves its

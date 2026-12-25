@@ -188,20 +188,29 @@ has its declared type everywhere. assignments always use the declared type
 ## initial values
 
 the initial value of a property is assigned in `__init__`, so every instance gets its own. a class
-without an `__init__` gets one, and in an existing one the assignment comes first
+without an `__init__` gets one, which also runs the constructor the class inherits. in an existing
+one the assignment comes first, after the parameters an [`init(...)`](init-method.md) declares
 
-there are two exceptions, where the value is shared between instances:
-
-- a class with an [`init(...)`](init-method.md) without a body
-- a class with a one-line constructor, `def __init__(self): ...`
-
-an initial value cannot use the parameters of the constructor. assign it in the constructor instead:
+an initial value can use the names the class body can, such as another member declared above it. it
+cannot use the parameters of the constructor. assign it in the constructor instead:
 
 ```by
 class Greeting:
     init(self, who: str):
         self.message = f"hello, {who}"
     let message: str
+```
+
+an initial value cannot use `:=`, except inside a lambda. it also cannot read one name both as a member
+of the class and, in a lambda or comprehension, as a name from outside the class. rename one of them:
+
+```by
+limit = 1
+
+class Page:
+    size = 3
+    var rows: list[int] = [limit for _ in range(size)]
+        get() = field
 ```
 
 ## modifiers
