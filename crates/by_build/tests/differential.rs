@@ -43411,6 +43411,42 @@ data class Loose:
     );
 }
 
+#[test]
+fn a_data_class_whose_signature_cannot_be_written_yet_is_imported() {
+    // python 3.15 writes the signature a data class has for a docstring when it is first
+    // read, so what a field's type needs in order to be shown can be set up after the import
+    let Some((project, lazy)) = lazy_project(
+        "docfailing",
+        "\
+from typing import Annotated
+
+NAMES: dict[str, str] = {}
+
+class Unit:
+    def __init__(self, name: str):
+        self.name = name
+
+    def __repr__(self) -> str:
+        return NAMES[self.name]
+
+METRE = Unit(\"m\")
+
+data class Length:
+    value: Annotated[float, METRE] = 1.0
+
+def make() -> float:
+    return Length().value
+",
+        &[],
+    ) else {
+        return;
+    };
+    if !lazy {
+        return;
+    }
+    project.agree("import app\nprint(app.make())\n", "1.0");
+}
+
 /// the members `@dataclass` puts on the twin's class
 ///
 /// `data class C` is `@dataclass(slots=True)` and `frozen data class C` is

@@ -10061,11 +10061,19 @@ static inline int By_FrozenSetAttr(PyObject *self, PyObject *name, PyObject *val
  * compiled at the level this interpreter runs at, so under `-OO` that is the `None` python
  * answers.
  *
+ * from 3.15 `@dataclass` leaves an object there instead, which works the signature out of
+ * whichever class it is read through. an emitted type has none to give, so what such an
+ * object answers for the twin is what is carried. it is asked here, while the twin still
+ * stands, unless that would import what a field's annotation names; one that raises says
+ * nothing, and is carried as it is. so is an object the class's own body put there, which
+ * `body` tells apart: it goes on answering for the type
+ *
  * a type that already holds something of its own under the name — the descriptor of a
  * field spelled `__doc__` — keeps it, since replacing that would leave the field with no
  * way to be read */
-static inline int By_CarryDoc(PyObject *twin, PyObject *type) {
+static inline int By_CarryDoc(PyObject *body, PyObject *twin, PyObject *type) {
     PyObject *doc, *own;
+    int failed;
     if (twin == NULL || type == NULL) return 0;
     if (!PyType_Check(twin) || !PyType_Check(type)) return 0;
     if (((PyTypeObject *)twin)->tp_dict == NULL || ((PyTypeObject *)type)->tp_dict == NULL)
@@ -10075,7 +10083,29 @@ static inline int By_CarryDoc(PyObject *twin, PyObject *type) {
     own = PyDict_GetItemString(((PyTypeObject *)type)->tp_dict, "__doc__");
     if (own == NULL && PyErr_Occurred()) return -1;
     if (own != NULL && own != Py_None) return 0;
-    if (PyDict_SetItemString(((PyTypeObject *)type)->tp_dict, "__doc__", doc) < 0) return -1;
+    Py_INCREF(doc);
+#if PY_VERSION_HEX >= 0x030F0000
+    if (body != NULL && Py_TYPE(doc)->tp_descr_get != NULL
+        && PyDict_GetItemString(body, "__doc__") != doc) {
+        PyObject *annotate = By_AnnotateFunction(((PyTypeObject *)twin)->tp_dict);
+        PyObject *answer = NULL;
+        if (annotate == NULL
+            || !By_AnnotationsNameUnread(PyFunction_GET_CODE(annotate),
+                                         PyFunction_GET_GLOBALS(annotate))) {
+            answer = PyObject_GetAttrString(twin, "__doc__");
+        }
+        if (answer == NULL) {
+            PyErr_Clear();
+        } else {
+            Py_SETREF(doc, answer);
+        }
+    }
+#else
+    (void)body;
+#endif
+    failed = PyDict_SetItemString(((PyTypeObject *)type)->tp_dict, "__doc__", doc) < 0;
+    Py_DECREF(doc);
+    if (failed) return -1;
     PyType_Modified((PyTypeObject *)type);
     return 0;
 }

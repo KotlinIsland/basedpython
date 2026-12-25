@@ -13326,7 +13326,7 @@ fn emit_module_init(module: &ModuleIr) -> String {
                 slot,
                 class,
                 format!(
-                    "if (By_CarryDoc(by_twin[{slot}], {}_OBJ) < 0) return -1;",
+                    "if (By_CarryDoc(by_body[{slot}], by_twin[{slot}], {}_OBJ) < 0) return -1;",
                     class.type_name(module.name.dotted())
                 ),
             ));
