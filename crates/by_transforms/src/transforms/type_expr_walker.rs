@@ -105,6 +105,8 @@ pub(crate) enum RootKind {
     /// a `cast` target, the type argument of a typing construct: read by whatever reads the
     /// construct, a static reader of the emitted python included
     Evaluated,
+    /// the target of a `cast!` or `cast?`, which the lowering reads to write the test it runs
+    CheckedCast,
     /// an alias value, which a test or a reified type parameter may hold
     AliasValue,
     /// a type application written as a value, `list[T]` or `f[T]`, whose arguments the program
@@ -724,8 +726,13 @@ impl<'ast> Visitor<'ast> for TypePosWalker<'_> {
                         .types
                         .is_none_or(|types| super::checked_cast::checks_its_value(types, c)),
                 };
+                let kind = if c.cast_kind.is_some() {
+                    RootKind::CheckedCast
+                } else {
+                    RootKind::Evaluated
+                };
                 if writes_its_type && let Some(t) = c.arguments.args.first() {
-                    self.visit_root(t, RootKind::Evaluated);
+                    self.visit_root(t, kind);
                 }
                 for arg in c.arguments.args.iter().skip(1) {
                     self.visit_expr(arg);

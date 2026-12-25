@@ -355,6 +355,23 @@ mod tests {
         );
     }
 
+    /// a literal target is compared by its value. written as a type it is `Literal[1]`, which
+    /// nothing equals
+    #[test]
+    fn a_literal_target_is_compared_by_value() {
+        for (target, class, value) in [
+            ("1", "int", "1"),
+            ("-1", "int", "-1"),
+            ("True", "bool", "True"),
+            ("\"a\"", "str", "\"a\""),
+            ("b\"a\"", "bytes", "b\"a\""),
+        ] {
+            let out = check(&format!("def f(a: object):\n    b = a cast! {target}\n"));
+            let test = format!("(type(_by_cast_value) is {class} and _by_cast_value == {value})");
+            assert!(out.contains(&test), "`{test}` is missing from:\n{out}");
+        }
+    }
+
     /// the plain `cast` is a static reinterpretation — ty only accepts it where
     /// the value already is the target, so it has no runtime residue at all: no
     /// call, no import, and no evaluation of the type

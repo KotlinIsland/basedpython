@@ -44,6 +44,8 @@ pub(crate) struct LiteralType<'src> {
     /// may read one of those back as the type argument it is, so it is written as an inferred
     /// one is, through the helper that builds a literal type
     in_application: bool,
+    /// the kind of the type expression the literal is written in
+    root: RootKind,
     /// whether what the literals of a union in a type application are written as can be joined
     /// with `|`, which on a target without `type.__or__` they can't, and they are written as
     /// the one `Literal[...]` there
@@ -71,6 +73,7 @@ impl<'src> LiteralType<'src> {
             types,
             float_literals,
             in_application: false,
+            root: RootKind::Annotation,
             union_operator_runs: true,
             edits: Vec::new(),
             needs_literal_import: false,
@@ -436,17 +439,28 @@ impl TypeExprVisitor for LiteralType<'_> {
         // slice descent, Annotated first-arg-only). emit edits, then tell
         // the walker to stop — letting it descend would double-process
         let at_root = matches!(pos, TypePos::Root);
+        // a checked cast to a literal compares with its value, as `x is 1` does
+        if at_root && self.root == RootKind::CheckedCast && is_compared_by_value(expr) {
+            return Recurse::Stop;
+        }
         self.emit_type_edits(expr, at_root);
         Recurse::Stop
     }
 
     fn enter_root(&mut self, kind: RootKind) {
         self.in_application = kind == RootKind::Application;
+        self.root = kind;
     }
 
     fn reading_conflict(&mut self, conflict: String) {
         self.conflicts.push(conflict);
     }
+}
+
+/// whether a type test against `expr`, a literal type, compares with the literal itself. `None` is
+/// tested by identity, and a float or complex literal by its class
+fn is_compared_by_value(expr: &Expr) -> bool {
+    !expr.is_none_literal_expr() && is_literal_expr(expr, FloatLiteralLowering::Nominal)
 }
 
 fn is_literal_expr(expr: &Expr, float_literals: FloatLiteralLowering) -> bool {

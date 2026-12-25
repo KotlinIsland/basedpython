@@ -317,6 +317,17 @@ assert (GetBool() cast? Get[int] | str) is not None, "generic arm of a union mat
 assert ("s" cast? Get[int] | str) is not None, "plain arm of a union matches"
 assert (1 cast? Get[int] | str) is None, "neither arm matches"
 
+# a literal is compared by its value, as in a type test. a surrogate has to stay as written
+def as_one(v: object) -> object:
+    return v cast? 1
+
+def as_surrogate(v: object) -> object:
+    return v cast? "\ud800"
+
+assert (as_one(1), as_one(2), as_one(True)) == (1, None, None), "a literal cast compares"
+assert as_surrogate("\ud800") == "\ud800", "a string literal keeps its spelling"
+assert as_surrogate("\ufffd") is None, "and is not the replacement character"
+
 # the cast probe is *lenient*: a value recording no reification has no arguments
 # to check, so the base class test is the whole guarantee. this keeps a plain
 # list castable while still rejecting one whose recorded arguments contradict
