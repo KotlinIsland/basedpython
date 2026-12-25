@@ -5,8 +5,10 @@ part of it. this page is about the tools beside it
 
 ## landing a change
 
-`scripts/landing.py` runs every check a commit has to pass before it lands: the suite on python 3.13,
-the native crates on 3.14, `cargo hawk`, clippy, `cargo-doc`, `generate-all` and the quick ones
+`scripts/landing.py` runs every check a commit has to pass before it lands: the tests, `cargo hawk`,
+clippy, `cargo-doc`, `generate-all` and the quick ones. the tests run on python 3.15, apart from
+those of compiled modules, which run on 3.14. the packages the tests import are installed, as
+`uv.lock` has them, into environments the script makes
 
 ```sh
 BY_HAWK_DIR=~/hawk uv run scripts/landing.py

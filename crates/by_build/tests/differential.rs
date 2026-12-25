@@ -1975,7 +1975,7 @@ fn the_compiled_half_is_analysed_at_the_interpreter_s_version() {
         "\
 import sys
 
-if sys.version_info >= (3, 14):
+if sys.version_info >= (3, 15):
     LIMIT = 1.5
 else:
     LIMIT = 2

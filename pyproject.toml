@@ -112,14 +112,14 @@ docs = [
 ty-ecosystem = [
     "ecosystem-analyzer",
 ]
-# what the end-to-end tests of a django test run import, which ci installs into an environment of
-# their own: the divergence harness runs the mdtests that import django wherever it can
+# what the end-to-end tests of a django test run import, which ci and
+# `scripts/landing.py` install into an environment of their own: the divergence harness runs the mdtests that import django wherever it can
 test-django = [
     "django",
     "pytest",
 ]
 # what the end-to-end tests of `by run --coverage` and of a pytest run import, which ci installs
-# into each interpreter it tests
+# into each interpreter it tests, and `scripts/landing.py` into an environment
 test-python = [
     "coverage",
     "maturin>=1.15,<2",

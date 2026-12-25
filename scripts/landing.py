@@ -63,12 +63,6 @@ TEST_ENVIRONMENT = {
     "INSTA_UPDATE": "always",
     "MDTEST_UPDATE_SNAPSHOTS": "1",
 }
-# what some tests need the python they run to have, and pass without having run otherwise
-TESTS_IMPORT = ("pytest", "xdist", "coverage", "django")
-LACKS = """
-import importlib.util, sys
-print(*[name for name in sys.argv[1:] if importlib.util.find_spec(name) is None])
-"""
 
 # past this many the build is broken rather than the machine busy
 MOST_RUN_ALONE = 40
@@ -395,7 +389,7 @@ class TestRun:
 
 
 def known_failures(path: Path) -> dict[Test, str]:
-    entries = tomllib.loads(path.read_text(encoding="utf-8"))["failure"]
+    entries = tomllib.loads(path.read_text(encoding="utf-8")).get("failure", [])
     return {(entry["binary"], entry["test"]): entry["reason"] for entry in entries}
 
 
@@ -453,25 +447,50 @@ def exactly(test: Test) -> str:
     return f"binary_id(={binary}) & test(={name})"
 
 
+def with_packages(version: str, group: str, scratch: Path) -> Path:
+    """The python of a new environment holding a dependency group as it is locked."""
+    environment = scratch / f"python-{version}-{group}"
+    requirements = scratch / f"{group}.txt"
+    # not resolved: the link is what makes python see the packages of the environment
+    python = environment / "bin/python"
+    export = ("uv", "export", "--quiet", "--locked", "--no-emit-project")
+    for command in (
+        [*export, "--only-group", group, "--output-file", str(requirements)],
+        [
+            *("uv", "venv", "--quiet", "--no-project"),
+            *("--python", version, str(environment)),
+        ],
+        [
+            *("uv", "pip", "install", "--quiet", "--python", str(python)),
+            # the tests start python hundreds of times, often where it may not write bytecode, and
+            # each start would compile all of `pytest` again
+            "--compile-bytecode",
+            *("--require-hashes", "--requirements", str(requirements)),
+        ],
+    ):
+        ran = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+        if ran.returncode != 0:
+            raise Refused(f"no python {version} with {group}:\n{ran.stderr.strip()}")
+    return python
+
+
 def tests(
     name: str,
     filterset: str,
-    python: str,
+    python: Path,
     state: Path,
     scratch: Path,
     *,
+    provides: str,
     whole_suite: bool,
 ) -> Check:
-    found = shutil.which(python)
-    if found is None:
-        raise Refused(f"{python} is not on the PATH")
-    missing = subprocess.run(
-        [found, "-c", LACKS, *TESTS_IMPORT], check=True, capture_output=True, text=True
-    ).stdout.strip()
+    """The tests the filterset selects, on `python`. one that cannot import a
+    module it needs fails when `provides` names the module, and is skipped otherwise."""
     temporary = scratch / name
     temporary.mkdir()
     environment = TEST_ENVIRONMENT | {
-        "PYTHON": str(Path(found).resolve()),
+        "PYTHON": str(python),
+        "BY_TEST_PYTHON_PROVIDES": provides,
         "TMPDIR": str(temporary),
         "CARGO_TERM_COLOR": "never",
     }
@@ -492,10 +511,7 @@ def tests(
 
     def judge(code: int, log: str) -> Verdict:
         known = known_failures(KNOWN_FAILURES)
-        verdict = judge_tests(code, log, known, passes_alone, whole_suite=whole_suite)
-        if missing and whole_suite:
-            verdict.said.append(f"tests that need {missing} skipped: {python} has none")
-        return verdict
+        return judge_tests(code, log, known, passes_alone, whole_suite=whole_suite)
 
     return Check(name, nextest(filterset), True, environment, judge)
 
@@ -547,7 +563,14 @@ def hawk() -> Check:
 def checks(state: Path, scratch: Path) -> list[Check]:
     """Every check, the quickest to fail first."""
     dev = ("uv", "run", "--only-dev", "--locked")
-    native = ("by_build", "by_ir", "by_irbuild", "by_opt", "by_codegen_c", "by_rt")
+    crates = ("by_build", "by_ir", "by_irbuild", "by_opt", "by_codegen_c", "by_rt")
+    native = " + ".join(
+        [
+            *(f"package(={crate})" for crate in crates),
+            # the end-to-end tests that compile a module, which their names say
+            "(binary_id(=ty::by_e2e) & test(/compil/))",
+        ]
+    )
     metadata = "cargo metadata --locked --format-version 1 > /dev/null"
     return [
         Check("fmt", ["cargo", "fmt", "--all", "--check"]),
@@ -563,20 +586,34 @@ def checks(state: Path, scratch: Path) -> list[Check]:
             {"CARGO_BUILD_WARNINGS": "deny"},
         ),
         hawk(),
+        # the native backend supports python up to 3.14, so its tests run on that one
         tests(
-            "suite-3.13",
-            "not binary(=file_watching)",
-            "python3.13",
+            "suite-3.15",
+            f"not (binary(=file_watching) + {native})",
+            with_packages("3.15", "test-python", scratch),
             state,
             scratch,
+            provides="pytest xdist coverage maturin",
             whole_suite=True,
+        ),
+        # beside the suite rather than in it: the divergence harness runs the mdtests that import
+        # django wherever it can be imported, and those that declare models need settings
+        tests(
+            "django-3.15",
+            "binary_id(=ty::by_e2e) & test(/^run_django_tests_/)",
+            with_packages("3.15", "test-django", scratch),
+            state,
+            scratch,
+            provides="django pytest",
+            whole_suite=False,
         ),
         tests(
             "native-3.14",
-            " + ".join(f"package(={crate})" for crate in native),
-            "python3.14",
+            native,
+            with_packages("3.14", "test-python", scratch),
             state,
             scratch,
+            provides="pytest xdist coverage maturin",
             whole_suite=False,
         ),
         Check(

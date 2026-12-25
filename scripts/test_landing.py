@@ -68,6 +68,7 @@ from landing import (
     judge_tests,
     known_failures,
     land,
+    with_packages,
 )
 
 
@@ -531,3 +532,8 @@ def test_what_the_repository_states_can_be_read():
         assert from_ci(name)[0].isdigit()
     with pytest.raises(Refused):
         _ = from_ci("NO_SUCH_VERSION")
+
+
+def test_a_python_whose_packages_are_not_locked_is_refused(tmp_path: Path):
+    with pytest.raises(Refused, match="`no-such-group` is not defined"):
+        _ = with_packages("3.15", "no-such-group", tmp_path)
