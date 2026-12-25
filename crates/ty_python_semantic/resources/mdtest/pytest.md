@@ -622,6 +622,459 @@ def test_other(fourth) -> None:  # error: [unknown-fixture] "No fixture named `f
     ...
 ```
 
+A module that hands its own object to other code may get any attribute from it, whether it takes the
+object out of `sys.modules` or imports itself:
+
+`handed/helpers.py`:
+
+```py
+import pytest
+
+def add(module: object) -> None:
+    setattr(module, "given", pytest.fixture(lambda: 1))
+```
+
+`handed/test_subscript.py`:
+
+```py
+import sys
+from handed.helpers import add
+
+add(sys.modules[__name__])
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+`handed/test_get.py`:
+
+```py
+import sys
+from handed.helpers import add
+
+add(sys.modules.get(__name__))
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+`handed/test_named.py`:
+
+```py
+import sys
+from types import ModuleType
+from handed.helpers import add
+
+this: ModuleType = sys.modules[__name__]
+alias = this
+add(alias)
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+`handed/test_in_function.py`:
+
+```py
+import sys
+from handed.helpers import add
+
+def register() -> None:
+    this = sys.modules[__name__]
+
+    def inner() -> None:
+        add(this)
+
+    inner()
+
+register()
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+`handed/test_returned.py`:
+
+```py
+import sys
+from handed.helpers import add
+
+def this() -> object:
+    return sys.modules[__name__]
+
+add(this())
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+`handed/test_class_attribute.py`:
+
+```py
+import sys
+from handed.helpers import add
+
+class Registry:
+    module = sys.modules[__name__]
+
+add(Registry.module)
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+`handed/test_itself.py`:
+
+```py
+import handed.test_itself
+from handed.helpers import add
+
+add(handed.test_itself)
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+An attribute the module sets on itself has the name it spells:
+
+`itself/test_itself.py`:
+
+```py
+import pytest
+import itself.test_itself as this
+
+setattr(this, "given", pytest.fixture(lambda: 1))
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+def test_other(other) -> None:  # error: [unknown-fixture] "No fixture named `other` is defined"
+    ...
+```
+
+Reading the object gives it to nothing, and neither does handing on another module:
+
+`only_read/helpers.py`:
+
+```py
+import pytest
+
+def add(module: object) -> None:
+    setattr(module, "given", pytest.fixture(lambda: 1))
+```
+
+`only_read/test_read.py`:
+
+```py
+import inspect
+import sys
+
+def describe() -> None:
+    this = sys.modules[__name__]
+    this.__name__
+    getattr(this, "describe")
+    inspect.getmembers(sys.modules[__name__])
+    assert sys.modules.get(__name__) is not None
+
+def test_it(given) -> None:  # error: [unknown-fixture] "No fixture named `given` is defined"
+    ...
+```
+
+`only_read/test_other_module.py`:
+
+```py
+import json
+import sys
+from only_read.helpers import add
+
+add(sys.modules["json"])
+add(json)
+
+def test_it(given) -> None:  # error: [unknown-fixture] "No fixture named `given` is defined"
+    ...
+```
+
+`only_read/test_same_name.py`:
+
+```py
+import sys
+from only_read.helpers import add
+
+def describe() -> str:
+    this = sys.modules[__name__]
+    return this.__name__
+
+def register(this: object) -> None:
+    add(this)
+
+def test_it(given) -> None:  # error: [unknown-fixture] "No fixture named `given` is defined"
+    ...
+```
+
+Code that hands on whichever module it is given the name of says nothing about its own:
+
+`only_read/test_any_module.py`:
+
+```py
+import sys
+
+def loaded(name: str) -> object:
+    module = sys.modules[name]
+    return module
+
+def test_it(given) -> None:  # error: [unknown-fixture] "No fixture named `given` is defined"
+    ...
+```
+
+Neither does handing on a module of the standard library that is named as it is, wherever it is
+imported:
+
+`only_read/unittest.py`:
+
+```py
+import sys
+from only_read.helpers import add
+
+def register() -> None:
+    import unittest
+
+    def inner() -> None:
+        add(unittest)
+
+    inner()
+    add(sys.modules["unittest"])
+```
+
+`only_read/test_named_as_stdlib.py`:
+
+```py
+from only_read.unittest import *
+
+def test_it(given) -> None:  # error: [unknown-fixture] "No fixture named `given` is defined"
+    ...
+```
+
+The builtins that only look at what they are given read it too, as do `inspect` and `mock.patch`,
+which undoes what it sets, and asking whether it is true:
+
+`only_read/test_standard_library.py`:
+
+```py
+import inspect
+import sys
+from unittest import mock
+
+LIMIT = 1
+
+def describe() -> str:
+    this = sys.modules[__name__]
+    if this and not isinstance(this, str):
+        print(this, type(this))
+    inspect.getsource(this)
+    mock.patch.object(this, "LIMIT", 2)
+    return f"{this}"
+
+def test_it(given) -> None:  # error: [unknown-fixture] "No fixture named `given` is defined"
+    ...
+```
+
+pytest has read the fixtures of every module by the time it runs a test or a fixture, so what a body
+of either hands on gives the module none:
+
+`only_read/test_in_test.py`:
+
+```py
+import pytest
+import only_read.test_in_test
+from only_read.helpers import add
+
+@pytest.fixture
+def patched() -> None:
+    add(only_read.test_in_test)
+
+def test_patched(patched: None) -> None:
+    add(only_read.test_in_test)
+
+def test_it(given) -> None:  # error: [unknown-fixture] "No fixture named `given` is defined"
+    ...
+```
+
+A plain value written to an attribute is no fixture, and neither is a name of an enclosing function
+that is spelled as one bound to the module elsewhere:
+
+`only_read/test_flag.py`:
+
+```py
+import sys
+
+def mark(name: str) -> None:
+    module = sys.modules[name]
+    setattr(module, "flag", True)
+    this = sys.modules[__name__]
+    setattr(this, "flag", True)
+
+def test_it(given) -> None:  # error: [unknown-fixture] "No fixture named `given` is defined"
+    ...
+```
+
+`only_read/test_enclosing.py`:
+
+```py
+import sys
+from only_read.helpers import add
+
+def describe() -> str:
+    module = sys.modules[__name__]
+    return module.__name__
+
+def each(modules: list[object]) -> None:
+    for module in modules:
+        def inner() -> None:
+            add(module)
+
+        inner()
+
+def test_it(given) -> None:  # error: [unknown-fixture] "No fixture named `given` is defined"
+    ...
+```
+
+A module that hands itself on where pytest has yet to read its fixtures may still get any, also
+where the call is of its own `print`:
+
+`handed/test_own_print.py`:
+
+```py
+import sys
+from handed.helpers import add as print
+
+def pytest_configure() -> None:
+    print(sys.modules[__name__])
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+A test function the module calls itself runs where it is called:
+
+`handed/test_called.py`:
+
+```py
+import sys
+from handed.helpers import add
+
+def testing_registry() -> None:
+    add(sys.modules[__name__])
+
+testing_registry()
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+A parameter spelled as a function that only reads is whatever the function is called with:
+
+`handed/test_parameter.py`:
+
+```py
+import sys
+from collections.abc import Callable
+from inspect import getsource
+from handed.helpers import add
+
+def register(getsource: Callable[[object], object]) -> None:
+    def inner() -> None:
+        getsource(sys.modules[__name__])
+
+    inner()
+
+register(add)
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+What a function binds to a name with `global` says nothing about the name in another function:
+
+`handed/test_dropped.py`:
+
+```py
+import sys
+from handed.helpers import add
+
+this = sys.modules[__name__]
+
+def drop() -> None:
+    global this
+    this = None
+    assert this is None
+
+def register() -> None:
+    add(this)
+
+register()
+drop()
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+A loop brings around what its body binds:
+
+`handed/test_loop.py`:
+
+```py
+import sys
+from handed.helpers import add
+
+this = None
+for _ in range(2):
+    if this is not None:
+        add(this)
+    this = sys.modules[__name__]
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+A pattern may bind the object too:
+
+`handed/test_pattern.by`:
+
+```by
+import sys
+from handed.helpers import add
+
+if let module := sys.modules[__name__]:
+    add(module)
+
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
+A string written to `pytest_plugins` names a plugin, whose fixtures are not read:
+
+`plugged/registry.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def given() -> int:
+    return 1
+```
+
+`plugged/conftest.py`:
+
+```py
+globals()["pytest_plugins"] = "plugged.registry"
+```
+
+`plugged/test_plugged.py`:
+
+```py
+def test_it(given) -> None:  # no diagnostic
+    ...
+```
+
 A name that is not spelled out, code `exec` runs, and the names a module `__getattr__` answers for
 when `__dir__` lists them may be anything:
 

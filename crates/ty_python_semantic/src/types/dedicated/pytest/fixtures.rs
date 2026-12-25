@@ -43,10 +43,12 @@
 //!   available by that definition, including those reached through imports. Each exposure records the
 //!   fixture's public name, canonical declaration, and local and source bindings.
 
+use std::cell::RefCell;
+
 use itertools::Either;
 use ruff_db::files::FileRange;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
-use ruff_python_ast::helpers::TypeModifier;
+use ruff_python_ast::helpers::{TypeModifier, is_dunder};
 use ruff_python_ast::visitor::{self, Visitor, walk_expr};
 use ruff_python_ast::{self as ast, PythonVersion, name::Name};
 use ruff_text_size::{Ranged, TextRange};
@@ -1959,12 +1961,22 @@ pub(super) fn installed_pytest_version<'db>(
 ///   ```
 ///
 ///   that is a write through `globals()`, `vars()` or, in its own scope, `locals()`, through an
-///   attribute or `setattr` of `sys.modules[...]` (or of a name the module binds to that) or, in
-///   its own scope, of one of its classes. a name spelled as a literal or an f-string is read, and
-///   any other may be anything. so may the name the value written carries, unless the write makes
-///   it or a function of the module returns it. a namespace passed on, or written through other
-///   than a subscript, may get any name, as may `exec` and `eval` run without a namespace of their
-///   own. writes to the module from other modules are not read
+///   attribute or `setattr` of the module's own object (see [`OwnModule`]) or, in its own scope, of
+///   one of its classes. a name spelled as a literal or an f-string is read, and any other may be
+///   anything. so may the name the value written carries, unless the write makes it or a function
+///   of the module returns it. a namespace passed on, or written through other than a subscript,
+///   may get any name, as may the module's own object passed on, and `exec` and `eval` run without a
+///   namespace of their own:
+///
+///   ```py
+///   register_fixtures(sys.modules[__name__])  # may set any attribute of the module
+///   ```
+///
+///   handing the object to a builtin such as `print`, to `inspect` or to `mock.patch` is reading it.
+///   so is handing it on in the body of a test or fixture, which runs once pytest has read the
+///   fixtures of every module
+///
+///   writes to the module from code it does not hand its own object to are not read
 ///
 /// - the names a module `__getattr__` answers for: pytest asks for those `__dir__` lists, so a
 ///   module that binds both may hold anything
@@ -1989,8 +2001,12 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
         /// whether the code visited is in a function, lambda or class body, rather than the
         /// module's own scope
         nested: bool,
-        /// the names the module binds to `sys.modules[...]`
-        module_objects: FxHashSet<&'a str>,
+        /// whether the code visited is directly in a class body, whose names other code reaches as
+        /// attributes of the class
+        in_class_body: bool,
+        /// whether the code visited is in the body of a test or fixture
+        runs_after_collection: bool,
+        own_module: OwnModule<'db, 'a>,
         /// the names of the classes and functions the module's own scope defines
         classes: FxHashSet<&'a str>,
         functions: FxHashSet<&'a str>,
@@ -2071,10 +2087,129 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
 
         /// whether `target` may be the module, or in the module's own scope one of its classes
         fn may_be_module_or_class(&self, target: &ast::Expr) -> bool {
-            is_modules_subscript(self.db, self.file, target)
+            self.own_module.may_be(target)
                 || matches!(target, ast::Expr::Name(name)
-                    if self.module_objects.contains(name.id.as_str())
-                        || (!self.nested && self.classes.contains(name.id.as_str())))
+                    if !self.nested && self.classes.contains(name.id.as_str()))
+        }
+
+        /// takes note of a write that may bind any attribute of the module to any fixture
+        fn writes_anything(&mut self) {
+            self.rebinds_any = true;
+            self.name(FixtureName::Unknown, true);
+        }
+
+        /// visits `expression` where its value is only read, which passes the module's own object
+        /// on to nothing
+        fn visit_read(&mut self, expression: &'a ast::Expr) {
+            if let ast::Expr::BoolOp(operation) = expression {
+                for value in &operation.values {
+                    self.visit_read(value);
+                }
+                return;
+            }
+            if !self.own_module.may_be(expression) {
+                self.visit_expr(expression);
+                return;
+            }
+            match expression {
+                ast::Expr::Subscript(subscript) => self.visit_expr(&subscript.slice),
+                ast::Expr::Call(call) => self.visit_arguments(&call.arguments),
+                ast::Expr::Named(named) => self.visit_read(&named.value),
+                _ => {}
+            }
+        }
+
+        /// returns whether a call of `callee` with the module's own object only reads it: one of
+        /// [`READING_BUILTINS`], a function of `inspect` other than `unwrap`, which gives back what
+        /// it is given, or a method of `mock.patch`, which undoes what it sets
+        fn only_reads(&self, callee: &ast::Expr) -> bool {
+            if let ast::Expr::Name(name) = callee
+                && READING_BUILTINS.contains(&name.id.as_str())
+                && self.is_builtin(callee, &name.id)
+            {
+                return true;
+            }
+            let is_global_of = |expression: &ast::Expr, module: KnownModule, name: &str| {
+                super::nodes::may_be_module_global(self.db, self.file, expression, module, name)
+            };
+            let mut root = callee;
+            while let ast::Expr::Attribute(attribute) = root {
+                root = &attribute.value;
+            }
+            // what a function around the call binds the name to is not resolved
+            if !matches!(root, ast::Expr::Name(name)
+                if self.own_module.enclosing_bindings(name).is_none())
+            {
+                return false;
+            }
+            if let ast::Expr::Attribute(method) = callee
+                && is_global_of(&method.value, KnownModule::UnittestMock, "patch")
+            {
+                return true;
+            }
+            let values = super::nodes::resolved_values(
+                self.db,
+                self.scope,
+                callee,
+                &mut FxHashSet::default(),
+            );
+            !values.is_empty()
+                && values.iter().all(|value| {
+                    matches!(value, super::nodes::Resolved::Definition(definition)
+                        if matches!(definition.kind(self.db), DefinitionKind::Function(_))
+                            && file_to_module(
+                                self.db,
+                                definition.program_file(self.db).resolver_file(self.db),
+                            )
+                            .is_some_and(|module| module.is_known(self.db, KnownModule::Inspect)))
+                })
+                && !is_global_of(callee, KnownModule::Inspect, "unwrap")
+        }
+
+        /// returns whether the body of `function`, written in the module's own scope or in a class
+        /// body, runs only once pytest has read the fixtures of every module: that of a fixture, or
+        /// of a function pytest collects by its name and the module does not use itself, by calling
+        /// it or by handing it on. python calls a method such as `__init__` by itself
+        fn runs_after_collection(&self, function: &ast::StmtFunctionDef) -> bool {
+            if self
+                .index
+                .try_definition(self.db, function)
+                .is_some_and(|definition| fixture_declaration(self.db, definition).is_some())
+            {
+                return true;
+            }
+            let conventions = super::collection::collection_conventions(self.db, self.file);
+            !self.in_function
+                && !self.own_module.used.contains(function.name.as_str())
+                && !is_dunder(&function.name)
+                && conventions.collects_function_name(&function.name)
+                && conventions.collects_file(self.db, self.file)
+        }
+
+        /// visits the test of an `if` statement, which only reads what it tests, unless it is
+        /// `if let pattern := test`, whose pattern may bind it
+        fn visit_test(&mut self, pattern: Option<&'a ast::Pattern>, test: &'a ast::Expr) {
+            match pattern {
+                Some(pattern) => {
+                    self.visit_pattern(pattern);
+                    self.visit_expr(test);
+                }
+                None => self.visit_read(test),
+            }
+        }
+
+        /// visits `value`, assigned to `targets`. the uses of a name are read where they are,
+        /// unless it is a name of a class body, or one bound to either operand of `and` or `or`,
+        /// which [`OwnModule`] does not follow
+        fn visit_assigned(&mut self, targets: &[ast::Expr], value: &'a ast::Expr) {
+            if !self.in_class_body
+                && !value.is_bool_op_expr()
+                && targets.iter().all(ast::Expr::is_name_expr)
+            {
+                self.visit_read(value);
+            } else {
+                self.visit_expr(value);
+            }
         }
 
         /// takes note of `value` written to the attribute `key` names
@@ -2088,6 +2223,15 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
                 FixtureName::Explicit { .. } => {}
                 FixtureName::Pattern(pattern) => self.rebound_patterns.push(pattern.clone()),
                 FixtureName::Default | FixtureName::Unknown => self.rebinds_any = true,
+            }
+            // a literal is no fixture, but a string may name a plugin that has some
+            if value.is_some_and(|value| {
+                value.is_literal_expr()
+                    && (!value.is_string_literal_expr()
+                        || matches!(&key, FixtureName::Explicit { name, .. }
+                            if name != "pytest_plugins"))
+            }) {
+                return;
             }
             if let Some(application) =
                 value.and_then(|value| fixture_application(self.db, self.file, value))
@@ -2156,15 +2300,31 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
 
         fn visit_nested_body(&mut self, body: &'a [ast::Stmt], in_function: bool) {
             let was_nested = std::mem::replace(&mut self.nested, true);
+            let was_in_class_body = std::mem::replace(&mut self.in_class_body, !in_function);
             let in_function = self.in_function || in_function;
             let was_in_function = std::mem::replace(&mut self.in_function, in_function);
             self.visit_body(body);
             self.nested = was_nested;
+            self.in_class_body = was_in_class_body;
             self.in_function = was_in_function;
         }
     }
 
     impl<'a> Visitor<'a> for Unbound<'_, 'a> {
+        fn visit_interpolated_string_element(
+            &mut self,
+            element: &'a ast::InterpolatedStringElement,
+        ) {
+            if let ast::InterpolatedStringElement::Interpolation(interpolation) = element {
+                self.visit_read(&interpolation.expression);
+                if let Some(format) = &interpolation.format_spec {
+                    for element in &format.elements {
+                        self.visit_interpolated_string_element(element);
+                    }
+                }
+            }
+        }
+
         fn visit_stmt(&mut self, statement: &'a ast::Stmt) {
             match statement {
                 ast::Stmt::FunctionDef(function) => {
@@ -2175,7 +2335,12 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
                         self.visit_decorator(decorator);
                     }
                     self.visit_parameters(&function.parameters);
+                    let runs_after_collection =
+                        self.runs_after_collection || self.runs_after_collection(function);
+                    let ran_after_collection =
+                        std::mem::replace(&mut self.runs_after_collection, runs_after_collection);
                     self.visit_nested_body(&function.body, true);
+                    self.runs_after_collection = ran_after_collection;
                 }
                 ast::Stmt::ClassDef(class) => {
                     for decorator in &class.decorator_list {
@@ -2222,13 +2387,54 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
                             target => self.visit_expr(target),
                         }
                     }
-                    self.visit_expr(value);
+                    self.visit_assigned(targets, value);
+                }
+                ast::Stmt::AnnAssign(assignment) => {
+                    for decorator in &assignment.decorator_list {
+                        self.visit_decorator(decorator);
+                    }
+                    self.visit_expr(&assignment.annotation);
+                    self.visit_expr(&assignment.target);
+                    if let Some(value) = &assignment.value {
+                        self.visit_assigned(std::slice::from_ref(&*assignment.target), value);
+                    }
+                }
+                ast::Stmt::Expr(statement) => self.visit_read(&statement.value),
+                ast::Stmt::If(statement) => {
+                    self.visit_test(statement.pattern.as_deref(), &statement.test);
+                    self.visit_body(&statement.body);
+                    for clause in &statement.elif_else_clauses {
+                        if let Some(test) = &clause.test {
+                            self.visit_test(clause.pattern.as_deref(), test);
+                        }
+                        self.visit_body(&clause.body);
+                    }
+                }
+                ast::Stmt::While(statement) => {
+                    self.visit_read(&statement.test);
+                    self.visit_body(&statement.body);
+                    self.visit_body(&statement.orelse);
+                }
+                ast::Stmt::Assert(statement) => {
+                    self.visit_read(&statement.test);
+                    if let Some(message) = &statement.msg {
+                        self.visit_read(message);
+                    }
                 }
                 statement => visitor::walk_stmt(self, statement),
             }
         }
 
         fn visit_expr(&mut self, expression: &'a ast::Expr) {
+            // a use that only reads the module's own object is visited by `visit_read`, so this one
+            // passes it on
+            if self.own_module.is(expression) {
+                if !self.runs_after_collection {
+                    self.writes_anything();
+                }
+                self.visit_read(expression);
+                return;
+            }
             match expression {
                 ast::Expr::Lambda(lambda) => {
                     if let Some(parameters) = &lambda.parameters {
@@ -2271,11 +2477,40 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
                     );
                 }
                 ast::Expr::Attribute(attribute)
-                    if attribute.attr.as_str() == "__dict__"
+                    if attribute.ctx.is_del() && self.own_module.may_be(&attribute.value) =>
+                {
+                    self.note_key(&FixtureName::Explicit {
+                        name: attribute.attr.id.clone(),
+                        range: None,
+                    });
+                }
+                ast::Expr::Attribute(attribute)
+                    if matches!(attribute.attr.as_str(), "__dict__" | "__setattr__")
                         && self.may_be_module_or_class(&attribute.value) =>
                 {
-                    self.rebinds_any = true;
-                    self.name(FixtureName::Unknown, true);
+                    self.writes_anything();
+                }
+                ast::Expr::Attribute(attribute) => self.visit_read(&attribute.value),
+                // a t-string holds the values it is written with, where an f-string is only text
+                ast::Expr::TString(t_string) => {
+                    for interpolation in t_string
+                        .value
+                        .elements()
+                        .filter_map(|element| element.as_interpolation())
+                    {
+                        self.visit_expr(&interpolation.expression);
+                    }
+                }
+                ast::Expr::UnaryOp(operation) => self.visit_read(&operation.operand),
+                ast::Expr::If(conditional) => {
+                    self.visit_read(&conditional.test);
+                    self.visit_expr(&conditional.body);
+                    self.visit_expr(&conditional.orelse);
+                }
+                ast::Expr::Compare(compare) => {
+                    for operand in &compare.operands {
+                        self.visit_read(operand);
+                    }
                 }
                 ast::Expr::Call(call) => {
                     match call.func.as_ref() {
@@ -2304,7 +2539,36 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
                             if self.may_be_module_or_class(target) {
                                 self.writes(key_name(key), Some(value));
                             }
-                            self.visit_arguments(&call.arguments);
+                            self.visit_read(target);
+                            self.visit_expr(key);
+                            self.visit_expr(value);
+                            return;
+                        }
+                        callee
+                            if call
+                                .arguments
+                                .iter_source_order()
+                                .any(|argument| self.own_module.is(argument.value()))
+                                && self.only_reads(callee) =>
+                        {
+                            if self.is_builtin(callee, "delattr")
+                                && let [_, key] = &*call.arguments.args
+                            {
+                                self.note_key(&key_name(key));
+                            }
+                            self.visit_expr(callee);
+                            // `getattr` gives its default back
+                            let gives_back = self.is_builtin(callee, "getattr");
+                            for (position, argument) in call.arguments.args.iter().enumerate() {
+                                if gives_back && position == 2 {
+                                    self.visit_expr(argument);
+                                } else {
+                                    self.visit_read(argument);
+                                }
+                            }
+                            for keyword in &call.arguments.keywords {
+                                self.visit_read(&keyword.value);
+                            }
                             return;
                         }
                         callee
@@ -2318,8 +2582,7 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
                                     .map(|keyword| &keyword.value)
                             });
                             if namespace.is_none_or(|namespace| self.is_namespace(namespace)) {
-                                self.rebinds_any = true;
-                                self.name(FixtureName::Unknown, true);
+                                self.writes_anything();
                             }
                             self.visit_arguments(&call.arguments);
                             return;
@@ -2332,15 +2595,13 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
                                     .first()
                                     .is_some_and(|target| self.may_be_module_or_class(target)) =>
                         {
-                            self.rebinds_any = true;
-                            self.name(FixtureName::Unknown, true);
+                            self.writes_anything();
                         }
                         _ => {}
                     }
                     // the namespace itself, called for, may be written through
                     if self.is_namespace(expression) {
-                        self.rebinds_any = true;
-                        self.name(FixtureName::Unknown, true);
+                        self.writes_anything();
                         return;
                     }
                     visitor::walk_expr(self, expression);
@@ -2371,7 +2632,6 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
     }
 
     let module = parsed_module(db, file.python_file(db)).load(db);
-    let mut module_objects = FxHashSet::default();
     let mut classes = FxHashSet::default();
     let mut functions = FxHashSet::default();
     let mut statements: Vec<&ast::Stmt> = module.suite().iter().collect();
@@ -2383,13 +2643,6 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
             }
             ast::Stmt::FunctionDef(function) => {
                 functions.insert(function.name.id.as_str());
-            }
-            ast::Stmt::Assign(assignment) if is_modules_subscript(db, file, &assignment.value) => {
-                for target in &assignment.targets {
-                    if let ast::Expr::Name(name) = target {
-                        module_objects.insert(name.id.as_str());
-                    }
-                }
             }
             ast::Stmt::If(node) => {
                 statements.extend(&node.body);
@@ -2425,7 +2678,9 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
         scope: global_scope(db, file),
         in_function: false,
         nested: false,
-        module_objects,
+        in_class_body: false,
+        runs_after_collection: false,
+        own_module: OwnModule::new(db, file, module.suite()),
         classes,
         functions,
         found: UnreadFixtures::default(),
@@ -2505,18 +2760,447 @@ fn key_name(key: &ast::Expr) -> FixtureName {
     }
 }
 
-/// returns whether `expression`, written in `file`, may be a subscript of `sys.modules`:
-/// `sys.modules[...]` or, after `from sys import modules`, `modules[...]`, as the names it is
-/// spelled with resolve (see [`super::nodes::may_be_module_global`])
-fn is_modules_subscript<'db>(
+/// the builtins that neither change an object they are given nor give it back, other than the default
+/// of `getattr`
+const READING_BUILTINS: [&str; 15] = [
+    "ascii",
+    "bool",
+    "callable",
+    "delattr",
+    "dir",
+    "format",
+    "getattr",
+    "hasattr",
+    "hash",
+    "id",
+    "isinstance",
+    "print",
+    "repr",
+    "str",
+    "type",
+];
+
+/// the expressions of a module that may give the module's own object:
+///
+/// ```py
+/// sys.modules[__name__]
+/// sys.modules.get(__name__)
+///
+/// import test_api  # in `test_api.py`
+/// this = test_api
+/// ```
+///
+/// only names are followed: what a function returns, a container holds or an attribute other than
+/// the module's own name is bound to is not. code that puts the object there passes it on
+///
+/// `sys.modules[name]` may be the module's own object too, and a write to it is read as one to the
+/// module (see [`Self::may_be`]). but code that passes on whichever module it is given the name of,
+/// as `pytest.importorskip` returns one, says nothing about its own (see [`Self::is`])
+struct OwnModule<'db, 'a> {
     db: &'db dyn Db,
     file: ProgramFile<'db>,
-    expression: &ast::Expr,
-) -> bool {
-    let ast::Expr::Subscript(subscript) = expression else {
-        return false;
-    };
-    super::nodes::may_be_module_global(db, file, &subscript.value, KnownModule::Sys, "modules")
+    name: Option<ModuleName>,
+    /// whether the module spells `modules`, without which it reads no `sys.modules`
+    spells_modules: bool,
+    /// the names some scope of the module binds to its own object
+    names: FxHashSet<&'a str>,
+    /// the names the module's own scope binds to some `sys.modules[...]`
+    module_names: FxHashSet<&'a str>,
+    /// the names and attributes the module reads
+    used: FxHashSet<&'a str>,
+    /// whether each of `names`, read in a function where only the module's own scope binds it, gives
+    /// the module's own object
+    global_reads: RefCell<FxHashMap<&'a str, bool>>,
+    /// the definitions known to bind the module's own object
+    definitions: RefCell<FxHashSet<Definition<'db>>>,
+}
+
+impl<'db, 'a> OwnModule<'db, 'a> {
+    fn new(db: &'db dyn Db, file: ProgramFile<'db>, suite: &'a [ast::Stmt]) -> Self {
+        /// the names a module spells and assigns
+        #[derive(Default)]
+        struct Names<'a> {
+            spells_modules: bool,
+            /// the names assigned to, each with the value it is assigned
+            assigned: Vec<(&'a str, &'a ast::Expr)>,
+            /// those assigned to in the module's own scope
+            assigned_globally: Vec<(&'a str, &'a ast::Expr)>,
+            used: FxHashSet<&'a str>,
+            nested: bool,
+            /// the names imports bind, each with the statement, `None` for `import`, and the name
+            /// imported
+            imported: Vec<(&'a str, Option<&'a ast::StmtImportFrom>, &'a str)>,
+        }
+
+        impl<'a> Names<'a> {
+            fn assigns(&mut self, target: &'a ast::ExprName, value: &'a ast::Expr) {
+                self.assigned.push((target.id.as_str(), value));
+                if !self.nested {
+                    self.assigned_globally.push((target.id.as_str(), value));
+                }
+            }
+        }
+
+        impl<'a> Visitor<'a> for Names<'a> {
+            fn visit_stmt(&mut self, statement: &'a ast::Stmt) {
+                match statement {
+                    ast::Stmt::FunctionDef(_) | ast::Stmt::ClassDef(_) => {
+                        let was_nested = std::mem::replace(&mut self.nested, true);
+                        visitor::walk_stmt(self, statement);
+                        self.nested = was_nested;
+                        return;
+                    }
+                    ast::Stmt::Assign(assignment) => {
+                        for target in &assignment.targets {
+                            if let ast::Expr::Name(target) = target {
+                                self.assigns(target, &assignment.value);
+                            }
+                        }
+                    }
+                    ast::Stmt::AnnAssign(assignment) => {
+                        if let ast::Expr::Name(target) = &*assignment.target
+                            && let Some(value) = &assignment.value
+                        {
+                            self.assigns(target, value);
+                        }
+                    }
+                    ast::Stmt::Import(ast::StmtImport { names, .. })
+                    | ast::Stmt::ImportFrom(ast::StmtImportFrom { names, .. }) => {
+                        for alias in names {
+                            let imported = alias.name.as_str();
+                            let bound = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+                            self.spells_modules |= imported == "modules";
+                            self.imported
+                                .push((bound, statement.as_import_from_stmt(), imported));
+                        }
+                    }
+                    _ => {}
+                }
+                visitor::walk_stmt(self, statement);
+            }
+
+            fn visit_expr(&mut self, expression: &'a ast::Expr) {
+                match expression {
+                    ast::Expr::Attribute(attribute) => {
+                        self.spells_modules |= attribute.attr.as_str() == "modules";
+                        self.used.insert(attribute.attr.as_str());
+                    }
+                    ast::Expr::Name(name) if name.ctx.is_load() => {
+                        self.used.insert(name.id.as_str());
+                    }
+                    ast::Expr::Named(named) => {
+                        if let ast::Expr::Name(target) = &*named.target {
+                            self.assigns(target, &named.value);
+                        }
+                    }
+                    _ => {}
+                }
+                walk_expr(self, expression);
+            }
+        }
+
+        let mut found = Names::default();
+        found.visit_body(suite);
+
+        let name = file_to_module(db, file.resolver_file(db)).map(|module| module.name(db).clone());
+        let importing_file = ImportingFile::File(file.file(db), file.resolver_environment(db));
+        let imports_itself = |from: Option<&ast::StmtImportFrom>, imported: &str| {
+            // the name of the module ends every name it is imported by
+            if name.as_ref().map(ModuleName::last_component) != imported.rsplit('.').next() {
+                return false;
+            }
+            let Some(imported) = ModuleName::new(imported) else {
+                return false;
+            };
+            let imported = match from {
+                None => imported,
+                Some(from) => {
+                    let Ok(package) = ModuleName::from_import_statement(db, importing_file, from)
+                    else {
+                        return false;
+                    };
+                    package.join(&imported)
+                }
+            };
+            resolve_module(db, importing_file, &imported)
+                .and_then(|module| module.file(db))
+                .is_some_and(|resolved| resolved == file.file(db))
+        };
+        let imported: FxHashSet<&'a str> = found
+            .imported
+            .into_iter()
+            .filter(|(_, from, imported)| imports_itself(*from, imported))
+            .map(|(bound, _, _)| bound)
+            .collect();
+        let mut own = Self {
+            db,
+            file,
+            name,
+            spells_modules: found.spells_modules,
+            names: imported,
+            module_names: FxHashSet::default(),
+            used: found.used,
+            global_reads: RefCell::default(),
+            definitions: RefCell::default(),
+        };
+        own.module_names = found
+            .assigned_globally
+            .into_iter()
+            .filter(|(_, value)| own.is_any_module(value))
+            .map(|(target, _)| target)
+            .collect();
+        // the names assigned the module's object, then those assigned one of them
+        let mut aliases: FxHashMap<&str, Vec<&'a str>> = FxHashMap::default();
+        let mut pending: Vec<&'a str> = own.names.iter().copied().collect();
+        for (target, value) in found.assigned {
+            match value {
+                ast::Expr::Name(source) => {
+                    aliases.entry(source.id.as_str()).or_default().push(target);
+                }
+                value if own.is(value) => pending.push(target),
+                _ => {}
+            }
+        }
+        while let Some(name) = pending.pop() {
+            own.names.insert(name);
+            pending.extend(aliases.remove(name).unwrap_or_default());
+        }
+        own.global_reads.take();
+        own
+    }
+
+    /// returns whether `expression` may be the module's own object: [`Self::is`], or whichever
+    /// module `sys.modules` holds under some name, or a name the module's own scope binds to one
+    fn may_be(&self, expression: &ast::Expr) -> bool {
+        self.is_any_module(expression)
+            || matches!(expression, ast::Expr::Name(name)
+                if self.module_names.contains(name.id.as_str()))
+            || self.is(expression)
+    }
+
+    /// returns whether `expression` is the module's own object, as far as the names it is spelled
+    /// with say
+    fn is(&self, expression: &ast::Expr) -> bool {
+        self.is_through(expression, &mut FxHashSet::default())
+    }
+
+    fn is_through(&self, expression: &ast::Expr, visited: &mut FxHashSet<Definition<'db>>) -> bool {
+        match expression {
+            ast::Expr::Name(name) => {
+                name.ctx.is_load()
+                    && self
+                        .names
+                        .get(name.id.as_str())
+                        .is_some_and(|spelled| self.is_read_by(name, spelled, visited))
+            }
+            ast::Expr::Named(named) => self.is_through(&named.value, visited),
+            ast::Expr::Attribute(attribute) => {
+                attribute.ctx.is_load()
+                    && self.name.as_ref().map(ModuleName::last_component)
+                        == Some(attribute.attr.as_str())
+                    && super::nodes::resolved_values(
+                        self.db,
+                        global_scope(self.db, self.file),
+                        expression,
+                        &mut FxHashSet::default(),
+                    )
+                    .iter()
+                    .any(|value| self.is_resolved_by(value))
+            }
+            _ => self
+                .module_key(expression)
+                .is_some_and(|key| self.is_own_key(key)),
+        }
+    }
+
+    /// returns whether `expression` is a module `sys.modules` holds, under whichever name
+    fn is_any_module(&self, expression: &ast::Expr) -> bool {
+        self.module_key(expression).is_some()
+    }
+
+    /// the name `expression` looks up in `sys.modules`, by a subscript or by `get`
+    fn module_key<'e>(&self, expression: &'e ast::Expr) -> Option<&'e ast::Expr> {
+        let (modules, key) = match expression {
+            ast::Expr::Subscript(subscript) => (&*subscript.value, &*subscript.slice),
+            ast::Expr::Call(call) => match &*call.func {
+                ast::Expr::Attribute(method) if method.attr.as_str() == "get" => {
+                    (&*method.value, call.arguments.args.first()?)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        self.is_modules(modules).then_some(key)
+    }
+
+    /// what the functions around the scope `name` is read in bind it to, where one of them does and
+    /// that scope does not
+    fn enclosing_bindings(&self, name: &ast::ExprName) -> Option<Vec<Definition<'db>>> {
+        let index = semantic_index(self.db, self.file);
+        let start = index.try_expression_scope_id(&ast::ExprRef::Name(name))?;
+        for (scope_id, scope) in index.visible_ancestor_scopes(start) {
+            if scope_id.is_global() {
+                return None;
+            }
+            let scope_id_in_file = scope_id.to_scope_id(self.db, self.file);
+            let table = place_table(self.db, scope_id_in_file);
+            let Some(symbol) = table.symbol_id(name.id.as_str()) else {
+                continue;
+            };
+            let declared = table.symbol(symbol);
+            if declared.is_global() {
+                return None;
+            }
+            if declared.is_nonlocal() || !declared.is_bound() {
+                continue;
+            }
+            if scope_id == start {
+                return None;
+            }
+            if scope.kind().is_function_like() {
+                return Some(
+                    use_def_map(self.db, scope_id_in_file)
+                        .reachable_symbol_bindings(symbol)
+                        .filter_map(|binding| binding.binding.definition())
+                        .collect(),
+                );
+            }
+        }
+        None
+    }
+
+    /// returns whether the scope `name` is read in binds it, as a function that declares it `global`
+    /// may too
+    fn is_bound_where_read(&self, name: &ast::ExprName) -> bool {
+        semantic_index(self.db, self.file)
+            .try_expression_scope_id(&ast::ExprRef::Name(name))
+            .is_none_or(|scope| {
+                place_table(self.db, scope.to_scope_id(self.db, self.file))
+                    .symbol_by_name(name.id.as_str())
+                    .is_some_and(Symbol::is_bound)
+            })
+    }
+
+    /// returns whether `name`, spelled as one of `names`, gives the module's own object
+    fn is_read_by(
+        &self,
+        name: &ast::ExprName,
+        spelled: &'a str,
+        visited: &mut FxHashSet<Definition<'db>>,
+    ) -> bool {
+        let is_outermost = visited.is_empty();
+        let mut binds_any = |definitions: Vec<Definition<'db>>| {
+            // a binding that is not resolved may be any
+            definitions.is_empty()
+                || definitions
+                    .into_iter()
+                    .any(|definition| self.is_bound_by(definition, visited))
+        };
+        if let Some(definitions) = self.enclosing_bindings(name) {
+            return binds_any(definitions);
+        }
+        let is_cached = is_outermost && !self.is_bound_where_read(name);
+        if is_cached && let Some(known) = self.global_reads.borrow().get(spelled) {
+            return *known;
+        }
+        let gives_module = binds_any(super::marks::statically_reaching_definitions(
+            self.db,
+            global_scope(self.db, self.file),
+            name,
+        ));
+        if is_cached {
+            self.global_reads.borrow_mut().insert(spelled, gives_module);
+        }
+        gives_module
+    }
+
+    fn is_bound_by(
+        &self,
+        definition: Definition<'db>,
+        visited: &mut FxHashSet<Definition<'db>>,
+    ) -> bool {
+        if self.definitions.borrow().contains(&definition) {
+            return true;
+        }
+        if !visited.insert(definition) {
+            return false;
+        }
+        let module = parsed_module(self.db, definition.python_file(self.db)).load(self.db);
+        let binds_module = match definition.kind(self.db) {
+            DefinitionKind::Assignment(assignment) => {
+                assignment.unpack().is_none() && self.is_through(assignment.value(&module), visited)
+            }
+            DefinitionKind::AnnotatedAssignment(assignment) => assignment
+                .value(&module)
+                .is_some_and(|value| self.is_through(value, visited)),
+            DefinitionKind::NamedExpression(named) => {
+                self.is_through(&named.node(&module).value, visited)
+            }
+            DefinitionKind::Import(_) | DefinitionKind::ImportFrom(_) => {
+                super::nodes::definition_values(self.db, definition, &mut FxHashSet::default())
+                    .iter()
+                    .any(|value| self.is_resolved_by(value))
+            }
+            // a function writes the name with `global`: one of its writes is what put the name
+            // among `names`
+            DefinitionKind::NestedBindings(_) => true,
+            // a loop brings around what its body binds
+            DefinitionKind::LoopHeader(_) => {
+                let scope = definition.scope(self.db);
+                definition.place(self.db).as_symbol().is_some_and(|symbol| {
+                    use_def_map(self.db, scope)
+                        .reachable_symbol_bindings(symbol)
+                        .filter_map(|binding| binding.binding.definition())
+                        .any(|definition| self.is_bound_by(definition, visited))
+                })
+            }
+            _ => false,
+        };
+        if binds_module {
+            self.definitions.borrow_mut().insert(definition);
+        }
+        binds_module
+    }
+
+    /// returns whether `value` is the module
+    fn is_resolved_by(&self, value: &super::nodes::Resolved<'db>) -> bool {
+        let super::nodes::Resolved::Module(name, importing) = value else {
+            return false;
+        };
+        let importing = ImportingFile::File(
+            importing.file(self.db),
+            importing.resolver_environment(self.db),
+        );
+        resolve_module(self.db, importing, name)
+            .and_then(|module| module.file(self.db))
+            .is_some_and(|file| file == self.file.file(self.db))
+    }
+
+    /// returns whether `expression` may be `sys.modules`, or `modules` after
+    /// `from sys import modules`, as the names it is spelled with resolve (see
+    /// [`super::nodes::may_be_module_global`])
+    fn is_modules(&self, expression: &ast::Expr) -> bool {
+        self.spells_modules
+            && super::nodes::may_be_module_global(
+                self.db,
+                self.file,
+                expression,
+                KnownModule::Sys,
+                "modules",
+            )
+    }
+
+    /// returns whether `key` spells the name of the module: `__name__`, or the name itself
+    fn is_own_key(&self, key: &ast::Expr) -> bool {
+        match key {
+            ast::Expr::StringLiteral(key) => self
+                .name
+                .as_ref()
+                .is_some_and(|name| key.value.to_str() == name.as_str()),
+            ast::Expr::Name(key) => key.id.as_str() == "__name__",
+            _ => false,
+        }
+    }
 }
 
 /// finds the bindings of `scope` that may hold a fixture the model does not read

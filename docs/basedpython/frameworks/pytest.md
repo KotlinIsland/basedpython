@@ -306,6 +306,7 @@ declared on a branch for a later version is not reported
 - a decorator that is not a mark
 - a `pytest_generate_tests` or `pytest_pyfunc_call` hook
 - a fixture that is registered in a loop or through `globals()`
+- a module that passes itself to other code, as `register(sys.modules[__name__])` does, which may set any fixture on it
 - a fixture that two installed plugins provide
 
 annotate the parameter with the type every source passes, or with `Any`

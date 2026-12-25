@@ -5491,12 +5491,13 @@ fn module_attribute<'db>(
     } else {
         resolved
     };
-    let Some(file) = resolved.file(db) else {
-        return Vec::new();
-    };
-    let file = ProgramFile::new(db, file, importing.program(db));
-    if let Some(resolution) =
-        crate::place::definitions::definitions_for_module_global(db, file, name)
+    // a namespace package has no file, so it holds nothing but its submodules
+    if let Some(file) = resolved.file(db)
+        && let Some(resolution) = crate::place::definitions::definitions_for_module_global(
+            db,
+            ProgramFile::new(db, file, importing.program(db)),
+            name,
+        )
         && !resolution.definitions().is_empty()
     {
         return resolution
