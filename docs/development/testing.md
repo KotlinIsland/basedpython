@@ -20,6 +20,12 @@ a check that passes is remembered for the exact tree it ran on, so running the s
 failure, a crash or a reboot repeats only what has not passed. a commit that changes any file starts
 over. the checkout has to be clean, and a check that leaves it otherwise fails
 
+runs in several worktrees of one repository take turns. the quick checks start right away, and then
+one run at a time goes through its slow checks while the others wait, in the order they got that far.
+a run that is waiting prints the checkout and the process of each run ahead of it. one that ends or
+is killed gives up its place, and one that is suspended keeps it. a separate clone has a queue of its
+own
+
 a test that fails in the suite is run again by itself:
 
 - **known to fail here**: it fails, and `scripts/known_test_failures.toml` says why. one that is

@@ -8,9 +8,13 @@ a pass is recorded against the git tree it ran on, in the repository's git direc
 second run on the same tree picks up where the first stopped, however it stopped, and any
 change to the tree starts over. the tree has to be clean, and each check has to leave it so
 
-the light checks run together, then the heavy ones one after another. a test that fails is
-run again alone and falls in one of three groups: known to fail here, listed with a reason
-in `known_test_failures.toml`; passes alone; or fails alone, the only one that fails the run
+the light checks run together, then the heavy ones one after another. runs in other worktrees
+of the repository take turns: one goes through all its heavy checks while the others wait, in
+the order they got that far. a run that ends, however it ends, gives up its place
+
+a test that fails is run again alone and falls in one of three groups: known to fail here,
+listed with a reason in `known_test_failures.toml`; passes alone; or fails alone, the only
+one that fails the run
 
 `--clean` deletes the build output of this checkout and does nothing else
 """
@@ -23,19 +27,24 @@ in `known_test_failures.toml`; passes alone; or fails alone, the only one that f
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 ROOT = Path(__file__).resolve().parent.parent
 KNOWN_FAILURES = ROOT / "scripts/known_test_failures.toml"
@@ -63,6 +72,15 @@ print(*[name for name in sys.argv[1:] if importlib.util.find_spec(name) is None]
 
 # past this many the build is broken rather than the machine busy
 MOST_RUN_ALONE = 40
+
+# what a run is told to end with
+ENDINGS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+# seconds between two looks at whether the runs ahead in the queue are done
+LOOK_AGAIN = 10.0
+
+# seconds a check has to stop what it started once it is told to end
+GRACE = 30.0
 
 
 class Refused(Exception):
@@ -109,21 +127,69 @@ def disturbed(root: Path, tree: str) -> list[str]:
     return problems
 
 
-def execute(root: Path, check: Check, log: Path) -> int:
-    with log.open("wb") as out:
-        return subprocess.run(
-            check.command,
-            cwd=root,
-            env=os.environ | {"CARGO_TERM_COLOR": "never"} | check.environment,
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=subprocess.STDOUT,
-        ).returncode
+@contextmanager
+def signals_held() -> Generator[None]:
+    """Put off a signal to end until the block is done."""
+    if threading.current_thread() is not threading.main_thread():
+        # python handles signals in the main thread alone, so none interrupts this one
+        yield
+        return
+    held: list[int] = []
+    handlers = {number: signal.getsignal(number) for number in ENDINGS}
+    handlers = {number: h for number, h in handlers.items() if callable(h)}
+    for number in handlers:
+        _ = signal.signal(number, lambda told, _: held.append(told))
+    try:
+        yield
+    finally:
+        for number, handler in handlers.items():
+            _ = signal.signal(number, handler)
+    for number in held:
+        signal.raise_signal(number)
+
+
+def execute(
+    root: Path, command: Sequence[str], environment: dict[str, str], out: BinaryIO
+) -> int:
+    """Run a command to its end, and end it where this run is told to end before that."""
+    process: subprocess.Popen[bytes] | None = None
+    try:
+        # a signal between the start of the process and the assignment would lose track of it
+        with signals_held():
+            process = subprocess.Popen(
+                command,
+                cwd=root,
+                env=os.environ | {"CARGO_TERM_COLOR": "never"} | environment,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+            )
+        return process.wait()
+    except BaseException:
+        if process is not None:
+            end(process)
+        raise
+
+
+def end(process: subprocess.Popen[bytes]):
+    """Ask before killing, as nextest ends the tests it is running only when asked."""
+    process.terminate()
+    try:
+        with suppress(subprocess.TimeoutExpired):
+            _ = process.wait(GRACE)
+    finally:
+        process.kill()
+        _ = process.wait()
+
+
+def record_of(state: Path, check: Check) -> Path:
+    """The file that says a tree passed the check, where it did."""
+    return state / f"{check.name}.json"
 
 
 def perform(root: Path, tree: str, state: Path, check: Check) -> bool:
     """Run one check unless this tree has passed it, and print how it went."""
-    record = state / f"{check.name}.json"
+    record = record_of(state, check)
     log = state / f"{check.name}.log"
     if record.is_file():
         earlier = json.loads(record.read_text(encoding="utf-8"))
@@ -134,7 +200,8 @@ def perform(root: Path, tree: str, state: Path, check: Check) -> bool:
         # what an earlier run failed on is still worth reading after this one
         _ = log.replace(state / f"{check.name}.previous.log")
     started = time.monotonic()
-    code = execute(root, check, log)
+    with log.open("wb") as out:
+        code = execute(root, check.command, check.environment, out)
     verdict = check.judge(code, log.read_text(errors="backslashreplace"))
     if problems := disturbed(root, tree):
         said = [*verdict.said, "the checkout changed while it ran:", *problems]
@@ -144,8 +211,7 @@ def perform(root: Path, tree: str, state: Path, check: Check) -> bool:
         unfinished = record.with_suffix(".unfinished")
         _ = unfinished.write_text(json.dumps({"said": verdict.said}))
         _ = unfinished.replace(record)
-    minutes, seconds = divmod(round(time.monotonic() - started), 60)
-    took = f"{minutes}m{seconds:02}s"
+    took = since(started)
     if verdict.passed:
         report("ok", check.name, took, verdict.said)
     else:
@@ -157,11 +223,94 @@ def report(outcome: str, name: str, detail: str, said: list[str]):
     print(f"{outcome:<8}{name}  ({detail})", *said, sep="\n          ", flush=True)
 
 
+def since(started: float) -> str:
+    minutes, seconds = divmod(round(time.monotonic() - started), 60)
+    return f"{minutes}m{seconds:02}s"
+
+
+# ── taking turns ────────────────────────────────────────────────────────────────────
+#
+# a run in the queue holds a lock on a numbered file, its ticket, and has its turn once no
+# lower ticket is locked. the system drops the lock of a process however it ends, so a ticket
+# nobody has locked is one a dead run left behind
+#
+# a run that is told to end stops its check first. one that is killed outright cannot, and the
+# next run starts beside whatever that check still has running. a check is not given the lock
+# to hold for itself, because a process it left behind would then block the queue for good
+#
+# the directory of the queue has to stay while any run is using it: runs that no longer share
+# it no longer take turns
+
+
+@contextmanager
+def changing(queue: Path) -> Generator[None]:
+    """Keep every other run from reading or changing the queue."""
+    with (queue / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def tickets(queue: Path) -> list[int]:
+    return sorted(int(path.name) for path in queue.iterdir() if path.name.isdecimal())
+
+
+def ahead_of(queue: Path, number: int) -> list[str]:
+    """The runs with a lower ticket, whose tickets are deleted where the run is dead."""
+    ahead: list[str] = []
+    with changing(queue):
+        for earlier in tickets(queue):
+            if earlier >= number:
+                break
+            path = queue / str(earlier)
+            with path.open(encoding="utf-8") as ticket:
+                try:
+                    fcntl.flock(ticket, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    ahead.append(ticket.read())
+                else:
+                    path.unlink()
+    return ahead
+
+
+@contextmanager
+def turn(queue: Path, root: Path, worth_waiting: Callable[[], bool]) -> Generator[None]:
+    """Wait for the runs that joined the queue earlier, then hold the turn.
+
+    a run that is no longer worth waiting for goes on without a turn"""
+    queue.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    with changing(queue):
+        number = max(tickets(queue), default=0) + 1
+        path = queue / str(number)
+        ticket = path.open("w", encoding="utf-8")
+        fcntl.flock(ticket, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _ = ticket.write(f"{root}, process {os.getpid()}")
+        ticket.flush()
+    with ticket:
+        try:
+            said: list[str] = []
+            while ahead := ahead_of(queue, number):
+                if ahead != said:
+                    report("waiting", "heavy checks", f"{len(ahead)} ahead", ahead)
+                    said = ahead
+                time.sleep(LOOK_AGAIN)
+                if not worth_waiting():
+                    break
+            else:
+                if said:
+                    report("started", "heavy checks", f"waited {since(started)}", [])
+            yield
+        finally:
+            with changing(queue):
+                path.unlink(missing_ok=True)
+
+
 def land(root: Path, state: Path, checks: Sequence[Check]) -> list[str]:
     """Run the checks, and return the names of those the tree has not passed."""
     tree = git(root, "rev-parse", TREE)
     if problems := disturbed(root, tree):
         raise Refused("\n  ".join(["the checkout is not clean:", *problems]))
+    queue = state / "queue"
     state = state / tree
     state.mkdir(parents=True, exist_ok=True)
     waiting = [check.name for check in checks]
@@ -172,11 +321,24 @@ def land(root: Path, state: Path, checks: Sequence[Check]) -> list[str]:
         for done in as_completed(running):
             if done.result():
                 waiting.remove(running[done])
-    for check in checks:
-        if check.heavy:
-            # whatever ran next would be recorded against a tree it did not run on
-            if disturbed(root, tree):
-                raise Refused("the checkout changed, so the checks left were not run")
+    heavy = [check for check in checks if check.heavy]
+
+    def left() -> bool:
+        return any(not record_of(state, check).is_file() for check in heavy)
+
+    def refuse_changes():
+        # whatever ran next would be recorded against a tree it did not run on
+        if disturbed(root, tree):
+            raise Refused("the checkout changed, so the checks left were not run")
+
+    def worth_waiting() -> bool:
+        refuse_changes()
+        # a run ahead can be of the same tree, and pass what this one waits to run
+        return left()
+
+    with turn(queue, root, worth_waiting) if left() else nullcontext():
+        for check in heavy:
+            refuse_changes()
             if perform(root, tree, state, check):
                 waiting.remove(check.name)
     return waiting
@@ -315,16 +477,11 @@ def tests(
     }
 
     def passes_alone(test: Test) -> bool:
-        again = subprocess.run(
-            nextest(exactly(test)),
-            cwd=ROOT,
-            env=os.environ | environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        said = again.stdout.decode(errors="replace")
-        run = TestRun.read(again.returncode, said)
+        output = scratch / f"{name}.alone.log"
+        with output.open("wb") as out:
+            code = execute(ROOT, nextest(exactly(test)), environment, out)
+        said = output.read_text(errors="replace")
+        run = TestRun.read(code, said)
         passed = isinstance(run, TestRun) and run.passed == {test}
         if not passed:
             with (state / git(ROOT, "rev-parse", TREE) / f"{name}.alone.log").open(
@@ -476,8 +633,17 @@ def leave_environment():
         os.environ["PATH"] = os.pathsep.join(e for e in entries if e != inside)
 
 
+def end_when_told():
+    """Unwind when told to end, as ctrl-c does, so that the running check is ended too."""
+    for told in ENDINGS:
+        # python ends on ctrl-c by itself, and `nohup` has a run ignore the signal of its terminal closing
+        if signal.getsignal(told) is signal.SIG_DFL:
+            _ = signal.signal(told, lambda number, _: sys.exit(128 + number))
+
+
 def main() -> int:
     leave_environment()
+    end_when_told()
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,

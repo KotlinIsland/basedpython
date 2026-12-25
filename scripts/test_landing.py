@@ -41,9 +41,15 @@ run with::
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 from landing import (
@@ -56,6 +62,7 @@ from landing import (
     Verdict,
     clean,
     exactly,
+    execute,
     from_ci,
     git,
     judge_tests,
@@ -66,10 +73,13 @@ from landing import (
 
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
-    root = tmp_path / "checkout"
+    return checkout(tmp_path / "checkout")
+
+
+def checkout(root: Path) -> Path:
     (root / "crates").mkdir(parents=True)
     _ = git(root, "init", "-q")
-    commit(root, "one")
+    commit(root, root.name)
     return root
 
 
@@ -197,6 +207,221 @@ FLAKY = ("ty::by_e2e", "a_busy_machine_loses_this")
 REAL = ("by_ir", "tests::a_real one")
 LISTED = ("ty::by_e2e", "fails_here")
 KNOWN = {LISTED: "its reason"}
+
+
+PATIENCE = 120
+"""Seconds before a wait that a busy machine explains is a failure."""
+
+
+def until(happened: Callable[[], bool], what: str):
+    end = time.monotonic() + PATIENCE
+    while not happened():
+        assert time.monotonic() < end, f"never happened: {what}"
+        time.sleep(0.01)
+
+
+@dataclass(frozen=True)
+class Beside:
+    """A landing in a process of its own."""
+
+    process: subprocess.Popen[bytes]
+    log: Path
+
+    def said(self) -> str:
+        return self.log.read_text()
+
+    def says(self, text: str):
+        until(lambda: text in self.said(), f"{text!r} in {self.said()!r}")
+
+    def ends(self) -> int:
+        return self.process.wait(PATIENCE)
+
+
+type Start = Callable[..., Beside]
+
+
+@pytest.fixture
+def start(tmp_path: Path) -> Iterator[Start]:
+    """Start landings that share a state directory, and leave none of them running."""
+    started: list[Beside] = []
+
+    def start(root: Path, *heavy: str, light: str | None = None) -> Beside:
+        script = f"""
+import signal, sys
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from pathlib import Path
+import landing
+landing.LOOK_AGAIN = 0.05
+# a shell has what it starts in the background ignore ctrl-c, and `nohup` the other
+signal.signal(signal.SIGINT, signal.default_int_handler)
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+landing.end_when_told()
+light, heavy = {light!r}, {heavy!r}
+checks = [landing.Check(f"h{{n}}", [sys.executable, "-c", c], True) for n, c in enumerate(heavy)]
+if light is not None:
+    checks.append(landing.Check("l", [sys.executable, "-c", light]))
+sys.exit(bool(landing.land(Path({str(root)!r}), Path({str(tmp_path / "state")!r}), checks)))
+"""
+        log = tmp_path / f"{len(started)}.log"
+        with log.open("wb") as out:
+            process = subprocess.Popen(
+                [sys.executable, "-c", script], stdout=out, stderr=subprocess.STDOUT
+            )
+        started.append(Beside(process, log))
+        return started[-1]
+
+    yield start
+    for landing in started:
+        landing.process.kill()
+        _ = landing.process.wait()
+
+
+@pytest.fixture
+def held(tmp_path: Path) -> Iterator[Path]:
+    """The file that releases the checks made by `holding`, which this does at the end."""
+    release = tmp_path / "release"
+    yield release
+    release.touch()
+
+
+def holding(started: Path, release: Path) -> str:
+    """The code of a check that writes its process id, and runs until it is released."""
+    return f"""
+import os, time
+from pathlib import Path
+Path({str(started)!r}).write_text(str(os.getpid()))
+end = time.monotonic() + {PATIENCE}
+while not Path({str(release)!r}).exists() and time.monotonic() < end: time.sleep(0.01)
+"""
+
+
+def writing(runs: Path, text: str) -> str:
+    return f"open({str(runs)!r}, 'a').write({text!r})"
+
+
+def test_landings_take_turns_in_the_order_they_came(
+    tmp_path: Path, start: Start, held: Path
+):
+    runs = tmp_path / "runs"
+    a, b, c = (
+        checkout(tmp_path / "a"),
+        checkout(tmp_path / "b"),
+        checkout(tmp_path / "c"),
+    )
+    first = start(a, holding(tmp_path / "started", held), writing(runs, "a"))
+    until((tmp_path / "started").exists, "the first check started")
+    second = start(b, writing(runs, "b"), writing(runs, "b"))
+    second.says(f"(1 ahead)\n          {a}, process {first.process.pid}")
+    third = start(c, writing(runs, "c"), light=writing(tmp_path / "light", "c"))
+    third.says("(2 ahead)")
+    # the light check of a run that waits has run, and nothing heavy has
+    assert (tmp_path / "light").read_text() == "c"
+    assert not runs.exists()
+    held.touch()
+    assert [first.ends(), second.ends(), third.ends()] == [0, 0, 0]
+    # each keeps its turn through all its heavy checks
+    assert runs.read_text() == "abbc"
+    assert "waiting" not in first.said()
+    assert [path.name for path in (tmp_path / "state/queue").iterdir()] == ["lock"]
+
+
+def test_a_landing_that_is_killed_gives_up_its_turn(
+    tmp_path: Path, start: Start, held: Path
+):
+    runs = tmp_path / "runs"
+    a, b = checkout(tmp_path / "a"), checkout(tmp_path / "b")
+    first = start(a, holding(tmp_path / "started", held))
+    until((tmp_path / "started").exists, "the first check started")
+    second = start(b, writing(runs, "b"))
+    second.says("(1 ahead)")
+    first.process.kill()
+    assert second.ends() == 0
+    assert runs.read_text() == "b"
+
+
+@pytest.mark.parametrize("told", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+def test_a_landing_that_is_told_to_end_ends_its_check(
+    tmp_path: Path, start: Start, held: Path, told: signal.Signals
+):
+    started = tmp_path / "started"
+    landing = start(checkout(tmp_path / "a"), holding(started, held))
+    until(lambda: started.exists() and started.read_text() != "", "the check started")
+    landing.process.send_signal(told)
+    assert landing.ends() != 0
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(started.read_text()), 0)
+    assert [path.name for path in (tmp_path / "state/queue").iterdir()] == ["lock"]
+
+
+def test_a_check_is_ended_by_a_signal_that_comes_as_it_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    made: list[subprocess.Popen[bytes]] = []
+
+    class Interrupted(subprocess.Popen[bytes]):
+        def __init__(self, *args: Any, **kwargs: Any):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(subprocess, "Popen", Interrupted)
+    sleep = f"import time; time.sleep({PATIENCE})"
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with (tmp_path / "log").open("wb") as out, pytest.raises(KeyboardInterrupt):
+            _ = execute(tmp_path, [sys.executable, "-c", sleep], {}, out)
+    finally:
+        _ = signal.signal(signal.SIGINT, before)
+        ended = [process.poll() for process in made]
+        for process in made:
+            process.kill()
+    assert ended == [-signal.SIGTERM]
+
+
+def test_a_landing_with_nothing_heavy_left_does_not_wait(
+    tmp_path: Path, start: Start, held: Path
+):
+    runs = tmp_path / "runs"
+    a, b = checkout(tmp_path / "a"), checkout(tmp_path / "b")
+    assert start(b, writing(runs, "h")).ends() == 0
+    first = start(a, holding(tmp_path / "started", held))
+    until((tmp_path / "started").exists, "the first check started")
+    assert start(b, writing(runs, "h"), light=writing(runs, "l")).ends() == 0
+    assert runs.read_text() == "hl"
+    assert first.process.poll() is None
+
+
+def test_a_landing_stops_waiting_once_its_tree_has_passed(
+    tmp_path: Path, start: Start, held: Path
+):
+    runs = tmp_path / "runs"
+    a, b = checkout(tmp_path / "a"), checkout(tmp_path / "b")
+    first = start(a, holding(tmp_path / "started", held))
+    until((tmp_path / "started").exists, "the first check started")
+    second = start(b, writing(runs, "b"))
+    second.says("(1 ahead)")
+    # another run of the same tree passed the check meanwhile
+    _ = (
+        tmp_path / "state" / git(b, "rev-parse", "HEAD^{tree}") / "h0.json"
+    ).write_text('{"said": []}')
+    assert second.ends() == 0
+    assert "skipped h0" in second.said()
+    assert not runs.exists()
+    assert first.process.poll() is None
+
+
+def test_a_checkout_that_changes_while_it_waits_is_refused(
+    tmp_path: Path, start: Start, held: Path
+):
+    a, b = checkout(tmp_path / "a"), checkout(tmp_path / "b")
+    first = start(a, holding(tmp_path / "started", held))
+    until((tmp_path / "started").exists, "the first check started")
+    second = start(b, "")
+    second.says("(1 ahead)")
+    _ = (b / "crates/file").write_text("changed")
+    assert second.ends() != 0
+    assert "the checkout changed" in second.said()
+    assert first.process.poll() is None
 
 
 def nextest_log(*failed: Test, passed: tuple[Test, ...] = ()) -> str:
