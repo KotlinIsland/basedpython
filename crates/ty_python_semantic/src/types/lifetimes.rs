@@ -203,7 +203,7 @@ pub(super) fn check_local_lifetimes<'db, 'ast>(
     let params: FxHashSet<&'ast str> = function
         .parameters
         .iter()
-        .map(|param| param.as_parameter().name.as_str())
+        .map(|param| param.name().as_str())
         .collect();
 
     // names rebound to an outer scope by a `global` / `nonlocal` declaration
@@ -293,12 +293,12 @@ impl<'ast> StatementVisitor<'ast> for EscapeChecker<'_, '_, 'ast> {
             }
             Stmt::Assign(assign) => {
                 for target in &assign.targets {
-                    self.check_store(target, &assign.value);
+                    self.check_assignment(target, &assign.value);
                 }
             }
             Stmt::AnnAssign(ann) => {
                 if let Some(value) = ann.value.as_deref() {
-                    self.check_store(&ann.target, value);
+                    self.check_assignment(&ann.target, value);
                 }
             }
             // `self.items += [fn]` mutates a parameter-rooted container in place,
@@ -318,6 +318,18 @@ impl<'ast> EscapeChecker<'_, '_, 'ast> {
     /// assumed to escape, since the callee may not retain it.
     fn surface_local(&self, value: &'ast Expr) -> Option<&'ast ExprName> {
         surface_local(value, self.locals)
+    }
+
+    /// Flags an assignment that stores a `local` where it outlives the call.
+    ///
+    /// `kwargs["a"] = fn` does not when `kwargs` is a `**local` parameter: its dict
+    /// is made for the call, and keeping the dict is itself reported. An augmented
+    /// assignment is not the same, since `kwargs["a"] += [fn]` can change the list
+    /// that the caller passed.
+    fn check_assignment(&mut self, target: &'ast Expr, value: &'ast Expr) {
+        if collected_argument(target, self.locals).is_none() {
+            self.check_store(target, value);
+        }
     }
 
     /// Flags an assignment whose target outlives the call — a store into a
@@ -381,6 +393,22 @@ fn root_name(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// If `expr` is an item of a borrowed variadic (`args[0]`), which is one of the
+/// arguments it collected, returns the variadic's name.
+fn collected_argument<'ast>(
+    expr: &'ast Expr,
+    locals: &FxHashMap<&str, BorrowDeclaration>,
+) -> Option<&'ast ExprName> {
+    expr.as_subscript_expr()?
+        .value
+        .as_name_expr()
+        .filter(|name| {
+            locals
+                .get(name.id.as_str())
+                .is_some_and(|declaration| declaration.variadic)
+        })
+}
+
 /// If `value` hands a `local` binding straight to its consumer — the bare name,
 /// an argument a variadic collected (`args[0]`), or either held directly in a
 /// container literal — returns its name. Shallow on purpose: a value routed
@@ -391,11 +419,7 @@ fn surface_local<'ast>(
 ) -> Option<&'ast ExprName> {
     match value {
         Expr::Name(name) if locals.contains_key(name.id.as_str()) => Some(name),
-        Expr::Subscript(subscript) => subscript.value.as_name_expr().filter(|name| {
-            locals
-                .get(name.id.as_str())
-                .is_some_and(|declaration| declaration.variadic)
-        }),
+        Expr::Subscript(_) => collected_argument(value, locals),
         Expr::List(list) => list.elts.iter().find_map(|e| surface_local(e, locals)),
         Expr::Tuple(tuple) => tuple.elts.iter().find_map(|e| surface_local(e, locals)),
         Expr::Set(set) => set.elts.iter().find_map(|e| surface_local(e, locals)),

@@ -155,5 +155,7 @@ for i in range(3):
 - a `local` value that is returned through another variable, as in `y = fn` and `return y`
 - a `local` value that is passed to a function whose type is not known
 - an argument of a `*local` or `**local` parameter that is kept through a loop variable, as in
-    `for fn in fns` and `handlers.append(fn)`, or passed on by unpacking, as in `schedule(**fns)`
-- how often the callbacks of a `*once` or `**once` parameter are called
+    `for fn in fns` and `handlers.append(fn)`, through a copy, as in `return list(fns)`, or passed
+    on by unpacking a `**kwargs`, as in `schedule(**fns)`
+- how often each callback of a `*once` or `**once` parameter is called. only a parameter that is
+    never used is reported

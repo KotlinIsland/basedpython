@@ -89,6 +89,32 @@ def pass_one(*local cbs: () -> None, **once named: () -> None):
     cbs[0]()  # ok
 ```
 
+The dict of a `**local` parameter is made for the call and cannot be kept, so an argument put in it
+does not outlive the call. An argument it holds comes from the caller, so one stored on that does.
+
+```by
+class Holder:
+    var cb: object = None
+
+def rearrange(local fn: () -> None, **local cbs: () -> None):
+    cbs["after"] = cbs["before"]  # ok
+    cbs["last"] = fn  # ok
+
+def store(local fn: () -> None, **local holders: Holder):
+    holders["a"].cb = fn  # error: [escaping-local]
+
+def extend(local fn: () -> None, **local lists: list[object]):
+    lists["a"] += [fn]  # error: [escaping-local]
+```
+
+The dict of any other `**kwargs` can be kept, so a `local` value cannot be put in it.
+
+```by
+def options(local fn: () -> None, **kwargs: object) -> object:
+    kwargs["cb"] = fn  # error: [escaping-local]
+    return kwargs
+```
+
 An item of any other `local` parameter is not itself borrowed.
 
 ```by
