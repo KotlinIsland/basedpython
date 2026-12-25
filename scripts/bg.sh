@@ -20,14 +20,16 @@
 #   scripts/bg.sh wait  <name> [seconds]      wait up to N (default 540), then
 #                                             report `running` and return 0 so
 #                                             the caller can simply call again
-#   scripts/bg.sh status <name>               done/running/missing, no waiting
+#   scripts/bg.sh status <name>               how it is or how it ended, no waiting
 #   scripts/bg.sh log   <name> [lines]        tail the output
 #   scripts/bg.sh stop  <name>                end it, and everything it started
 #
 # `wait` distinguishes the two outcomes a bare sleep loop cannot: `done rc=N`
 # means the job really finished and N is its exit status; `running` means it is
-# still going and nothing is wrong. a job that dies still writes its marker, so
-# a crash is never mistaken for slowness
+# still going and nothing is wrong. a command that crashes, or that a signal
+# ends, still leaves its exit status, and a job whose wrapper was killed with it is
+# reported as `died`, so neither is mistaken for slowness. `unknown` means the job may be running, and
+# that `ps` could not say so: `stop` signals nothing then, and `wait` goes on waiting
 #
 # `stop` exists because there was no way to end a job, so it was done by hand
 # with `pkill -f <the rung's name>`. that kills the *script* the wrapper is
@@ -63,6 +65,42 @@ dir() {
   printf '%s\n' "${TMPDIR:-/tmp}/by-bg$root"
 }
 
+# what is at a job's pid, given the token that is next to it in its pid file: the `job`,
+# `another` process, `gone` or `unknown`
+#
+# a pid alone does not say, because the system gives it to another process once the job
+# is gone, and signalling that one can end one of the user's own apps. so each job has a
+# token of its own as the `$0` of its wrapper, which `ps` shows for as long as it runs. the
+# token is ascii because `ps` rewrites other characters, in some locales and not in others
+#
+# `unknown` is for a pid file with no token to look for, and for a `ps` that shows nothing,
+# not even this shell: the job may well be running
+process_of() {
+  local pid="$1" token="$2"
+  ps -ww -o pid= -o stat= -o command= -p "$$,$pid" 2>/dev/null |
+    LC_ALL=C awk -v pid="$pid" -v token="$token" '
+      $1 != pid { next }
+      # a zombie has ended, and waits for its parent to notice
+      $2 ~ /^Z/ { at = "gone"; next }
+      { at = (token == "" ? "unknown" : index($0, token) ? "job" : "another") }
+      END { print (at != "" ? at : NR && pid != "" ? "gone" : "unknown") }
+    '
+}
+
+# how many processes of a job's group are left, or nothing where `ps` shows none at all
+left_of() {
+  ps -A -o pgid= -o stat= 2>/dev/null |
+    awk -v group="$1" '$1 == group && $2 !~ /^Z/ { left++ } END { if (NR) print left + 0 }'
+}
+
+# wait for a group to end, for a number of seconds at most
+wait_for_group() {
+  local end=$((SECONDS + $2))
+  while [ "$(left_of "$1")" != 0 ] && [ "$SECONDS" -lt "$end" ]; do
+    sleep 0.5
+  done
+}
+
 start() {
   local name="$1"; shift
   local d; d=$(dir); mkdir -p "$d"
@@ -70,16 +108,29 @@ start() {
   # clearing the markers under a live job orphans it, and the log it goes on
   # writing then belongs to a job nobody is waiting for
   local state; state=$(status "$name")
-  if [ "$state" = running ]; then
-    printf '%s is already running — pick another name or wait for it\n' "$name" >&2
-    return 1
-  fi
-  rm -f "$d/$name.done" "$d/$name.log" "$d/$name.pid" "$d/$name.stopped"
+  case "$state" in
+    running)
+      printf '%s is already running — pick another name or wait for it\n' "$name" >&2
+      return 1
+      ;;
+    unknown*)
+      printf '%s may still be running (%s) — pick another name, or delete %s and %s if it is not\n' \
+        "$name" "$state" "$d/$name.pid" "$d/$name.log" >&2
+      return 1
+      ;;
+  esac
+  local token; token="by-bg-$$-$(date +%s)-$RANDOM"
+  rm -f "$d/$name.done" "$d/$name.log" "$d/$name.pid" "$d/$name.stopped" || return 1
   # the marker is written by the same shell that runs the command, after it
-  # exits, so it cannot be missed and it carries the real status
+  # exits, so it cannot be missed and it carries the real status. so is the pid file,
+  # before the command starts: by then this shell shows its token, so a job with a pid
+  # file can be recognised, and where the file cannot be written nothing is run. the
+  # command has a subshell of its own, which is all that an `exec` or `exit` in it ends.
+  # and the `TERM` that `stop` sends does not end this shell before the command, so there
+  # is a job to recognise for as long as the command runs
   #
-  # the single quotes are the point: `$@`, `$?` and `$0` are for the *inner* shell to
-  # expand once it has run the command, not for this one to expand now
+  # the single quotes are the point: everything in them is for the *inner* shell to
+  # expand, not for this one to expand now
   #
   # `set -m` is what makes the job stoppable: with job control on, the background
   # job leads a process group of its own whose id is its pid, so one signal to the
@@ -88,131 +139,167 @@ start() {
   # to signal but the wrapper
   set -m
   # shellcheck disable=SC2016
-  nohup bash -c '"$@" ; printf "%s\n" "$?" > "$0"' \
-    "$d/$name.done" "$@" > "$d/$name.log" 2>&1 &
-  local pid=$!
+  nohup bash -c '
+    printf "%s %s\n" "$$" "$0" > "$1.new" && mv "$1.new" "$1.pid" || exit
+    trap : TERM
+    ("${@:2}")
+    printf "%s\n" "$?" > "$1.done"
+  ' "$token" "$d/$name" "$@" > "$d/$name.log" 2>&1 &
   set +m
-  printf '%s\n' "$pid" > "$d/$name.pid"
+  while [ ! -f "$d/$name.pid" ] && [ -n "$(jobs -r)" ]; do
+    sleep 0.05
+  done
+  if [ ! -f "$d/$name.pid" ]; then
+    printf '%s did not start: %s\n' "$name" "$(cat "$d/$name.log")" >&2
+    rm -f "$d/$name.log"
+    return 1
+  fi
   printf 'started %s (log %s)\n' "$name" "$d/$name.log"
 }
 
 # end a job and everything it started
 #
-# a deliberate stop is recorded, because otherwise it is indistinguishable from
-# the machine killing the job: both leave a job that never wrote its exit status,
-# and the whole point of `status` is that those two are not the same thing
+# a deliberate stop is recorded, because otherwise it reads as a command that a signal
+# ended or, where it took `KILL`, as a job that the machine killed. and the whole point of
+# `status` is that those are not the same thing
 #
 # the group is given a chance to exit on `TERM` before `KILL`, so a rung that
-# cleans up after itself gets to. and the group is re-checked afterwards rather
+# cleans up after itself gets to. and the group is re-checked rather
 # than trusted — a single kill looked like success three times in a row here while
 # the loop above it had already started the next child
 stop() {
   local name="$1" d; d=$(dir)
-  if [ -f "$d/$name.done" ]; then
-    printf 'already done rc=%s\n' "$(cat "$d/$name.done")"
-    return 0
-  fi
-  if [ ! -f "$d/$name.pid" ]; then
+  if [ ! -f "$d/$name.log" ]; then
     printf 'missing\n'
     return 0
   fi
-  local pid; pid=$(cat "$d/$name.pid")
-  if ! kill -0 "$pid" 2>/dev/null; then
-    printf 'not running\n'
+  if [ ! -f "$d/$name.pid" ]; then
+    printf '%s is still being started — call again\n' "$name" >&2
+    return 1
+  fi
+  # these are read once, because a `start` can put another job under the name as soon as
+  # this one has ended
+  local pid="" token="" how
+  read -r pid token < "$d/$name.pid"
+  if how=$(ended "$d" "$name" "$token"); then
+    printf 'already %s\n' "$how"
     return 0
   fi
-  # `kill -TERM -$pid` means "the process group numbered $pid", and a group id is only
-  # this job's if this job leads it. a job started before `start` enabled job control
-  # shares whatever group its caller was in, so the negative form would name a group
-  # belonging to somebody else — quite possibly the shell asking. so the leadership is
-  # checked rather than assumed, and where the job does not lead a group only the job
-  # itself is signalled and the report says the children could not be reached
-  local pgid group=""
-  pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
-  [ "$pgid" = "$pid" ] && group="-"
-  kill -TERM "$group$pid" 2>/dev/null
-  local waited=0
-  while [ "$waited" -lt 10 ] && kill -0 "$pid" 2>/dev/null; do
-    sleep 1
-    waited=$((waited + 1))
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -KILL "$group$pid" 2>/dev/null
-    sleep 2
+  case "$(process_of "$pid" "$token")" in
+    job) ;;
+    gone)
+      printf 'not running\n'
+      return 0
+      ;;
+    another)
+      printf 'not running — pid %s is another process now, and was left alone\n' "$pid"
+      return 0
+      ;;
+    *)
+      printf 'cannot tell whether pid %s is %s, so it was left alone\n' "$pid" "$name" >&2
+      return 1
+      ;;
+  esac
+  # recorded first, so that nobody who asks while the job ends takes it for one that
+  # finished. it counts once the job is gone
+  printf '%s\n' "$token" > "$d/$name.stopped"
+  # the negative pid is the process group the job leads, which `start` gave it
+  kill -TERM "-$pid" 2>/dev/null
+  wait_for_group "$pid" 10
+  if [ "$(process_of "$pid" "$token")" = job ]; then
+    kill -KILL "-$pid" 2>/dev/null
+    wait_for_group "$pid" 5
   fi
-  if kill -0 "$pid" 2>/dev/null; then
-    printf 'still running after KILL — pid %s\n' "$pid" >&2
-    return 1
-  fi
-  if [ -z "$group" ]; then
-    printf 'stopped %s, but it led no process group — anything it spawned is still running\n' \
-      "$name" >&2
-    printf 'stopped\n' > "$d/$name.stopped"
-    return 1
-  fi
+  case "$(process_of "$pid" "$token")" in
+    gone|another) ;;
+    *)
+      # a request that did not end it is not how it ends later
+      [ -f "$d/$name.done" ] || rm -f "$d/$name.stopped"
+      printf '%s may still be running — pid %s\n' "$name" "$pid" >&2
+      return 1
+      ;;
+  esac
   # anything left in the group is a straggler that outlived its leader, and it is
   # the thing this verb exists to catch
-  local left
-  left=$(ps -Ao pgid= 2>/dev/null | tr -d ' ' | grep -c "^$pid$") || left=0
-  printf 'stopped\n' > "$d/$name.stopped"
-  if [ "$left" -gt 0 ]; then
-    printf 'stopped %s, but %s process(es) remain in its group\n' "$name" "$left" >&2
+  local left; left=$(left_of "$pid")
+  if [ "$left" != 0 ]; then
+    printf 'stopped %s, but %s process(es) remain in its group\n' "$name" "${left:-unknown}" >&2
     return 1
   fi
   printf 'stopped %s\n' "$name"
 }
 
+# whether the job with a token was asked to stop. another job of the name may have been
+stopped() {
+  [ -f "$1/$2.stopped" ] && [ "$(cat "$1/$2.stopped")" = "$3" ]
+}
+
+# say how the job with a token ended, where its command left an exit status
+ended() {
+  [ -f "$1/$2.done" ] || return 1
+  if stopped "$1" "$2" "$3"; then
+    printf 'stopped (by request) rc=%s\n' "$(cat "$1/$2.done")"
+  else
+    printf 'done rc=%s\n' "$(cat "$1/$2.done")"
+  fi
+}
+
 # a job killed outright — OOM, SIGKILL, the machine giving up — never reaches the
 # line that writes its marker, and without this it would report `running` until
-# the caller gave up. so liveness is checked too, and by *pid*: `kill -0` takes a
-# number, which cannot match the command line of the shell asking the question.
-# that is the whole difference from `pgrep -f`, which can and does
+# the caller gave up. so liveness is checked too, and by the job's pid and token, neither of
+# which the shell asking the question has. that is the whole difference from `pgrep -f`,
+# which can match that shell's command line and does
 status() {
   local name="$1" d; d=$(dir)
-  if [ -f "$d/$name.done" ]; then
-    printf 'done rc=%s\n' "$(cat "$d/$name.done")"
-    return 0
-  fi
   if [ ! -f "$d/$name.log" ]; then
     printf 'missing\n'
     return 0
   fi
-  local pid=""
-  [ -f "$d/$name.pid" ] && pid=$(cat "$d/$name.pid")
-  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-    # the marker is written *before* the shell exits, so seeing the exit first
-    # only means the write has not landed yet. re-read once before calling it a
-    # death, or a job that merely finished quickly is reported as killed
-    sleep 1
-    if [ -f "$d/$name.done" ]; then
-      printf 'done rc=%s\n' "$(cat "$d/$name.done")"
-      return 0
-    fi
-    if [ -f "$d/$name.stopped" ]; then
-      printf 'stopped (by request)\n'
-      return 0
-    fi
-    printf 'died (no exit status — killed, not finished)\n'
-    return 0
+  # a job with a log and no pid file is one that is being started
+  local at=job job="" pid="" token=""
+  if [ -f "$d/$name.pid" ]; then
+    job=$(cat "$d/$name.pid" 2>/dev/null)
+    read -r pid token <<< "$job"
+    at=$(process_of "$pid" "$token")
   fi
-  printf 'running\n'
+  ended "$d" "$name" "$token" && return 0
+  case "$at" in
+    job) printf 'running\n' ;;
+    gone|another)
+      # the marker is written *before* the shell exits, so seeing the exit first
+      # only means the write has not landed yet. re-read once before calling it a
+      # death, or a job that merely finished quickly is reported as killed
+      sleep 1
+      if [ "$(cat "$d/$name.pid" 2>/dev/null)" != "$job" ]; then
+        # another job was started under the name meanwhile, and took the markers away
+        status "$name"
+      elif ended "$d" "$name" "$token"; then
+        :
+      elif stopped "$d" "$name" "$token"; then
+        printf 'stopped (by request)\n'
+      else
+        printf 'died (no exit status — killed, not finished)\n'
+      fi
+      ;;
+    *) printf 'unknown — cannot tell whether it is still running\n' ;;
+  esac
 }
 
 wait_for() {
   local name="$1" bound="${2:-540}" d; d=$(dir)
   local waited=0 state
-  while [ "$waited" -lt "$bound" ]; do
-    state=$(status "$name")
+  while state=$(status "$name"); do
     case "$state" in
-      running) ;;
+      running|unknown*) ;;
       *) printf '%s\n' "$state"; return 0 ;;
     esac
+    [ "$waited" -lt "$bound" ] || break
     sleep 5
     waited=$((waited + 5))
   done
   # not a failure — the caller polls again. returning 0 keeps a bounded wait
   # from reading as a broken command
-  printf 'running (%ss elapsed, call again)\n' "$waited"
+  printf '%s (%ss elapsed, call again)\n' "$state" "$waited"
   return 0
 }
 
