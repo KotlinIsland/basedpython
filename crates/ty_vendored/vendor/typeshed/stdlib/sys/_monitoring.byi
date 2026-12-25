@@ -10,18 +10,23 @@ import sys
 from types import CodeType
 from typing import Final, type_check_only
 from typing_extensions import deprecated
+from _basedpython_extensions import builtin_function
 
 DEBUGGER_ID: Final = 0
 COVERAGE_ID: Final = 1
 PROFILER_ID: Final = 2
 OPTIMIZER_ID: Final = 5
 
+@builtin_function
 def use_tool_id(tool_id: int, name: str, /)
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def clear_tool_id(tool_id: int, /)
 
+@builtin_function
 def free_tool_id(tool_id: int, /)
+@builtin_function
 def get_tool(tool_id: int, /) -> str?
 
 final events: _events
@@ -56,13 +61,19 @@ class _events:
     else:
         final BRANCH: int
 
+@builtin_function
 def get_events(tool_id: int, /) -> int
+@builtin_function
 def set_events(tool_id: int, event_set: int, /)
+@builtin_function
 def get_local_events(tool_id: int, code: CodeType, /) -> int
+@builtin_function
 def set_local_events(tool_id: int, code: CodeType, event_set: int, /)
+@builtin_function
 def restart_events()
 
 final DISABLE: object
 final MISSING: object
 
+@builtin_function
 def register_callback(tool_id: int, event: int, func: (...) -> object?, /) -> (...) -> dynamic?

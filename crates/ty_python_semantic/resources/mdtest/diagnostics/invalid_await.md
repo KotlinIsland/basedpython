@@ -16,9 +16,9 @@ error[invalid-await]: `Literal[1]` is not awaitable
   2 |     await 1  # snapshot: invalid-await
     |           ^
     |
-   ::: stdlib/builtins.byi:304:7
+   ::: stdlib/builtins.byi:305:7
     |
-304 | class int:
+305 | class int:
     |       --- type defined here
 info: `__await__` is missing
 ```

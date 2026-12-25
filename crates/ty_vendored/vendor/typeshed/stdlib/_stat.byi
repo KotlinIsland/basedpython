@@ -71,6 +71,7 @@ FILE_ATTRIBUTE_*: Windows file attribute constants
 
 import sys
 from typing import Final
+from _basedpython_extensions import builtin_function
 
 SF_APPEND: Final = 0x00040000
 SF_ARCHIVED: Final = 0x00010000
@@ -135,72 +136,85 @@ UF_NODUMP: Final = 0x00000001
 UF_NOUNLINK: Final = 0x00000010
 UF_OPAQUE: Final = 0x00000008
 
+@builtin_function
 def S_IMODE(mode: int, /) -> int:
     """Return the portion of the file's mode that can be set by os.chmod()."""
 
+@builtin_function
 def S_IFMT(mode: int, /) -> int:
     """Return the portion of the file's mode that describes the file type."""
 
+@builtin_function
 def S_ISBLK(mode: int, /) -> bool:
     """S_ISBLK(mode) -> bool
 
     Return True if mode is from a block special device file.
     """
 
+@builtin_function
 def S_ISCHR(mode: int, /) -> bool:
     """S_ISCHR(mode) -> bool
 
     Return True if mode is from a character special device file.
     """
 
+@builtin_function
 def S_ISDIR(mode: int, /) -> bool:
     """S_ISDIR(mode) -> bool
 
     Return True if mode is from a directory.
     """
 
+@builtin_function
 def S_ISDOOR(mode: int, /) -> bool:
     """S_ISDOOR(mode) -> bool
 
     Return True if mode is from a door.
     """
 
+@builtin_function
 def S_ISFIFO(mode: int, /) -> bool:
     """S_ISFIFO(mode) -> bool
 
     Return True if mode is from a FIFO (named pipe).
     """
 
+@builtin_function
 def S_ISLNK(mode: int, /) -> bool:
     """S_ISLNK(mode) -> bool
 
     Return True if mode is from a symbolic link.
     """
 
+@builtin_function
 def S_ISPORT(mode: int, /) -> bool:
     """S_ISPORT(mode) -> bool
 
     Return True if mode is from an event port.
     """
 
+@builtin_function
 def S_ISREG(mode: int, /) -> bool:
     """S_ISREG(mode) -> bool
 
     Return True if mode is from a regular file.
     """
 
+@builtin_function
 def S_ISSOCK(mode: int, /) -> bool:
     """S_ISSOCK(mode) -> bool
 
     Return True if mode is from a socket.
     """
 
+@builtin_function
 def S_ISWHT(mode: int, /) -> bool:
     """S_ISWHT(mode) -> bool
 
     Return True if mode is from a whiteout.
     """
 
+@builtin_function
 def filemode(mode: int, /) -> str:
     """Convert a file's mode to a string of the form '-rwxrwxrwx'"""
 

@@ -59,6 +59,7 @@ from typing import ClassVar, Final, Generic, ParamSpec, Protocol, TypeAlias, Typ
 # we can't import `Literal` from typing or mypy crashes: see #11247
 # ruff: ignore[deprecated-import]
 from typing_extensions import Never, Literal, Self, TypeIs, TypeVarTuple, deprecated, disjoint_base  # noqa: Y023
+from _basedpython_extensions import builtin_function
 
 if sys.version_info >= (3, 14):
     from _typeshed import AnnotateFunc
@@ -3333,21 +3334,25 @@ class property:
     def __delete__(self, instance: dynamic, /):
         """Delete an attribute of instance."""
 
+@builtin_function
 def abs[Element](x: SupportsAbs[Element], /) -> Element:
     """Return the absolute value of the argument."""
 
+@builtin_function
 def all(local iterable: Iterable[object], /) -> bool:
     """Return True if bool(x) is True for all values x in the iterable.
 
     If the iterable is empty, return True.
     """
 
+@builtin_function
 def any(local iterable: Iterable[object], /) -> bool:
     """Return True if bool(x) is True for any x in the iterable.
 
     If the iterable is empty, return False.
     """
 
+@builtin_function
 def ascii(local obj: object, /) -> str:
     """Return an ASCII-only representation of an object.
 
@@ -3358,6 +3363,7 @@ def ascii(local obj: object, /) -> str:
     """
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def bin(integer: SupportsIndex, /) -> str:
         """Return the binary representation of an integer.
 
@@ -3366,6 +3372,7 @@ if sys.version_info >= (3, 15):
         """
 
 else:
+    @builtin_function
     def bin(number: SupportsIndex, /) -> str:
         """Return the binary representation of an integer.
 
@@ -3373,6 +3380,7 @@ else:
         '0b1010101010101010101010'
         """
 
+@builtin_function
 def breakpoint(*args: dynamic, **kws: dynamic):
     """Call sys.breakpointhook(*args, **kws).  sys.breakpointhook() must accept
     whatever arguments are passed.
@@ -3380,6 +3388,7 @@ def breakpoint(*args: dynamic, **kws: dynamic):
     By default, this drops you into the pdb debugger.
     """
 
+@builtin_function
 def callable(obj: object, /) -> obj is (...) -> object:
     """Return whether the object is callable (i.e., some kind of function).
 
@@ -3387,9 +3396,11 @@ def callable(obj: object, /) -> obj is (...) -> object:
     __call__() method.
     """
 
+@builtin_function
 def chr(i: SupportsIndex, /) -> str:
     """Return a Unicode string of one character with ordinal i; 0 <= i <= 0x10ffff."""
 
+@builtin_function
 def aiter[SupportsAnextT: SupportsAnext[dynamic]](async_iterable: SupportsAiter[SupportsAnextT], /) -> SupportsAnextT:
     """Return an AsyncIterator for an AsyncIterable object."""
 
@@ -3397,18 +3408,21 @@ def aiter[SupportsAnextT: SupportsAnext[dynamic]](async_iterable: SupportsAiter[
 private protocol SupportsSynchronousAnext[out AwaitableT: Awaitable[dynamic]]:
     def __anext__(self) -> AwaitableT
 
+@builtin_function
 def anext[AwaitableT: Awaitable[dynamic]](i: SupportsSynchronousAnext[AwaitableT], /) -> AwaitableT:
     """Return the next item from the async iterator.
 
     If default is given and the async iterator is exhausted,
     it is returned instead of raising StopAsyncIteration.
     """
+@builtin_function
 async def anext[Element, Value](i: SupportsAnext[Element], default: Value, /) -> Element | Value
 
 # compile() returns a CodeType, unless the flags argument includes PyCF_ONLY_AST (=1024),
 # in which case it returns ast.AST. We have overloads for flag 0 (the default) and for
 # explicitly passing PyCF_ONLY_AST. We fall back to Any for other values of flags.
 if sys.version_info >= (3, 15):
+    @builtin_function
     def compile(
         source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
         filename: str | bytes | PathLike[dynamic],
@@ -3434,6 +3448,7 @@ if sys.version_info >= (3, 15):
         compile; if absent or false these statements do influence the
         compilation, in addition to any features explicitly specified.
         """
+    @builtin_function
     def compile(
         source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
         filename: str | bytes | PathLike[dynamic],
@@ -3444,6 +3459,7 @@ if sys.version_info >= (3, 15):
         module: str? = None,
         _feature_version: int = -1,
     ) -> CodeType
+    @builtin_function
     def compile(
         source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
         filename: str | bytes | PathLike[dynamic],
@@ -3455,6 +3471,7 @@ if sys.version_info >= (3, 15):
         module: str? = None,
         _feature_version: int = -1,
     ) -> _ast.AST
+    @builtin_function
     def compile(
         source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
         filename: str | bytes | PathLike[dynamic],
@@ -3467,6 +3484,7 @@ if sys.version_info >= (3, 15):
         _feature_version: int = -1,
     ) -> dynamic
 else:
+    @builtin_function
     def compile(
         source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
         filename: str | bytes | PathLike[dynamic],
@@ -3491,6 +3509,7 @@ else:
         compile; if absent or false these statements do influence the
         compilation, in addition to any features explicitly specified.
         """
+    @builtin_function
     def compile(
         source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
         filename: str | bytes | PathLike[dynamic],
@@ -3500,6 +3519,7 @@ else:
         optimize: int = -1,
         _feature_version: int = -1,
     ) -> CodeType
+    @builtin_function
     def compile(
         source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
         filename: str | bytes | PathLike[dynamic],
@@ -3510,6 +3530,7 @@ else:
         *,
         _feature_version: int = -1,
     ) -> _ast.AST
+    @builtin_function
     def compile(
         source: str | ReadableBuffer | _ast.Module | _ast.Expression | _ast.Interactive,
         filename: str | bytes | PathLike[dynamic],
@@ -3524,12 +3545,14 @@ else:
 copyright: _sitebuiltins._Printer
 credits: _sitebuiltins._Printer
 
+@builtin_function
 def delattr(obj: object, name: str, /):
     """Deletes the named attribute from the given object.
 
     delattr(x, 'y') is equivalent to ``del x.y``
     """
 
+@builtin_function
 def dir(o: object = ..., /) -> list[str]:
     """dir([object]) -> list of strings
 
@@ -3545,13 +3568,16 @@ def dir(o: object = ..., /) -> list[str]:
         recursively the attributes of its class's base classes.
     """
 
+@builtin_function
 def divmod[Input, Element](x: SupportsDivMod[Input, Element], y: Input, /) -> Element:
     """Return the tuple (x//y, x%y).  Invariant: div*y + mod == x."""
+@builtin_function
 def divmod[Input, Element](x: Input, y: SupportsRDivMod[Input, Element], /) -> Element
 
 # The `globals` argument to `eval` has to be `dict[str, Any]` rather than `dict[str, object]` due to invariance.
 # (The `globals` argument has to be a "real dict", rather than any old mapping, unlike the `locals` argument.)
 if sys.version_info >= (3, 15):
+    @builtin_function
     def eval(
         source: str | ReadableBuffer | CodeType,
         /,
@@ -3568,6 +3594,7 @@ if sys.version_info >= (3, 15):
         """
 
 elif sys.version_info >= (3, 13):
+    @builtin_function
     def eval(
         source: str | ReadableBuffer | CodeType,
         /,
@@ -3584,6 +3611,7 @@ elif sys.version_info >= (3, 13):
         """
 
 else:
+    @builtin_function
     def eval(
         source: str | ReadableBuffer | CodeType,
         globals: dict[str, dynamic]? = None,
@@ -3601,6 +3629,7 @@ else:
 
 # Comment above regarding `eval` applies to `exec` as well
 if sys.version_info >= (3, 15):
+    @builtin_function
     def exec(
         source: str | ReadableBuffer | CodeType,
         /,
@@ -3621,6 +3650,7 @@ if sys.version_info >= (3, 15):
         """
 
 elif sys.version_info >= (3, 13):
+    @builtin_function
     def exec(
         source: str | ReadableBuffer | CodeType,
         /,
@@ -3641,6 +3671,7 @@ elif sys.version_info >= (3, 13):
         """
 
 elif sys.version_info >= (3, 11):
+    @builtin_function
     def exec(
         source: str | ReadableBuffer | CodeType,
         globals: dict[str, dynamic]? = None,
@@ -3661,6 +3692,7 @@ elif sys.version_info >= (3, 11):
         """
 
 else:
+    @builtin_function
     def exec(
         source: str | ReadableBuffer | CodeType,
         globals: dict[str, dynamic]? = None,
@@ -3696,6 +3728,7 @@ class filter[in out Element]:
     def __next__(self) -> Element:
         """Implement next(self)."""
 
+@builtin_function
 def format(value: object, format_spec: str = "", /) -> str:
     """Return type(value).__format__(value, format_spec)
 
@@ -3707,6 +3740,7 @@ def format(value: object, format_spec: str = "", /) -> str:
     See also help('SPECIALMETHODS').
     """
 
+@builtin_function
 def getattr(o: object, name: str, /) -> dynamic:
     """getattr(object, name[, default]) -> value
 
@@ -3717,8 +3751,10 @@ def getattr(o: object, name: str, /) -> dynamic:
     doesn't exist; without it, an exception is raised in that case.
     """
 
+@builtin_function
 def getattr[Element](o: object, name: str, default: Element, /) -> dynamic | Element
 
+@builtin_function
 def globals() -> dict[str, dynamic]:
     """Return the dictionary containing the current scope's global variables.
 
@@ -3726,12 +3762,14 @@ def globals() -> dict[str, dynamic]:
     current global scope and vice-versa.
     """
 
+@builtin_function
 def hasattr(obj: object, name: str, /) -> bool:
     """Return whether the object has an attribute with the given name.
 
     This is done by calling getattr(obj, name) and catching AttributeError.
     """
 
+@builtin_function
 def hash(local obj: object, /) -> int:
     """Return the integer hash value for the given object.
 
@@ -3744,6 +3782,7 @@ def hash(local obj: object, /) -> int:
 help: _sitebuiltins._Helper
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def hex(integer: SupportsIndex, /) -> str:
         """Return the hexadecimal representation of an integer.
 
@@ -3752,6 +3791,7 @@ if sys.version_info >= (3, 15):
         """
 
 else:
+    @builtin_function
     def hex(number: SupportsIndex, /) -> str:
         """Return the hexadecimal representation of an integer.
 
@@ -3759,6 +3799,7 @@ else:
         '0xc0ffee'
         """
 
+@builtin_function
 def id(obj: object, /) -> int:
     """Return the identity of an object.
 
@@ -3766,6 +3807,7 @@ def id(obj: object, /) -> int:
     (CPython uses the object's memory address.)
     """
 
+@builtin_function
 def input(prompt: object = "", /) -> str:
     """Read a string from standard input.  The trailing newline is stripped.
 
@@ -3781,6 +3823,7 @@ def input(prompt: object = "", /) -> str:
 private protocol GetItemIterable[out Element]:
     def __getitem__(self, i: int, /) -> Element
 
+@builtin_function
 def iter[SupportsNextT: SupportsNext[dynamic]](object: SupportsIter[SupportsNextT], /) -> SupportsNextT:
     """iter(iterable) -> iterator
     iter(callable, sentinel) -> iterator
@@ -3790,12 +3833,16 @@ def iter[SupportsNextT: SupportsNext[dynamic]](object: SupportsIter[SupportsNext
     In the second form, the callable is called until it returns the
     sentinel.
     """
+@builtin_function
 def iter[Element](object: GetItemIterable[Element], /) -> Iterator[Element]
+@builtin_function
 def iter[Element](object: () -> (Element | None), sentinel: None, /) -> Iterator[Element]
+@builtin_function
 def iter[Element](object: () -> Element, sentinel: object, /) -> Iterator[Element]
 
 type _ClassInfo = type | types.UnionType | (*: _ClassInfo)
 
+@builtin_function
 def isinstance(local obj: object, class_or_tuple: _ClassInfo, /) -> bool:
     """Return whether an object is an instance of a class or of a subclass thereof.
 
@@ -3804,6 +3851,7 @@ def isinstance(local obj: object, class_or_tuple: _ClassInfo, /) -> bool:
     isinstance(x, B) or ...`` etc.
     """
 
+@builtin_function
 def issubclass(local cls: type, class_or_tuple: _ClassInfo, /) -> bool:
     """Return whether 'cls' is derived from another class or is the same class.
 
@@ -3812,11 +3860,13 @@ def issubclass(local cls: type, class_or_tuple: _ClassInfo, /) -> bool:
     issubclass(x, B) or ...``.
     """
 
+@builtin_function
 def len(local obj: Sized, /) -> int:
     """Return the number of items in a container."""
 
 license: _sitebuiltins._Printer
 
+@builtin_function
 def locals() -> dict[str, dynamic]:
     """Return a dictionary containing the current scope's local variables.
 
@@ -3931,6 +3981,7 @@ class map[in out Other]:
     def __next__(self) -> Other:
         """Implement next(self)."""
 
+@builtin_function
 @must_use_return_value
 def max(
     arg1: SupportsRichComparisonT, arg2: SupportsRichComparisonT, /, *_args: SupportsRichComparisonT, key: None = None
@@ -3943,17 +3994,23 @@ def max(
     the provided iterable is empty.
     With two or more positional arguments, return the largest argument.
     """
+@builtin_function
 @must_use_return_value
 def max[Element](arg1: Element, arg2: Element, /, *_args: Element, key: (Element) -> SupportsRichComparison) -> Element
+@builtin_function
 @must_use_return_value
 def max(iterable: Iterable[SupportsRichComparisonT], /, *, key: None = None) -> SupportsRichComparisonT
+@builtin_function
 @must_use_return_value
 def max[Element](iterable: Iterable[Element], /, *, key: (Element) -> SupportsRichComparison) -> Element
+@builtin_function
 @must_use_return_value
 def max(iterable: Iterable[SupportsRichComparisonT], /, *, key: None = None, default: _T) -> SupportsRichComparisonT | _T
+@builtin_function
 @must_use_return_value
 def max[T1, T2](iterable: Iterable[T1], /, *, key: (T1) -> SupportsRichComparison, default: T2) -> T1 | T2
 
+@builtin_function
 @must_use_return_value
 def min(
     arg1: SupportsRichComparisonT, arg2: SupportsRichComparisonT, /, *_args: SupportsRichComparisonT, key: None = None
@@ -3966,26 +4023,34 @@ def min(
     the provided iterable is empty.
     With two or more positional arguments, return the smallest argument.
     """
+@builtin_function
 @must_use_return_value
 def min[Element](arg1: Element, arg2: Element, /, *_args: Element, key: (Element) -> SupportsRichComparison) -> Element
+@builtin_function
 @must_use_return_value
 def min(iterable: Iterable[SupportsRichComparisonT], /, *, key: None = None) -> SupportsRichComparisonT
+@builtin_function
 @must_use_return_value
 def min[Element](iterable: Iterable[Element], /, *, key: (Element) -> SupportsRichComparison) -> Element
+@builtin_function
 @must_use_return_value
 def min(iterable: Iterable[SupportsRichComparisonT], /, *, key: None = None, default: _T) -> SupportsRichComparisonT | _T
+@builtin_function
 @must_use_return_value
 def min[T1, T2](iterable: Iterable[T1], /, *, key: (T1) -> SupportsRichComparison, default: T2) -> T1 | T2
 
+@builtin_function
 def next[Element](i: SupportsNext[Element], /) -> Element:
     """next(iterator[, default])
 
     Return the next item from the iterator.  If default is given and the
     iterator is exhausted, it is returned instead of raising StopIteration.
     """
+@builtin_function
 def next[Element, Value](i: SupportsNext[Element], default: Value, /) -> Element | Value
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def oct(integer: SupportsIndex, /) -> str:
         """Return the octal representation of an integer.
 
@@ -3994,6 +4059,7 @@ if sys.version_info >= (3, 15):
         """
 
 else:
+    @builtin_function
     def oct(number: SupportsIndex, /) -> str:
         """Return the octal representation of an integer.
 
@@ -4004,6 +4070,7 @@ else:
 type _Opener = (str, int) -> int
 
 # Text mode: always returns a TextIOWrapper
+@builtin_function
 def open(
     file: FileDescriptorOrPath,
     mode: OpenTextMode = "r",
@@ -4131,6 +4198,7 @@ def open(
     """
 
 # Unbuffered binary mode: returns a FileIO
+@builtin_function
 def open(
     file: FileDescriptorOrPath,
     mode: OpenBinaryMode,
@@ -4143,6 +4211,7 @@ def open(
 ) -> FileIO
 
 # Buffering is on: return BufferedRandom, BufferedReader, or BufferedWriter
+@builtin_function
 def open(
     file: FileDescriptorOrPath,
     mode: OpenBinaryModeUpdating,
@@ -4153,6 +4222,7 @@ def open(
     closefd: bool = True,
     opener: _Opener? = None,
 ) -> BufferedRandom
+@builtin_function
 def open(
     file: FileDescriptorOrPath,
     mode: OpenBinaryModeWriting,
@@ -4163,6 +4233,7 @@ def open(
     closefd: bool = True,
     opener: _Opener? = None,
 ) -> BufferedWriter
+@builtin_function
 def open(
     file: FileDescriptorOrPath,
     mode: OpenBinaryModeReading,
@@ -4175,6 +4246,7 @@ def open(
 ) -> BufferedReader
 
 # Buffering cannot be determined: fall back to BinaryIO
+@builtin_function
 def open(
     file: FileDescriptorOrPath,
     mode: OpenBinaryMode,
@@ -4187,6 +4259,7 @@ def open(
 ) -> BinaryIO
 
 # Fallback if mode is not specified
+@builtin_function
 def open(
     file: FileDescriptorOrPath,
     mode: str,
@@ -4198,6 +4271,7 @@ def open(
     opener: _Opener? = None,
 ) -> IO[dynamic]
 
+@builtin_function
 def ord(c: str | bytes | bytearray, /) -> int:
     """Return the ordinal value of a character.
 
@@ -4211,6 +4285,7 @@ def ord(c: str | bytes | bytearray, /) -> int:
 @type_check_only
 private protocol SupportsWriteAndFlush[in Input](SupportsWrite[Input], SupportsFlush)
 
+@builtin_function
 def print(
     *values: object,
     sep: str? = " ",
@@ -4229,6 +4304,7 @@ def print(
     flush
       whether to forcibly flush the stream.
     """
+@builtin_function
 def print(
     *values: object, sep: str? = " ", end: str? = "\n", file: SupportsWriteAndFlush[str]? = None, flush: bool
 ) -> None
@@ -4252,32 +4328,47 @@ private type SupportsSomeKindOfPow = (
 
 # TODO: `pow(int, int, Literal[0])` fails at runtime,
 # but adding a `Never` overload isn't a good solution for expressing that (see #8566).
+@builtin_function
 def pow(base: int, exp: int, mod: int) -> int:
     """Equivalent to base**exp with 2 arguments or base**exp % mod with 3 arguments
 
     Some types, such as ints, are able to use a more efficient algorithm
     when invoked using the three argument form.
     """
+@builtin_function
 def pow(base: int, exp: 0, mod: None = None) -> 1
+@builtin_function
 def pow(base: int, exp: PositiveInteger, mod: None = None) -> int
+@builtin_function
 def pow(base: int, exp: NegativeInteger, mod: None = None) -> float
 
 # int base & positive-int exp -> int; int base & negative-int exp -> float
 # return type must be Any as `float | int` causes too many false-positive errors
+@builtin_function
 def pow(base: int, exp: int, mod: None = None) -> dynamic
+@builtin_function
 def pow(base: PositiveInteger, exp: int | float, mod: None = None) -> float
+@builtin_function
 def pow(base: NegativeInteger, exp: int | float, mod: None = None) -> complex
+@builtin_function
 def pow(base: int | float, exp: int, mod: None = None) -> float
 
 # float base & float exp could return float or complex
 # return type must be Any (same as complex base, complex exp),
 # as `float | complex` causes too many false-positive errors
+@builtin_function
 def pow(base: int | float, exp: complex | float | int | SupportsSomeKindOfPow, mod: None = None) -> dynamic
+@builtin_function
 def pow(base: int | float | complex, exp: complex | float | int | SupportsSomeKindOfPow, mod: None = None) -> complex
+@builtin_function
 def pow[E, Element](base: SupportsPow2[E, Element], exp: E, mod: None = None) -> Element
+@builtin_function
 def pow[E, Element](base: SupportsPow3NoneOnly[E, Element], exp: E, mod: None = None) -> Element
+@builtin_function
 def pow[E, M, Element](base: SupportsPow3[E, M, Element], exp: E, mod: M) -> Element
+@builtin_function
 def pow(base: SupportsSomeKindOfPow, exp: float | int, mod: None = None) -> dynamic
+@builtin_function
 def pow(base: SupportsSomeKindOfPow, exp: int | float | complex, mod: None = None) -> complex
 
 quit: _sitebuiltins.Quitter
@@ -4302,6 +4393,7 @@ class reversed[out Element]:
     def __length_hint__(self) -> int:
         """Private method returning an estimate of len(list(it))."""
 
+@builtin_function
 def repr(local obj: object, /) -> str:
     """Return the canonical string representation of the object.
 
@@ -4320,6 +4412,7 @@ private protocol SupportsRound1[out Element]:
 private protocol SupportsRound2[out Element]:
     def __round__(self, ndigits: int, /) -> Element
 
+@builtin_function
 def round[Element](number: SupportsRound1[Element], ndigits: None = None) -> Element:
     """Round a number to a given precision in decimal digits.
 
@@ -4327,10 +4420,12 @@ def round[Element](number: SupportsRound1[Element], ndigits: None = None) -> Ele
     Otherwise the return value has the same type as the number.  ndigits
     may be negative.
     """
+@builtin_function
 def round[Element](number: SupportsRound2[Element], ndigits: SupportsIndex) -> Element
 
 # See https://github.com/python/typeshed/pull/6292#discussion_r748875189
 # for why arg 3 of `setattr` should be annotated with `Any` and not `object`
+@builtin_function
 def setattr(obj: object, name: str, value: dynamic, /):
     """Sets the named attribute on the given object to the specified value.
 
@@ -4354,6 +4449,7 @@ if sys.version_info >= (3, 15):
         def __ror__(self, other: dynamic, /) -> UnionType | sentinel:
             """Return value|self."""
 
+@builtin_function
 def sorted(
     iterable: Iterable[SupportsRichComparisonT], /, *, key: None = None, reverse: bool = False
 ) -> list[SupportsRichComparisonT]:
@@ -4362,6 +4458,7 @@ def sorted(
     A custom key function can be supplied to customize the sort order, and the
     reverse flag can be set to request the result in descending order.
     """
+@builtin_function
 def sorted[Element](iterable: Iterable[Element], /, *, key: (Element) -> SupportsRichComparison, reverse: bool = False) -> list[Element]
 
 
@@ -4373,6 +4470,7 @@ private protocol SupportsSumWithNoDefaultGiven(SupportsAdd[dynamic, dynamic], Su
 # However, we can't express that in the stub for `sum()`
 # without creating many false-positive errors (see #7578).
 # Instead, we special-case the most common examples of this: bool and literal integers.
+@builtin_function
 def sum(local iterable: Iterable[bool | LiteralInteger], /, start: int = 0) -> int:
     """Return the sum of a 'start' value (default: 0) plus an iterable of numbers
 
@@ -4380,17 +4478,21 @@ def sum(local iterable: Iterable[bool | LiteralInteger], /, start: int = 0) -> i
     This function is intended specifically for use with numeric values and
     may reject non-numeric types.
     """
+@builtin_function
 def sum[SupportsSumNoDefaultT: SupportsSumWithNoDefaultGiven](local iterable: Iterable[SupportsSumNoDefaultT], /) -> SupportsSumNoDefaultT | 0
+@builtin_function
 def sum[AddableT1: SupportsAdd[dynamic, dynamic], AddableT2: SupportsAdd[dynamic, dynamic]](local iterable: Iterable[AddableT1], /, start: AddableT2) -> AddableT1 | AddableT2
 
 # The argument to `vars()` has to have a `__dict__` attribute, so the second overload can't be annotated with `object`
 # (A "SupportsDunderDict" protocol doesn't work)
+@builtin_function
 def vars(object: type, /) -> types.MappingProxyType[str, dynamic]:
     """vars([object]) -> dictionary
 
     Without arguments, equivalent to locals().
     With an argument, equivalent to object.__dict__.
     """
+@builtin_function
 def vars(object: dynamic = ..., /) -> dict[str, dynamic]
 
 @disjoint_base
@@ -4448,6 +4550,7 @@ class zip[out Element]:
 
 # Signature of `builtins.__import__` should be kept identical to `importlib.__import__`
 # Return type of `__import__` should be kept the same as return type of `importlib.import_module`
+@builtin_function
 def __import__(
     name: str,
     globals: Mapping[str, object]? = None,
@@ -4474,6 +4577,7 @@ def __import__(
     """
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def __lazy_import__(
         name: str,
         globals: Mapping[str, object]? = None,
@@ -4487,6 +4591,7 @@ if sys.version_info >= (3, 15):
         which indicates the module to be lazily imported.
         """
 
+@builtin_function
 def __build_class__(func: () -> (CellType | dynamic), name: str, /, *bases: dynamic, metaclass: dynamic = ..., **kwds: dynamic) -> dynamic:
     """__build_class__(func, name, /, *bases, [metaclass], **kwds) -> class
 

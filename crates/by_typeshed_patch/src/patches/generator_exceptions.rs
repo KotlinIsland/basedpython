@@ -80,12 +80,7 @@ impl Patch for GeneratorExceptions {
         }
         let body = &parsed.syntax().body;
         let mut edits = Vec::new();
-        edits.extend(crate::import_from(
-            body,
-            source,
-            "_basedpython_extensions",
-            "Yield",
-        ));
+        edits.extend(crate::import_from_extensions_core(body, source, "Yield"));
         for stmt in body {
             match stmt {
                 Stmt::ClassDef(class) => {

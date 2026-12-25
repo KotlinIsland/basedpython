@@ -189,7 +189,7 @@ mod tests {
         /main.py:20:21 B :: main
         /main.py:36:37 C :: main
         /main.py:7:8 A :: main
-        vendored://stdlib/builtins.byi:2637:2643 object :: builtins
+        vendored://stdlib/builtins.byi:2690:2696 object :: builtins
         ");
     }
 
@@ -293,7 +293,7 @@ mod tests {
         let supertypes = test.supertypes();
         insta::assert_snapshot!(
             snapshot(&test.db, &supertypes),
-            @"vendored://stdlib/builtins.byi:2637:2643 object :: builtins",
+            @"vendored://stdlib/builtins.byi:2690:2696 object :: builtins",
         );
     }
 
@@ -409,7 +409,7 @@ mod tests {
         vendored://stdlib/email/headerregistry.byi:747:757 BaseHeader :: email.headerregistry
         vendored://stdlib/enum.byi:17919:17926 StrEnum :: enum
         vendored://stdlib/pdb.byi:37900:37905 _rstr :: pdb
-        vendored://stdlib/xxlimited.byi:98:101 Str :: xxlimited
+        vendored://stdlib/xxlimited.byi:151:154 Str :: xxlimited
         ");
     }
 
@@ -442,7 +442,7 @@ mod tests {
         vendored://stdlib/enum.byi:17919:17926 StrEnum :: enum
         /main.py:77:89 MyEventTypeA :: main
         vendored://stdlib/pdb.byi:37900:37905 _rstr :: pdb
-        vendored://stdlib/xxlimited.byi:98:101 Str :: xxlimited
+        vendored://stdlib/xxlimited.byi:151:154 Str :: xxlimited
         ");
     }
 
@@ -507,12 +507,12 @@ mod tests {
         let item = test.prepare().unwrap();
         insta::assert_snapshot!(
             snapshot(&test.db, &[item]),
-            @"vendored://stdlib/builtins.byi:7326:7330 type :: builtins",
+            @"vendored://stdlib/builtins.byi:7379:7383 type :: builtins",
         );
         let supertypes = test.supertypes();
         insta::assert_snapshot!(
             snapshot(&test.db, &supertypes),
-            @"vendored://stdlib/builtins.byi:2637:2643 object :: builtins",
+            @"vendored://stdlib/builtins.byi:2690:2696 object :: builtins",
         );
     }
 
@@ -564,7 +564,7 @@ mod tests {
         let supertypes = test.supertypes();
         insta::assert_snapshot!(
             snapshot(&test.db, &supertypes),
-            @"vendored://stdlib/builtins.byi:98932:98937 tuple :: builtins",
+            @"vendored://stdlib/builtins.byi:98985:98990 tuple :: builtins",
         );
     }
 

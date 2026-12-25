@@ -5,6 +5,7 @@ from enum import IntEnum
 from types import FrameType
 from typing import Final, TypeAlias, final
 from typing_extensions import Never
+from _basedpython_extensions import builtin_function
 
 NSIG: int
 
@@ -72,6 +73,7 @@ SIG_IGN: Final = Handlers.SIG_IGN
 private type SIGNUM = int | Signals
 private type HANDLER = ((int, FrameType?) -> dynamic) | int | Handlers | None
 
+@builtin_function
 def default_int_handler(signalnum: int, frame: FrameType?, /) -> Never:
     """The default handler for SIGINT installed by Python.
 
@@ -155,21 +157,26 @@ else:
     SIG_BLOCK: Final = Sigmasks.SIG_BLOCK
     SIG_UNBLOCK: Final = Sigmasks.SIG_UNBLOCK
     SIG_SETMASK: Final = Sigmasks.SIG_SETMASK
+    @builtin_function
     def alarm(seconds: int, /) -> int:
         """Arrange for SIGALRM to arrive after the given number of seconds."""
 
+    @builtin_function
     def getitimer(which: int, /) -> (float, float):
         """Returns current value of given itimer."""
 
+    @builtin_function
     def pause():
         """Wait until a signal arrives."""
 
+    @builtin_function
     def pthread_kill(thread_id: int, signalnum: int, /):
         """Send a signal to a thread."""
 
     def pthread_sigmask(how: int, mask: Iterable[int]) -> set[SIGNUM]:
         """Fetch and/or change the signal mask of the calling thread."""
 
+    @builtin_function
     def setitimer(which: int, seconds: FloatInt, interval: FloatInt = 0.0, /) -> (float, float):
         """Sets given itimer (one of ITIMER_REAL, ITIMER_VIRTUAL or ITIMER_PROF).
 
@@ -179,6 +186,7 @@ else:
         Returns old values as a tuple: (delay, interval).
         """
 
+    @builtin_function
     def siginterrupt(signalnum: int, flag: bool, /):
         """Change system call restart behaviour.
 
@@ -246,6 +254,7 @@ else:
             Returns a struct_siginfo containing information about the signal.
             """
 
+@builtin_function
 def strsignal(signalnum: SIGNUM, /) -> str?:
     """Return the system description of the given signal.
 
@@ -261,9 +270,11 @@ def valid_signals() -> set[Signals]:
     functions like `pthread_sigmask`.
     """
 
+@builtin_function
 def raise_signal(signalnum: SIGNUM, /):
     """Send a signal to the executing process."""
 
+@builtin_function
 def set_wakeup_fd(fd: int, /, *, warn_on_full_buffer: bool = True) -> int:
     """Sets the fd to be written to (with the signal number) when a signal comes in.
 

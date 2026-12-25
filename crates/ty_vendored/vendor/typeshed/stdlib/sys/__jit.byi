@@ -1,3 +1,5 @@
+from _basedpython_extensions import builtin_function
+
 # This py314+ module provides annotations for `sys._jit`.
 # It's named `sys.__jit` in typeshed,
 # because trying to import `sys._jit` will fail at runtime!
@@ -6,6 +8,9 @@
 # (same as sys.monitoring)
 # and exists in the `sys`-module namespace despite `sys` not being a package.
 
+@builtin_function
 def is_available() -> bool
+@builtin_function
 def is_enabled() -> bool
+@builtin_function
 def is_active() -> bool

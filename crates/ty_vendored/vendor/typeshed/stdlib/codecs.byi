@@ -14,6 +14,7 @@ from _typeshed import ReadableBuffer
 from collections.abc import Callable, Generator, Iterable
 from typing import ClassVar, Final, Literal, Protocol, TypeAlias, type_check_only
 from typing_extensions import Self, deprecated, disjoint_base
+from _basedpython_extensions import builtin_function
 
 __all__ = [
     "register",
@@ -309,21 +310,27 @@ final BOM_UTF32: b"\xff\xfe\x00\x00" | b"\x00\x00\xfe\xff"  # depends on `sys.by
 BOM_UTF32_BE: Final = b"\x00\x00\xfe\xff"
 BOM_UTF32_LE: Final = b"\xff\xfe\x00\x00"
 
+@builtin_function
 def strict_errors(exception: UnicodeError, /) -> (str | bytes, int):
     """Implements the 'strict' error handling, which raises a UnicodeError on coding errors."""
 
+@builtin_function
 def replace_errors(exception: UnicodeError, /) -> (str | bytes, int):
     """Implements the 'replace' error handling, which replaces malformed data with a replacement marker."""
 
+@builtin_function
 def ignore_errors(exception: UnicodeError, /) -> (str | bytes, int):
     """Implements the 'ignore' error handling, which ignores malformed data and continues."""
 
+@builtin_function
 def xmlcharrefreplace_errors(exception: UnicodeError, /) -> (str | bytes, int):
     """Implements the 'xmlcharrefreplace' error handling, which replaces an unencodable character with the appropriate XML character reference."""
 
+@builtin_function
 def backslashreplace_errors(exception: UnicodeError, /) -> (str | bytes, int):
     """Implements the 'backslashreplace' error handling, which replaces malformed data with a backslashed escape sequence."""
 
+@builtin_function
 def namereplace_errors(exception: UnicodeError, /) -> (str | bytes, int):
     """Implements the 'namereplace' error handling, which replaces an unencodable character with a \\N{...} escape sequence."""
 

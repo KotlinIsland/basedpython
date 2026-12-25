@@ -606,6 +606,150 @@ reveal_type(-Whole())  # revealed: str
 reveal_type(+Whole())  # revealed: str
 ```
 
+## Functions written in C
+
+Python makes a method of a function written in Python, and hands back one written in C as it is. The
+stubs of the standard library mark the second kind with `@builtin_function`, and a class attribute
+that holds one is the function itself on an instance too:
+
+```py
+import math
+import textwrap
+
+class Holder:
+    size = len
+    root = math.sqrt
+    dedent = textwrap.dedent
+
+reveal_type(Holder.size)  # revealed: (obj: Sized, /) -> int
+reveal_type(Holder().size)  # revealed: (obj: Sized, /) -> int
+reveal_type(Holder().size([1]))  # revealed: int
+reveal_type(Holder().root(2.0))  # revealed: int | float
+
+# error: [too-many-positional-arguments]
+# error: [invalid-argument-type]
+Holder().dedent("")
+```
+
+Such a function is a `types.BuiltinFunctionType`, which has neither the attributes nor the `__get__`
+of a `types.FunctionType`:
+
+```py
+from types import BuiltinFunctionType, FunctionType
+
+builtin: BuiltinFunctionType = len
+
+# error: [invalid-assignment]
+function: FunctionType = len
+
+# error: [missing-attribute]
+len.__code__
+# error: [missing-attribute]
+len.__get__
+```
+
+It is as callable as any other, and a decorator that takes a function takes it:
+
+```py
+from typing import Callable
+
+def call(f: Callable[[list[int]], int]) -> int:
+    return f([1])
+
+call(len)  # ok
+
+class Static:
+    size = staticmethod(len)
+
+reveal_type(Static().size([1]))  # revealed: int
+```
+
+An `enum` makes no member of a function, as it is a descriptor, but does make one of a function
+written in C:
+
+```py
+from enum import Enum
+
+def double(x: int) -> int:
+    return 2 * x
+
+class Operation(Enum):
+    DOUBLE = double
+    LENGTH = len
+
+reveal_type(Operation.DOUBLE)  # revealed: (x: int) -> int
+# the enum's only member, which its type is therefore named after
+reveal_type(Operation.LENGTH)  # revealed: Operation
+```
+
+Two names for the same one are two names of a single member:
+
+```py
+class Sized(Enum):
+    LENGTH = len
+    SIZE = len
+    MAGNITUDE = abs
+
+reveal_type(Sized.SIZE)  # revealed: Literal[Sized.LENGTH]
+reveal_type(Sized.MAGNITUDE)  # revealed: Literal[Sized.MAGNITUDE]
+```
+
+## Functions of an extension module
+
+A stub for an extension module can mark the functions it declares with `@builtin_function`:
+
+`extension.pyi`:
+
+```pyi
+from _basedpython_extensions import builtin_function
+
+@builtin_function
+def measure(value: object) -> int: ...
+```
+
+`uses_extension.py`:
+
+```py
+from extension import measure
+
+class Ruler:
+    measure = measure
+
+reveal_type(Ruler().measure("a"))  # revealed: int
+```
+
+The marker replaces nothing, however it is spelled, so a call of a marked function that never
+returns still ends the flow:
+
+`stopping.pyi`:
+
+```pyi
+import _basedpython_extensions
+from _basedpython_extensions import builtin_function as marked
+from typing import Never
+
+@_basedpython_extensions.builtin_function
+def stop() -> Never: ...
+@marked
+def halt() -> Never: ...
+```
+
+`uses_stopping.py`:
+
+```py
+from stopping import halt, stop
+
+def f(flag: bool) -> int:
+    if flag:
+        return 1
+    stop()
+
+def g(flag: bool) -> int:
+    if flag:
+        return 1
+    halt()
+```
+
 ## `self`-binding behaviour of function-like `Callable`s
 
 Binding the `self` parameter of a function-like `Callable` creates a new `Callable` that is also

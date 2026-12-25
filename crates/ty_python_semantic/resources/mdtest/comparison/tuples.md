@@ -826,9 +826,9 @@ error[incompatible-method-override]: Invalid override of method `__eq__`
   6 |     def __eq__(self, other) -> NotBoolable:
     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Definition is incompatible with `object.__eq__`
     |
-   ::: stdlib/builtins.byi:102:9
+   ::: stdlib/builtins.byi:103:9
     |
-102 |     def __eq__(self, value: object, /) -> bool
+103 |     def __eq__(self, value: object, /) -> bool
     |         -------------------------------------- `object.__eq__` defined here
 info: incompatible return types: `NotBoolable` is not assignable to `bool`
 info: This violates the Liskov Substitution Principle

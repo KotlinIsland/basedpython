@@ -2,6 +2,7 @@
 
 import sys
 from typing import final
+from _basedpython_extensions import builtin_function
 
 class Str(str)
 
@@ -14,12 +15,14 @@ final class Xxo:
     if sys.version_info >= (3, 11) and sys.platform != "win32":
         x_exports: int
 
+@builtin_function
 def foo(i: int, j: int, /) -> dynamic:
     """foo(i,j)
 
     Return the sum of i and j.
     """
 
+@builtin_function
 def new() -> Xxo:
     """new() -> new Xx object"""
 

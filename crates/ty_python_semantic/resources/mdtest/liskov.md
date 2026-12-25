@@ -2487,9 +2487,9 @@ error[incompatible-method-override]: Invalid override of method `__eq__`
   3 |     def __eq__(self, other: "Bad") -> bool:  # snapshot: incompatible-method-override
     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Definition is incompatible with `object.__eq__`
     |
-   ::: stdlib/builtins.byi:102:9
+   ::: stdlib/builtins.byi:103:9
     |
-102 |     def __eq__(self, value: object, /) -> bool
+103 |     def __eq__(self, value: object, /) -> bool
     |         -------------------------------------- `object.__eq__` defined here
 info: parameter `value` has an incompatible type: `object` is not assignable to `Bad`
 info: This violates the Liskov Substitution Principle

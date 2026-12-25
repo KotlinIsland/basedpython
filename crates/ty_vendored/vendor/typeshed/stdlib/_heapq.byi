@@ -31,18 +31,23 @@ maintains the heap invariant!
 import sys
 from _typeshed import SupportsRichComparisonT as _T  # All type variable use in this module requires comparability.
 from typing import Final
+from _basedpython_extensions import builtin_function
 
 final __about__: str
 
+@builtin_function
 def heapify(heap: list[_T], /):  # To work around the fact that list is invariant
     """Transform list into a heap, in-place, in O(len(heap)) time."""
 
+@builtin_function
 def heappop(heap: list[_T], /) -> _T:
     """Pop the smallest item off the heap, maintaining the heap invariant."""
 
+@builtin_function
 def heappush(heap: list[_T], item: _T, /):
     """Push item onto heap, maintaining the heap invariant."""
 
+@builtin_function
 def heappushpop(heap: list[_T], item: _T, /) -> _T:
     """Push item on the heap, then pop and return the smallest item from the heap.
 
@@ -50,6 +55,7 @@ def heappushpop(heap: list[_T], item: _T, /) -> _T:
     a separate call to heappop().
     """
 
+@builtin_function
 def heapreplace(heap: list[_T], item: _T, /) -> _T:
     """Pop and return the current smallest value, and add the new item.
 
@@ -63,15 +69,19 @@ def heapreplace(heap: list[_T], item: _T, /) -> _T:
     """
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def heapify_max(heap: list[_T], /):
         """Maxheap variant of heapify."""
 
+    @builtin_function
     def heappop_max(heap: list[_T], /) -> _T:
         """Maxheap variant of heappop."""
 
+    @builtin_function
     def heappush_max(heap: list[_T], item: _T, /):
         """Push item onto max heap, maintaining the heap invariant."""
 
+    @builtin_function
     def heappushpop_max(heap: list[_T], item: _T, /) -> _T:
         """Maxheap variant of heappushpop.
 
@@ -79,5 +89,6 @@ if sys.version_info >= (3, 14):
         followed by a separate call to heappop_max().
         """
 
+    @builtin_function
     def heapreplace_max(heap: list[_T], item: _T, /) -> _T:
         """Maxheap variant of heapreplace."""

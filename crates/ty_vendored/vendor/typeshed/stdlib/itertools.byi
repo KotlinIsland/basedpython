@@ -35,6 +35,7 @@ from collections.abc import Callable, Iterable, Iterator
 from types import GenericAlias
 from typing import Generic, Literal, TypeAlias, TypeVar
 from typing_extensions import Self, disjoint_base
+from _basedpython_extensions import builtin_function
 
 _T = TypeVar("_T")
 
@@ -239,6 +240,7 @@ class takewhile[in out Element]:
     def __next__(self) -> Element:
         """Implement next(self)."""
 
+@builtin_function
 def tee[Element](iterable: Iterable[Element], n: int = 2, /) -> (*: Iterator[Element]):
     """Returns a tuple of n independent iterators."""
 

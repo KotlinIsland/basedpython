@@ -8865,9 +8865,9 @@ error[invalid-typed-dict-header]: TypedDict class `Foo` can only inherit from Ty
   3 | class Foo(TypedDict, int): ...  # snapshot: invalid-typed-dict-header
     |                      ^^^ `int` is not a `TypedDict` class
     |
-   ::: stdlib/builtins.byi:304:7
+   ::: stdlib/builtins.byi:305:7
     |
-304 | class int:
+305 | class int:
     |       --- `int` defined here
 
 error[invalid-typed-dict-header]: TypedDict class `Foo2` can only inherit from TypedDict classes
@@ -8876,9 +8876,9 @@ error[invalid-typed-dict-header]: TypedDict class `Foo2` can only inherit from T
  6 | class Foo2(TypedDict, object): ...  # snapshot: invalid-typed-dict-header
    |                       ^^^^^^ `object` is not a `TypedDict` class
    |
-  ::: stdlib/builtins.byi:79:7
+  ::: stdlib/builtins.byi:80:7
    |
-79 | class object:
+80 | class object:
    |       ------ `object` defined here
 ```
 

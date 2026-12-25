@@ -3,6 +3,7 @@ from _typeshed import FileDescriptorLike, Incomplete
 from collections.abc import Callable
 from typing import ClassVar, Final, Literal, TypeAlias, final
 from typing_extensions import deprecated
+from _basedpython_extensions import builtin_function
 
 # _tkinter is meant to be only used internally by tkinter, but some tkinter
 # functions e.g. return _tkinter.Tcl_Obj objects. Tcl_Obj represents a Tcl
@@ -124,6 +125,7 @@ final class TkttType:
     def deletetimerhandler(self)
 
 if sys.version_info >= (3, 13):
+    @builtin_function
     def create(
         screenName: str? = None,
         baseName: str = "",
@@ -146,6 +148,7 @@ if sys.version_info >= (3, 13):
         """
 
 else:
+    @builtin_function
     def create(
         screenName: str? = None,
         baseName: str = "",
@@ -167,9 +170,11 @@ else:
           if not None, then pass -use to wish
         """
 
+@builtin_function
 def getbusywaitinterval() -> int:
     """Return the current busy-wait interval between successive calls to Tcl_DoOneEvent in a threaded Python interpreter."""
 
+@builtin_function
 def setbusywaitinterval(new_val: int, /):
     """Set the busy-wait interval in milliseconds between successive calls to Tcl_DoOneEvent in a threaded Python interpreter.
 

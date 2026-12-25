@@ -62,6 +62,18 @@ def required_init[T](declaration: T, /) -> T:
     marks the class too, the way the `required` keyword does in a `.by` file.
     """
 
+# ----------------------
+# Functions written in C
+# ----------------------
+
+def builtin_function[T](declaration: T, /) -> T:
+    """the function this declares in a stub is a `types.BuiltinFunctionType` at runtime.
+
+    python makes a method of a function written in python when an instance reads
+    it off its class, and hands back one written in C as it is. a stub declares
+    both with a `def`, and this says it is the second kind.
+    """
+
 # -------------
 # Special forms
 # -------------

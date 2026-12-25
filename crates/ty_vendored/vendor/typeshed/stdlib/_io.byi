@@ -42,6 +42,7 @@ from os import _Opener
 from types import TracebackType
 from typing import Final, Generic, Literal, Protocol, TypeVar, type_check_only
 from typing_extensions import Self, disjoint_base
+from _basedpython_extensions import builtin_function
 
 
 if sys.version_info >= (3, 14):
@@ -51,6 +52,7 @@ else:
 
 open = builtins.open
 
+@builtin_function
 def open_code(path: str) -> IO[bytes]:
     """Opens the provided file with the intent to import the contents.
 
@@ -909,6 +911,7 @@ class IncrementalNewlineDecoder:
     def reset(self)
     def setstate(self, state: (bytes, int), /)
 
+@builtin_function
 @must_use_return_value
 def text_encoding(encoding: None, stacklevel: int = 2, /) -> "locale" | "utf-8":
     """A helper function to choose the text encoding.
@@ -923,5 +926,6 @@ def text_encoding(encoding: None, stacklevel: int = 2, /) -> "locale" | "utf-8":
     This can be used in APIs with an encoding=None parameter.
     However, please consider using encoding="utf-8" for new APIs.
     """
+@builtin_function
 @must_use_return_value
 def text_encoding[Other: str](encoding: Other, stacklevel: int = 2, /) -> Other

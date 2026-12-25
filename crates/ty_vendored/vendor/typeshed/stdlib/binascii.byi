@@ -4,14 +4,17 @@ import sys
 from _typeshed import ReadableBuffer
 from typing import TypeAlias
 from typing_extensions import deprecated
+from _basedpython_extensions import builtin_function
 
 # Many functions in binascii accept buffer objects
 # or ASCII-only strings.
 private type AsciiBuffer = str | ReadableBuffer
 
+@builtin_function
 def a2b_uu(data: AsciiBuffer, /) -> bytes:
     """Decode a line of uuencoded data."""
 
+@builtin_function
 def b2a_uu(data: ReadableBuffer, /, *, backtick: bool = False) -> bytes:
     """Uuencode line of data."""
 
@@ -26,6 +29,7 @@ if sys.version_info >= (3, 15):
     BASE32HEX_ALPHABET: bytes
     BASE85_ALPHABET: bytes
     Z85_ALPHABET: bytes
+    @builtin_function
     def a2b_base64(
         data: AsciiBuffer,
         /,
@@ -51,6 +55,7 @@ if sys.version_info >= (3, 15):
           When set to true, reject non-zero padding bits per RFC 4648 section 3.5.
         """
 
+    @builtin_function
     def b2a_base64(
         data: ReadableBuffer, /, *, newline: bool = True, alphabet: ReadableBuffer = ..., padded: bool = True, wrapcol: int = 0
     ) -> bytes:
@@ -60,6 +65,7 @@ if sys.version_info >= (3, 15):
           When set to false, omit padding in the output.
         """
 
+    @builtin_function
     def b2a_base32(data: ReadableBuffer, /, *, alphabet: ReadableBuffer = ..., padded: bool = True, wrapcol: int = 0) -> bytes:
         """Base32-code line of data.
 
@@ -67,6 +73,7 @@ if sys.version_info >= (3, 15):
           When set to false, omit padding in the output.
         """
 
+    @builtin_function
     def a2b_base32(
         data: AsciiBuffer,
         /,
@@ -86,6 +93,7 @@ if sys.version_info >= (3, 15):
           When set to true, reject non-zero padding bits per RFC 4648 section 3.5.
         """
 
+    @builtin_function
     def b2a_ascii85(
         data: ReadableBuffer, /, *, foldspaces: bool = False, wrapcol: int = 0, pad: bool = False, adobe: bool = False
     ) -> bytes:
@@ -101,6 +109,7 @@ if sys.version_info >= (3, 15):
           Wrap result in '<~' and '~>' as in Adobe Ascii85.
         """
 
+    @builtin_function
     def a2b_ascii85(
         data: AsciiBuffer,
         /,
@@ -123,6 +132,7 @@ if sys.version_info >= (3, 15):
           When set to true, reject non-canonical encodings.
         """
 
+    @builtin_function
     def b2a_base85(data: ReadableBuffer, /, *, alphabet: ReadableBuffer = ..., pad: bool = False, wrapcol: int = 0) -> bytes:
         """Base85-code line of data.
 
@@ -130,6 +140,7 @@ if sys.version_info >= (3, 15):
           Retain zero-padding bytes at end of output.
         """
 
+    @builtin_function
     def a2b_base85(
         data: AsciiBuffer, /, *, alphabet: bytes = ..., ignorechars: ReadableBuffer = b"", canonical: bool = False
     ) -> bytes:
@@ -142,6 +153,7 @@ if sys.version_info >= (3, 15):
         """
 
 elif sys.version_info >= (3, 11):
+    @builtin_function
     def a2b_base64(data: AsciiBuffer, /, *, strict_mode: bool = False) -> bytes:
         """Decode a line of base64 data.
 
@@ -151,16 +163,20 @@ elif sys.version_info >= (3, 11):
         """
 
 else:
+    @builtin_function
     def a2b_base64(data: AsciiBuffer, /) -> bytes:
         """Decode a line of base64 data."""
 
 if sys.version_info < (3, 15):
+    @builtin_function
     def b2a_base64(data: ReadableBuffer, /, *, newline: bool = True) -> bytes:
         """Base64-code line of data."""
 
+@builtin_function
 def a2b_qp(data: AsciiBuffer, header: bool = False) -> bytes:
     """Decode a string of qp-encoded data."""
 
+@builtin_function
 def b2a_qp(data: ReadableBuffer, quotetabs: bool = False, istext: bool = True, header: bool = False) -> bytes:
     """Encode a string using quoted-printable encoding.
 
@@ -170,28 +186,35 @@ def b2a_qp(data: ReadableBuffer, quotetabs: bool = False, istext: bool = True, h
     """
 
 if sys.version_info < (3, 11):
+    @builtin_function
     @deprecated("Deprecated since Python 3.9; removed in Python 3.11.")
     def a2b_hqx(data: AsciiBuffer, /) -> bytes:
         """Decode .hqx coding."""
 
+    @builtin_function
     @deprecated("Deprecated since Python 3.9; removed in Python 3.11.")
     def rledecode_hqx(data: ReadableBuffer, /) -> bytes:
         """Decode hexbin RLE-coded string."""
 
+    @builtin_function
     @deprecated("Deprecated since Python 3.9; removed in Python 3.11.")
     def rlecode_hqx(data: ReadableBuffer, /) -> bytes:
         """Binhex RLE-code binary data."""
 
+    @builtin_function
     @deprecated("Deprecated since Python 3.9; removed in Python 3.11.")
     def b2a_hqx(data: ReadableBuffer, /) -> bytes:
         """Encode .hqx data."""
 
+@builtin_function
 def crc_hqx(data: ReadableBuffer, crc: SupportsIndex, /) -> int:
     """Compute CRC-CCITT incrementally."""
 
+@builtin_function
 def crc32(data: ReadableBuffer, crc: SupportsIndex = 0, /) -> int:
     """Compute CRC-32 incrementally."""
 
+@builtin_function
 def b2a_hex(data: ReadableBuffer, sep: str | bytes = ..., bytes_per_sep: int = 1) -> bytes:
     """Hexadecimal representation of binary data.
 
@@ -213,6 +236,7 @@ def b2a_hex(data: ReadableBuffer, sep: str | bytes = ..., bytes_per_sep: int = 1
     b'b9_01ef'
     """
 
+@builtin_function
 def hexlify(data: ReadableBuffer, sep: str | bytes = ..., bytes_per_sep: int = 1) -> bytes:
     """Hexadecimal representation of binary data.
 
@@ -227,6 +251,7 @@ def hexlify(data: ReadableBuffer, sep: str | bytes = ..., bytes_per_sep: int = 1
     """
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def a2b_hex(hexstr: AsciiBuffer, /, *, ignorechars: ReadableBuffer = b"") -> bytes:
         """Binary data of hexadecimal representation.
 
@@ -237,6 +262,7 @@ if sys.version_info >= (3, 15):
         This function is also available as "unhexlify()".
         """
 
+    @builtin_function
     def unhexlify(hexstr: AsciiBuffer, /, *, ignorechars: ReadableBuffer = b"") -> bytes:
         """Binary data of hexadecimal representation.
 
@@ -247,6 +273,7 @@ if sys.version_info >= (3, 15):
         """
 
 else:
+    @builtin_function
     def a2b_hex(hexstr: AsciiBuffer, /) -> bytes:
         """Binary data of hexadecimal representation.
 
@@ -254,6 +281,7 @@ else:
         This function is also available as "unhexlify()".
         """
 
+    @builtin_function
     def unhexlify(hexstr: AsciiBuffer, /) -> bytes:
         """Binary data of hexadecimal representation.
 

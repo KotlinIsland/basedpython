@@ -9,6 +9,7 @@ from ctypes import CDLL, ArgumentError as ArgumentError, c_void_p
 from types import GenericAlias
 from typing import ClassVar, Final, Generic, Literal, TypeAlias, TypeVar, final, type_check_only
 from typing_extensions import Self
+from _basedpython_extensions import builtin_function
 
 
 FUNCFLAG_CDECL: Final = 0x1
@@ -68,13 +69,16 @@ if sys.platform == "win32":
         """
 
 else:
+    @builtin_function
     def dlclose(handle: int, /):
         """dlclose a library"""
 
     # The default for flag is RTLD_GLOBAL|RTLD_LOCAL, which is platform dependent.
+    @builtin_function
     def dlopen(name: StrOrBytesPath, flag: int = ..., /) -> int:
         """dlopen(name, flag={RTLD_GLOBAL|RTLD_LOCAL}) open a shared library"""
 
+    @builtin_function
     def dlsym(handle: int, name: str, /) -> int:
         """find symbol in shared library"""
 
@@ -179,6 +183,7 @@ class _Pointer[in out CT: _CData](_PointerLike, _CData, metaclass=_PyCPointerTyp
         """Set self[key] to value."""
 
 if sys.version_info < (3, 14):
+    @builtin_function
     def POINTER(type: None, /) -> type[c_void_p]:
         """Create and return a new ctypes pointer type.
 
@@ -188,8 +193,10 @@ if sys.version_info < (3, 14):
         Pointer types are cached and reused internally,
         so calling this function repeatedly is cheap.
         """
+    @builtin_function
     def POINTER[CT: _CData](type: type[CT], /) -> type[_Pointer[CT]]
 
+    @builtin_function
     def pointer[CT: _CData](obj: CT, /) -> _Pointer[CT]:
         """Create a new pointer instance, pointing to 'obj'.
 
@@ -203,10 +210,12 @@ if sys.version_info < (3, 14):
 final class _CArgObject
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def byref(obj: _CData | _CDataType, offset: int = 0, /) -> _CArgObject:
         """Return a pointer lookalike to a C instance, only usable as function argument."""
 
 else:
+    @builtin_function
     def byref(obj: _CData | _CDataType, offset: int = 0) -> _CArgObject:
         """byref(C instance[, offset=0]) -> byref-object
         Return a pointer lookalike to a C instance, only usable
@@ -446,30 +455,42 @@ class Array[in out CT: _CData](_CData, metaclass=_PyCArrayType):
     def __class_getitem__(cls, item: dynamic, /) -> GenericAlias:
         """Arrays are generic over the type of their elements"""
 
+@builtin_function
 def addressof(obj: _CData | _CDataType, /) -> int:
     """Return the address of the C instance internal buffer"""
 
+@builtin_function
 def alignment(obj_or_type: _CData | _CDataType | type[_CData | _CDataType], /) -> int:
     """alignment(C type) -> integer
     alignment(C instance) -> integer
     Return the alignment requirements of a C instance
     """
 
+@builtin_function
 def get_errno() -> int
+@builtin_function
 def resize(obj: _CData | _CDataType, size: int, /):
     """Resize the memory buffer of a ctypes instance"""
 
+@builtin_function
 def set_errno(value: int, /) -> int
+@builtin_function
 def sizeof(obj_or_type: _CData | _CDataType | type[_CData | _CDataType], /) -> int:
     """Return the size in bytes of a C instance."""
 
+@builtin_function
 def PyObj_FromPtr(address: int, /) -> dynamic
+@builtin_function
 def Py_DECREF[Element](o: Element, /) -> Element
+@builtin_function
 def Py_INCREF[Element](o: Element, /) -> Element
+@builtin_function
 def buffer_info(o: _CData | _CDataType | type[_CData | _CDataType], /) -> (str, int, (*: int)):
     """Return buffer interface information"""
 
+@builtin_function
 def call_cdeclfunction(address: int, arguments: (*: dynamic), /) -> dynamic
+@builtin_function
 def call_function(address: int, arguments: (*: dynamic), /) -> dynamic
 
 # dllist() is available on Linux and other platforms like NetBSD

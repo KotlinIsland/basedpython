@@ -97,10 +97,9 @@ impl Patch for FunctoolsCache {
         }
         let mut edits = Vec::new();
         // the `maxsize` overload that makes no key reads `LiteralRange`
-        edits.extend(crate::import_from(
+        edits.extend(crate::import_from_extensions_core(
             &parsed.syntax().body,
             source,
-            "_basedpython_extensions",
             "LiteralRange",
         ));
         for (_, old, new) in REPLACEMENTS {

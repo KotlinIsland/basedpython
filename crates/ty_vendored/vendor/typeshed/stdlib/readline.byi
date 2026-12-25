@@ -4,35 +4,43 @@ import sys
 from _typeshed import StrOrBytesPath
 from collections.abc import Callable, Sequence
 from typing import Literal, TypeAlias
+from _basedpython_extensions import builtin_function
 
 if sys.platform != "win32":
     type _Completer = (str, int) -> str?
     type _CompDisp = (str, Sequence[str], int) -> None
 
+    @builtin_function
     def parse_and_bind(string: str, /):
         """Execute the init line provided in the string argument."""
 
+    @builtin_function
     def read_init_file(filename: StrOrBytesPath? = None, /):
         """Execute a readline initialization file.
 
         The default filename is the last filename used.
         """
 
+    @builtin_function
     def get_line_buffer() -> str:
         """Return the current contents of the line buffer."""
 
+    @builtin_function
     def insert_text(string: str, /):
         """Insert text into the line buffer at the cursor position."""
 
+    @builtin_function
     def redisplay():
         """Change what's displayed on the screen to reflect contents of the line buffer."""
 
+    @builtin_function
     def read_history_file(filename: StrOrBytesPath? = None, /):
         """Load a readline history file.
 
         The default filename is ~/.history.
         """
 
+    @builtin_function
     def write_history_file(filename: StrOrBytesPath? = None, /):
         """Save a readline history file.
 
@@ -45,39 +53,49 @@ if sys.platform != "win32":
         The default filename is ~/.history.
         """
 
+    @builtin_function
     def get_history_length() -> int:
         """Return the maximum number of lines that will be written to the history file."""
 
+    @builtin_function
     def set_history_length(length: int, /):
         """Set the maximal number of lines which will be written to the history file.
 
         A negative length is used to inhibit history truncation.
         """
 
+    @builtin_function
     def clear_history():
         """Clear the current readline history."""
 
+    @builtin_function
     def get_current_history_length() -> int:
         """Return the current (not the maximum) length of history."""
 
+    @builtin_function
     def get_history_item(index: SupportsIndex, /) -> str?:
         """Return the current contents of history item at one-based index."""
 
+    @builtin_function
     def remove_history_item(pos: int, /):
         """Remove history item given by its zero-based position."""
 
+    @builtin_function
     def replace_history_item(pos: int, line: str, /):
         """Replaces history item given by its position with contents of line.
 
         pos is zero-based.
         """
 
+    @builtin_function
     def add_history(string: str, /):
         """Add an item to the history buffer."""
 
+    @builtin_function
     def set_auto_history(enabled: bool, /):
         """Enables or disables automatic history."""
 
+    @builtin_function
     def set_startup_hook(function: (() -> object)? = None, /):
         """Set or remove the function invoked by the rl_startup_hook callback.
 
@@ -85,6 +103,7 @@ if sys.platform != "win32":
         before readline prints the first prompt.
         """
 
+    @builtin_function
     def set_pre_input_hook(function: (() -> object)? = None, /):
         """Set or remove the function invoked by the rl_pre_input_hook callback.
 
@@ -93,6 +112,7 @@ if sys.platform != "win32":
         characters.
         """
 
+    @builtin_function
     def set_completer(function: _Completer? = None, /):
         """Set or remove the completer function.
 
@@ -101,24 +121,31 @@ if sys.platform != "win32":
         It should return the next possible completion starting with 'text'.
         """
 
+    @builtin_function
     def get_completer() -> _Completer?:
         """Get the current completer function."""
 
+    @builtin_function
     def get_completion_type() -> int:
         """Get the type of completion being attempted."""
 
+    @builtin_function
     def get_begidx() -> int:
         """Get the beginning index of the completion scope."""
 
+    @builtin_function
     def get_endidx() -> int:
         """Get the ending index of the completion scope."""
 
+    @builtin_function
     def set_completer_delims(string: str, /):
         """Set the word delimiters for completion."""
 
+    @builtin_function
     def get_completer_delims() -> str:
         """Get the word delimiters for completion."""
 
+    @builtin_function
     def set_completion_display_matches_hook(function: _CompDisp? = None, /):
         """Set or remove the completion display function.
 

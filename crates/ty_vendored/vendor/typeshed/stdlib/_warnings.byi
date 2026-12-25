@@ -3,12 +3,14 @@ It is a helper module to speed up interpreter start-up.
 """
 
 import sys
+from _basedpython_extensions import builtin_function
 
 _defaultaction: str
 _onceregistry: dict[dynamic, dynamic]
 filters: list[(str, str?, type[Warning], str?, int)]
 
 if sys.version_info >= (3, 12):
+    @builtin_function
     def warn(
         message: str,
         category: type[Warning]? = None,
@@ -32,6 +34,7 @@ if sys.version_info >= (3, 12):
           An optional tuple of module filename prefixes indicating frames to skip
           during stacklevel computations for stack frame attribution.
         """
+    @builtin_function
     def warn(
         message: Warning,
         category: dynamic = None,
@@ -41,10 +44,13 @@ if sys.version_info >= (3, 12):
         skip_file_prefixes: (*: str) = (),
     ) -> None
 else:
+    @builtin_function
     def warn(message: str, category: type[Warning]? = None, stacklevel: int = 1, source: dynamic? = None) -> None:
         """Issue a warning, or maybe ignore it or raise an exception."""
+    @builtin_function
     def warn(message: Warning, category: dynamic = None, stacklevel: int = 1, source: dynamic? = None) -> None
 
+@builtin_function
 def warn_explicit(
     message: str,
     category: type[Warning],
@@ -56,6 +62,7 @@ def warn_explicit(
     source: dynamic? = None,
 ) -> None:
     """Issue a warning, or maybe ignore it or raise an exception."""
+@builtin_function
 def warn_explicit(
     message: Warning,
     category: dynamic,

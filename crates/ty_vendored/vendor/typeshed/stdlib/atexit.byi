@@ -6,20 +6,25 @@ Two public functions, register and unregister, are defined.
 
 from collections.abc import Callable
 from typing import ParamSpec, TypeVar
+from _basedpython_extensions import builtin_function
 
 
+@builtin_function
 def _clear():
     """Clear the list of previously registered exit functions."""
 
+@builtin_function
 def _ncallbacks() -> int:
     """Return the number of registered exit functions."""
 
+@builtin_function
 def _run_exitfuncs():
     """Run all registered exit functions.
 
     If a callback raises an exception, it is logged with sys.unraisablehook.
     """
 
+@builtin_function
 def register[Parameters: (*: *, **: *), Element](func: (**Parameters) -> Element, /, *args: *Parameters, **kwargs: **Parameters) -> (**Parameters) -> Element:
     """Register a function to be executed upon normal program termination
 
@@ -30,6 +35,7 @@ def register[Parameters: (*: *, **: *), Element](func: (**Parameters) -> Element
     func is returned to facilitate usage as a decorator.
     """
 
+@builtin_function
 def unregister(func: (...) -> object, /):
     """Unregister an exit function which was previously registered using
     atexit.register

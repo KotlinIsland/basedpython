@@ -51,6 +51,7 @@ whichever of the two made it
 | ------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------- |
 | `ignorable_return_value`, `must_use_return_value` | [return value markers](unused-return-value.md)  | hands back what it decorates                             |
 | `required_init`                                   | [a constructor promise](required-init.md)       | hands back what it decorates                             |
+| `builtin_function`                                | [a function written in C](#builtin_function)    | hands back what it decorates                             |
 | `abstract`                                        | [an abstract class or method](#abstract)        | `abc.abstractmethod` on a method, nothing on a class     |
 | `LiteralRange[start, stop]`                       | [a range of ints](range-types.md)               | the range, which `get_type_hints` reads an annotation as |
 | `Character`                                       | [one user-perceived character](character.md)    | a `str` subclass                                         |
@@ -96,6 +97,22 @@ unimplemented abstract method, and only when its metaclass is `abc.ABCMeta`
 python looks an `@abstract` method up as it does an `@abc.abstractmethod`, so unlike an
 `abstract def` it isn't implemented by
 [a class mixed in later](modifiers.md#a-class-mixed-in-later-implements-an-abstract-method)
+
+## `builtin_function`
+
+python makes a method of a function written in python when an instance reads it off its class, and
+hands back one written in C as it is. a stub declares both with a `def`, so the stub of an extension
+module marks the functions that are written in C:
+
+```python
+from basedpython_extensions import builtin_function
+
+@builtin_function
+def measure(value: object) -> int: ...
+```
+
+a class attribute that holds `measure` is then `measure` itself on an instance too. see
+[callable attributes](callable-attributes.md)
 
 ## `ty_extensions`
 

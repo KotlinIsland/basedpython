@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from types import TracebackType
 from typing import ClassVar, Final, TypeVar, final
 from typing_extensions import Never, Self, deprecated
+from _basedpython_extensions import builtin_function
 
 if sys.platform != "win32":
     final PIPE_BUF: int
@@ -44,6 +45,7 @@ if sys.platform != "win32":
         def poll(self, timeout: FloatInt? = None, /) -> list[(int, int)]
 
 
+@builtin_function
 def select[R: FileDescriptorLike = Never, W: FileDescriptorLike = Never, X: FileDescriptorLike = Never](
     rlist: Iterable[R], wlist: Iterable[W], xlist: Iterable[X], timeout: FloatInt? = None, /
 ) -> (list[R], list[W], list[X]):

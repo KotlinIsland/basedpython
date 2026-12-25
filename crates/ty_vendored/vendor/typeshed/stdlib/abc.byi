@@ -6,6 +6,7 @@ from _typeshed import SupportsWrite
 from collections.abc import Callable
 from typing import Literal, ParamSpec, TypeVar
 from typing_extensions import deprecated
+from _basedpython_extensions import builtin_function
 
 
 # These definitions have special processing in mypy
@@ -123,6 +124,7 @@ class ABC(metaclass=ABCMeta):
 
     __slots__ = ()
 
+@builtin_function
 def get_cache_token() -> object:
     """Returns the current ABC cache token.
 

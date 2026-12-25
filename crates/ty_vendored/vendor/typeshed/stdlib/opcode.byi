@@ -5,6 +5,7 @@ operate on bytecodes (e.g. peephole optimizers).
 
 import sys
 from typing import Final, Literal
+from _basedpython_extensions import builtin_function
 
 if sys.version_info >= (3, 15):
     from builtins import frozendict
@@ -55,5 +56,6 @@ else:
 final HAVE_ARGUMENT: int
 final EXTENDED_ARG: int
 
+@builtin_function
 def stack_effect(opcode: int, oparg: int? = None, /, *, jump: bool? = None) -> int:
     """Compute the stack effect of the opcode."""

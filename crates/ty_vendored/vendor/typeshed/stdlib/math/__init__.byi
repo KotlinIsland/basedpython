@@ -6,6 +6,7 @@ import sys
 from _typeshed import FloatInt, SupportsMul, SupportsRMul
 from collections.abc import Iterable
 from typing import Final, Literal, Protocol, TypeAlias, TypeVar, type_check_only
+from _basedpython_extensions import builtin_function
 
 
 type _SupportsFloatOrIndex = SupportsFloat | SupportsIndex
@@ -16,40 +17,48 @@ final inf: float
 final nan: float
 final tau: float
 
+@builtin_function
 def acos(x: _SupportsFloatOrIndex, /) -> float:
     """Return the arc cosine (measured in radians) of x.
 
     The result is between 0 and pi.
     """
 
+@builtin_function
 def acosh(x: _SupportsFloatOrIndex, /) -> float:
     """Return the inverse hyperbolic cosine of x."""
 
+@builtin_function
 def asin(x: _SupportsFloatOrIndex, /) -> float:
     """Return the arc sine (measured in radians) of x.
 
     The result is between -pi/2 and pi/2.
     """
 
+@builtin_function
 def asinh(x: _SupportsFloatOrIndex, /) -> float:
     """Return the inverse hyperbolic sine of x."""
 
+@builtin_function
 def atan(x: _SupportsFloatOrIndex, /) -> float:
     """Return the arc tangent (measured in radians) of x.
 
     The result is between -pi/2 and pi/2.
     """
 
+@builtin_function
 def atan2(y: _SupportsFloatOrIndex, x: _SupportsFloatOrIndex, /) -> float:
     """Return the arc tangent (measured in radians) of y/x.
 
     Unlike atan(y/x), the signs of both x and y are considered.
     """
 
+@builtin_function
 def atanh(x: _SupportsFloatOrIndex, /) -> float:
     """Return the inverse hyperbolic tangent of x."""
 
 if sys.version_info >= (3, 11):
+    @builtin_function
     def cbrt(x: _SupportsFloatOrIndex, /) -> float:
         """Return the cube root of x."""
 
@@ -57,13 +66,16 @@ if sys.version_info >= (3, 11):
 private protocol SupportsCeil[out Element]:
     def __ceil__(self) -> Element
 
+@builtin_function
 def ceil[Element](x: SupportsCeil[Element], /) -> Element:
     """Return the ceiling of x as an Integral.
 
     This is the smallest integer >= x.
     """
+@builtin_function
 def ceil(x: _SupportsFloatOrIndex, /) -> int
 
+@builtin_function
 def comb(n: SupportsIndex, k: SupportsIndex, /) -> int:
     """Number of ways to choose k items from n items without repetition and without order.
 
@@ -77,6 +89,7 @@ def comb(n: SupportsIndex, k: SupportsIndex, /) -> int:
     Raises ValueError if either of the arguments are negative.
     """
 
+@builtin_function
 def copysign(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /) -> float:
     """Return a float with the magnitude (absolute value) of x but the sign of y.
 
@@ -84,15 +97,19 @@ def copysign(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /) -> float:
     returns -1.0.
     """
 
+@builtin_function
 def cos(x: _SupportsFloatOrIndex, /) -> float:
     """Return the cosine of x (measured in radians)."""
 
+@builtin_function
 def cosh(x: _SupportsFloatOrIndex, /) -> float:
     """Return the hyperbolic cosine of x."""
 
+@builtin_function
 def degrees(x: _SupportsFloatOrIndex, /) -> float:
     """Convert angle x from radians to degrees."""
 
+@builtin_function
 def dist(p: Iterable[_SupportsFloatOrIndex], q: Iterable[_SupportsFloatOrIndex], /) -> float:
     """Return the Euclidean distance between two points p and q.
 
@@ -103,28 +120,35 @@ def dist(p: Iterable[_SupportsFloatOrIndex], q: Iterable[_SupportsFloatOrIndex],
         sqrt(sum((px - qx) ** 2.0 for px, qx in zip(p, q)))
     """
 
+@builtin_function
 def erf(x: _SupportsFloatOrIndex, /) -> float:
     """Error function at x."""
 
+@builtin_function
 def erfc(x: _SupportsFloatOrIndex, /) -> float:
     """Complementary error function at x."""
 
+@builtin_function
 def exp(x: _SupportsFloatOrIndex, /) -> float:
     """Return e raised to the power of x."""
 
 if sys.version_info >= (3, 11):
+    @builtin_function
     def exp2(x: _SupportsFloatOrIndex, /) -> float:
         """Return 2 raised to the power of x."""
 
+@builtin_function
 def expm1(x: _SupportsFloatOrIndex, /) -> float:
     """Return exp(x)-1.
 
     This function avoids the loss of precision involved in the direct evaluation of exp(x)-1 for small x.
     """
 
+@builtin_function
 def fabs(x: _SupportsFloatOrIndex, /) -> float:
     """Return the absolute value of the float x."""
 
+@builtin_function
 def factorial(x: SupportsIndex, /) -> int:
     """Find n!."""
 
@@ -132,13 +156,16 @@ def factorial(x: SupportsIndex, /) -> int:
 private protocol SupportsFloor[out Element]:
     def __floor__(self) -> Element
 
+@builtin_function
 def floor[Element](x: SupportsFloor[Element], /) -> Element:
     """Return the floor of x as an Integral.
 
     This is the largest integer <= x.
     """
+@builtin_function
 def floor(x: _SupportsFloatOrIndex, /) -> int
 
+@builtin_function
 def fmod(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /) -> float:
     """Return fmod(x, y), according to platform C.
 
@@ -146,12 +173,15 @@ def fmod(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /) -> float:
     """
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def fmax(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /) -> float:
         """Return the larger of two floating-point arguments."""
 
+    @builtin_function
     def fmin(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /) -> float:
         """Return the smaller of two floating-point arguments."""
 
+@builtin_function
 def frexp(x: _SupportsFloatOrIndex, /) -> (float, int):
     """Return the mantissa and exponent of x, as pair (m, e).
 
@@ -160,18 +190,22 @@ def frexp(x: _SupportsFloatOrIndex, /) -> (float, int):
     x == m * 2**e exactly.  Else, return (x, 0).
     """
 
+@builtin_function
 def fsum(seq: Iterable[_SupportsFloatOrIndex], /) -> float:
     """Return an accurate floating-point sum of values in the iterable seq.
 
     Assumes IEEE-754 floating-point arithmetic.
     """
 
+@builtin_function
 def gamma(x: _SupportsFloatOrIndex, /) -> float:
     """Gamma function at x."""
 
+@builtin_function
 def gcd(*integers: SupportsIndex) -> int:
     """Greatest Common Divisor."""
 
+@builtin_function
 def hypot(*coordinates: _SupportsFloatOrIndex) -> float:
     """Multidimensional Euclidean distance from the origin to a point.
 
@@ -187,6 +221,7 @@ def hypot(*coordinates: _SupportsFloatOrIndex) -> float:
         5.0
     """
 
+@builtin_function
 def isclose(
     a: _SupportsFloatOrIndex,
     b: _SupportsFloatOrIndex,
@@ -213,37 +248,47 @@ def isclose(
     only close to themselves.
     """
 
+@builtin_function
 def isinf(x: _SupportsFloatOrIndex, /) -> bool:
     """Return True if x is a positive or negative infinity, and False otherwise."""
 
+@builtin_function
 def isfinite(x: _SupportsFloatOrIndex, /) -> bool:
     """Return True if x is neither an infinity nor a NaN, and False otherwise."""
 
+@builtin_function
 def isnan(x: _SupportsFloatOrIndex, /) -> bool:
     """Return True if x is a NaN (not a number), and False otherwise."""
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def isnormal(x: _SupportsFloatOrIndex, /) -> bool:
         """Return True if x is normal, and False otherwise."""
 
+    @builtin_function
     def issubnormal(x: _SupportsFloatOrIndex, /) -> bool:
         """Return True if x is subnormal, and False otherwise."""
 
+@builtin_function
 def isqrt(n: SupportsIndex, /) -> int:
     """Return the integer part of the square root of the input."""
 
+@builtin_function
 def lcm(*integers: SupportsIndex) -> int:
     """Least Common Multiple."""
 
+@builtin_function
 def ldexp(x: _SupportsFloatOrIndex, i: int, /) -> float:
     """Return x * (2**i).
 
     This is essentially the inverse of frexp().
     """
 
+@builtin_function
 def lgamma(x: _SupportsFloatOrIndex, /) -> float:
     """Natural logarithm of absolute value of Gamma function at x."""
 
+@builtin_function
 def log(x: _SupportsFloatOrIndex, base: _SupportsFloatOrIndex = ..., /) -> float:
     """log(x, [base=math.e])
     Return the logarithm of x to the given base.
@@ -251,18 +296,22 @@ def log(x: _SupportsFloatOrIndex, base: _SupportsFloatOrIndex = ..., /) -> float
     If the base is not specified, returns the natural logarithm (base e) of x.
     """
 
+@builtin_function
 def log10(x: _SupportsFloatOrIndex, /) -> float:
     """Return the base 10 logarithm of x."""
 
+@builtin_function
 def log1p(x: _SupportsFloatOrIndex, /) -> float:
     """Return the natural logarithm of 1+x (base e).
 
     The result is computed in a way which is accurate for x near zero.
     """
 
+@builtin_function
 def log2(x: _SupportsFloatOrIndex, /) -> float:
     """Return the base 2 logarithm of x."""
 
+@builtin_function
 def modf(x: _SupportsFloatOrIndex, /) -> (float, float):
     """Return the fractional and integer parts of x.
 
@@ -270,6 +319,7 @@ def modf(x: _SupportsFloatOrIndex, /) -> (float, float):
     """
 
 if sys.version_info >= (3, 12):
+    @builtin_function
     def nextafter(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /, *, steps: SupportsIndex? = None) -> float:
         """Return the floating-point value the given number of steps after x towards y.
 
@@ -280,9 +330,11 @@ if sys.version_info >= (3, 12):
         """
 
 else:
+    @builtin_function
     def nextafter(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /) -> float:
         """Return the next floating-point value after x towards y."""
 
+@builtin_function
 def perm(n: SupportsIndex, k: SupportsIndex? = None, /) -> int:
     """Number of ways to choose k items from n items without repetition and with order.
 
@@ -295,6 +347,7 @@ def perm(n: SupportsIndex, k: SupportsIndex? = None, /) -> int:
     Raises ValueError if either of the arguments are negative.
     """
 
+@builtin_function
 def pow(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /) -> float:
     """Return x**y (x to the power of y)."""
 
@@ -312,6 +365,7 @@ private protocol SupportsProdWithNoDefaultGiven(SupportsMul[dynamic, dynamic], S
 # without introducing many false positives.
 # For more details on its limitations and false positives, see #13572.
 # Instead, just like `builtins.sum`, we explicitly handle several useful cases.
+@builtin_function
 def prod(iterable: Iterable[bool | LiteralInteger], /, *, start: int = 1) -> int:
     """Calculate the product of all the elements in the input iterable.
 
@@ -321,12 +375,16 @@ def prod(iterable: Iterable[bool | LiteralInteger], /, *, start: int = 1) -> int
     intended specifically for use with numeric values and may reject
     non-numeric types.
     """
+@builtin_function
 def prod[SupportsProdNoDefaultT: SupportsProdWithNoDefaultGiven](iterable: Iterable[SupportsProdNoDefaultT], /) -> SupportsProdNoDefaultT | 1
+@builtin_function
 def prod[MultiplicableT1: SupportsMul[dynamic, dynamic], MultiplicableT2: SupportsMul[dynamic, dynamic]](iterable: Iterable[MultiplicableT1], /, *, start: MultiplicableT2) -> MultiplicableT1 | MultiplicableT2
 
+@builtin_function
 def radians(x: _SupportsFloatOrIndex, /) -> float:
     """Convert angle x from degrees to radians."""
 
+@builtin_function
 def remainder(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /) -> float:
     """Difference between x and the closest integer multiple of y.
 
@@ -335,17 +393,21 @@ def remainder(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, /) -> float:
     y, the nearest even value of n is used. The result is always exact.
     """
 
+@builtin_function
 def sin(x: _SupportsFloatOrIndex, /) -> float:
     """Return the sine of x (measured in radians)."""
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def signbit(x: _SupportsFloatOrIndex, /) -> bool:
         """Return True if the sign of x is negative and False otherwise."""
 
+@builtin_function
 def sinh(x: _SupportsFloatOrIndex, /) -> float:
     """Return the hyperbolic sine of x."""
 
 if sys.version_info >= (3, 12):
+    @builtin_function
     def sumprod(p: Iterable[FloatInt], q: Iterable[FloatInt], /) -> int | float:
         """Return the sum of products of values from two iterables p and q.
 
@@ -357,12 +419,15 @@ if sys.version_info >= (3, 12):
         and sums are computed with extended precision.
         """
 
+@builtin_function
 def sqrt(x: _SupportsFloatOrIndex, /) -> float:
     """Return the square root of x."""
 
+@builtin_function
 def tan(x: _SupportsFloatOrIndex, /) -> float:
     """Return the tangent of x (measured in radians)."""
 
+@builtin_function
 def tanh(x: _SupportsFloatOrIndex, /) -> float:
     """Return the hyperbolic tangent of x."""
 
@@ -371,16 +436,19 @@ def tanh(x: _SupportsFloatOrIndex, /) -> float:
 protocol _SupportsTrunc[out Element]:
     def __trunc__(self) -> Element
 
+@builtin_function
 def trunc[Element](x: _SupportsTrunc[Element], /) -> Element:
     """Truncates the Real x to the nearest Integral toward 0.
 
     Uses the __trunc__ magic method.
     """
 
+@builtin_function
 def ulp(x: _SupportsFloatOrIndex, /) -> float:
     """Return the value of the least significant bit of the float x."""
 
 if sys.version_info >= (3, 13):
+    @builtin_function
     def fma(x: _SupportsFloatOrIndex, y: _SupportsFloatOrIndex, z: _SupportsFloatOrIndex, /) -> float:
         """Fused multiply-add operation.
 

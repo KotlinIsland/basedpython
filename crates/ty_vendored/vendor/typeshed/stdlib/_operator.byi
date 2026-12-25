@@ -21,6 +21,7 @@ from _typeshed import (
 from collections.abc import Callable, Container, Iterable, MutableMapping, MutableSequence, Sequence
 from operator export attrgetter, itemgetter, methodcaller
 from typing import ParamSpec, Protocol, TypeAlias, TypeVar, type_check_only
+from _basedpython_extensions import builtin_function
 
 _T = TypeVar("_T")
 
@@ -204,138 +205,197 @@ private protocol SupportsIConcat[in Input, out Element]:
 
 # Either operand can implement the comparison. Keep the four ordering functions' signatures
 # identical so mypy infers a common callable type when they are stored in a dictionary (see check_operator.py).
+@builtin_function
 def lt[Element](a: _SupportsComparisonWith[Element], b: _ComparisonOperand[Element], /) -> dynamic:
     """Same as a < b."""
+@builtin_function
 def lt[Element](a: _ComparisonOperand[Element], b: _SupportsComparisonWith[Element], /) -> dynamic
 
+@builtin_function
 def le[Element](a: _SupportsComparisonWith[Element], b: _ComparisonOperand[Element], /) -> dynamic:
     """Same as a <= b."""
+@builtin_function
 def le[Element](a: _ComparisonOperand[Element], b: _SupportsComparisonWith[Element], /) -> dynamic
 
 # Equality accepts any operands. Using Any lets mypy infer a callable value type for
 # ops = {"<": lt, "==": eq}, so ops[symbol](a, b) type-checks.
+@builtin_function
 def eq(a: dynamic, b: dynamic, /) -> dynamic:
     """Same as a == b."""
 
+@builtin_function
 def ne(a: dynamic, b: dynamic, /) -> dynamic:
     """Same as a != b."""
 
+@builtin_function
 def ge[Element](a: _SupportsComparisonWith[Element], b: _ComparisonOperand[Element], /) -> dynamic:
     """Same as a >= b."""
+@builtin_function
 def ge[Element](a: _ComparisonOperand[Element], b: _SupportsComparisonWith[Element], /) -> dynamic
 
+@builtin_function
 def gt[Element](a: _SupportsComparisonWith[Element], b: _ComparisonOperand[Element], /) -> dynamic:
     """Same as a > b."""
+@builtin_function
 def gt[Element](a: _ComparisonOperand[Element], b: _SupportsComparisonWith[Element], /) -> dynamic
 
+@builtin_function
 def not_(a: object, /) -> bool:
     """Same as not a."""
 
+@builtin_function
 def truth(a: object, /) -> bool:
     """Return True if a is true, False otherwise."""
 
+@builtin_function
 def is_(a: object, b: object, /) -> bool:
     """Same as a is b."""
 
+@builtin_function
 def is_not(a: object, b: object, /) -> bool:
     """Same as a is not b."""
 
+@builtin_function
 def abs[Element](a: SupportsAbs[Element], /) -> Element:
     """Same as abs(a)."""
 
+@builtin_function
 def add[Input, Element](a: SupportsAdd[Input, Element], b: Input, /) -> Element:
     """Same as a + b."""
+@builtin_function
 def add[Input, Element](a: Input, b: SupportsRAdd[Input, Element], /) -> Element
 
+@builtin_function
 def and_[Input, Element](a: SupportsAnd[Input, Element], b: Input, /) -> Element:
     """Same as a & b."""
+@builtin_function
 def and_[Input, Element](a: Input, b: SupportsRAnd[Input, Element], /) -> Element
 
+@builtin_function
 def floordiv[Input, Element](a: SupportsFloorDiv[Input, Element], b: Input, /) -> Element:
     """Same as a // b."""
+@builtin_function
 def floordiv[Input, Element](a: Input, b: SupportsRFloorDiv[Input, Element], /) -> Element
 
+@builtin_function
 def index(a: SupportsIndex, /) -> int:
     """Same as a.__index__()"""
 
+@builtin_function
 def inv[Element](a: SupportsInversion[Element], /) -> Element:
     """Same as ~a."""
 
+@builtin_function
 def invert[Element](a: SupportsInversion[Element], /) -> Element:
     """Same as ~a."""
 
+@builtin_function
 def lshift[Input, Element](a: SupportsLShift[Input, Element], b: Input, /) -> Element:
     """Same as a << b."""
+@builtin_function
 def lshift[Input, Element](a: Input, b: SupportsRLShift[Input, Element], /) -> Element
 
+@builtin_function
 def mod[Input, Element](a: SupportsMod[Input, Element], b: Input, /) -> Element:
     """Same as a % b."""
+@builtin_function
 def mod[Input, Element](a: Input, b: SupportsRMod[Input, Element], /) -> Element
 
+@builtin_function
 def mul[Input, Element](a: SupportsMul[Input, Element], b: Input, /) -> Element:
     """Same as a * b."""
+@builtin_function
 def mul[Input, Element](a: Input, b: SupportsRMul[Input, Element], /) -> Element
 
+@builtin_function
 def matmul[Input, Element](a: SupportsMatMul[Input, Element], b: Input, /) -> Element:
     """Same as a @ b."""
+@builtin_function
 def matmul[Input, Element](a: Input, b: SupportsRMatMul[Input, Element], /) -> Element
 
+@builtin_function
 def neg[Element](a: SupportsNeg[Element], /) -> Element:
     """Same as -a."""
 
+@builtin_function
 def or_[Input, Element](a: SupportsOr[Input, Element], b: Input, /) -> Element:
     """Same as a | b."""
+@builtin_function
 def or_[Input, Element](a: Input, b: SupportsROr[Input, Element], /) -> Element
 
+@builtin_function
 def pos[Element](a: SupportsPos[Element], /) -> Element:
     """Same as +a."""
 
+@builtin_function
 def pow[Input, Element](a: SupportsPow[Input, Element], b: Input, /) -> Element:
     """Same as a ** b."""
+@builtin_function
 def pow[Input, Element](a: Input, b: SupportsRPow[Input, Element], /) -> Element
 
+@builtin_function
 def rshift[Input, Element](a: SupportsRShift[Input, Element], b: Input, /) -> Element:
     """Same as a >> b."""
+@builtin_function
 def rshift[Input, Element](a: Input, b: SupportsRRShift[Input, Element], /) -> Element
 
+@builtin_function
 def sub[Input, Element](a: SupportsSub[Input, Element], b: Input, /) -> Element:
     """Same as a - b."""
+@builtin_function
 def sub[Input, Element](a: Input, b: SupportsRSub[Input, Element], /) -> Element
 
+@builtin_function
 def truediv[Input, Element](a: SupportsTrueDiv[Input, Element], b: Input, /) -> Element:
     """Same as a / b."""
+@builtin_function
 def truediv[Input, Element](a: Input, b: SupportsRTrueDiv[Input, Element], /) -> Element
 
+@builtin_function
 def xor[Input, Element](a: SupportsXOr[Input, Element], b: Input, /) -> Element:
     """Same as a ^ b."""
+@builtin_function
 def xor[Input, Element](a: Input, b: SupportsRXOr[Input, Element], /) -> Element
 
+@builtin_function
 def concat[Element](a: Sequence[Element], b: Sequence[Element], /) -> Sequence[Element]:
     """Same as a + b, for a and b sequences."""
 
+@builtin_function
 def contains(a: Container[object], b: object, /) -> bool:
     """Same as b in a (note reversed operands)."""
 
+@builtin_function
 def countOf(a: Iterable[object], b: object, /) -> int:
     """Return the number of items in a which are, or which equal, b."""
 
+@builtin_function
 def delitem(a: MutableSequence[dynamic], b: int, /) -> None:
     """Same as del a[b]."""
+@builtin_function
 def delitem(a: MutableSequence[dynamic], b: slice[int?], /) -> None
+@builtin_function
 def delitem[K](a: MutableMapping[K, dynamic], b: K, /) -> None
 
+@builtin_function
 def getitem[Element](a: Sequence[Element], b: slice[int?], /) -> Sequence[Element]:
     """Same as a[b]."""
+@builtin_function
 def getitem[K, V](a: SupportsGetItem[K, V], b: K, /) -> V
 
+@builtin_function
 def indexOf[Element](a: Iterable[Element], b: Element, /) -> int:
     """Return the first index of b in a."""
 
+@builtin_function
 def setitem[Element](a: MutableSequence[Element], b: int, c: Element, /) -> None:
     """Same as a[b] = c."""
+@builtin_function
 def setitem[Element](a: MutableSequence[Element], b: slice[int?], c: Sequence[Element], /) -> None
+@builtin_function
 def setitem[K, V](a: MutableMapping[K, V], b: K, c: V, /) -> None
 
+@builtin_function
 def length_hint(obj: object, default: int = 0, /) -> int:
     """Return an estimate of the number of items in obj.
 
@@ -346,78 +406,120 @@ def length_hint(obj: object, default: int = 0, /) -> int:
     The result will be an integer >= 0.
     """
 
+@builtin_function
 def iadd[Input, Element](a: SupportsIAdd[Input, Element], b: Input, /) -> Element:
     """Same as a += b."""
+@builtin_function
 def iadd[Input, Element](a: SupportsAdd[Input, Element], b: Input, /) -> Element
+@builtin_function
 def iadd[Input, Element](a: Input, b: SupportsRAdd[Input, Element], /) -> Element
 
+@builtin_function
 def iand[Input, Element](a: SupportsIAnd[Input, Element], b: Input, /) -> Element:
     """Same as a &= b."""
+@builtin_function
 def iand[Input, Element](a: SupportsAnd[Input, Element], b: Input, /) -> Element
+@builtin_function
 def iand[Input, Element](a: Input, b: SupportsRAnd[Input, Element], /) -> Element
 
+@builtin_function
 def iconcat[Input, Element](a: SupportsIConcat[Input, Element], b: Input, /) -> Element:
     """Same as a += b, for a and b sequences."""
 
+@builtin_function
 def ifloordiv[Input, Element](a: SupportsIFloorDiv[Input, Element], b: Input, /) -> Element:
     """Same as a //= b."""
+@builtin_function
 def ifloordiv[Input, Element](a: SupportsFloorDiv[Input, Element], b: Input, /) -> Element
+@builtin_function
 def ifloordiv[Input, Element](a: Input, b: SupportsRFloorDiv[Input, Element], /) -> Element
 
+@builtin_function
 def ilshift[Input, Element](a: SupportsILShift[Input, Element], b: Input, /) -> Element:
     """Same as a <<= b."""
+@builtin_function
 def ilshift[Input, Element](a: SupportsLShift[Input, Element], b: Input, /) -> Element
+@builtin_function
 def ilshift[Input, Element](a: Input, b: SupportsRLShift[Input, Element], /) -> Element
 
+@builtin_function
 def imod[Input, Element](a: SupportsIMod[Input, Element], b: Input, /) -> Element:
     """Same as a %= b."""
+@builtin_function
 def imod[Input, Element](a: SupportsMod[Input, Element], b: Input, /) -> Element
+@builtin_function
 def imod[Input, Element](a: Input, b: SupportsRMod[Input, Element], /) -> Element
 
+@builtin_function
 def imul[Input, Element](a: SupportsIMul[Input, Element], b: Input, /) -> Element:
     """Same as a *= b."""
+@builtin_function
 def imul[Input, Element](a: SupportsMul[Input, Element], b: Input, /) -> Element
+@builtin_function
 def imul[Input, Element](a: Input, b: SupportsRMul[Input, Element], /) -> Element
 
+@builtin_function
 def imatmul[Input, Element](a: SupportsIMatMul[Input, Element], b: Input, /) -> Element:
     """Same as a @= b."""
+@builtin_function
 def imatmul[Input, Element](a: SupportsMatMul[Input, Element], b: Input, /) -> Element
+@builtin_function
 def imatmul[Input, Element](a: Input, b: SupportsRMatMul[Input, Element], /) -> Element
 
+@builtin_function
 def ior[Input, Element](a: SupportsIOr[Input, Element], b: Input, /) -> Element:
     """Same as a |= b."""
+@builtin_function
 def ior[Input, Element](a: SupportsOr[Input, Element], b: Input, /) -> Element
+@builtin_function
 def ior[Input, Element](a: Input, b: SupportsROr[Input, Element], /) -> Element
 
+@builtin_function
 def ipow[Input, Element](a: SupportsIPow[Input, Element], b: Input, /) -> Element:
     """Same as a **= b."""
+@builtin_function
 def ipow[Input, Element](a: SupportsPow[Input, Element], b: Input, /) -> Element
+@builtin_function
 def ipow[Input, Element](a: Input, b: SupportsRPow[Input, Element], /) -> Element
 
+@builtin_function
 def irshift[Input, Element](a: SupportsIRShift[Input, Element], b: Input, /) -> Element:
     """Same as a >>= b."""
+@builtin_function
 def irshift[Input, Element](a: SupportsRShift[Input, Element], b: Input, /) -> Element
+@builtin_function
 def irshift[Input, Element](a: Input, b: SupportsRRShift[Input, Element], /) -> Element
 
+@builtin_function
 def isub[Input, Element](a: SupportsISub[Input, Element], b: Input, /) -> Element:
     """Same as a -= b."""
+@builtin_function
 def isub[Input, Element](a: SupportsSub[Input, Element], b: Input, /) -> Element
+@builtin_function
 def isub[Input, Element](a: Input, b: SupportsRSub[Input, Element], /) -> Element
 
+@builtin_function
 def itruediv[Input, Element](a: SupportsITrueDiv[Input, Element], b: Input, /) -> Element:
     """Same as a /= b."""
+@builtin_function
 def itruediv[Input, Element](a: SupportsTrueDiv[Input, Element], b: Input, /) -> Element
+@builtin_function
 def itruediv[Input, Element](a: Input, b: SupportsRTrueDiv[Input, Element], /) -> Element
 
+@builtin_function
 def ixor[Input, Element](a: SupportsIXOr[Input, Element], b: Input, /) -> Element:
     """Same as a ^= b."""
+@builtin_function
 def ixor[Input, Element](a: SupportsXOr[Input, Element], b: Input, /) -> Element
+@builtin_function
 def ixor[Input, Element](a: Input, b: SupportsRXOr[Input, Element], /) -> Element
 
 if sys.version_info >= (3, 11):
+    @builtin_function
     def call[Parameters: (*: *, **: *), R](obj: (**Parameters) -> R, /, *args: *Parameters, **kwargs: **Parameters) -> R:
         """Same as obj(*args, **kwargs)."""
 
+@builtin_function
 def _compare_digest(a: ReadableBuffer, b: ReadableBuffer, /) -> bool:
     """Return 'a == b'.
 
@@ -431,11 +533,14 @@ def _compare_digest(a: ReadableBuffer, b: ReadableBuffer, /) -> bool:
     a timing attack could theoretically reveal information about the
     types and lengths of a and b--but not their values.
     """
+@builtin_function
 def _compare_digest(a: str, b: str, /) -> bool
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def is_none(a: object, /) -> a is None:
         """Same as a is None."""
 
+    @builtin_function
     def is_not_none[Element](a: Element | None, /) -> a is Element:
         """Same as a is not None."""

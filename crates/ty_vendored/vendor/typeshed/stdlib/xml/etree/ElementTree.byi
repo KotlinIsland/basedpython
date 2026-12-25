@@ -41,6 +41,7 @@ from collections.abc import Callable, Generator, ItemsView, Iterable, Iterator, 
 from typing import Final, Generic, Literal, Protocol, TypeAlias, TypeVar, type_check_only
 from typing_extensions import deprecated, disjoint_base
 from xml.parsers.expat import XMLParserType
+from _basedpython_extensions import builtin_function
 
 __all__ = [
     "C14NWriterTarget",
@@ -199,6 +200,7 @@ class Element[in out Tag: str | ElementCallable = str]:
     def __bool__(self) -> bool:
         """True if self else False"""
 
+@builtin_function
 def SubElement(parent: Element[dynamic], tag: str, attrib: dict[str, str] = ..., **extra: str) -> Element
 def Comment(text: str? = None) -> Element[ElementCallable]:
     """Comment element factory.

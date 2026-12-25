@@ -66,7 +66,8 @@ use std::cell::Cell;
 
 use rustc_hash::FxHashSet;
 use ty_module_resolver::{
-    ImportingFile, Module, ModuleName, resolve_module, resolve_module_for_import_from,
+    ImportingFile, Module, ModuleName, file_to_module, resolve_module,
+    resolve_module_for_import_from,
 };
 use ty_python_core::definition::{Definition, DefinitionKind, ParameterDefinitionNodeKind};
 use ty_python_core::predicate::CallableAndCallExpr;
@@ -331,9 +332,10 @@ struct CalleeFacts<'db> {
     /// its return annotation, if it writes one
     writes_return_type: bool,
     name: Name,
-    /// it has decorators, and each is the builtin `staticmethod` or `classmethod`
+    /// every decorator it has hands back the very function, as `builtin_function` does
+    only_identity_decorators: bool,
+    /// every other decorator it has is the builtin `staticmethod` or `classmethod`
     only_method_kind_decorators: bool,
-    has_decorators: bool,
 }
 
 /// [`CalleeFacts`] of the function `definition`, `None` when it is not a function
@@ -343,10 +345,16 @@ fn callee_facts<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<Cal
     let module = parsed_module(db, file.python_file(db)).load(db);
     let node = definition.kind(db).as_function()?.node(&module);
     let env = ProgramEnvironment::from_scope(definition.scope(db));
+    let scope = definition.scope(db);
+    let is_identity = |decorator: &ast::Decorator| {
+        is_builtin_function_marker(db, &env, scope, &decorator.expression)
+    };
+    let only_identity_decorators = node.decorator_list.iter().all(is_identity);
     let only_method_kind_decorators = node.decorator_list.iter().all(|decorator| {
-        ["staticmethod", "classmethod"].into_iter().any(|name| {
-            is_builtin_name(db, &env, definition.scope(db), &decorator.expression, name)
-        })
+        is_identity(decorator)
+            || ["staticmethod", "classmethod"]
+                .into_iter()
+                .any(|name| is_builtin_name(db, &env, scope, &decorator.expression, name))
     });
     Some(CalleeFacts {
         header: FunctionHeader::of(node),
@@ -355,8 +363,8 @@ fn callee_facts<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<Cal
             .to_scope_id(db, file),
         writes_return_type: node.returns.is_some(),
         name: node.name.id.clone(),
+        only_identity_decorators,
         only_method_kind_decorators,
-        has_decorators: !node.decorator_list.is_empty(),
     })
 }
 
@@ -431,7 +439,7 @@ fn call_truthiness<'db>(
         return Truthiness::Ambiguous;
     };
     let decorators_keep_the_function =
-        !facts.has_decorators || (in_class && facts.only_method_kind_decorators);
+        facts.only_identity_decorators || (in_class && facts.only_method_kind_decorators);
     if !decorators_keep_the_function {
         return Truthiness::Ambiguous;
     }
@@ -784,6 +792,34 @@ fn is_builtin_name<'db>(
     expr.id.as_str() == name
         && visible_definitions_for_name(db, scope, name).is_empty()
         && builtin_class(db, env, name).is_some()
+}
+
+/// whether `expr`, written in `scope`, is `basedpython_extensions.builtin_function`
+fn is_builtin_function_marker<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    scope: ScopeId<'db>,
+    expr: &ast::Expr,
+) -> bool {
+    let mut resolver = CalleeResolver {
+        db,
+        env,
+        visited: FxHashSet::default(),
+    };
+    let Some(Resolved::Function(definition)) = resolver.resolve(scope, expr) else {
+        return false;
+    };
+    let file = definition.program_file(db);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    definition
+        .kind(db)
+        .as_function()
+        .is_some_and(|function| function.node(&module).name.as_str() == "builtin_function")
+        && file_to_module(db, file.resolver_file(db))
+            .and_then(|module| module.known(db))
+            .is_some_and(|module| {
+                module.is_basedpython_extensions_core() || module.is_basedpython_extensions()
+            })
 }
 
 /// the builtins module's definition of the class `name`

@@ -1525,8 +1525,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             if let Some(kind) = descriptor_kind {
                 let wrap = |ty: Type<'db>| match ty.resolve_type_alias(db) {
                     Type::FunctionLiteral(function)
-                        if function.callable_type_kind(db) == CallableTypeKind::FunctionLike
-                            || function.callable_type_kind(db) == kind =>
+                        if matches!(
+                            function.callable_type_kind(db),
+                            CallableTypeKind::Regular | CallableTypeKind::FunctionLike
+                        ) || function.callable_type_kind(db) == kind =>
                     {
                         Some(Type::FunctionLiteral(
                             function.with_descriptor_kind(db, kind),

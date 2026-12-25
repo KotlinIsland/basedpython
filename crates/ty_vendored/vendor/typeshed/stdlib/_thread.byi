@@ -10,10 +10,12 @@ from threading import Thread
 from types import TracebackType
 from typing import Final, final
 from typing_extensions import Never, TypeVarTuple, Unpack, deprecated, disjoint_base
+from _basedpython_extensions import builtin_function
 
 
 error = RuntimeError
 
+@builtin_function
 def _count() -> int:
     """Return the number of currently running Python threads, excluding
     the main thread. The returned number comprises all threads created
@@ -76,6 +78,7 @@ if sys.version_info >= (3, 13):
         def is_done(self) -> bool
         def _set_done(self)
 
+    @builtin_function
     def start_joinable_thread(
         function: () -> object, handle: _ThreadHandle? = None, daemon: bool = True
     ) -> _ThreadHandle:
@@ -244,6 +247,7 @@ else:
             but it needn't be locked by the same thread that unlocks it.
             """
 
+@builtin_function
 def start_new_thread[*Args](function: (*Args) -> object, args: (Unpack[Args],), /) -> int:
     """Start a new thread and return its identifier.
 
@@ -254,14 +258,18 @@ def start_new_thread[*Args](function: (*Args) -> object, args: (Unpack[Args],), 
     unhandled exception; a stack trace will be printed unless the exception
     is SystemExit.
     """
+@builtin_function
 def start_new_thread(function: (...) -> object, args: (*: dynamic), kwargs: dict[str, dynamic], /) -> int
 
+@builtin_function
 @deprecated("Obsolete synonym. Use `start_new_thread()` instead.")
 def start_new[*Args](function: (*Args) -> object, args: (Unpack[Args],), /) -> int:  # undocumented
     """An obsolete synonym of start_new_thread()."""
+@builtin_function
 @deprecated("Obsolete synonym. Use `start_new_thread()` instead.")
 def start_new(function: (...) -> object, args: (*: dynamic), kwargs: dict[str, dynamic], /) -> int  # undocumented
 
+@builtin_function
 def interrupt_main(signum: signal.Signals = signal.SIGINT, /):
     """Simulate the arrival of the given signal in the main thread,
     where the corresponding signal handler will be executed.
@@ -271,24 +279,29 @@ def interrupt_main(signum: signal.Signals = signal.SIGINT, /):
     Note: the default signal handler for SIGINT raises ``KeyboardInterrupt``.
     """
 
+@builtin_function
 def exit() -> Never:
     """This is synonymous to ``raise SystemExit''.  It will cause the current
     thread to exit silently unless the exception is caught.
     """
 
+@builtin_function
 @deprecated("Obsolete synonym. Use `exit()` instead.")
 def exit_thread() -> Never:  # undocumented
     """An obsolete synonym of exit()."""
 
+@builtin_function
 def allocate_lock() -> LockType:
     """Create a new lock object. See help(type(threading.Lock())) for
     information about locks.
     """
 
+@builtin_function
 @deprecated("Obsolete synonym. Use `allocate_lock()` instead.")
 def allocate() -> LockType:  # undocumented
     """An obsolete synonym of allocate_lock()."""
 
+@builtin_function
 def get_ident() -> int:
     """Return a non-zero integer that uniquely identifies the current thread
     amongst other threads that exist simultaneously.
@@ -299,6 +312,7 @@ def get_ident() -> int:
     A thread's identity may be reused for another thread after it exits.
     """
 
+@builtin_function
 def stack_size(size: int = 0, /) -> int:
     """Return the thread stack size used when creating new threads.  The
     optional size argument specifies the stack size (in bytes) to be used
@@ -320,6 +334,7 @@ def stack_size(size: int = 0, /) -> int:
 
 final TIMEOUT_MAX: float
 
+@builtin_function
 def get_native_id() -> int:  # only available on some platforms
     """Return a non-negative integer identifying the thread as reported
     by the OS (kernel). This may be used to uniquely identify a
@@ -346,12 +361,14 @@ _excepthook: (_ExceptHookArgs) -> dynamic
 """Handle uncaught Thread.run() exception."""
 
 if sys.version_info >= (3, 12):
+    @builtin_function
     def daemon_threads_allowed() -> bool:
         """Return True if daemon threads are allowed in the current interpreter,
         and False otherwise.
         """
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def set_name(name: str):
         """Set the name of the current thread."""
 

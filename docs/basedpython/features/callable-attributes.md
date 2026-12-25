@@ -64,7 +64,8 @@ an attribute whose type says how it is read is read that way:
 
 - a `def` in the class body, decorated or not, where its type is still a function's
 - an alias of a function, as in `also = greet`. its inferred type is `greet` itself, and not just
-    something callable
+    something callable. python makes no method of a function written in C, so `size = len` is
+    `len` on an instance too
 - any type with a `__get__`
 
 name the type to have an alias read as the plain function:

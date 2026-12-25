@@ -25,6 +25,7 @@ if it is -1, mktime() should guess based on the date and time.
 import sys
 from _typeshed import FloatInt, structseq
 from typing import Final, Literal, Protocol, TypeAlias, final, type_check_only
+from _basedpython_extensions import builtin_function
 
 _TimeTuple: TypeAlias = (int, int, int, int, int, int, int, int, int)
 
@@ -103,6 +104,7 @@ final class struct_time(structseq[dynamic | int], _TimeTuple):
 
     let tm_gmtoff: int
 
+@builtin_function
 def asctime(time_tuple: _TimeTuple | struct_time = ..., /) -> str:
     """asctime([time_tuple]) -> string
 
@@ -111,6 +113,7 @@ def asctime(time_tuple: _TimeTuple | struct_time = ..., /) -> str:
     is used.
     """
 
+@builtin_function
 def ctime(seconds: _SupportsFloatOrIndex? = None, /) -> str:
     """ctime([seconds]) -> string
 
@@ -119,6 +122,7 @@ def ctime(seconds: _SupportsFloatOrIndex? = None, /) -> str:
     passed in, convert the current time instead.
     """
 
+@builtin_function
 def gmtime(seconds: _SupportsFloatOrIndex? = None, /) -> struct_time:
     """gmtime([seconds]) -> (tm_year, tm_mon, tm_mday, tm_hour, tm_min,
                            tm_sec, tm_wday, tm_yday, tm_isdst)
@@ -130,6 +134,7 @@ def gmtime(seconds: _SupportsFloatOrIndex? = None, /) -> struct_time:
     attributes only.
     """
 
+@builtin_function
 def localtime(seconds: _SupportsFloatOrIndex? = None, /) -> struct_time:
     """localtime([seconds]) -> (tm_year,tm_mon,tm_mday,tm_hour,tm_min,
                               tm_sec,tm_wday,tm_yday,tm_isdst)
@@ -138,6 +143,7 @@ def localtime(seconds: _SupportsFloatOrIndex? = None, /) -> struct_time:
     When 'seconds' is not passed in, convert the current time instead.
     """
 
+@builtin_function
 def mktime(time_tuple: _TimeTuple | struct_time, /) -> float:
     """mktime(time_tuple) -> floating-point number
 
@@ -147,6 +153,7 @@ def mktime(time_tuple: _TimeTuple | struct_time, /) -> float:
     of the timezone or altzone attributes on the time module.
     """
 
+@builtin_function
 def sleep(seconds: _SupportsFloatOrIndex, /):
     """sleep(seconds)
 
@@ -154,6 +161,7 @@ def sleep(seconds: _SupportsFloatOrIndex, /):
     a floating-point number for subsecond precision.
     """
 
+@builtin_function
 def strftime(format: str, time_tuple: _TimeTuple | struct_time = ..., /) -> str:
     """strftime(format[, time_tuple]) -> string
 
@@ -182,6 +190,7 @@ def strftime(format: str, time_tuple: _TimeTuple | struct_time = ..., /) -> str:
     the C library strftime function.
     """
 
+@builtin_function
 def strptime(data_string: str, format: str = "%a %b %d %H:%M:%S %Y", /) -> struct_time:
     """strptime(string[, format]) -> struct_time
 
@@ -210,6 +219,7 @@ def strptime(data_string: str, format: str = "%a %b %d %H:%M:%S %Y", /) -> struc
     the C library strftime function.
     """
 
+@builtin_function
 def time() -> float:
     """time() -> floating-point number
 
@@ -218,6 +228,7 @@ def time() -> float:
     """
 
 if sys.platform != "win32":
+    @builtin_function
     def tzset():  # Unix only
         """tzset()
 
@@ -239,24 +250,28 @@ private protocol ClockInfo:
     monotonic: bool
     resolution: FloatInt
 
+@builtin_function
 def get_clock_info(name: "monotonic" | "perf_counter" | "process_time" | "time" | "thread_time", /) -> ClockInfo:
     """get_clock_info(name: str) -> dict
 
     Get information of the specified clock.
     """
 
+@builtin_function
 def monotonic() -> float:
     """monotonic() -> float
 
     Monotonic clock, cannot go backward.
     """
 
+@builtin_function
 def perf_counter() -> float:
     """perf_counter() -> float
 
     Performance counter for benchmarking.
     """
 
+@builtin_function
 def process_time() -> float:
     """process_time() -> float
 
@@ -264,15 +279,18 @@ def process_time() -> float:
     """
 
 if sys.platform != "win32":
+    @builtin_function
     def clock_getres(clk_id: int, /) -> float:  # Unix only
         """clock_getres(clk_id) -> floating-point number
 
         Return the resolution (precision) of the specified clock clk_id.
         """
 
+    @builtin_function
     def clock_gettime(clk_id: int, /) -> float:  # Unix only
         """Return the time of the specified clock clk_id as a float."""
 
+    @builtin_function
     def clock_settime(clk_id: int, time: FloatInt, /):  # Unix only
         """clock_settime(clk_id, time)
 
@@ -280,9 +298,11 @@ if sys.platform != "win32":
         """
 
 if sys.platform != "win32":
+    @builtin_function
     def clock_gettime_ns(clk_id: int, /) -> int:
         """Return the time of the specified clock clk_id as nanoseconds (int)."""
 
+    @builtin_function
     def clock_settime_ns(clock_id: int, time: int, /) -> int:
         """clock_settime_ns(clk_id, time)
 
@@ -296,18 +316,21 @@ if sys.platform == "linux":
         Return the clk_id of a thread's CPU time clock.
         """
 
+@builtin_function
 def monotonic_ns() -> int:
     """monotonic_ns() -> int
 
     Monotonic clock, cannot go backward, as nanoseconds.
     """
 
+@builtin_function
 def perf_counter_ns() -> int:
     """perf_counter_ns() -> int
 
     Performance counter for benchmarking as nanoseconds.
     """
 
+@builtin_function
 def process_time_ns() -> int:
     """process_time() -> int
 
@@ -315,18 +338,21 @@ def process_time_ns() -> int:
     sum of the kernel and user-space CPU time.
     """
 
+@builtin_function
 def time_ns() -> int:
     """time_ns() -> int
 
     Return the current time in nanoseconds since the Epoch.
     """
 
+@builtin_function
 def thread_time() -> float:
     """thread_time() -> float
 
     Thread time for profiling: sum of the kernel and user-space CPU time.
     """
 
+@builtin_function
 def thread_time_ns() -> int:
     """thread_time() -> int
 

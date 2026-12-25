@@ -283,6 +283,50 @@ from basedpython_extensions import CallSite
 reveal_type(CallSite.here())  # revealed: CallSite
 ```
 
+## `@builtin_function` declares a function written in C
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/basedpython_extensions/__init__.by`:
+
+```by
+def builtin_function[T](declaration: T, /) -> T:
+    return declaration
+```
+
+The stub of an extension module marks the functions that python makes no method of:
+
+`extension.pyi`:
+
+```pyi
+from typing import Never
+from basedpython_extensions import builtin_function
+
+@builtin_function
+def measure(value: object) -> int: ...
+@builtin_function
+def stop() -> Never: ...
+```
+
+`uses_extension.py`:
+
+```py
+from extension import measure, stop
+
+class Ruler:
+    measure = measure
+
+reveal_type(Ruler().measure("a"))  # revealed: int
+
+def f(flag: bool) -> int:  # ok: `stop` never returns
+    if flag:
+        return 1
+    stop()
+```
+
 ## Without the distribution, the import is unresolved
 
 Nothing bundled answers to the name, since an import of it fails where the distribution is not
@@ -314,6 +358,9 @@ from ty_extensions import ignorable_return_value
 
 # error: [missing-module-member] "Module `ty_extensions` has no member `required_init`"
 from ty_extensions import required_init
+
+# error: [missing-module-member] "Module `ty_extensions` has no member `builtin_function`"
+from ty_extensions import builtin_function
 
 # error: [missing-module-member] "Module `ty_extensions` has no member `CallSite`"
 from ty_extensions import CallSite

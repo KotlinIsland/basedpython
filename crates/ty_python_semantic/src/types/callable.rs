@@ -29,7 +29,9 @@ use ty_python_core::definition::Definition;
 impl<'db> Type<'db> {
     pub(super) fn function_like_kind(self, db: &'db dyn Db) -> Option<CallableTypeKind> {
         match self {
-            Type::FunctionLiteral(function) => Some(function.callable_type_kind(db)),
+            // a builtin function is a function, but binds no more than any other object
+            Type::FunctionLiteral(function) => Some(function.callable_type_kind(db))
+                .filter(|kind| *kind != CallableTypeKind::Regular),
             Type::Callable(callable) if callable.is_method_like(db) => Some(callable.kind(db)),
             Type::KnownInstance(KnownInstanceType::MethodWrapper(wrapper)) => {
                 Some(match wrapper.kind(db) {

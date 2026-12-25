@@ -9,6 +9,7 @@ from contextvars import Context
 from types import TracebackType
 from typing import Final, TypeVar, final
 from typing_extensions import Self, deprecated
+from _basedpython_extensions import builtin_function
 
 
 __all__ = [
@@ -80,6 +81,7 @@ def currentThread() -> Thread:
 
     """
 
+@builtin_function
 def get_ident() -> int:
     """Return a non-zero integer that uniquely identifies the current thread
     amongst other threads that exist simultaneously.
@@ -217,6 +219,7 @@ if sys.version_info >= (3, 15):
         with threading.serialize_iterator().
         """
 
+@builtin_function
 def stack_size(size: int = 0, /) -> int:
     """Return the thread stack size used when creating new threads.  The
     optional size argument specifies the stack size (in bytes) to be used

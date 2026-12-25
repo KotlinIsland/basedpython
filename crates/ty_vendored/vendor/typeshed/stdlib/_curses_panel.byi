@@ -1,5 +1,6 @@
 from _curses import window as _window
 from typing import Final, final
+from _basedpython_extensions import builtin_function
 
 final __version__: str
 final version: str
@@ -56,18 +57,22 @@ final class panel:
     def window(self) -> _window:
         """Return the window object associated with the panel."""
 
+@builtin_function
 def bottom_panel() -> panel:
     """Return the bottom panel in the panel stack."""
 
+@builtin_function
 def new_panel(win: _window, /) -> panel:
     """Return a panel object, associating it with the given window win.
 
     The new panel is placed on top of the panel stack.
     """
 
+@builtin_function
 def top_panel() -> panel:
     """Return the top panel in the panel stack."""
 
+@builtin_function
 def update_panels() -> panel:
     """Updates the virtual screen after changes in the panel stack.
 

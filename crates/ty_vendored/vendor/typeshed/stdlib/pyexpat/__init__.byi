@@ -6,6 +6,7 @@ from pyexpat export errors, model
 from typing import Final, TypeAlias, final
 from typing_extensions import CapsuleType
 from xml.parsers.expat export ExpatError
+from _basedpython_extensions import builtin_function
 
 final EXPAT_VERSION: str  # undocumented
 version_info: (int, int, int)  # undocumented
@@ -184,10 +185,12 @@ final class XMLParserType:
     ExternalEntityRefHandler: ((str, str?, str?, str?) -> int)?
     SkippedEntityHandler: ((str, bool) -> dynamic)?
 
+@builtin_function
 def ErrorString(code: int, /) -> str:
     """Returns string error for given number."""
 
 # intern is undocumented
+@builtin_function
 def ParserCreate(
     encoding: str? = None, namespace_separator: str? = None, intern: dict[str, dynamic]? = None
 ) -> XMLParserType:

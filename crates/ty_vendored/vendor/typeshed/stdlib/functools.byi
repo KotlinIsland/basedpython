@@ -8,6 +8,7 @@ from types import GenericAlias
 from typing import Final, Generic, Literal, NamedTuple, ParamSpec, TypeAlias, TypedDict, TypeVar, final, type_check_only
 from typing_extensions import Self, disjoint_base
 from _basedpython_extensions import LiteralRange
+from _basedpython_extensions import builtin_function
 
 __all__ = [
     "update_wrapper",
@@ -28,6 +29,7 @@ __all__ = [
 
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def reduce[Element, Other](function: (Element, Other) -> Element, iterable: Iterable[Other], /, initial: Element) -> Element:
         """Apply a function of two arguments cumulatively to the items of an iterable, from left to right.
 
@@ -39,6 +41,7 @@ if sys.version_info >= (3, 14):
         calculates ((((1 + 2) + 3) + 4) + 5).
         """
 else:
+    @builtin_function
     def reduce[Element, Other](function: (Element, Other) -> Element, iterable: Iterable[Other], initial: Element, /) -> Element:
         """reduce(function, iterable[, initial], /) -> value
 
@@ -52,6 +55,7 @@ else:
         calculates ((((1 + 2) + 3) + 4) + 5).
         """
 
+@builtin_function
 def reduce[Element](function: (Element, Element) -> Element, iterable: Iterable[Element], /) -> Element:
     """Apply a function of two arguments cumulatively to the items of an iterable, from left to right.
 
@@ -278,6 +282,7 @@ else:
 def total_ordering[Element](cls: type[Element]) -> type[Element]:
     """Class decorator that fills in missing ordering methods"""
 
+@builtin_function
 def cmp_to_key[Element](mycmp: (Element, Element) -> int) -> (Element) -> SupportsAllComparisons:
     """Convert a cmp= function into a key= function.
 

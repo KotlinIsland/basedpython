@@ -11,6 +11,7 @@ exception is raised if the entry asked for cannot be found.
 import sys
 from _typeshed import structseq
 from typing import Final, final
+from _basedpython_extensions import builtin_function
 
 if sys.platform != "win32":
     final class struct_passwd(structseq[dynamic], tuple[str, str, int, int, str, str, str]):
@@ -37,18 +38,21 @@ if sys.platform != "win32":
 
         let pw_shell: str
 
+    @builtin_function
     def getpwall() -> list[struct_passwd]:
         """Return a list of all available password database entries, in arbitrary order.
 
         See help(pwd) for more on password database entries.
         """
 
+    @builtin_function
     def getpwuid(uid: int, /) -> struct_passwd:
         """Return the password database entry for the given numeric user ID.
 
         See `help(pwd)` for more on password database entries.
         """
 
+    @builtin_function
     def getpwnam(name: str, /) -> struct_passwd:
         """Return the password database entry for the given user name.
 

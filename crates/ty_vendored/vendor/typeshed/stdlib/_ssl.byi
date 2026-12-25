@@ -18,6 +18,7 @@ from ssl import (
 )
 from typing import ClassVar, Final, Literal, TypeAlias, TypedDict, final, type_check_only
 from typing_extensions import NotRequired, Self, deprecated, disjoint_base
+from _basedpython_extensions import builtin_function
 
 type _PasswordType = (() -> (str | bytes | bytearray)) | str | bytes | bytearray
 private type PCTRTT = (*: (str, str))
@@ -51,6 +52,7 @@ class _CertInfo(TypedDict):
     caIssuers: NotRequired[(*: str)?]
     crlDistributionPoints: NotRequired[(*: str)?]
 
+@builtin_function
 def RAND_add(string: str | ReadableBuffer, entropy: FloatInt, /):
     """Mix string into the OpenSSL PRNG state.
 
@@ -58,10 +60,12 @@ def RAND_add(string: str | ReadableBuffer, entropy: FloatInt, /):
     string.  See RFC 4086.
     """
 
+@builtin_function
 def RAND_bytes(n: int, /) -> bytes:
     """Generate n cryptographically strong pseudo-random bytes."""
 
 if sys.version_info < (3, 12):
+    @builtin_function
     @deprecated("Deprecated since Python 3.6; removed in Python 3.12. Use `ssl.RAND_bytes()` instead.")
     def RAND_pseudo_bytes(n: int, /) -> (bytes, bool):
         """Generate n pseudo-random bytes.
@@ -70,6 +74,7 @@ if sys.version_info < (3, 12):
         if the bytes generated are cryptographically strong.
         """
 
+@builtin_function
 def RAND_status() -> bool:
     """Returns True if the OpenSSL PRNG has been seeded with enough data and False if not.
 
@@ -77,6 +82,7 @@ def RAND_status() -> bool:
     before using the ssl() function.
     """
 
+@builtin_function
 def get_default_verify_paths() -> (str, str, str, str):
     """Return search paths and environment vars that are used by SSLContext's set_default_verify_paths() to load default CAs.
 
@@ -84,6 +90,7 @@ def get_default_verify_paths() -> (str, str, str, str):
     """
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def get_sigalgs() -> list[str]
 
 if sys.platform == "win32":
@@ -107,6 +114,7 @@ if sys.platform == "win32":
         X509_ASN_ENCODING or PKCS_7_ASN_ENCODING.
         """
 
+@builtin_function
 def txt2obj(txt: str, name: bool = False) -> (int, str, str, str):
     """Lookup NID, short name, long name and OID of an ASN1_OBJECT.
 
@@ -114,6 +122,7 @@ def txt2obj(txt: str, name: bool = False) -> (int, str, str, str):
     long name are also matched.
     """
 
+@builtin_function
 def nid2obj(nid: int, /) -> (int, str, str, str):
     """Lookup NID, short name, long name and OID of an ASN1_OBJECT by NID."""
 

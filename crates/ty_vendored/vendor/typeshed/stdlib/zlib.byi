@@ -19,6 +19,7 @@ import sys
 from _typeshed import ReadableBuffer
 from typing import Final, final, type_check_only
 from typing_extensions import Self
+from _basedpython_extensions import builtin_function
 
 DEFLATED: Final = 8
 final DEF_MEM_LEVEL: int
@@ -70,6 +71,7 @@ final class _Decompress:
     def flush(self, length: int = 16384, /) -> bytes
     def copy(self) -> _Decompress
 
+@builtin_function
 def adler32(data: ReadableBuffer, value: SupportsIndex = 1, /) -> int:
     """Compute an Adler-32 checksum of data.
 
@@ -80,6 +82,7 @@ def adler32(data: ReadableBuffer, value: SupportsIndex = 1, /) -> int:
     """
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def adler32_combine(adler1: int, adler2: int, len2: int, /) -> int:
         """Combine two Adler-32 checksums into one.
 
@@ -96,6 +99,7 @@ if sys.version_info >= (3, 15):
         """
 
 if sys.version_info >= (3, 11):
+    @builtin_function
     def compress(data: ReadableBuffer, /, level: int = -1, wbits: int = 15) -> bytes:
         """Returns a bytes object containing compressed data.
 
@@ -108,6 +112,7 @@ if sys.version_info >= (3, 11):
         """
 
 else:
+    @builtin_function
     def compress(data: ReadableBuffer, /, level: int = -1) -> bytes:
         """Returns a bytes object containing compressed data.
 
@@ -117,6 +122,7 @@ else:
           Compression level, in 0-9 or -1.
         """
 
+@builtin_function
 def compressobj(
     level: int = -1, method: int = 8, wbits: int = 15, memLevel: int = 8, strategy: int = 0, zdict: ReadableBuffer? = None
 ) -> _Compress:
@@ -145,6 +151,7 @@ def compressobj(
       containing subsequences that are likely to occur in the input data.
     """
 
+@builtin_function
 def crc32(data: ReadableBuffer, value: SupportsIndex = 0, /) -> int:
     """Compute a CRC-32 checksum of data.
 
@@ -155,6 +162,7 @@ def crc32(data: ReadableBuffer, value: SupportsIndex = 0, /) -> int:
     """
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def crc32_combine(crc1: int, crc2: int, len2: int, /) -> int:
         """Combine two CRC-32 checksums into one.
 
@@ -170,6 +178,7 @@ if sys.version_info >= (3, 15):
         return the CRC-32 checksum of A and B concatenated.
         """
 
+@builtin_function
 def decompress(data: ReadableBuffer, /, wbits: int = 15, bufsize: int = 16384) -> bytes:
     """Returns a bytes object containing the uncompressed data.
 
@@ -181,6 +190,7 @@ def decompress(data: ReadableBuffer, /, wbits: int = 15, bufsize: int = 16384) -
       The initial output buffer size.
     """
 
+@builtin_function
 def decompressobj(wbits: int = 15, zdict: ReadableBuffer = b"") -> _Decompress:
     """Return a decompressor object.
 

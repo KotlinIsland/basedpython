@@ -12,9 +12,11 @@ Alternatively, you can run 'make regen-keyword'.
 
 from collections.abc import Sequence
 from typing import Final
+from _basedpython_extensions import builtin_function
 
 __all__ = ["iskeyword", "issoftkeyword", "kwlist", "softkwlist"]
 
+@builtin_function
 def iskeyword(s: str, /) -> bool:
     """x.__contains__(y) <==> y in x."""
 
@@ -22,6 +24,7 @@ def iskeyword(s: str, /) -> bool:
 # type it as a sequence
 final kwlist: Sequence[str]
 
+@builtin_function
 def issoftkeyword(s: str, /) -> bool:
     """x.__contains__(y) <==> y in x."""
 

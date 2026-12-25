@@ -30,7 +30,9 @@ The variable struct.error is an exception raised on errors.
 from _typeshed import ReadableBuffer, WriteableBuffer
 from collections.abc import Iterator
 from typing_extensions import disjoint_base
+from _basedpython_extensions import builtin_function
 
+@builtin_function
 def pack(format: str | bytes, /, *values: dynamic) -> bytes:
     """Pack values and return the packed bytes.
 
@@ -38,6 +40,7 @@ def pack(format: str | bytes, /, *values: dynamic) -> bytes:
     to the format string.  See help(struct) for more on format strings.
     """
 
+@builtin_function
 def pack_into(format: str | bytes, buffer: WriteableBuffer, offset: int, /, *values: dynamic):
     """Pack values and write the packed bytes into the buffer.
 
@@ -47,6 +50,7 @@ def pack_into(format: str | bytes, buffer: WriteableBuffer, offset: int, /, *val
     the buffer.  See help(struct) for more on format strings.
     """
 
+@builtin_function
 def unpack(format: str | bytes, buffer: ReadableBuffer, /) -> (*: dynamic):
     """Return a tuple containing values unpacked according to the format string.
 
@@ -54,6 +58,7 @@ def unpack(format: str | bytes, buffer: ReadableBuffer, /) -> (*: dynamic):
     for more on format strings.
     """
 
+@builtin_function
 def unpack_from(format: str | bytes, /, buffer: ReadableBuffer, offset: int = 0) -> (*: dynamic):
     """Return a tuple containing values unpacked according to the format string.
 
@@ -62,6 +67,7 @@ def unpack_from(format: str | bytes, /, buffer: ReadableBuffer, offset: int = 0)
     help(struct) for more on format strings.
     """
 
+@builtin_function
 def iter_unpack(format: str | bytes, buffer: ReadableBuffer, /) -> Iterator[(*: dynamic)]:
     """Return an iterator yielding tuples unpacked from the given bytes.
 
@@ -70,6 +76,7 @@ def iter_unpack(format: str | bytes, buffer: ReadableBuffer, /) -> Iterator[(*: 
     a multiple of calcsize(format).
     """
 
+@builtin_function
 def calcsize(format: str | bytes, /) -> int:
     """Return size in bytes of the struct described by the format string."""
 

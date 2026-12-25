@@ -261,6 +261,24 @@ an abstract `__call__`, so that is what the patch writes. ty still reads a
 subscripted `Callable` as its own callable type rather than as an instance of
 that class, the same way it does for the `class Any` typeshed already writes out
 
+## worked example: `builtin-functions`
+
+a stub declares `len` and `textwrap.dedent` with the same `def`, but only the second is made a method when
+an instance reads it off its class: a function written in C has no `__get__`. this post-patch
+decorates the first kind with `@builtin_function`, from `_basedpython_extensions`, and the checker reads
+such a function as a `types.BuiltinFunctionType`
+
+which functions are written in C is not in the stubs, and is not decided by hand. the list,
+`builtin_functions.txt`, is what a survey of the interpreters answers:
+
+```sh
+uv run --no-project scripts/generate_builtin_functions.py python3.10 python3.11 python3.12 python3.13 python3.14 python3.15
+```
+
+a function is listed when it is builtin in every interpreter that has it. one the interpreters
+asked don't have keeps its entry, so running it on another platform adds the functions only that
+platform has. it reads the converted `.byi`, so after a sync run it, then the patches again
+
 ## adding a new patch
 
 1. create `crates/by_typeshed_patch/src/patches/<name>.rs` implementing `Patch`,

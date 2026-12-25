@@ -20,6 +20,7 @@ from sqlite3 import (
 )
 from typing import Final, Literal, TypeAlias, TypeVar
 from typing_extensions import deprecated
+from _basedpython_extensions import builtin_function
 
 if sys.version_info >= (3, 11):
     from sqlite3 export Blob
@@ -215,14 +216,18 @@ if sys.version_info >= (3, 11):
     threadsafety: 0 | 1 | 3
 
 # Can take or return anything depending on what's in the registry.
+@builtin_function
 def adapt(obj: dynamic, proto: dynamic, /) -> dynamic:
     """Adapt given object to given protocol."""
+@builtin_function
 def adapt[Element](obj: dynamic, proto: dynamic, alt: Element, /) -> dynamic | Element
 
+@builtin_function
 def complete_statement(statement: str) -> bool:
     """Checks if a string contains a complete SQL statement."""
 
 if sys.version_info >= (3, 12):
+    @builtin_function
     def connect(
         database: StrOrBytesPath,
         timeout: FloatInt = 5.0,
@@ -239,6 +244,7 @@ if sys.version_info >= (3, 12):
         You can use ":memory:" to open a database connection to a database that
         resides in RAM instead of on disk.
         """
+    @builtin_function
     def connect[ConnectionT: Connection](
         database: StrOrBytesPath,
         timeout: FloatInt,
@@ -251,6 +257,7 @@ if sys.version_info >= (3, 12):
         *,
         autocommit: bool = ...,
     ) -> ConnectionT
+    @builtin_function
     def connect[ConnectionT: Connection](
         database: StrOrBytesPath,
         timeout: FloatInt = 5.0,
@@ -264,6 +271,7 @@ if sys.version_info >= (3, 12):
         autocommit: bool = ...,
     ) -> ConnectionT
 else:
+    @builtin_function
     def connect(
         database: StrOrBytesPath,
         timeout: FloatInt = 5.0,
@@ -278,6 +286,7 @@ else:
         You can use ":memory:" to open a database connection to a database that resides
         in RAM instead of on disk.
         """
+    @builtin_function
     def connect[ConnectionT: Connection](
         database: StrOrBytesPath,
         timeout: FloatInt,
@@ -288,6 +297,7 @@ else:
         cached_statements: int = 128,
         uri: bool = False,
     ) -> ConnectionT
+    @builtin_function
     def connect[ConnectionT: Connection](
         database: StrOrBytesPath,
         timeout: FloatInt = 5.0,
@@ -300,11 +310,13 @@ else:
         uri: bool = False,
     ) -> ConnectionT
 
+@builtin_function
 def enable_callback_tracebacks(enable: bool, /):
     """Enable or disable callback functions throwing errors to stderr."""
 
 if sys.version_info < (3, 12):
     # takes a pos-or-keyword argument because there is a C wrapper
+    @builtin_function
     @deprecated(
         "Deprecated since Python 3.10; removed in Python 3.12. "
         "Open database in URI mode using `cache=shared` parameter instead."
@@ -318,8 +330,10 @@ if sys.version_info < (3, 12):
         the cache=shared query parameter.
         """
 
+@builtin_function
 def register_adapter[Element](type: type[Element], adapter: _Adapter[Element], /):
     """Register a function to adapt Python objects to SQLite values."""
 
+@builtin_function
 def register_converter(typename: str, converter: Converter, /):
     """Register a function to convert SQLite values to Python objects."""

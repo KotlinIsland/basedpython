@@ -5,6 +5,7 @@ The 'interpreters' module provides a more convenient interface.
 from _typeshed import FloatInt, structseq
 from typing import Final, Literal, final
 from typing_extensions import Buffer, Self
+from _basedpython_extensions import builtin_function
 
 class ChannelError(RuntimeError)
 class ChannelClosedError(ChannelError)
@@ -84,12 +85,14 @@ final class ChannelInfo(structseq[int], tuple[bool, bool, bool, int, int, int, i
 
     let send_released: bool
 
+@builtin_function
 def create(unboundop: 1 | 2 | 3) -> ChannelID:
     """channel_create(unboundop) -> cid
 
     Create a new cross-interpreter channel and return a unique generated ID.
     """
 
+@builtin_function
 def destroy(cid: SupportsIndex):
     """channel_destroy(cid)
 
@@ -97,12 +100,14 @@ def destroy(cid: SupportsIndex):
     will behave as though it never existed.
     """
 
+@builtin_function
 def list_all() -> list[ChannelID]:
     """channel_list_all() -> [cid]
 
     Return the list of all IDs for active channels.
     """
 
+@builtin_function
 def list_interpreters(cid: SupportsIndex, *, send: bool) -> list[int]:
     """channel_list_interpreters(cid, *, send) -> [id]
 
@@ -112,6 +117,7 @@ def list_interpreters(cid: SupportsIndex, *, send: bool) -> list[int]:
     receive end.
     """
 
+@builtin_function
 def send(cid: SupportsIndex, obj: object, *, blocking: bool = True, timeout: FloatInt? = None):
     """channel_send(cid, obj, *, blocking=True, timeout=None)
 
@@ -119,6 +125,7 @@ def send(cid: SupportsIndex, obj: object, *, blocking: bool = True, timeout: Flo
     By default this waits for the object to be received.
     """
 
+@builtin_function
 def send_buffer(cid: SupportsIndex, obj: Buffer, *, blocking: bool = True, timeout: FloatInt? = None):
     """channel_send_buffer(cid, obj, *, blocking=True, timeout=None)
 
@@ -126,6 +133,7 @@ def send_buffer(cid: SupportsIndex, obj: Buffer, *, blocking: bool = True, timeo
     By default this waits for the object to be received.
     """
 
+@builtin_function
 def recv(cid: SupportsIndex, default: object = ...) -> (dynamic, 1 | 2 | 3):
     """channel_recv(cid, [default]) -> (obj, unboundop)
 
@@ -135,6 +143,7 @@ def recv(cid: SupportsIndex, default: object = ...) -> (dynamic, 1 | 2 | 3):
     a default value is provided.  In that case return it.
     """
 
+@builtin_function
 def close(cid: SupportsIndex, *, send: bool = False, recv: bool = False):
     """channel_close(cid, *, send=None, recv=None, force=False)
 
@@ -163,24 +172,28 @@ def close(cid: SupportsIndex, *, send: bool = False, recv: bool = False):
     the channel will be destroyed.
     """
 
+@builtin_function
 def get_count(cid: SupportsIndex) -> int:
     """get_count(cid)
 
     Return the number of items in the channel.
     """
 
+@builtin_function
 def get_info(cid: SupportsIndex) -> ChannelInfo:
     """get_info(cid)
 
     Return details about the channel.
     """
 
+@builtin_function
 def get_channel_defaults(cid: SupportsIndex) -> 1 | 2 | 3:
     """get_channel_defaults(cid)
 
     Return the channel's default values, set when it was created.
     """
 
+@builtin_function
 def release(cid: SupportsIndex, *, send: bool = False, recv: bool = False, force: bool = False):
     """channel_release(cid, *, send=None, recv=None, force=True)
 

@@ -247,6 +247,10 @@ const BASEDPYTHON_EXTENSIONS_CORE: ExtensionModule = ExtensionModule {
             RuntimeValue::Helper(RETURN_VALUE_MARKER),
         ),
         ("required_init", RuntimeValue::Helper(RETURN_VALUE_MARKER)),
+        (
+            "builtin_function",
+            RuntimeValue::Helper(RETURN_VALUE_MARKER),
+        ),
         ("Overlapping", RuntimeValue::Helper(TY_EXT_MARKER)),
         ("UnsafeUnion", RuntimeValue::Helper(TY_EXT_MARKER)),
         ("LiteralRange", RuntimeValue::Helper(LITERAL_RANGE)),

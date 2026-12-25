@@ -3,6 +3,7 @@ from _typeshed import ReadableBuffer
 from collections.abc import Mapping, Sequence
 from typing import Final, TypeAlias, final
 from typing_extensions import Self
+from _basedpython_extensions import builtin_function
 
 type _FilterChain = Sequence[Mapping[str, dynamic]]
 
@@ -145,6 +146,7 @@ final class LZMACompressor:
 class LZMAError(Exception):
     """Call to liblzma failed."""
 
+@builtin_function
 def is_check_supported(check_id: int, /) -> bool:
     """Test whether the given integrity check is supported.
 

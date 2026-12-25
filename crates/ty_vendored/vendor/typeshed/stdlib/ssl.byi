@@ -122,6 +122,7 @@ from _typeshed import FloatInt, ReadableBuffer, StrOrBytesPath, WriteableBuffer
 from collections.abc import Callable, Iterable
 from typing import Final, Literal, NamedTuple, TypeAlias, TypedDict, type_check_only
 from typing_extensions import Never, Self, deprecated
+from _basedpython_extensions import builtin_function
 
 if sys.version_info >= (3, 13):
     from _ssl export HAS_PSK
@@ -895,6 +896,7 @@ SSL_ERROR_ZERO_RETURN: Final = SSLErrorNumber.SSL_ERROR_ZERO_RETURN  # undocumen
 def get_protocol_name(protocol_code: int) -> str
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def get_sigalgs() -> list[str]
 
 final PEM_FOOTER: str

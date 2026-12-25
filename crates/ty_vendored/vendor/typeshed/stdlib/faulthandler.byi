@@ -2,14 +2,18 @@
 
 import sys
 from _typeshed import FileDescriptorLike, FloatInt
+from _basedpython_extensions import builtin_function
 
+@builtin_function
 def cancel_dump_traceback_later():
     """Cancel the previous call to dump_traceback_later()."""
 
+@builtin_function
 def disable():
     """Disable the fault handler."""
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def dump_traceback(
         file: FileDescriptorLike = sys.stderr, all_threads: bool = True, *, max_threads: int? = None
     ) -> None:
@@ -20,14 +24,17 @@ if sys.version_info >= (3, 15):
         """
 
 else:
+    @builtin_function
     def dump_traceback(file: FileDescriptorLike = sys.stderr, all_threads: bool = True) -> None:
         """Dump the traceback of the current thread, or of all threads if all_threads is True, into file."""
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def dump_c_stack(file: FileDescriptorLike = sys.stderr):
         """Dump the C stack of the current thread."""
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def dump_traceback_later(
         timeout: FloatInt,
         repeat: bool = False,
@@ -44,6 +51,7 @@ if sys.version_info >= (3, 15):
         """
 
 else:
+    @builtin_function
     def dump_traceback_later(
         timeout: FloatInt, repeat: bool = False, file: FileDescriptorLike = sys.stderr, exit: bool = False
     ) -> None:
@@ -52,24 +60,29 @@ else:
         """
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def enable(
         file: FileDescriptorLike = sys.stderr, all_threads: bool = True, c_stack: bool = True, *, max_threads: int? = None
     ) -> None:
         """Enable the fault handler."""
 
 elif sys.version_info >= (3, 14):
+    @builtin_function
     def enable(file: FileDescriptorLike = sys.stderr, all_threads: bool = True, c_stack: bool = True) -> None:
         """Enable the fault handler."""
 
 else:
+    @builtin_function
     def enable(file: FileDescriptorLike = sys.stderr, all_threads: bool = True) -> None:
         """Enable the fault handler."""
 
+@builtin_function
 def is_enabled() -> bool:
     """Check if the handler is enabled."""
 
 if sys.platform != "win32":
     if sys.version_info >= (3, 15):
+        @builtin_function
         def register(
             signum: int,
             file: FileDescriptorLike = sys.stderr,
@@ -86,8 +99,10 @@ if sys.platform != "win32":
             """
 
     else:
+        @builtin_function
         def register(signum: int, file: FileDescriptorLike = sys.stderr, all_threads: bool = True, chain: bool = False) -> None:
             """Register a handler for the signal 'signum': dump the traceback of the current thread, or of all threads if all_threads is True, into file."""
 
+    @builtin_function
     def unregister(signum: int, /):
         """Unregister the handler of the signal 'signum' registered by register()."""

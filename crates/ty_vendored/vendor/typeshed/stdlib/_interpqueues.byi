@@ -4,6 +4,7 @@ The 'interpreters' module provides a more convenient interface.
 
 import sys
 from typing import Literal, TypeAlias
+from _basedpython_extensions import builtin_function
 
 type _UnboundOp = 1 | 2 | 3
 
@@ -12,6 +13,7 @@ class QueueError(RuntimeError):
 
 class QueueNotFoundError(QueueError)
 
+@builtin_function
 def bind(qid: SupportsIndex):
     """Take a reference to the identified queue.
 
@@ -19,6 +21,7 @@ def bind(qid: SupportsIndex):
     """
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def create(maxsize: SupportsIndex, unboundop: SupportsIndex = -1, fallback: SupportsIndex = -1) -> int:
         """Create a new cross-interpreter queue and return its unique generated ID.
 
@@ -28,6 +31,7 @@ if sys.version_info >= (3, 15):
         """
 
 else:
+    @builtin_function
     def create(maxsize: SupportsIndex, fmt: SupportsIndex, unboundop: _UnboundOp) -> int:
         """create(maxsize, unboundop, fallback) -> qid
 
@@ -38,6 +42,7 @@ else:
         before the runtime is finalized.
         """
 
+@builtin_function
 def destroy(qid: SupportsIndex):
     """Clear and destroy the queue.
 
@@ -45,24 +50,30 @@ def destroy(qid: SupportsIndex):
     existed.
     """
 
+@builtin_function
 def get(qid: SupportsIndex) -> (dynamic, int, _UnboundOp?):
     """Return the (object, unbound op) from the front of the queue.
 
     If there is nothing to receive then raise QueueEmpty.
     """
 
+@builtin_function
 def get_count(qid: SupportsIndex) -> int:
     """Return the number of items in the queue."""
 
+@builtin_function
 def get_maxsize(qid: SupportsIndex) -> int:
     """Return the maximum number of items in the queue."""
 
+@builtin_function
 def get_queue_defaults(qid: SupportsIndex) -> (int, _UnboundOp):
     """Return the queue's default values, set when it was created."""
 
+@builtin_function
 def is_full(qid: SupportsIndex) -> bool:
     """Return true if the queue has a maxsize and has reached it."""
 
+@builtin_function
 def list_all() -> list[(int, int, _UnboundOp)]:
     """Return the list of ID triples for all queues.
 
@@ -70,16 +81,19 @@ def list_all() -> list[(int, int, _UnboundOp)]:
     """
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def put(qid: SupportsIndex, obj: dynamic, unboundop: SupportsIndex = -1, fallback: SupportsIndex = -1) -> None:
         """Add the object's data to the queue."""
 
 else:
+    @builtin_function
     def put(qid: SupportsIndex, obj: dynamic, fmt: SupportsIndex, unboundop: _UnboundOp) -> None:
         """put(qid, obj)
 
         Add the object's data to the queue.
         """
 
+@builtin_function
 def release(qid: SupportsIndex):
     """Release a reference to the queue.
 

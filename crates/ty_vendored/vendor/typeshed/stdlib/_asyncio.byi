@@ -7,6 +7,7 @@ from contextvars import Context
 from types import FrameType, GenericAlias
 from typing import Literal, TypeAlias, TypeVar
 from typing_extensions import Self, disjoint_base
+from _basedpython_extensions import builtin_function
 
 _T_co = TypeVar("_T_co", covariant=True)
 private type TaskYieldType = Future[object]?
@@ -218,6 +219,7 @@ class Task[out Element](Future[Element]):
     override def __class_getitem__(cls, item: dynamic, /) -> GenericAlias:
         """Tasks are generic over the return type of their wrapped coroutines"""
 
+@builtin_function
 def get_event_loop() -> AbstractEventLoop:
     """Return an asyncio event loop.
 
@@ -229,12 +231,14 @@ def get_event_loop() -> AbstractEventLoop:
     the result of `get_event_loop_policy().get_event_loop()` call.
     """
 
+@builtin_function
 def get_running_loop() -> AbstractEventLoop:
     """Return the running event loop.  Raise a RuntimeError if there is none.
 
     This function is thread-specific.
     """
 
+@builtin_function
 def _set_running_loop(loop: AbstractEventLoop?, /):
     """Set the running event loop.
 
@@ -242,6 +246,7 @@ def _set_running_loop(loop: AbstractEventLoop?, /):
     This function is thread-specific.
     """
 
+@builtin_function
 def _get_running_loop() -> AbstractEventLoop?:
     """Return the running event loop or None.
 
@@ -249,18 +254,21 @@ def _get_running_loop() -> AbstractEventLoop?:
     This function is thread-specific.
     """
 
+@builtin_function
 def _register_task(task: Task[dynamic]):
     """Register a new task in asyncio as executed by loop.
 
     Returns None.
     """
 
+@builtin_function
 def _unregister_task(task: Task[dynamic]):
     """Unregister a task.
 
     Returns None.
     """
 
+@builtin_function
 def _enter_task(loop: AbstractEventLoop, task: Task[dynamic]):
     """Enter into task execution or resume suspended task.
 
@@ -269,6 +277,7 @@ def _enter_task(loop: AbstractEventLoop, task: Task[dynamic]):
     Returns None.
     """
 
+@builtin_function
 def _leave_task(loop: AbstractEventLoop, task: Task[dynamic]):
     """Leave task execution or suspend a task.
 
@@ -278,13 +287,17 @@ def _leave_task(loop: AbstractEventLoop, task: Task[dynamic]):
     """
 
 if sys.version_info >= (3, 12):
+    @builtin_function
     def current_task(loop: AbstractEventLoop? = None) -> Task[dynamic]?:
         """Return a currently executed task."""
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def future_discard_from_awaited_by(future: Future[dynamic], waiter: Future[dynamic], /)
+    @builtin_function
     def future_add_to_awaited_by(future: Future[dynamic], waiter: Future[dynamic], /):
         """Record that `fut` is awaited on by `waiter`."""
 
+    @builtin_function
     def all_tasks(loop: AbstractEventLoop? = None) -> set[Task[dynamic]]:
         """Return a set of all tasks for the loop."""

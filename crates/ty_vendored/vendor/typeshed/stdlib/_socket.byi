@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from socket export error, gaierror, herror, timeout
 from typing import Final, TypeAlias
 from typing_extensions import CapsuleType, disjoint_base
+from _basedpython_extensions import builtin_function
 
 private type CMSG = (int, int, bytes)
 private type CMSGArg = (int, int, ReadableBuffer)
@@ -1213,6 +1214,7 @@ SocketType = socket
 
 # ===== Functions =====
 
+@builtin_function
 def close(fd: SupportsIndex, /):
     """close(integer) -> None
 
@@ -1220,6 +1222,7 @@ def close(fd: SupportsIndex, /):
     sockets; on some platforms os.close() won't work for socket file descriptors.
     """
 
+@builtin_function
 def dup(fd: SupportsIndex, /) -> int:
     """dup(integer) -> integer
 
@@ -1228,6 +1231,7 @@ def dup(fd: SupportsIndex, /) -> int:
     """
 
 # the 5th tuple item is an address
+@builtin_function
 def getaddrinfo(
     host: bytes | str | None, port: bytes | str | int | None, family: int = ..., type: int = 0, proto: int = 0, flags: int = 0
 ) -> list[(int, int, int, str, (str, int) | (str, int, int, int) | (int, bytes))]:
@@ -1237,12 +1241,14 @@ def getaddrinfo(
     Resolve host and port into addrinfo struct.
     """
 
+@builtin_function
 def gethostbyname(hostname: str, /) -> str:
     """gethostbyname(host) -> address
 
     Return the IP address (a string of the form '255.255.255.255') for a host.
     """
 
+@builtin_function
 def gethostbyname_ex(hostname: str, /) -> (str, list[str], list[str]):
     """gethostbyname_ex(host) -> (name, aliaslist, addresslist)
 
@@ -1250,12 +1256,14 @@ def gethostbyname_ex(hostname: str, /) -> (str, list[str], list[str]):
     for a host.  The host argument is a string giving a host name or IP number.
     """
 
+@builtin_function
 def gethostname() -> str:
     """gethostname() -> string
 
     Return the current host name.
     """
 
+@builtin_function
 def gethostbyaddr(ip_address: str, /) -> (str, list[str], list[str]):
     """gethostbyaddr(host) -> (name, aliaslist, addresslist)
 
@@ -1263,18 +1271,21 @@ def gethostbyaddr(ip_address: str, /) -> (str, list[str], list[str]):
     for a host.  The host argument is a string giving a host name or IP number.
     """
 
+@builtin_function
 def getnameinfo(sockaddr: (str, int) | (str, int, int, int) | (int, bytes), flags: int, /) -> (str, str):
     """getnameinfo(sockaddr, flags) --> (host, port)
 
     Get host and port for a sockaddr.
     """
 
+@builtin_function
 def getprotobyname(protocolname: str, /) -> int:
     """getprotobyname(name) -> integer
 
     Return the protocol number for the named protocol.  (Rarely used.)
     """
 
+@builtin_function
 def getservbyname(servicename: str, protocolname: str = ..., /) -> int:
     """getservbyname(servicename[, protocolname]) -> integer
 
@@ -1283,6 +1294,7 @@ def getservbyname(servicename: str, protocolname: str = ..., /) -> int:
     otherwise any protocol will match.
     """
 
+@builtin_function
 def getservbyport(port: int, protocolname: str = ..., /) -> str:
     """getservbyport(port[, protocolname]) -> string
 
@@ -1291,24 +1303,31 @@ def getservbyport(port: int, protocolname: str = ..., /) -> str:
     otherwise any protocol will match.
     """
 
+@builtin_function
 def ntohl(x: int, /) -> int:  # param & ret val are 32-bit ints
     """Convert a 32-bit unsigned integer from network to host byte order."""
 
+@builtin_function
 def ntohs(x: int, /) -> int:  # param & ret val are 16-bit ints
     """Convert a 16-bit unsigned integer from network to host byte order."""
 
+@builtin_function
 def htonl(x: int, /) -> int:  # param & ret val are 32-bit ints
     """Convert a 32-bit unsigned integer from host to network byte order."""
 
+@builtin_function
 def htons(x: int, /) -> int:  # param & ret val are 16-bit ints
     """Convert a 16-bit unsigned integer from host to network byte order."""
 
+@builtin_function
 def inet_aton(ip_addr: str, /) -> bytes:  # ret val 4 bytes in length
     """Convert an IP address in string format (123.45.67.89) to the 32-bit packed binary format used in low-level network functions."""
 
+@builtin_function
 def inet_ntoa(packed_ip: ReadableBuffer, /) -> str:
     """Convert an IP address from 32-bit packed binary format to string format."""
 
+@builtin_function
 def inet_pton(address_family: int, ip_string: str, /) -> bytes:
     """inet_pton(af, ip) -> packed IP address string
 
@@ -1316,12 +1335,14 @@ def inet_pton(address_family: int, ip_string: str, /) -> bytes:
     for use with low-level network functions.
     """
 
+@builtin_function
 def inet_ntop(address_family: int, packed_ip: ReadableBuffer, /) -> str:
     """inet_ntop(af, packed_ip) -> string formatted IP address
 
     Convert a packed IP address of the given family to string format.
     """
 
+@builtin_function
 def getdefaulttimeout() -> float?:
     """getdefaulttimeout() -> timeout
 
@@ -1331,6 +1352,7 @@ def getdefaulttimeout() -> float?:
     """
 
 # F811: "Redefinition of unused `timeout`"
+@builtin_function
 def setdefaulttimeout(timeout: FloatInt?, /):
     """setdefaulttimeout(timeout)
 
@@ -1340,12 +1362,14 @@ def setdefaulttimeout(timeout: FloatInt?, /):
     """
 
 if sys.platform != "win32":
+    @builtin_function
     def sethostname(name: str, /):
         """sethostname(name)
 
         Sets the hostname to name.
         """
 
+    @builtin_function
     def CMSG_LEN(length: int, /) -> int:
         """CMSG_LEN(length) -> control message length
 
@@ -1358,6 +1382,7 @@ if sys.platform != "win32":
         is outside the permissible range of values.
         """
 
+    @builtin_function
     def CMSG_SPACE(length: int, /) -> int:
         """CMSG_SPACE(length) -> buffer size
 
@@ -1369,6 +1394,7 @@ if sys.platform != "win32":
         range of values.
         """
 
+    @builtin_function
     def socketpair(family: int = ..., type: int = ..., proto: int = 0, /) -> (socket, socket):
         """socketpair([family[, type [, proto]]]) -> (socket object, socket object)
 
@@ -1378,20 +1404,24 @@ if sys.platform != "win32":
         AF_UNIX if defined on the platform; otherwise, the default is AF_INET.
         """
 
+@builtin_function
 def if_nameindex() -> list[(int, str)]:
     """if_nameindex()
 
     Returns a list of network interface information (index, name) tuples.
     """
 
+@builtin_function
 def if_nametoindex(oname: str, /) -> int:
     """Returns the interface index corresponding to the interface name if_name."""
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def if_indextoname(if_index: int, /) -> str:
         """Returns the interface name corresponding to the interface index if_index."""
 
 else:
+    @builtin_function
     def if_indextoname(index: int, /) -> str:
         """if_indextoname(if_index)
 

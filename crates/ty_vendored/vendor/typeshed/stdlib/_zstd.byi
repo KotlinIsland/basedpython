@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from compression.zstd import CompressionParameter, DecompressionParameter
 from typing import Final, Literal, TypeAlias, final
 from typing_extensions import Self
+from _basedpython_extensions import builtin_function
 
 ZSTD_CLEVEL_DEFAULT: Final = 3
 ZSTD_DStreamOutSize: Final = 131072
@@ -186,6 +187,7 @@ final class ZstdDict:
 class ZstdError(Exception):
     """An error occurred in the zstd library."""
 
+@builtin_function
 def finalize_dict(
     custom_dict_bytes: bytes, samples_bytes: bytes, samples_sizes: (*: int), dict_size: int, compression_level: int, /
 ) -> bytes:
@@ -203,6 +205,7 @@ def finalize_dict(
       Optimize for a specific Zstandard compression level, 0 means default.
     """
 
+@builtin_function
 def get_frame_info(frame_buffer: ReadableBuffer) -> (int, int):
     """Get Zstandard frame infomation from a frame header.
 
@@ -210,6 +213,7 @@ def get_frame_info(frame_buffer: ReadableBuffer) -> (int, int):
       A bytes-like object, containing the header of a Zstandard frame.
     """
 
+@builtin_function
 def get_frame_size(frame_buffer: ReadableBuffer) -> int:
     """Get the size of a Zstandard frame, including the header and optional checksum.
 
@@ -218,6 +222,7 @@ def get_frame_size(frame_buffer: ReadableBuffer) -> int:
       and contains at least one complete frame.
     """
 
+@builtin_function
 def get_param_bounds(parameter: int, is_compress: bool) -> (int, int):
     """Get CompressionParameter/DecompressionParameter bounds.
 
@@ -227,6 +232,7 @@ def get_param_bounds(parameter: int, is_compress: bool) -> (int, int):
       True for CompressionParameter, False for DecompressionParameter.
     """
 
+@builtin_function
 def set_parameter_types(c_parameter_type: type[CompressionParameter], d_parameter_type: type[DecompressionParameter]):
     """Set CompressionParameter and DecompressionParameter types for validity check.
 
@@ -236,6 +242,7 @@ def set_parameter_types(c_parameter_type: type[CompressionParameter], d_paramete
       DecompressionParameter IntEnum type object
     """
 
+@builtin_function
 def train_dict(samples_bytes: bytes, samples_sizes: (*: int), dict_size: int, /) -> bytes:
     """Train a Zstandard dictionary on sample data.
 

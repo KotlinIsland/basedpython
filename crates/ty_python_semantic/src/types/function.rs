@@ -235,6 +235,9 @@ bitflags! {
         /// basedpython: `@required_init`, or the `required` keyword on an `init(...)` —
         /// every subclass of the class this constructs can be built with its arguments
         const REQUIRED_INIT = 1 << 17;
+        /// basedpython: `@basedpython_extensions.builtin_function` — the function a stub declares is
+        /// written in C, so it is no descriptor and a class attribute holding it never binds
+        const BUILTIN_FUNCTION = 1 << 18;
     }
 }
 
@@ -259,6 +262,7 @@ impl FunctionDecorators {
                     FunctionDecorators::MUST_USE_RETURN_VALUE
                 }
                 Some(KnownFunction::RequiredInit) => FunctionDecorators::REQUIRED_INIT,
+                Some(KnownFunction::BuiltinFunction) => FunctionDecorators::BUILTIN_FUNCTION,
                 Some(KnownFunction::BasedpythonUiComposable) => FunctionDecorators::COMPOSABLE,
                 Some(KnownFunction::BasedpythonUiBuilder) => FunctionDecorators::UI_BUILDER,
                 _ => FunctionDecorators::empty(),
@@ -3145,7 +3149,7 @@ impl<'db> FunctionType<'db> {
 
     pub(super) fn underlying_function(self, db: &'db dyn Db) -> Self {
         if self.is_classmethod(db) || self.is_staticmethod(db) {
-            self.with_descriptor_kind(db, CallableTypeKind::FunctionLike)
+            self.with_descriptor_kind(db, self.unwrapped_kind(db))
         } else {
             self
         }
@@ -3879,6 +3883,15 @@ impl<'db> FunctionType<'db> {
             .parameter_signature(db, return_callable_typevar_scope)
     }
 
+    /// The kind of this function with any `staticmethod` or `classmethod` taken off it.
+    fn unwrapped_kind(self, db: &'db dyn Db) -> CallableTypeKind {
+        if self.has_known_decorator(db, FunctionDecorators::BUILTIN_FUNCTION) {
+            CallableTypeKind::Regular
+        } else {
+            CallableTypeKind::FunctionLike
+        }
+    }
+
     /// Return the kind for this function when it is converted into a [`CallableType`].
     pub(crate) fn callable_type_kind(self, db: &'db dyn Db) -> CallableTypeKind {
         if let Some(kind) = self.descriptor_kind(db) {
@@ -3890,7 +3903,7 @@ impl<'db> FunctionType<'db> {
         } else if literal.is_staticmethod(db) {
             CallableTypeKind::StaticMethodLike
         } else {
-            CallableTypeKind::FunctionLike
+            self.unwrapped_kind(db)
         }
     }
 
@@ -3898,6 +3911,7 @@ impl<'db> FunctionType<'db> {
         match self.callable_type_kind(db) {
             CallableTypeKind::ClassMethodLike => KnownClass::Classmethod,
             CallableTypeKind::StaticMethodLike => KnownClass::Staticmethod,
+            CallableTypeKind::Regular => KnownClass::BuiltinFunctionType,
             _ => KnownClass::FunctionType,
         }
     }
@@ -4280,6 +4294,8 @@ pub enum KnownFunction {
     /// basedpython: `basedpython_extensions.abstract`, which is `abc.abstractmethod` on a method
     /// and the `abstract` keyword on a class
     Abstract,
+    /// basedpython: `basedpython_extensions.builtin_function`
+    BuiltinFunction,
     /// `ty_extensions._internal.is_equivalent_to`
     IsEquivalentTo,
     /// `ty_extensions._internal.is_subtype_of`
@@ -4436,7 +4452,10 @@ impl KnownFunction {
             // basedpython: the bundled core declares them for a basedpython file, which uses them
             // without importing them, and the `basedpython-extensions` distribution defines them
             // for a program to import
-            Self::IgnorableReturnValue | Self::MustUseReturnValue | Self::RequiredInit => {
+            Self::IgnorableReturnValue
+            | Self::MustUseReturnValue
+            | Self::RequiredInit
+            | Self::BuiltinFunction => {
                 module.is_basedpython_extensions_core() || module.is_basedpython_extensions()
             }
             // a basedpython file has the keyword, so the bundled core has no need of the decorator
@@ -4619,7 +4638,8 @@ pub(crate) mod tests {
 
                 KnownFunction::IgnorableReturnValue
                 | KnownFunction::MustUseReturnValue
-                | KnownFunction::RequiredInit => KnownModule::BasedpythonExtensionsCore,
+                | KnownFunction::RequiredInit
+                | KnownFunction::BuiltinFunction => KnownModule::BasedpythonExtensionsCore,
 
                 KnownFunction::IsSingleton
                 | KnownFunction::IsDeeplyImmutable

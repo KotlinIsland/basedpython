@@ -3,6 +3,7 @@ from _typeshed import ReadOnlyBuffer, StrOrBytesPath
 from types import TracebackType
 from typing import Final, TypeAlias, TypeVar, final, type_check_only
 from typing_extensions import Self
+from _basedpython_extensions import builtin_function
 
 if sys.platform != "win32":
     type _KeyType = str | ReadOnlyBuffer
@@ -37,6 +38,7 @@ if sys.platform != "win32":
         __init__: None
 
     if sys.version_info >= (3, 11):
+        @builtin_function
         def open(filename: StrOrBytesPath, flags: str = "r", mode: int = 0o666, /) -> _dbm:
             """Return a database object.
 
@@ -50,6 +52,7 @@ if sys.platform != "win32":
             """
 
     else:
+        @builtin_function
         def open(filename: str, flags: str = "r", mode: int = 0o666, /) -> _dbm:
             """Return a database object.
 

@@ -35,6 +35,7 @@ from _heapq export *
 from _typeshed import SupportsRichComparison, SupportsRichComparisonT as _T
 from collections.abc import Callable, Generator, Iterable
 from typing import Final, TypeVar
+from _basedpython_extensions import builtin_function
 
 __all__ = ["heappush", "heappop", "heapify", "heapreplace", "merge", "nlargest", "nsmallest", "heappushpop"]
 
@@ -78,5 +79,6 @@ def nsmallest[Other](n: int, iterable: Iterable[Other], key: (Other) -> Supports
     """
 def nsmallest(n: int, iterable: Iterable[_T], key: None = None) -> list[_T]
 
+@builtin_function
 def _heapify_max(heap: list[SupportsRichComparison], /):  # undocumented
     """Maxheap variant of heapify."""

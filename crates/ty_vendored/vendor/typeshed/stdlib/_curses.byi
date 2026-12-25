@@ -2,6 +2,7 @@ import sys
 from _typeshed import ReadOnlyBuffer, SupportsRead, SupportsWrite
 from curses import _ncurses_version
 from typing import Final, TypeAlias, final
+from _basedpython_extensions import builtin_function
 
 # NOTE: This module is ordinarily only available on Unix, but the windows-curses
 # package makes it available on Windows as well with the same contents.
@@ -274,15 +275,19 @@ final REPORT_MOUSE_POSITION: int
 _C_API: dynamic
 final version: bytes
 
+@builtin_function
 def baudrate() -> int:
     """Return the output speed of the terminal in bits per second."""
 
+@builtin_function
 def beep():
     """Emit a short attention sound."""
 
+@builtin_function
 def can_change_color() -> bool:
     """Return True if the programmer can change the colors displayed by the terminal."""
 
+@builtin_function
 def cbreak(flag: bool = True, /):
     """Enter cbreak mode.
 
@@ -297,6 +302,7 @@ def cbreak(flag: bool = True, /):
     cbreak mode.
     """
 
+@builtin_function
 def color_content(color_number: int, /) -> (int, int, int):
     """Return the red, green, and blue (RGB) components of the specified color.
 
@@ -308,6 +314,7 @@ def color_content(color_number: int, /) -> (int, int, int):
     of component).
     """
 
+@builtin_function
 def color_pair(pair_number: int, /) -> int:
     """Return the attribute value for displaying text in the specified color.
 
@@ -319,6 +326,7 @@ def color_pair(pair_number: int, /) -> int:
     function.
     """
 
+@builtin_function
 def curs_set(visibility: int, /) -> int:
     """Set the cursor state.
 
@@ -331,6 +339,7 @@ def curs_set(visibility: int, /) -> int:
     visible" mode is a block cursor.
     """
 
+@builtin_function
 def def_prog_mode():
     """Save the current terminal mode as the "program" mode.
 
@@ -339,6 +348,7 @@ def def_prog_mode():
     Subsequent calls to reset_prog_mode() will restore this mode.
     """
 
+@builtin_function
 def def_shell_mode():
     """Save the current terminal mode as the "shell" mode.
 
@@ -348,6 +358,7 @@ def def_shell_mode():
     Subsequent calls to reset_shell_mode() will restore this mode.
     """
 
+@builtin_function
 def delay_output(ms: int, /):
     """Insert a pause in output.
 
@@ -355,9 +366,11 @@ def delay_output(ms: int, /):
       Duration in milliseconds.
     """
 
+@builtin_function
 def doupdate():
     """Update the physical screen to match the virtual screen."""
 
+@builtin_function
 def echo(flag: bool = True, /):
     """Enter echo mode.
 
@@ -368,12 +381,15 @@ def echo(flag: bool = True, /):
     entered.
     """
 
+@builtin_function
 def endwin():
     """De-initialize the library, and return terminal to normal status."""
 
+@builtin_function
 def erasechar() -> bytes:
     """Return the user's current erase character."""
 
+@builtin_function
 def filter():
     """Restrict screen updates to the current line.
 
@@ -383,6 +399,7 @@ def filter():
     screen.
     """
 
+@builtin_function
 def flash():
     """Flash the screen.
 
@@ -390,6 +407,7 @@ def flash():
     interval.
     """
 
+@builtin_function
 def flushinp():
     """Flush all input buffers.
 
@@ -397,6 +415,7 @@ def flushinp():
     not yet been processed by the program.
     """
 
+@builtin_function
 def get_escdelay() -> int:
     """Gets the curses ESCDELAY setting.
 
@@ -405,6 +424,7 @@ def get_escdelay() -> int:
     on the keyboard from escape sequences sent by cursor and function keys.
     """
 
+@builtin_function
 def get_tabsize() -> int:
     """Gets the curses TABSIZE setting.
 
@@ -412,6 +432,7 @@ def get_tabsize() -> int:
     a tab character to spaces as it adds the tab to a window.
     """
 
+@builtin_function
 def getmouse() -> (int, int, int, int, int):
     """Retrieve the queued mouse event.
 
@@ -419,12 +440,14 @@ def getmouse() -> (int, int, int, int, int):
     returns a 5-tuple (id, x, y, z, bstate).
     """
 
+@builtin_function
 def getsyx() -> (int, int):
     """Return the current coordinates of the virtual screen cursor.
 
     Return a (y, x) tuple.  If leaveok is currently true, return (-1, -1).
     """
 
+@builtin_function
 def getwin(file: SupportsRead[bytes], /) -> window:
     """Read window related data stored in the file by an earlier putwin() call.
 
@@ -432,6 +455,7 @@ def getwin(file: SupportsRead[bytes], /) -> window:
     returning the new window object.
     """
 
+@builtin_function
 def halfdelay(tenths: int, /):
     """Enter half-delay mode.
 
@@ -441,9 +465,11 @@ def halfdelay(tenths: int, /):
     Use nocbreak() to leave half-delay mode.
     """
 
+@builtin_function
 def has_colors() -> bool:
     """Return True if the terminal can display colors; otherwise, return False."""
 
+@builtin_function
 def has_extended_color_support() -> bool:
     """Return True if the module supports extended colors; otherwise, return False.
 
@@ -452,6 +478,7 @@ def has_extended_color_support() -> bool:
     """
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def assume_default_colors(fg: int, bg: int, /):
         """Allow use of default values for colors on terminals supporting this feature.
 
@@ -461,12 +488,15 @@ if sys.version_info >= (3, 14):
         Use this to support transparency in your application.
         """
 
+@builtin_function
 def has_ic() -> bool:
     """Return True if the terminal has insert- and delete-character capabilities."""
 
+@builtin_function
 def has_il() -> bool:
     """Return True if the terminal has insert- and delete-line capabilities."""
 
+@builtin_function
 def has_key(key: int, /) -> bool:
     """Return True if the current terminal type recognizes a key with that value.
 
@@ -474,6 +504,7 @@ def has_key(key: int, /) -> bool:
       Key number.
     """
 
+@builtin_function
 def init_color(color_number: int, r: int, g: int, b: int, /):
     """Change the definition of a color.
 
@@ -491,6 +522,7 @@ def init_color(color_number: int, r: int, g: int, b: int, /):
     most terminals; it is active only if can_change_color() returns true.
     """
 
+@builtin_function
 def init_pair(pair_number: int, fg: int, bg: int, /):
     """Change the definition of a color-pair.
 
@@ -506,12 +538,14 @@ def init_pair(pair_number: int, fg: int, bg: int, /):
     definition.
     """
 
+@builtin_function
 def initscr() -> window:
     """Initialize the library.
 
     Return a window object which represents the whole screen.
     """
 
+@builtin_function
 def intrflush(flag: bool, /):
     """Control flushing of the output buffer when an interrupt key is pressed.
 
@@ -520,6 +554,7 @@ def intrflush(flag: bool, /):
     flushing is done.
     """
 
+@builtin_function
 def is_term_resized(nlines: int, ncols: int, /) -> bool:
     """Return True if resize_term() would modify the window structure, False otherwise.
 
@@ -529,9 +564,11 @@ def is_term_resized(nlines: int, ncols: int, /) -> bool:
       Width.
     """
 
+@builtin_function
 def isendwin() -> bool:
     """Return True if endwin() has been called."""
 
+@builtin_function
 def keyname(key: int, /) -> bytes:
     """Return the name of specified key.
 
@@ -539,9 +576,11 @@ def keyname(key: int, /) -> bytes:
       Key number.
     """
 
+@builtin_function
 def killchar() -> bytes:
     """Return the user's current line kill character."""
 
+@builtin_function
 def longname() -> bytes:
     """Return the terminfo long name field describing the current terminal.
 
@@ -549,6 +588,7 @@ def longname() -> bytes:
     defined only after the call to initscr().
     """
 
+@builtin_function
 def meta(yes: bool, /):
     """Enable/disable meta keys.
 
@@ -556,6 +596,7 @@ def meta(yes: bool, /):
     allow only 7-bit characters.
     """
 
+@builtin_function
 def mouseinterval(interval: int, /):
     """Set and retrieve the maximum time between press and release in a click.
 
@@ -567,6 +608,7 @@ def mouseinterval(interval: int, /):
     interval value.
     """
 
+@builtin_function
 def mousemask(newmask: int, /) -> (int, int):
     """Set the mouse events to be reported, and return (availmask, oldmask).
 
@@ -576,6 +618,7 @@ def mousemask(newmask: int, /) -> (int, int):
     function is never called, no mouse events are ever reported.
     """
 
+@builtin_function
 def napms(ms: int, /) -> int:
     """Sleep for specified time.
 
@@ -583,6 +626,7 @@ def napms(ms: int, /) -> int:
       Duration in milliseconds.
     """
 
+@builtin_function
 def newpad(nlines: int, ncols: int, /) -> window:
     """Create and return a pointer to a new pad data structure.
 
@@ -592,6 +636,7 @@ def newpad(nlines: int, ncols: int, /) -> window:
       Width.
     """
 
+@builtin_function
 def newwin(nlines: int, ncols: int, begin_y: int = 0, begin_x: int = 0, /) -> window:
     """newwin(nlines, ncols, [begin_y=0, begin_x=0])
     Return a new window.
@@ -609,6 +654,7 @@ def newwin(nlines: int, ncols: int, begin_y: int = 0, begin_x: int = 0, /) -> wi
     lower right corner of the screen.
     """
 
+@builtin_function
 def nl(flag: bool = True, /):
     """Enter newline mode.
 
@@ -620,18 +666,21 @@ def nl(flag: bool = True, /):
     is initially on.
     """
 
+@builtin_function
 def nocbreak():
     """Leave cbreak mode.
 
     Return to normal "cooked" mode with line buffering.
     """
 
+@builtin_function
 def noecho():
     """Leave echo mode.
 
     Echoing of input characters is turned off.
     """
 
+@builtin_function
 def nonl():
     """Leave newline mode.
 
@@ -639,6 +688,7 @@ def nonl():
     low-level translation of newline into newline/return on output.
     """
 
+@builtin_function
 def noqiflush():
     """Disable queue flushing.
 
@@ -646,12 +696,14 @@ def noqiflush():
     associated with the INTR, QUIT and SUSP characters will not be done.
     """
 
+@builtin_function
 def noraw():
     """Leave raw mode.
 
     Return to normal "cooked" mode with line buffering.
     """
 
+@builtin_function
 def pair_content(pair_number: int, /) -> (int, int):
     """Return a tuple (fg, bg) containing the colors for the requested color pair.
 
@@ -659,18 +711,21 @@ def pair_content(pair_number: int, /) -> (int, int):
       The number of the color pair (0 - (COLOR_PAIRS-1)).
     """
 
+@builtin_function
 def pair_number(attr: int, /) -> int:
     """Return the number of the color-pair set by the specified attribute value.
 
     color_pair() is the counterpart to this function.
     """
 
+@builtin_function
 def putp(string: ReadOnlyBuffer, /):
     """Emit the value of a specified terminfo capability for the current terminal.
 
     Note that the output of putp() always goes to standard output.
     """
 
+@builtin_function
 def qiflush(flag: bool = True, /):
     """Enable queue flushing.
 
@@ -681,6 +736,7 @@ def qiflush(flag: bool = True, /):
     will be flushed when the INTR, QUIT and SUSP characters are read.
     """
 
+@builtin_function
 def raw(flag: bool = True, /):
     """Enter raw mode.
 
@@ -692,15 +748,19 @@ def raw(flag: bool = True, /):
     to curses input functions one by one.
     """
 
+@builtin_function
 def reset_prog_mode():
     """Restore the terminal to "program" mode, as previously saved by def_prog_mode()."""
 
+@builtin_function
 def reset_shell_mode():
     """Restore the terminal to "shell" mode, as previously saved by def_shell_mode()."""
 
+@builtin_function
 def resetty():
     """Restore terminal mode."""
 
+@builtin_function
 def resize_term(nlines: int, ncols: int, /):
     """Backend function used by resizeterm(), performing most of the work.
 
@@ -717,6 +777,7 @@ def resize_term(nlines: int, ncols: int, /):
     application.
     """
 
+@builtin_function
 def resizeterm(nlines: int, ncols: int, /):
     """Resize the standard and current windows to the specified dimensions.
 
@@ -729,9 +790,11 @@ def resizeterm(nlines: int, ncols: int, /):
     the window dimensions (in particular the SIGWINCH handler).
     """
 
+@builtin_function
 def savetty():
     """Save terminal mode."""
 
+@builtin_function
 def set_escdelay(ms: int, /):
     """Sets the curses ESCDELAY setting.
 
@@ -743,6 +806,7 @@ def set_escdelay(ms: int, /):
     on the keyboard from escape sequences sent by cursor and function keys.
     """
 
+@builtin_function
 def set_tabsize(size: int, /):
     """Sets the curses TABSIZE setting.
 
@@ -753,6 +817,7 @@ def set_tabsize(size: int, /):
     a tab character to spaces as it adds the tab to a window.
     """
 
+@builtin_function
 def setsyx(y: int, x: int, /):
     """Set the virtual screen cursor.
 
@@ -764,6 +829,7 @@ def setsyx(y: int, x: int, /):
     If y and x are both -1, then leaveok is set.
     """
 
+@builtin_function
 def setupterm(term: str? = None, fd: int = -1):
     """Initialize the terminal.
 
@@ -775,6 +841,7 @@ def setupterm(term: str? = None, fd: int = -1):
       If not supplied, the file descriptor for sys.stdout will be used.
     """
 
+@builtin_function
 def start_color():
     """Initializes eight basic colors and global variables COLORS and COLOR_PAIRS.
 
@@ -786,12 +853,15 @@ def start_color():
     the terminal was just turned on.
     """
 
+@builtin_function
 def termattrs() -> int:
     """Return a logical OR of all video attributes supported by the terminal."""
 
+@builtin_function
 def termname() -> bytes:
     """Return the value of the environment variable TERM, truncated to 14 characters."""
 
+@builtin_function
 def tigetflag(capname: str, /) -> int:
     """Return the value of the Boolean capability.
 
@@ -802,6 +872,7 @@ def tigetflag(capname: str, /) -> int:
     it is canceled or absent from the terminal description.
     """
 
+@builtin_function
 def tigetnum(capname: str, /) -> int:
     """Return the value of the numeric capability.
 
@@ -812,6 +883,7 @@ def tigetnum(capname: str, /) -> int:
     if it is canceled or absent from the terminal description.
     """
 
+@builtin_function
 def tigetstr(capname: str, /) -> bytes?:
     """Return the value of the string capability.
 
@@ -822,6 +894,7 @@ def tigetstr(capname: str, /) -> bytes?:
     or absent from the terminal description.
     """
 
+@builtin_function
 def tparm(
     str: ReadOnlyBuffer,
     i1: int = 0,
@@ -841,6 +914,7 @@ def tparm(
       Parameterized byte string obtained from the terminfo database.
     """
 
+@builtin_function
 def typeahead(fd: int, /):
     """Specify that the file descriptor fd be used for typeahead checking.
 
@@ -850,6 +924,7 @@ def typeahead(fd: int, /):
     If fd is -1, then no typeahead checking is done.
     """
 
+@builtin_function
 def unctrl(ch: ChType, /) -> bytes:
     """Return a bytes object which is a printable representation of ch.
 
@@ -858,27 +933,33 @@ def unctrl(ch: ChType, /) -> bytes:
     are.  Any attributes and color pair are ignored.
     """
 
+@builtin_function
 def unget_wch(ch: int | str, /):
     """Push ch so the next get_wch() will return it."""
 
+@builtin_function
 def ungetch(ch: ChType, /):
     """Push ch so the next getch() will return it."""
 
+@builtin_function
 def ungetmouse(id: int, x: int, y: int, z: int, bstate: int, /):
     """Push a KEY_MOUSE event onto the input queue.
 
     The following getmouse() will return the given state data.
     """
 
+@builtin_function
 def update_lines_cols():
     """Update the LINES and COLS module variables.
 
     This is useful for detecting manual screen resize.
     """
 
+@builtin_function
 def use_default_colors():
     """Equivalent to assume_default_colors(-1, -1)."""
 
+@builtin_function
 def use_env(flag: bool, /):
     """Use environment variables LINES and COLUMNS.
 

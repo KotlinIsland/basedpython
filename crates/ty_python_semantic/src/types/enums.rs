@@ -1081,26 +1081,47 @@ pub(crate) fn enum_ignored_names<'db>(db: &'db dyn Db, scope_id: ScopeId<'db>) -
     }
 }
 
-/// If `value_ty` has a supported literal value, record it as canonical or as an alias of an existing
-/// value. Returns `None` when the value is not precise enough for alias detection. Literal metadata
-/// does not affect enum aliasing at runtime, so the map is keyed by [`LiteralValueTypeKind`] rather
-/// than [`Type`].
+/// What tells the value of an enum member from any other: two members with equal keys are one member
+/// under two names. Literal metadata does not affect enum aliasing at runtime, so a literal is keyed
+/// by [`LiteralValueTypeKind`] rather than [`Type`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AliasKey<'db> {
+    Literal(LiteralValueTypeKind<'db>),
+    /// A function written in C, which is a member as it is no descriptor.
+    BuiltinFunction(FunctionType<'db>),
+}
+
+impl<'db> AliasKey<'db> {
+    /// Returns `None` when the value is not precise enough for alias detection.
+    fn of(db: &'db dyn Db, value_ty: Type<'db>) -> Option<Self> {
+        if let Type::FunctionLiteral(function) = value_ty {
+            return value_ty
+                .function_like_kind(db)
+                .is_none()
+                .then_some(Self::BuiltinFunction(function));
+        }
+        let value = value_ty.as_literal_value_kind()?;
+        matches!(
+            value,
+            LiteralValueTypeKind::Bool(_)
+                | LiteralValueTypeKind::Int(_)
+                | LiteralValueTypeKind::String(_)
+                | LiteralValueTypeKind::Bytes(_)
+        )
+        .then_some(Self::Literal(value))
+    }
+}
+
+/// Record a member as canonical or as an alias of an existing value, and return whether it is an
+/// alias. Returns `None` when the value is not precise enough for alias detection.
 fn try_register_alias<'db>(
+    db: &'db dyn Db,
     value_ty: Type<'db>,
     name: &Name,
-    enum_values: &mut FxHashMap<LiteralValueTypeKind<'db>, Name>,
+    enum_values: &mut FxHashMap<AliasKey<'db>, Name>,
     aliases: &mut FxHashMap<Name, Name>,
 ) -> Option<bool> {
-    let value = value_ty.as_literal_value_kind()?;
-    if !matches!(
-        value,
-        LiteralValueTypeKind::Bool(_)
-            | LiteralValueTypeKind::Int(_)
-            | LiteralValueTypeKind::String(_)
-            | LiteralValueTypeKind::Bytes(_)
-    ) {
-        return None;
-    }
+    let value = AliasKey::of(db, value_ty)?;
     if let Some(canonical) = enum_values.get(&value) {
         aliases.insert(name.clone(), canonical.clone());
         return Some(true);
@@ -1522,15 +1543,15 @@ pub(crate) fn enum_metadata<'db>(
             let mut aliases = FxHashMap::default();
             let mut aliases_are_known = true;
             let has_custom_generator = enum_lit.nonmember(db, "_generate_next_value_").is_some();
-            let mut enum_values: FxHashMap<LiteralValueTypeKind<'db>, Name> = FxHashMap::default();
+            let mut enum_values: FxHashMap<AliasKey<'db>, Name> = FxHashMap::default();
             for (name, ty) in spec.members(db) {
                 match value_construction
                     .alias_detection_value(db, &env, *ty, false)
                     .and_then(|alias_value_ty| {
-                        try_register_alias(alias_value_ty, name, &mut enum_values, &mut aliases)
+                        try_register_alias(db, alias_value_ty, name, &mut enum_values, &mut aliases)
                             // Identical raw literals remain aliases even when normalization widens.
                             .or_else(|| {
-                                try_register_alias(*ty, name, &mut enum_values, &mut aliases)
+                                try_register_alias(db, *ty, name, &mut enum_values, &mut aliases)
                             })
                     }) {
                     Some(true) => continue,
@@ -1618,7 +1639,7 @@ pub(crate) fn enum_metadata<'db>(
 
     let table = place_table(db, scope_id);
 
-    let mut enum_values: FxHashMap<LiteralValueTypeKind<'db>, Name> = FxHashMap::default();
+    let mut enum_values: FxHashMap<AliasKey<'db>, Name> = FxHashMap::default();
     let mut uncertain_members = FxHashSet::default();
     let mut auto_history = EnumAutoHistory::Empty;
     // Later references can reuse any generated value, including a tuple. Only standalone
@@ -1880,7 +1901,7 @@ pub(crate) fn enum_metadata<'db>(
                 || !uncertain_members.is_empty()
             {
                 if let Some(canonical) = alias_value
-                    .and_then(Type::as_literal_value_kind)
+                    .and_then(|value| AliasKey::of(db, value))
                     .and_then(|value| enum_values.get(&value))
                 {
                     aliases.insert(name.clone(), canonical.clone());
@@ -1891,7 +1912,7 @@ pub(crate) fn enum_metadata<'db>(
                 return Some((name.clone(), value_ty));
             }
             match alias_value.and_then(|alias_value_ty| {
-                try_register_alias(alias_value_ty, name, &mut enum_values, &mut aliases)
+                try_register_alias(db, alias_value_ty, name, &mut enum_values, &mut aliases)
             }) {
                 Some(true) => return None,
                 Some(false) => {}
@@ -2324,7 +2345,7 @@ pub(super) fn is_enum_descriptor<'db>(
         return false;
     }
 
-    matches!(ty, Type::FunctionLiteral(_))
+    (ty.is_function_literal() && ty.function_like_kind(db).is_some())
         || ["__get__", "__set__", "__delete__"]
             .into_iter()
             .any(|method| {

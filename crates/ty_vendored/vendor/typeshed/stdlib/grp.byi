@@ -17,6 +17,7 @@ complete membership information.)
 import sys
 from _typeshed import structseq
 from typing import Final, final
+from _basedpython_extensions import builtin_function
 
 if sys.platform != "win32":
     final class struct_group(structseq[dynamic], tuple[str, str | None, int, list[str]]):
@@ -37,6 +38,7 @@ if sys.platform != "win32":
 
         let gr_mem: list[str]
 
+    @builtin_function
     def getgrall() -> list[struct_group]:
         """Return a list of all available group entries, in arbitrary order.
 
@@ -44,12 +46,14 @@ if sys.platform != "win32":
         to use YP/NIS and may not be accessible via getgrnam or getgrgid.
         """
 
+    @builtin_function
     def getgrgid(id: int) -> struct_group:
         """Return the group database entry for the given numeric group ID.
 
         If id is not valid, raise KeyError.
         """
 
+    @builtin_function
     def getgrnam(name: str) -> struct_group:
         """Return the group database entry for the given group name.
 

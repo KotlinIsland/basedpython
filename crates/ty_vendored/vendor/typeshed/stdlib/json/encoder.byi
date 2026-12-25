@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from re import Pattern
 from typing import Final
+from _basedpython_extensions import builtin_function
 
 final ESCAPE: Pattern[str]  # undocumented
 final ESCAPE_ASCII: Pattern[str]  # undocumented
@@ -16,9 +17,11 @@ def py_encode_basestring(s: str) -> str:  # undocumented
 def py_encode_basestring_ascii(s: str) -> str:  # undocumented
     """Return an ASCII-only JSON representation of a Python string"""
 
+@builtin_function
 def encode_basestring(s: str, /) -> str:  # undocumented
     """Return a JSON representation of a Python string"""
 
+@builtin_function
 def encode_basestring_ascii(s: str, /) -> str:  # undocumented
     """Return an ASCII-only JSON representation of a Python string"""
 

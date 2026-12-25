@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator, Mapping
 from types import GenericAlias, TracebackType
 from typing import ClassVar, Generic, ParamSpec, TypeVar, final
 from typing_extensions import Self
+from _basedpython_extensions import builtin_function
 
 
 final class ContextVar[in out Element]:
@@ -65,6 +66,7 @@ final class Token[in out Element]:
         ):
             """Exit from Token context manager, restore the linked ContextVar."""
 
+@builtin_function
 def copy_context() -> Context
 
 # It doesn't make sense to make this generic, because for most Contexts each ContextVar will have

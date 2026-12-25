@@ -1,5 +1,6 @@
 import sys
 from typing import Final
+from _basedpython_extensions import builtin_function
 
 if sys.platform != "win32":
     LOG_ALERT: Final = 1
@@ -46,23 +47,30 @@ if sys.platform != "win32":
             LOG_RAS: Final = 120
             LOG_REMOTEAUTH: Final = 104
 
+    @builtin_function
     def LOG_MASK(pri: int, /) -> int:
         """Calculates the mask for the individual priority pri."""
 
+    @builtin_function
     def LOG_UPTO(pri: int, /) -> int:
         """Calculates the mask for all priorities up to and including pri."""
 
+    @builtin_function
     def closelog():
         """Reset the syslog module values and call the system library closelog()."""
 
+    @builtin_function
     def openlog(ident: str = ..., logoption: int = 0, facility: int = ...):
         """Set logging options of subsequent syslog() calls."""
 
+    @builtin_function
     def setlogmask(maskpri: int, /) -> int:
         """Set the priority mask to maskpri and return the previous mask value."""
 
+    @builtin_function
     def syslog(priority: int, message: str) -> None:
         """syslog([priority=LOG_INFO,] message)
         Send the string message to the system logger.
         """
+    @builtin_function
     def syslog(message: str) -> None

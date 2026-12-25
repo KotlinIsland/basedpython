@@ -65,6 +65,7 @@ from .path export (
     pathsep,
     sep,
 )
+from _basedpython_extensions import builtin_function
 
 __all__ = [
     "F_OK",
@@ -993,6 +994,7 @@ class PathLike(ABC, Protocol[AnyStr_co]):
     abstract def __fspath__(self) -> AnyStr_co:
         """Return the file system path representation of the object."""
 
+@builtin_function
 def listdir(path: StrPath? = None) -> list[str]:
     """Return a list containing the names of the files in the directory.
 
@@ -1007,7 +1009,9 @@ def listdir(path: StrPath? = None) -> list[str]:
     The list is in arbitrary order.  It does not include the special
     entries '.' and '..' even if they are present in the directory.
     """
+@builtin_function
 def listdir(path: BytesPath) -> list[bytes]
+@builtin_function
 def listdir(path: int) -> list[str]
 
 final class DirEntry(Generic[AnyStr]):
@@ -1093,6 +1097,7 @@ def fsdecode(filename: StrOrBytesPath) -> str:
     'mbcs' (which is the default encoding).
     """
 
+@builtin_function
 def fspath(path: str) -> str:
     """Return the file system path representation of the object.
 
@@ -1100,7 +1105,9 @@ def fspath(path: str) -> str:
     the object defines __fspath__(), then return the result of that method.
     All other types raise a TypeError.
     """
+@builtin_function
 def fspath(path: bytes) -> bytes
+@builtin_function
 def fspath(path: PathLike[AnyStr]) -> AnyStr
 
 def get_exec_path(env: Mapping[str, str]? = None) -> list[str]:
@@ -1111,12 +1118,15 @@ def get_exec_path(env: Mapping[str, str]? = None) -> list[str]:
     os.environ will be used.
     """
 
+@builtin_function
 def getlogin() -> str:
     """Return the actual login name."""
 
+@builtin_function
 def getpid() -> int:
     """Return the current process id."""
 
+@builtin_function
 def getppid() -> int:
     """Return the parent's process id.
 
@@ -1125,9 +1135,11 @@ def getppid() -> int:
     (1).
     """
 
+@builtin_function
 def strerror(code: int, /) -> str:
     """Translate an error code to a message string."""
 
+@builtin_function
 def umask(mask: int, /) -> int:
     """Set the current numeric umask and return the previous umask."""
 
@@ -1154,18 +1166,23 @@ final class uname_result(structseq[str], tuple[str, str, str, str, str]):
     let machine: str
 
 if sys.platform != "win32":
+    @builtin_function
     def ctermid() -> str:
         """Return the name of the controlling terminal for this process."""
 
+    @builtin_function
     def getegid() -> int:
         """Return the current process's effective group id."""
 
+    @builtin_function
     def geteuid() -> int:
         """Return the current process's effective user id."""
 
+    @builtin_function
     def getgid() -> int:
         """Return the current process's group id."""
 
+    @builtin_function
     def getgrouplist(user: str, group: int, /) -> list[int]:
         """Returns a list of groups to which a user belongs.
 
@@ -1175,9 +1192,11 @@ if sys.platform != "win32":
           base group id of the user
         """
 
+    @builtin_function
     def getgroups() -> list[int]:  # Unix only, behaves differently on Mac
         """Return list of supplemental group IDs for the process."""
 
+    @builtin_function
     def initgroups(username: str, gid: int, /):
         """Initialize the group access list.
 
@@ -1186,15 +1205,19 @@ if sys.platform != "win32":
         specified group id.
         """
 
+    @builtin_function
     def getpgid(pid: int) -> int:
         """Call the system call getpgid(), and return the result."""
 
+    @builtin_function
     def getpgrp() -> int:
         """Return the current process group id."""
 
+    @builtin_function
     def getpriority(which: int, who: int) -> int:
         """Return program scheduling priority."""
 
+    @builtin_function
     def setpriority(which: int, who: int, priority: int):
         """Set program scheduling priority."""
 
@@ -1205,27 +1228,35 @@ if sys.platform != "win32":
         def getresgid() -> (int, int, int):
             """Return a tuple of the current process's real, effective, and saved group ids."""
 
+    @builtin_function
     def getuid() -> int:
         """Return the current process's user id."""
 
+    @builtin_function
     def setegid(egid: int, /):
         """Set the current process's effective group id."""
 
+    @builtin_function
     def seteuid(euid: int, /):
         """Set the current process's effective user id."""
 
+    @builtin_function
     def setgid(gid: int, /):
         """Set the current process's group id."""
 
+    @builtin_function
     def setgroups(groups: Sequence[int], /):
         """Set the groups of the current process to list."""
 
+    @builtin_function
     def setpgrp():
         """Make the current process the leader of its process group."""
 
+    @builtin_function
     def setpgid(pid: int, pgrp: int, /):
         """Call the system call setpgid(pid, pgrp)."""
 
+    @builtin_function
     def setregid(rgid: int, egid: int, /):
         """Set the current process's real and effective group ids."""
 
@@ -1236,18 +1267,23 @@ if sys.platform != "win32":
         def setresuid(ruid: int, euid: int, suid: int, /):
             """Set the current process's real, effective, and saved user ids."""
 
+    @builtin_function
     def setreuid(ruid: int, euid: int, /):
         """Set the current process's real and effective user ids."""
 
+    @builtin_function
     def getsid(pid: int, /) -> int:
         """Call the system call getsid(pid) and return the result."""
 
+    @builtin_function
     def setsid():
         """Call the system call setsid()."""
 
+    @builtin_function
     def setuid(uid: int, /):
         """Set the current process's user id."""
 
+    @builtin_function
     def uname() -> uname_result:
         """Return an object identifying the current operating system.
 
@@ -1270,16 +1306,20 @@ if sys.platform != "win32":
         """
     def getenvb[Element](key: bytes, default: Element) -> bytes | Element
 
+    @builtin_function
     def putenv(name: StrOrBytesPath, value: StrOrBytesPath, /) -> None:
         """Change or add an environment variable."""
 
+    @builtin_function
     def unsetenv(name: StrOrBytesPath, /) -> None:
         """Delete an environment variable."""
 
 else:
+    @builtin_function
     def putenv(name: str, value: str, /) -> None:
         """Change or add an environment variable."""
 
+    @builtin_function
     def unsetenv(name: str, /) -> None:
         """Delete an environment variable."""
 
@@ -1356,12 +1396,15 @@ def fdopen(
     opener: _Opener? = None,
 ) -> IO[dynamic]
 
+@builtin_function
 def close(fd: int):
     """Close a file descriptor."""
 
+@builtin_function
 def closerange(fd_low: int, fd_high: int, /):
     """Closes all file descriptors in [fd_low, fd_high), ignoring errors."""
 
+@builtin_function
 def device_encoding(fd: int) -> str?:
     """Return a string describing the encoding of a terminal's file descriptor.
 
@@ -1369,12 +1412,15 @@ def device_encoding(fd: int) -> str?:
     If the device is not a terminal, return None.
     """
 
+@builtin_function
 def dup(fd: int, /) -> int:
     """Return a duplicate of a file descriptor."""
 
+@builtin_function
 def dup2(fd: int, fd2: int, inheritable: bool = True) -> int:
     """Duplicate file descriptor."""
 
+@builtin_function
 def fstat(fd: int) -> stat_result:
     """Perform a stat system call on the given file descriptor.
 
@@ -1382,12 +1428,15 @@ def fstat(fd: int) -> stat_result:
     Equivalent to os.stat(fd).
     """
 
+@builtin_function
 def ftruncate(fd: int, length: int, /):
     """Truncate a file, specified by file descriptor, to a specific length."""
 
+@builtin_function
 def fsync(fd: FileDescriptorLike):
     """Force write of fd to disk."""
 
+@builtin_function
 def isatty(fd: int, /) -> bool:
     """Return True if the fd is connected to a terminal.
 
@@ -1396,6 +1445,7 @@ def isatty(fd: int, /) -> bool:
     """
 
 if sys.platform != "win32" and sys.version_info >= (3, 11):
+    @builtin_function
     def login_tty(fd: int, /):
         """Prepare the tty of which fd is a file descriptor for a new login session.
 
@@ -1405,6 +1455,7 @@ if sys.platform != "win32" and sys.version_info >= (3, 11):
         """
 
 if sys.version_info >= (3, 11):
+    @builtin_function
     @ignorable_return_value
     def lseek(fd: int, position: int, whence: int, /) -> int:
         """Set the position of a file descriptor.  Return the new position.
@@ -1424,6 +1475,7 @@ if sys.version_info >= (3, 11):
         """
 
 else:
+    @builtin_function
     @ignorable_return_value
     def lseek(fd: int, position: int, how: int, /) -> int:
         """Set the position of a file descriptor.  Return the new position.
@@ -1432,6 +1484,7 @@ else:
         relative to the beginning of the file.
         """
 
+@builtin_function
 def open(path: StrOrBytesPath, flags: int, mode: int = 0o777, *, dir_fd: int? = None) -> int:
     """Open a file for low level IO.  Returns a file descriptor (integer).
 
@@ -1442,6 +1495,7 @@ def open(path: StrOrBytesPath, flags: int, mode: int = 0o777, *, dir_fd: int? = 
     using it will raise a NotImplementedError.
     """
 
+@builtin_function
 def pipe() -> (int, int):
     """Create a pipe.
 
@@ -1449,16 +1503,19 @@ def pipe() -> (int, int):
       (read_fd, write_fd)
     """
 
+@builtin_function
 def read(fd: int, length: int, /) -> bytes:
     """Read from a file descriptor.  Returns a bytes object."""
 
 if sys.version_info >= (3, 12) or sys.platform != "win32":
+    @builtin_function
     def get_blocking(fd: int, /) -> bool:
         """Get the blocking mode of the file descriptor.
 
         Return False if the O_NONBLOCK flag is set, True if the flag is cleared.
         """
 
+    @builtin_function
     def set_blocking(fd: int, blocking: bool, /):
         """Set the blocking mode of the specified file descriptor.
 
@@ -1467,24 +1524,28 @@ if sys.version_info >= (3, 12) or sys.platform != "win32":
         """
 
 if sys.platform != "win32":
+    @builtin_function
     def fchown(fd: int, uid: int, gid: int):
         """Change the owner and group id of the file specified by file descriptor.
 
         Equivalent to os.chown(fd, uid, gid).
         """
 
+    @builtin_function
     def fpathconf(fd: int, name: str | int, /) -> int:
         """Return the configuration limit name for the file descriptor fd.
 
         If there is no limit, return -1.
         """
 
+    @builtin_function
     def fstatvfs(fd: int, /) -> statvfs_result:
         """Perform an fstatvfs system call on the given fd.
 
         Equivalent to statvfs(fd).
         """
 
+    @builtin_function
     def lockf(fd: int, command: int, length: int, /):
         """Apply, test or remove a POSIX lock on an open file descriptor.
 
@@ -1496,6 +1557,7 @@ if sys.platform != "win32":
           The number of bytes to lock, starting at the current position.
         """
 
+    @builtin_function
     def openpty() -> (int, int):  # some flavors of Unix
         """Open a pseudo-terminal.
 
@@ -1537,6 +1599,7 @@ if sys.platform != "win32":
             POSIX_FADV_DONTNEED.
             """
 
+    @builtin_function
     def pread(fd: int, length: int, offset: int, /) -> bytes:
         """Read a number of bytes from a file descriptor starting at a particular offset.
 
@@ -1544,6 +1607,7 @@ if sys.platform != "win32":
         the beginning of the file.  The file offset remains unchanged.
         """
 
+    @builtin_function
     def pwrite(fd: int, buffer: ReadableBuffer, offset: int, /) -> int:
         """Write bytes to a file descriptor starting at a particular offset.
 
@@ -1553,6 +1617,7 @@ if sys.platform != "win32":
         """
 
     # In CI, stubtest sometimes reports that these are available on MacOS, sometimes not
+    @builtin_function
     def preadv(fd: int, buffers: SupportsLenAndGetItem[WriteableBuffer], offset: int, flags: int = 0, /) -> int:
         """Reads from a file descriptor into a number of mutable bytes-like objects.
 
@@ -1573,6 +1638,7 @@ if sys.platform != "win32":
         Using non-zero flags requires Linux 4.6 or newer.
         """
 
+    @builtin_function
     def pwritev(fd: int, buffers: SupportsLenAndGetItem[ReadableBuffer], offset: int, flags: int = 0, /) -> int:
         """Writes the contents of bytes-like objects to a file descriptor at a given offset.
 
@@ -1604,10 +1670,12 @@ if sys.platform != "win32":
         final RWF_NOWAIT: int
 
     if sys.platform == "linux":
+        @builtin_function
         def sendfile(out_fd: FileDescriptor, in_fd: FileDescriptor, offset: int?, count: int) -> int:
             """Copy count bytes from file descriptor in_fd to file descriptor out_fd."""
 
     else:
+        @builtin_function
         def sendfile(
             out_fd: FileDescriptor,
             in_fd: FileDescriptor,
@@ -1619,6 +1687,7 @@ if sys.platform != "win32":
         ) -> int:  # FreeBSD and Mac OS X only
             """Copy count bytes from file descriptor in_fd to file descriptor out_fd."""
 
+    @builtin_function
     def readv(fd: int, buffers: SupportsLenAndGetItem[WriteableBuffer], /) -> int:
         """Read from a file descriptor fd into an iterable of buffers.
 
@@ -1631,6 +1700,7 @@ if sys.platform != "win32":
         which may be less than the total capacity of all the buffers.
         """
 
+    @builtin_function
     def writev(fd: int, buffers: SupportsLenAndGetItem[ReadableBuffer], /) -> int:
         """Iterate over buffers, and write the contents of each to a file descriptor.
 
@@ -1639,6 +1709,7 @@ if sys.platform != "win32":
         """
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def readinto(fd: int, buffer: ReadableBuffer, /) -> int:
         """Read into a buffer object from a file descriptor.
 
@@ -1662,6 +1733,7 @@ final class terminal_size(structseq[int], tuple[int, int]):
 
     let lines: int
 
+@builtin_function
 def get_terminal_size(fd: int = ..., /) -> terminal_size:
     """Return the size of the terminal window as (columns, lines).
 
@@ -1678,9 +1750,11 @@ def get_terminal_size(fd: int = ..., /) -> terminal_size:
     normally be used, os.get_terminal_size is the low-level implementation.
     """
 
+@builtin_function
 def get_inheritable(fd: int, /) -> bool:
     """Get the close-on-exe flag of the specified file descriptor."""
 
+@builtin_function
 def set_inheritable(fd: int, inheritable: bool, /):
     """Set the inheritable flag of the specified file descriptor."""
 
@@ -1693,12 +1767,15 @@ if sys.platform == "win32":
 
 if sys.platform != "win32":
     # Unix only
+    @builtin_function
     def tcgetpgrp(fd: int, /) -> int:
         """Return the process group associated with the terminal specified by fd."""
 
+    @builtin_function
     def tcsetpgrp(fd: int, pgid: int, /):
         """Set the process group associated with the terminal specified by fd."""
 
+    @builtin_function
     def ttyname(fd: int, /) -> str:
         """Return the name of the terminal device connected to 'fd'.
 
@@ -1706,10 +1783,12 @@ if sys.platform != "win32":
           Integer file descriptor handle.
         """
 
+@builtin_function
 @ignorable_return_value
 def write(fd: int, data: ReadableBuffer, /) -> int:
     """Write a bytes object to a file descriptor."""
 
+@builtin_function
 def access(
     path: FileDescriptorOrPath, mode: int, *, dir_fd: int? = None, effective_ids: bool = False, follow_symlinks: bool = True
 ) -> bool:
@@ -1741,6 +1820,7 @@ def access(
       user has the specified access to the path.
     """
 
+@builtin_function
 def chdir(path: FileDescriptorOrPath):
     """Change the current working directory to the specified path.
 
@@ -1750,6 +1830,7 @@ def chdir(path: FileDescriptorOrPath):
     """
 
 if sys.platform != "win32":
+    @builtin_function
     def fchdir(fd: FileDescriptorLike):
         """Change to the directory of the given file descriptor.
 
@@ -1757,12 +1838,15 @@ if sys.platform != "win32":
         Equivalent to os.chdir(fd).
         """
 
+@builtin_function
 def getcwd() -> str:
     """Return a unicode string representing the current working directory."""
 
+@builtin_function
 def getcwdb() -> bytes:
     """Return a bytes string representing the current working directory."""
 
+@builtin_function
 def chmod(path: FileDescriptorOrPath, mode: int, *, dir_fd: int? = None, follow_symlinks: bool = True):
     """Change the access permissions of a file.
 
@@ -1792,6 +1876,7 @@ def chmod(path: FileDescriptorOrPath, mode: int, *, dir_fd: int? = None, follow_
     """
 
 if sys.platform != "win32" and sys.platform != "linux":
+    @builtin_function
     def chflags(path: StrOrBytesPath, flags: int, follow_symlinks: bool = True):  # some flavors of Unix
         """Set file flags.
 
@@ -1802,6 +1887,7 @@ if sys.platform != "win32" and sys.platform != "linux":
         unavailable, using it will raise a NotImplementedError.
         """
 
+    @builtin_function
     def lchflags(path: StrOrBytesPath, flags: int):
         """Set file flags.
 
@@ -1810,9 +1896,11 @@ if sys.platform != "win32" and sys.platform != "linux":
         """
 
 if sys.platform != "win32":
+    @builtin_function
     def chroot(path: StrOrBytesPath):
         """Change root directory to path."""
 
+    @builtin_function
     def chown(path: FileDescriptorOrPath, uid: int, gid: int, *, dir_fd: int? = None, follow_symlinks: bool = True):
         """Change the owner and group id of path to the numeric uid and gid.
 
@@ -1843,6 +1931,7 @@ if sys.platform != "win32":
         they are unavailable, using them will raise a NotImplementedError.
         """
 
+    @builtin_function
     def lchown(path: StrOrBytesPath, uid: int, gid: int):
         """Change the owner and group id of path to the numeric uid and gid.
 
@@ -1850,6 +1939,7 @@ if sys.platform != "win32":
         Equivalent to os.chown(path, uid, gid, follow_symlinks=False).
         """
 
+@builtin_function
 def link(
     src: StrOrBytesPath,
     dst: StrOrBytesPath,
@@ -1872,6 +1962,7 @@ def link(
     a NotImplementedError.
     """
 
+@builtin_function
 def lstat(path: StrOrBytesPath, *, dir_fd: int? = None) -> stat_result:
     """Perform a stat system call on the given path, without following symbolic links.
 
@@ -1879,6 +1970,7 @@ def lstat(path: StrOrBytesPath, *, dir_fd: int? = None) -> stat_result:
     Equivalent to stat(path, follow_symlinks=False).
     """
 
+@builtin_function
 def mkdir(path: StrOrBytesPath, mode: int = 0o777, *, dir_fd: int? = None):
     """Create a directory.
 
@@ -1893,6 +1985,7 @@ def mkdir(path: StrOrBytesPath, mode: int = 0o777, *, dir_fd: int? = None):
     """
 
 if sys.platform != "win32":
+    @builtin_function
     def mkfifo(path: StrOrBytesPath, mode: int = 0o666, *, dir_fd: int? = None):  # Unix only
         """Create a "fifo" (a POSIX named pipe).
 
@@ -1931,6 +2024,7 @@ else:
         """
 
 if sys.platform != "win32":
+    @builtin_function
     def mknod(path: StrOrBytesPath, mode: int = 0o600, device: int = 0, *, dir_fd: int? = None):
         """Create a node in the file system.
 
@@ -1948,15 +2042,19 @@ if sys.platform != "win32":
         using it will raise a NotImplementedError.
         """
 
+    @builtin_function
     def major(device: int, /) -> int:
         """Extracts a device major number from a raw device number."""
 
+    @builtin_function
     def minor(device: int, /) -> int:
         """Extracts a device minor number from a raw device number."""
 
+    @builtin_function
     def makedev(major: int, minor: int, /) -> int:
         """Composes a raw device number from the major and minor device numbers."""
 
+    @builtin_function
     def pathconf(path: FileDescriptorOrPath, name: str | int) -> int:  # Unix only
         """Return the configuration limit name for the file or directory path.
 
@@ -1966,6 +2064,7 @@ if sys.platform != "win32":
         an exception.
         """
 
+@builtin_function
 def readlink(path: GenericPath[AnyStr], *, dir_fd: int? = None) -> AnyStr:
     """Return a string representing the path to which the symbolic link points.
 
@@ -1977,6 +2076,7 @@ def readlink(path: GenericPath[AnyStr], *, dir_fd: int? = None) -> AnyStr:
     using it will raise a NotImplementedError.
     """
 
+@builtin_function
 def remove(path: StrOrBytesPath, *, dir_fd: int? = None):
     """Remove a file (same as unlink()).
 
@@ -1999,6 +2099,7 @@ def removedirs(name: StrOrBytesPath):
 
     """
 
+@builtin_function
 def rename(src: StrOrBytesPath, dst: StrOrBytesPath, *, src_dir_fd: int? = None, dst_dir_fd: int? = None):
     """Rename a file or directory.
 
@@ -2026,6 +2127,7 @@ def renames(old: StrOrBytesPath, new: StrOrBytesPath):
 
     """
 
+@builtin_function
 def replace(src: StrOrBytesPath, dst: StrOrBytesPath, *, src_dir_fd: int? = None, dst_dir_fd: int? = None):
     """Rename a file or directory, overwriting the destination.
 
@@ -2037,6 +2139,7 @@ def replace(src: StrOrBytesPath, dst: StrOrBytesPath, *, src_dir_fd: int? = None
     If they are unavailable, using them will raise a NotImplementedError.
     """
 
+@builtin_function
 def rmdir(path: StrOrBytesPath, *, dir_fd: int? = None):
     """Remove a directory.
 
@@ -2056,6 +2159,7 @@ final class _ScandirIterator(Generic[AnyStr]):
     def __exit__(self, *args: Unused)
     def close(self)
 
+@builtin_function
 def scandir(path: None = None) -> _ScandirIterator[str]:
     """Return an iterator of DirEntry objects for given path.
 
@@ -2065,9 +2169,12 @@ def scandir(path: None = None) -> _ScandirIterator[str]:
 
     If path is None, uses the path='.'.
     """
+@builtin_function
 def scandir(path: int) -> _ScandirIterator[str]
+@builtin_function
 def scandir(path: GenericPath[AnyStr]) -> _ScandirIterator[AnyStr]
 
+@builtin_function
 def stat(path: FileDescriptorOrPath, *, dir_fd: int? = None, follow_symlinks: bool = True) -> stat_result:
     """Perform a stat system call on the given path.
 
@@ -2092,6 +2199,7 @@ def stat(path: FileDescriptorOrPath, *, dir_fd: int? = None, follow_symlinks: bo
     """
 
 if sys.platform != "win32":
+    @builtin_function
     def statvfs(path: FileDescriptorOrPath) -> statvfs_result:  # Unix only
         """Perform a statvfs system call on the given path.
 
@@ -2142,6 +2250,7 @@ if sys.platform == "linux" and sys.version_info >= (3, 15):
         path: FileDescriptorOrPath, mask: int, *, flags: int = 0, dir_fd: int? = None, follow_symlinks: bool = True
     ) -> statx_result
 
+@builtin_function
 def symlink(src: StrOrBytesPath, dst: StrOrBytesPath, target_is_directory: bool = False, *, dir_fd: int? = None):
     """Create a symbolic link pointing to src named dst.
 
@@ -2158,9 +2267,11 @@ def symlink(src: StrOrBytesPath, dst: StrOrBytesPath, target_is_directory: bool 
     """
 
 if sys.platform != "win32":
+    @builtin_function
     def sync():  # Unix only
         """Force write of everything to disk."""
 
+@builtin_function
 def truncate(path: FileDescriptorOrPath, length: int):  # Unix only up to version 3.4
     """Truncate a file, specified by path, to a specific length.
 
@@ -2169,6 +2280,7 @@ def truncate(path: FileDescriptorOrPath, length: int):  # Unix only up to versio
     an exception.
     """
 
+@builtin_function
 def unlink(path: StrOrBytesPath, *, dir_fd: int? = None):
     """Remove a file (same as remove()).
 
@@ -2179,6 +2291,7 @@ def unlink(path: StrOrBytesPath, *, dir_fd: int? = None):
     If it is unavailable, using it will raise a NotImplementedError.
     """
 
+@builtin_function
 def utime(
     path: FileDescriptorOrPath,
     times: (int, int) | (FloatInt, FloatInt) | None = None,
@@ -2377,6 +2490,7 @@ if sys.platform != "win32":
             of the file the link points to.
             """
 
+@builtin_function
 def abort() -> Never:
     """Abort the interpreter immediately.
 
@@ -2436,6 +2550,7 @@ private type ExecVArgs = (
 # we limit to str | bytes.
 private type ExecEnv = Mapping[bytes, bytes | str] | Mapping[str, bytes | str]
 
+@builtin_function
 def execv(path: StrOrBytesPath, argv: ExecVArgs, /) -> Never:
     """Execute an executable path with arguments, replacing current process.
 
@@ -2445,6 +2560,7 @@ def execv(path: StrOrBytesPath, argv: ExecVArgs, /) -> Never:
       Tuple or list of strings.
     """
 
+@builtin_function
 def execve(path: FileDescriptorOrPath, argv: ExecVArgs, env: ExecEnv) -> Never:
     """Execute an executable path with arguments, replacing current process.
 
@@ -2473,20 +2589,24 @@ def execvpe(file: StrOrBytesPath, args: ExecVArgs, env: ExecEnv) -> Never:
     args may be a list or tuple of strings.
     """
 
+@builtin_function
 def _exit(status: int) -> Never:
     """Exit to the system with specified status, without normal exit processing."""
 
+@builtin_function
 def kill(pid: int, signal: int, /):
     """Kill a process with a signal."""
 
 if sys.platform != "win32":
     # Unix only
+    @builtin_function
     def fork() -> int:
         """Fork a child process.
 
         Return 0 to child process and PID of child to parent process.
         """
 
+    @builtin_function
     def forkpty() -> (int, int):  # some flavors of Unix
         """Fork a new process with a new pseudo-terminal as controlling tty.
 
@@ -2497,9 +2617,11 @@ if sys.platform != "win32":
         The master_fd is non-inheritable.
         """
 
+    @builtin_function
     def killpg(pgid: int, signal: int, /):
         """Kill a process group with a signal."""
 
+    @builtin_function
     def nice(increment: int, /) -> int:
         """Add increment to the priority of process and return the new priority."""
 
@@ -2597,6 +2719,7 @@ else:
           Dictionary of strings mapping to strings.
         """
 
+@builtin_function
 @ignorable_return_value
 def system(command: StrOrBytesPath) -> int:
     """Execute the command in a subshell."""
@@ -2624,6 +2747,7 @@ final class times_result(structseq[float], tuple[float, float, float, float, flo
 
     let elapsed: float
 
+@builtin_function
 def times() -> times_result:
     """Return a collection containing process timing information.
 
@@ -2632,6 +2756,7 @@ def times() -> times_result:
     All fields are floating-point numbers.
     """
 
+@builtin_function
 def waitpid(pid: int, options: int, /) -> (int, int):
     """Wait for completion of a given child process.
 
@@ -2718,6 +2843,7 @@ else:
         otherwise return -SIG, where SIG is the signal that killed it.
         """
 
+    @builtin_function
     def wait() -> (int, int):  # Unix only
         """Wait for completion of a child process.
 
@@ -2745,6 +2871,7 @@ else:
             let si_status: int
             let si_code: int
 
+        @builtin_function
         def waitid(idtype: int, ident: int, options: int, /) -> waitid_result?:
             """Returns the result of waiting for a process or processes.
 
@@ -2762,6 +2889,7 @@ else:
 
     from resource import struct_rusage
 
+    @builtin_function
     def wait3(options: int) -> (int, int, struct_rusage):
         """Wait for completion of a child process.
 
@@ -2769,6 +2897,7 @@ else:
           (pid, status, rusage)
         """
 
+    @builtin_function
     def wait4(pid: int, options: int) -> (int, int, struct_rusage):
         """Wait for completion of a specific child process.
 
@@ -2776,9 +2905,11 @@ else:
           (pid, status, rusage)
         """
 
+    @builtin_function
     def WCOREDUMP(status: int, /) -> bool:
         """Return True if the process returning status was dumped to a core file."""
 
+    @builtin_function
     def WIFCONTINUED(status: int) -> bool:
         """Return True if a particular process was continued from a job control stop.
 
@@ -2786,25 +2917,32 @@ else:
         job control stop.
         """
 
+    @builtin_function
     def WIFSTOPPED(status: int) -> bool:
         """Return True if the process returning status was stopped."""
 
+    @builtin_function
     def WIFSIGNALED(status: int) -> bool:
         """Return True if the process returning status was terminated by a signal."""
 
+    @builtin_function
     def WIFEXITED(status: int) -> bool:
         """Return True if the process returning status exited via the exit() system call."""
 
+    @builtin_function
     def WEXITSTATUS(status: int) -> int:
         """Return the process return code from status."""
 
+    @builtin_function
     def WSTOPSIG(status: int) -> int:
         """Return the signal that stopped the process that provided the status value."""
 
+    @builtin_function
     def WTERMSIG(status: int) -> int:
         """Return the signal that terminated the process that provided the status value."""
 
     if sys.version_info >= (3, 15):
+        @builtin_function
         def posix_spawn(
             path: StrOrBytesPath,
             argv: ExecVArgs,
@@ -2844,6 +2982,7 @@ else:
               A tuple with the scheduler policy (optional) and parameters.
             """
 
+        @builtin_function
         def posix_spawnp(
             path: StrOrBytesPath,
             argv: ExecVArgs,
@@ -2884,6 +3023,7 @@ else:
             """
 
     elif sys.version_info >= (3, 13):
+        @builtin_function
         def posix_spawn(
             path: StrOrBytesPath,
             argv: ExecVArgs,
@@ -2923,6 +3063,7 @@ else:
               A tuple with the scheduler policy (optional) and parameters.
             """
 
+        @builtin_function
         def posix_spawnp(
             path: StrOrBytesPath,
             argv: ExecVArgs,
@@ -2963,6 +3104,7 @@ else:
             """
 
     else:
+        @builtin_function
         def posix_spawn(
             path: StrOrBytesPath,
             argv: ExecVArgs,
@@ -3001,6 +3143,7 @@ else:
               A tuple with the scheduler policy (optional) and parameters.
             """
 
+        @builtin_function
         def posix_spawnp(
             path: StrOrBytesPath,
             argv: ExecVArgs,
@@ -3056,12 +3199,15 @@ if sys.platform != "win32":
         def __new__(cls, sched_priority: int) -> Self
         let sched_priority: int
 
+    @builtin_function
     def sched_get_priority_min(policy: int) -> int:  # some flavors of Unix
         """Get the minimum scheduling priority for policy."""
 
+    @builtin_function
     def sched_get_priority_max(policy: int) -> int:  # some flavors of Unix
         """Get the maximum scheduling priority for policy."""
 
+    @builtin_function
     def sched_yield():  # some flavors of Unix
         """Voluntarily relinquish the CPU."""
 
@@ -3111,6 +3257,7 @@ if sys.platform != "win32":
             The affinity is returned as a set of CPU identifiers.
             """
 
+@builtin_function
 def cpu_count() -> int?:
     """Return the number of logical CPUs in the system.
 
@@ -3121,6 +3268,7 @@ if sys.version_info >= (3, 13):
     # Documented to return `int | None`, but falls back to `len(sched_getaffinity(0))` when
     # available. See https://github.com/python/cpython/blob/417c130/Lib/os.py#L1175-L1186.
     if sys.platform != "win32" and sys.platform != "darwin":
+        @builtin_function
         def process_cpu_count() -> int:
             """
             Get the number of CPUs of the current process.
@@ -3130,6 +3278,7 @@ if sys.version_info >= (3, 13):
             """
 
     else:
+        @builtin_function
         def process_cpu_count() -> int?:
             """Return the number of logical CPUs in the system.
 
@@ -3138,9 +3287,11 @@ if sys.version_info >= (3, 13):
 
 if sys.platform != "win32":
     # Unix only
+    @builtin_function
     def confstr(name: str | int, /) -> str?:
         """Return a string-valued system configuration variable."""
 
+    @builtin_function
     def getloadavg() -> (float, float, float):
         """Return average recent system load information.
 
@@ -3149,6 +3300,7 @@ if sys.platform != "win32":
         Raises OSError if the load average was unobtainable.
         """
 
+    @builtin_function
     def sysconf(name: str | int, /) -> int:
         """Return an integer-valued system configuration variable."""
 
@@ -3156,10 +3308,12 @@ if sys.platform == "linux":
     def getrandom(size: int, flags: int = 0) -> bytes:
         """Obtain a series of random bytes."""
 
+@builtin_function
 def urandom(size: int, /) -> bytes:
     """Return a bytes object containing random bytes suitable for cryptographic use."""
 
 if sys.platform != "win32":
+    @builtin_function
     def register_at_fork(
         *,
         before: (...) -> dynamic? = ...,
@@ -3235,6 +3389,7 @@ if sys.platform == "linux":
         respectively for offset_dst.
         """
 
+@builtin_function
 def waitstatus_to_exitcode(status: int) -> int:
     """Convert a wait status to an exit code.
 
@@ -3357,6 +3512,7 @@ if sys.version_info >= (3, 12) and sys.platform == "linux":
         """
 
 if sys.version_info >= (3, 13) and sys.platform != "win32":
+    @builtin_function
     def posix_openpt(oflag: int, /) -> int:
         """Open and return a file descriptor for a master pseudo-terminal device.
 
@@ -3365,6 +3521,7 @@ if sys.version_info >= (3, 13) and sys.platform != "win32":
         page of posix_openpt() of your system.
         """
 
+    @builtin_function
     def grantpt(fd: FileDescriptorLike, /):
         """Grant access to the slave pseudo-terminal device.
 
@@ -3374,6 +3531,7 @@ if sys.version_info >= (3, 13) and sys.platform != "win32":
         Performs a grantpt() C function call.
         """
 
+    @builtin_function
     def unlockpt(fd: FileDescriptorLike, /):
         """Unlock a pseudo-terminal master/slave pair.
 
@@ -3383,6 +3541,7 @@ if sys.version_info >= (3, 13) and sys.platform != "win32":
         Performs an unlockpt() C function call.
         """
 
+    @builtin_function
     def ptsname(fd: FileDescriptorLike, /) -> str:
         """Return the name of the slave pseudo-terminal device.
 
@@ -3464,6 +3623,7 @@ if sys.version_info >= (3, 13) and sys.platform == "linux":
 
 if sys.version_info >= (3, 13) or sys.platform != "win32":
     # Added to Windows in 3.13.
+    @builtin_function
     def fchmod(fd: int, mode: int):
         """Change the access permissions of the file given by file descriptor fd.
 
@@ -3481,6 +3641,7 @@ if sys.version_info >= (3, 13) or sys.platform != "win32":
 if sys.platform != "linux":
     if sys.version_info >= (3, 13) or sys.platform != "win32":
         # Added to Windows in 3.13.
+        @builtin_function
         def lchmod(path: StrOrBytesPath, mode: int):
             """Change the access permissions of a file, without following symbolic links.
 

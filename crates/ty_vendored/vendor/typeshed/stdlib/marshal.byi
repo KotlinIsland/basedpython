@@ -32,6 +32,7 @@ import sys
 import types
 from _typeshed import ReadableBuffer, SupportsRead, SupportsWrite
 from typing import Final, TypeAlias
+from _basedpython_extensions import builtin_function
 
 final version: int
 
@@ -59,6 +60,7 @@ type _Marshallable = (
 )
 
 if sys.version_info >= (3, 15):
+    @builtin_function
     def dump(value: _Marshallable, file: SupportsWrite[bytes], version: int = 6, /, *, allow_code: bool = True) -> None:
         """Write the value on the open file.
 
@@ -76,6 +78,7 @@ if sys.version_info >= (3, 15):
         to the file. The object will not be properly read back by load().
         """
 
+    @builtin_function
     def dumps(value: _Marshallable, version: int = 6, /, *, allow_code: bool = True) -> bytes:
         """Return the bytes object that would be written to a file by dump(value, file).
 
@@ -91,6 +94,7 @@ if sys.version_info >= (3, 15):
         """
 
 elif sys.version_info >= (3, 14):
+    @builtin_function
     def dump(value: _Marshallable, file: SupportsWrite[bytes], version: int = 5, /, *, allow_code: bool = True) -> None:
         """Write the value on the open file.
 
@@ -108,6 +112,7 @@ elif sys.version_info >= (3, 14):
         to the file. The object will not be properly read back by load().
         """
 
+    @builtin_function
     def dumps(value: _Marshallable, version: int = 5, /, *, allow_code: bool = True) -> bytes:
         """Return the bytes object that would be written to a file by dump(value, file).
 
@@ -123,6 +128,7 @@ elif sys.version_info >= (3, 14):
         """
 
 elif sys.version_info >= (3, 13):
+    @builtin_function
     def dump(value: _Marshallable, file: SupportsWrite[bytes], version: int = 4, /, *, allow_code: bool = True) -> None:
         """Write the value on the open file.
 
@@ -140,6 +146,7 @@ elif sys.version_info >= (3, 13):
         to the file. The object will not be properly read back by load().
         """
 
+    @builtin_function
     def dumps(value: _Marshallable, version: int = 4, /, *, allow_code: bool = True) -> bytes:
         """Return the bytes object that would be written to a file by dump(value, file).
 
@@ -155,6 +162,7 @@ elif sys.version_info >= (3, 13):
         """
 
 else:
+    @builtin_function
     def dump(value: _Marshallable, file: SupportsWrite[bytes], version: int = 4, /) -> None:
         """Write the value on the open file.
 
@@ -170,6 +178,7 @@ else:
         to the file. The object will not be properly read back by load().
         """
 
+    @builtin_function
     def dumps(value: _Marshallable, version: int = 4, /) -> bytes:
         """Return the bytes object that would be written to a file by dump(value, file).
 
@@ -183,6 +192,7 @@ else:
         """
 
 if sys.version_info >= (3, 13):
+    @builtin_function
     def load(file: SupportsRead[bytes], /, *, allow_code: bool = True) -> dynamic:
         """Read one value from the open file and return it.
 
@@ -199,6 +209,7 @@ if sys.version_info >= (3, 13):
         dump(), load() will substitute None for the unmarshallable type.
         """
 
+    @builtin_function
     def loads(bytes: ReadableBuffer, /, *, allow_code: bool = True) -> dynamic:
         """Convert the bytes-like object to a value.
 
@@ -210,6 +221,7 @@ if sys.version_info >= (3, 13):
         """
 
 else:
+    @builtin_function
     def load(file: SupportsRead[bytes], /) -> dynamic:
         """Read one value from the open file and return it.
 
@@ -224,6 +236,7 @@ else:
         dump(), load() will substitute None for the unmarshallable type.
         """
 
+    @builtin_function
     def loads(bytes: ReadableBuffer, /) -> dynamic:
         """Convert the bytes-like object to a value.
 

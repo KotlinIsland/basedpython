@@ -11,6 +11,7 @@ sys.stdin.fileno(), or a file object, such as sys.stdin itself.
 import sys
 from _typeshed import FileDescriptorLike
 from typing import Final, TypeAlias
+from _basedpython_extensions import builtin_function
 
 # Must be a list of length 7, containing 6 ints and a list of NCCS 1-character bytes or ints.
 type _Attr = list[int | list[bytes | int]] | list[int | list[bytes]] | list[int | list[int]]
@@ -303,6 +304,7 @@ if sys.platform != "win32":
         final INIT_C_CC: int
         final NSWTCH: int
 
+    @builtin_function
     def tcgetattr(fd: FileDescriptorLike, /) -> _AttrReturn:
         """Get the tty attributes for file descriptor fd.
 
@@ -314,6 +316,7 @@ if sys.platform != "win32":
         done using the symbolic constants defined in this module.
         """
 
+    @builtin_function
     def tcsetattr(fd: FileDescriptorLike, when: int, attributes: _Attr, /):
         """Set the tty attributes for file descriptor fd.
 
@@ -325,6 +328,7 @@ if sys.platform != "win32":
         queued output and discarding all queued input.
         """
 
+    @builtin_function
     def tcsendbreak(fd: FileDescriptorLike, duration: int, /):
         """Send a break on file descriptor fd.
 
@@ -332,9 +336,11 @@ if sys.platform != "win32":
         has a system dependent meaning.
         """
 
+    @builtin_function
     def tcdrain(fd: FileDescriptorLike, /):
         """Wait until all output written to file descriptor fd has been transmitted."""
 
+    @builtin_function
     def tcflush(fd: FileDescriptorLike, queue: int, /):
         """Discard queued data on file descriptor fd.
 
@@ -343,6 +349,7 @@ if sys.platform != "win32":
         both queues.
         """
 
+    @builtin_function
     def tcflow(fd: FileDescriptorLike, action: int, /):
         """Suspend or resume input or output on file descriptor fd.
 
@@ -352,12 +359,14 @@ if sys.platform != "win32":
         """
 
     if sys.version_info >= (3, 11):
+        @builtin_function
         def tcgetwinsize(fd: FileDescriptorLike, /) -> (int, int):
             """Get the tty winsize for file descriptor fd.
 
             Returns a tuple (ws_row, ws_col).
             """
 
+        @builtin_function
         def tcsetwinsize(fd: FileDescriptorLike, winsize: (int, int), /):
             """Set the tty winsize for file descriptor fd.
 

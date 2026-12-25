@@ -3,19 +3,24 @@
 from collections.abc import Callable
 from typing import TypeVar
 from weakref export CallableProxyType, ProxyType, ReferenceType, ref
+from _basedpython_extensions import builtin_function
 
 
+@builtin_function
 def getweakrefcount(object: dynamic, /) -> int:
     """Return the number of weak references to 'object'."""
 
+@builtin_function
 def getweakrefs(object: dynamic, /) -> list[dynamic]:
     """Return a list of all weak reference objects pointing to 'object'."""
 
 # Return CallableProxyType if object is callable, ProxyType otherwise
+@builtin_function
 def proxy[C: (...) -> dynamic](object: C, callback: ((C) -> dynamic)? = None, /) -> CallableProxyType[C]:
     """Create a proxy object that weakly references 'object'.
 
     'callback', if given, is called with a reference to the
     proxy when 'object' is about to be finalized.
     """
+@builtin_function
 def proxy[Element](object: Element, callback: ((Element) -> dynamic)? = None, /) -> dynamic

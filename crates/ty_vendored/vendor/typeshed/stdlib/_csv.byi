@@ -6,6 +6,7 @@ from _typeshed import SupportsWrite
 from collections.abc import Iterable
 from typing import Final, Literal, TypeAlias
 from typing_extensions import Self, disjoint_base
+from _basedpython_extensions import builtin_function
 
 final __version__: str
 
@@ -109,6 +110,7 @@ class Writer:
             elements will be converted to string.
             """
 
+@builtin_function
 def writer(
     fileobj: SupportsWrite[str],
     /,
@@ -131,6 +133,7 @@ def writer(
     provided by the dialect.
     """
 
+@builtin_function
 def reader(
     iterable: Iterable[str],
     /,
@@ -157,6 +160,7 @@ def reader(
     of the CSV file (which can span multiple input lines).
     """
 
+@builtin_function
 def register_dialect(
     name: str,
     /,
@@ -179,15 +183,19 @@ def register_dialect(
     dialect.
     """
 
+@builtin_function
 def unregister_dialect(name: str):
     """Delete the name/dialect mapping associated with a string name."""
 
+@builtin_function
 def get_dialect(name: str) -> Dialect:
     """Return the dialect instance associated with name."""
 
+@builtin_function
 def list_dialects() -> list[str]:
     """Return a list of all known dialect names."""
 
+@builtin_function
 def field_size_limit(new_limit: int = ...) -> int:
     """Sets an upper limit on parsed fields.
 

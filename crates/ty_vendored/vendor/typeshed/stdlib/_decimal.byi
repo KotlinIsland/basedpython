@@ -22,6 +22,7 @@ from decimal import (
     _ContextManager,
 )
 from typing import Final, TypeAlias
+from _basedpython_extensions import builtin_function
 
 private type TrapType = type[DecimalException]
 
@@ -47,13 +48,16 @@ final MIN_ETINY: int
 if sys.version_info >= (3, 14):
     final IEEE_CONTEXT_MAX_BITS: int
 
+@builtin_function
 def setcontext(context: Context, /):
     """Set a new default context."""
 
+@builtin_function
 def getcontext() -> Context:
     """Get the current default context."""
 
 if sys.version_info >= (3, 11):
+    @builtin_function
     def localcontext(
         ctx: Context? = None,
         *,
@@ -75,6 +79,7 @@ if sys.version_info >= (3, 11):
         """
 
 else:
+    @builtin_function
     def localcontext(ctx: Context? = None) -> _ContextManager:
         """Return a context manager that will set the default context to a copy of ctx
         on entry to the with-statement and restore the previous default context when
@@ -84,6 +89,7 @@ else:
         """
 
 if sys.version_info >= (3, 14):
+    @builtin_function
     def IEEEContext(bits: int, /) -> Context:
         """Return a context, initialized as one of the IEEE interchange formats.
 

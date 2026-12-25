@@ -1,6 +1,7 @@
 import sys
 from _typeshed import structseq
 from typing import Final, final
+from _basedpython_extensions import builtin_function
 
 if sys.platform != "win32":
     # Depends on resource.h
@@ -96,9 +97,13 @@ if sys.platform != "win32":
 
         let ru_nivcsw: int
 
+    @builtin_function
     def getpagesize() -> int
+    @builtin_function
     def getrlimit(resource: int, /) -> (int, int)
+    @builtin_function
     def getrusage(who: int, /) -> struct_rusage
+    @builtin_function
     def setrlimit(resource: int, limits: (int, int), /)
     if sys.platform == "linux":
         if sys.version_info >= (3, 12):

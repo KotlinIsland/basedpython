@@ -4,6 +4,7 @@
 
 pub mod any_to_dynamic;
 pub mod arrow_callable;
+pub mod builtin_functions;
 pub mod builtins_tweaks;
 pub mod cleanup;
 pub mod collections_abc_home;

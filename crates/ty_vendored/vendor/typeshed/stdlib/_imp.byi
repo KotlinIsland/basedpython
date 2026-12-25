@@ -4,18 +4,23 @@ import sys
 import types
 from _typeshed import ReadableBuffer
 from importlib.machinery import ModuleSpec
+from _basedpython_extensions import builtin_function
 
 check_hash_based_pycs: str
 if sys.version_info >= (3, 14):
     pyc_magic_number_token: int
 
+@builtin_function
 def source_hash(key: int, source: ReadableBuffer) -> bytes
+@builtin_function
 def create_builtin(spec: ModuleSpec, /) -> types.ModuleType:
     """Create an extension module."""
 
+@builtin_function
 def create_dynamic(spec: ModuleSpec, file: dynamic = None, /) -> types.ModuleType:
     """Create an extension module."""
 
+@builtin_function
 def acquire_lock():
     """Acquires the interpreter's import lock for the current thread.
 
@@ -24,33 +29,42 @@ def acquire_lock():
     nothing.
     """
 
+@builtin_function
 def exec_builtin(mod: types.ModuleType, /) -> int:
     """Initialize a built-in module."""
 
+@builtin_function
 def exec_dynamic(mod: types.ModuleType, /) -> int:
     """Initialize an extension module."""
 
+@builtin_function
 def extension_suffixes() -> list[str]:
     """Returns the list of file suffixes used to identify extension modules."""
 
+@builtin_function
 def init_frozen(name: str, /) -> types.ModuleType:
     """Initializes a frozen module."""
 
+@builtin_function
 def is_builtin(name: str, /) -> int:
     """Returns True if the module name corresponds to a built-in module."""
 
+@builtin_function
 def is_frozen(name: str, /) -> bool:
     """Returns True if the module name corresponds to a frozen module."""
 
+@builtin_function
 def is_frozen_package(name: str, /) -> bool:
     """Returns True if the module name is of a frozen package."""
 
+@builtin_function
 def lock_held() -> bool:
     """Return True if the import lock is currently held, else False.
 
     On platforms without threads, return False.
     """
 
+@builtin_function
 def release_lock():
     """Release the interpreter's import lock.
 
@@ -58,6 +72,7 @@ def release_lock():
     """
 
 if sys.version_info >= (3, 11):
+    @builtin_function
     def find_frozen(name: str, /, *, withdata: bool = False) -> (memoryview?, bool, str?)?:
         """Return info about the corresponding frozen module (if there is one) or None.
 
@@ -70,9 +85,11 @@ if sys.version_info >= (3, 11):
                         the module's current name)
         """
 
+    @builtin_function
     def get_frozen_object(name: str, data: ReadableBuffer? = None, /) -> types.CodeType:
         """Create a code object for a frozen module."""
 
 else:
+    @builtin_function
     def get_frozen_object(name: str, /) -> types.CodeType:
         """Create a code object for a frozen module."""

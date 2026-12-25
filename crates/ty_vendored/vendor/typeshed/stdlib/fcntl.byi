@@ -8,6 +8,7 @@ import sys
 from _typeshed import FileDescriptorLike, ReadOnlyBuffer, WriteableBuffer
 from typing import Final, Literal
 from typing_extensions import Buffer
+from _basedpython_extensions import builtin_function
 
 if sys.platform != "win32":
     final FASYNC: int
@@ -142,6 +143,7 @@ if sys.platform != "win32":
         # OSx and FreeBSD
         final F_RDAHEAD: int
 
+    @builtin_function
     def fcntl(fd: FileDescriptorLike, cmd: int, arg: int = 0, /) -> int:
         """Perform the operation cmd on file descriptor fd.
 
@@ -160,9 +162,11 @@ if sys.platform != "win32":
         bytes object of that length, containing the resulting value put in the
         arg buffer by the operating system.
         """
+    @builtin_function
     def fcntl(fd: FileDescriptorLike, cmd: int, arg: str | ReadOnlyBuffer, /) -> bytes
 
     # If arg is an int, return int
+    @builtin_function
     def ioctl(fd: FileDescriptorLike, request: int, arg: int = 0, mutate_flag: bool = True, /) -> int:
         """Perform the operation request on file descriptor fd.
 
@@ -197,10 +201,14 @@ if sys.platform != "win32":
     # - If arg is a read-only buffer, return bytes (and ignore the value of mutate_flag)
     # We can't represent that precisely as we can't distinguish between read-write and read-only
     # buffers, so we add overloads for a few unambiguous cases and use Any for the rest.
+    @builtin_function
     def ioctl(fd: FileDescriptorLike, request: int, arg: bytes, mutate_flag: bool = True, /) -> bytes
+    @builtin_function
     def ioctl(fd: FileDescriptorLike, request: int, arg: WriteableBuffer, mutate_flag: False, /) -> bytes
+    @builtin_function
     def ioctl(fd: FileDescriptorLike, request: int, arg: Buffer, mutate_flag: bool = True, /) -> dynamic
 
+    @builtin_function
     def flock(fd: FileDescriptorLike, operation: int, /):
         """Perform the lock operation on file descriptor fd.
 
@@ -208,6 +216,7 @@ if sys.platform != "win32":
         function is emulated using fcntl()).
         """
 
+    @builtin_function
     def lockf(fd: FileDescriptorLike, cmd: int, len: int = 0, start: int = 0, whence: int = 0, /) -> dynamic:
         """A wrapper around the fcntl() locking calls.
 
