@@ -2627,7 +2627,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
                 out,
                 "static PyObject *{type_name}_getstate(PyObject *selfobj, PyObject *by_unused) {{\n\
                  \x20   (void)by_unused;\n\
-                 \x20   return By_InstanceState(selfobj, {type_name}_dictfields, {held});\n}}\n"
+                 \x20   return By_InstanceState(selfobj, (PyTypeObject *){type_name}_OBJ, {type_name}_dictfields, {held});\n}}\n"
             );
         }
     }
@@ -2979,7 +2979,7 @@ fn emit_class_members(module: &ModuleIr, class: &ClassIr) -> String {
     if publishes_a_state_method(module, class) {
         let _ = writeln!(
             out,
-            "    {{\"__getstate__\", (PyCFunction){type_name}_getstate, METH_NOARGS, NULL}},"
+            "    {{\"__getstate__\", (PyCFunction){type_name}_getstate, METH_NOARGS, by_state_doc}},"
         );
     }
     out.push_str("    {NULL, NULL, 0, NULL}\n};\n\n");
@@ -3802,7 +3802,7 @@ fn emit_instance_room(module: &ModuleIr, class: &ClassIr) -> String {
         let _ = writeln!(
             out,
             "static PyMethodDef {type_name}_getstate_def =\n\
-             \x20   {{\"__getstate__\", (PyCFunction){type_name}_getstate, METH_NOARGS, NULL}};"
+             \x20   {{\"__getstate__\", (PyCFunction){type_name}_getstate, METH_NOARGS, by_state_doc}};"
         );
         format!("&{type_name}_getstate_def")
     } else {

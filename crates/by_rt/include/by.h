@@ -12508,9 +12508,18 @@ static PyObject *By_InstanceDict_setdefault(PyObject *selfobj, PyObject *const *
     return By_NewRef(fallback);
 }
 
+/* `copy` and `pickle` take the mapping for the plain dict python has in its place. what they
+ * build is no object's, so it is not one of these */
+static PyObject *By_InstanceDict_reduce(PyObject *selfobj, PyObject *unused) {
+    PyObject *held = PyDict_Copy(selfobj);
+    (void)unused;
+    return held == NULL ? NULL : Py_BuildValue("O(N)", (PyObject *)&PyDict_Type, held);
+}
+
 /* only the operations that *change* the mapping are written here. every reader is the
  * one `dict` already has, reading the storage this keeps filled — which is the whole
- * reason for being a `dict` at all */
+ * reason for being a `dict` at all. `__reduce__` is the exception, where `dict`'s own would
+ * name this type */
 static PyMethodDef By_InstanceDict_methods[] = {
     {"update", (PyCFunction)(void (*)(void))By_InstanceDict_update, METH_VARARGS | METH_KEYWORDS,
      NULL},
@@ -12518,6 +12527,7 @@ static PyMethodDef By_InstanceDict_methods[] = {
     {"pop", (PyCFunction)(void (*)(void))By_InstanceDict_pop, METH_FASTCALL, NULL},
     {"popitem", By_InstanceDict_popitem, METH_NOARGS, NULL},
     {"setdefault", (PyCFunction)(void (*)(void))By_InstanceDict_setdefault, METH_FASTCALL, NULL},
+    {"__reduce__", By_InstanceDict_reduce, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL},
 };
 
@@ -12620,6 +12630,61 @@ static void By_ReleaseInstanceDict(PyObject **slot) {
     Py_DECREF(dict);
 }
 
+/* the `__doc__` of every `__getstate__` published in place of `object`'s, which is how one is
+ * told from a method the program wrote, whichever compiled module published it */
+static const char by_state_doc[] =
+    "Helper for pickle.\n\nanswers for a class compiled by basedpython";
+
+/* the answer of a `__getstate__` the program wrote on a class python looks in after
+ * `declaring`, which publishes one in place of `object`'s: 1 with what it answered in `out`, or
+ * with NULL there where it raised, and 0 where there is none
+ *
+ * python's class holds none of its own, so the one written is what python calls: on a base,
+ * whether its body wrote it or it was assigned afterwards, or on a class standing beside this
+ * one among the bases of a third */
+static int By_WrittenState(PyObject *self, PyTypeObject *declaring, PyObject **out) {
+    PyObject *mro = Py_TYPE(self)->tp_mro;
+    Py_ssize_t at;
+    int past = 0;
+    *out = NULL;
+    for (at = 0; mro != NULL && at < PyTuple_GET_SIZE(mro); at++) {
+        PyTypeObject *type = (PyTypeObject *)PyTuple_GET_ITEM(mro, at);
+        PyObject *held, *bound, *dict;
+        if (!past) {
+            past = type == declaring;
+            continue;
+        }
+        if (type == &PyBaseObject_Type) return 0;
+        held = By_OwnEntry(type, "__getstate__");
+        if (held == NULL
+            || (Py_IS_TYPE(held, &PyMethodDescr_Type)
+                && ((PyMethodDescrObject *)held)->d_method->ml_doc != NULL
+                && strcmp(((PyMethodDescrObject *)held)->d_method->ml_doc, by_state_doc) == 0)) {
+            continue;
+        }
+        Py_INCREF(held);
+        bound = Py_TYPE(held)->tp_descr_get == NULL
+                    ? By_NewRef(held)
+                    : Py_TYPE(held)->tp_descr_get(held, self, (PyObject *)Py_TYPE(self));
+        Py_DECREF(held);
+        if (bound == NULL) return 1;
+        /* the one written may ask `object` for the state, which reads the dict word straight
+         * out of the instance: the mapping over the fields has to be in it by then */
+        dict = PyObject_GetAttrString(self, "__dict__");
+        if (dict == NULL && PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+        } else if (dict == NULL) {
+            Py_DECREF(bound);
+            return 1;
+        }
+        Py_XDECREF(dict);
+        *out = PyObject_CallNoArgs(bound);
+        Py_DECREF(bound);
+        return 1;
+    }
+    return 0;
+}
+
 /* `object.__getstate__` as python's own answers it for an instance holding slots, less the
  * one refusal it makes about the layout
  *
@@ -12630,12 +12695,24 @@ static void By_ReleaseInstanceDict(PyObject **slot) {
  * instance can be bigger without holding any: a base keeps the word a subclass keeps its
  * dict in whether or not it has one itself, and a field that may be absent keeps a byte.
  * see `By_PublishSlottedState` for where this stands in for python's */
-static PyObject *By_SlottedGetState(PyObject *self, PyObject *unused) {
+static PyObject *By_SlottedGetState(PyObject *self, PyTypeObject *declaring,
+                                    PyObject *const *args, Py_ssize_t count, PyObject *keywords) {
     PyTypeObject *type = Py_TYPE(self);
     PyObject *state = Py_None, *copyreg, *names, *held, *pair;
     Py_ssize_t index;
-    PyObject *dict = By_InstanceExtras(self);
-    (void)unused;
+    PyObject *dict;
+    (void)args;
+    if (keywords != NULL && PyTuple_GET_SIZE(keywords) > 0) {
+        PyErr_SetString(PyExc_TypeError, "object.__getstate__() takes no keyword arguments");
+        return NULL;
+    }
+    if (count != 0) {
+        return PyErr_Format(PyExc_TypeError,
+                            "object.__getstate__() takes no arguments (%zd given)", count);
+    }
+    if (By_WrittenState(self, declaring, &state)) return state;
+    state = Py_None;
+    dict = By_InstanceExtras(self);
     if (dict != NULL && PyDict_Check(dict) && PyDict_GET_SIZE(dict) > 0) state = dict;
     Py_INCREF(state);
     copyreg = PyImport_ImportModule("copyreg");
@@ -12680,8 +12757,10 @@ failed:
     return NULL;
 }
 
-static PyMethodDef By_SlottedGetStateDef = {"__getstate__", By_SlottedGetState, METH_NOARGS,
-                                             NULL};
+/* bound with the class it was published on, which one table for every class cannot say */
+static PyMethodDef By_SlottedGetStateDef = {
+    "__getstate__", (PyCFunction)(void (*)(void))By_SlottedGetState,
+    METH_METHOD | METH_FASTCALL | METH_KEYWORDS, by_state_doc};
 
 /* how many names `copyreg._slotnames` would list for `type`, or -1 with an exception set
  *
@@ -12770,13 +12849,17 @@ static inline int By_PublishSlottedState(PyObject *type) {
  * naming none of the class's own fields, and handed it quietly. `None` is python's own
  * answer where there is nothing in it.
  *
+ * a `__getstate__` written on a class behind `declaring`, the one publishing this, answers
+ * instead (see `By_WrittenState`).
+ *
  * `slots` names what the class holds in a slot, as `copyreg._slotnames` lists it, and
  * NULL where it holds nothing there. python hands those over beside the mapping, as a
  * pair, wherever the instance has one written; one it has not is left out */
-static inline PyObject *By_InstanceState(PyObject *owner, const By_DictField *fields,
-                                         const char *const *slots) {
+static inline PyObject *By_InstanceState(PyObject *owner, PyTypeObject *declaring,
+                                         const By_DictField *fields, const char *const *slots) {
     PyObject *extras = By_InstanceExtras(owner);
     PyObject *state, *held, *pair;
+    if (By_WrittenState(owner, declaring, &state)) return state;
     /* a mapping already handed out is kept as the object acquires its state, in the order
      * python's dict would hold it, where one built afresh puts the layout first */
     if (extras != NULL && Py_IS_TYPE(extras, &By_InstanceDictType)) {

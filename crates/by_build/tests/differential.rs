@@ -29791,6 +29791,189 @@ def failed_size(o: Failed) -> int:
     );
 }
 
+/// `__getstate__` written on a base is the one python calls for an instance of every class over
+/// it, whatever those classes add. the one a compiled class publishes over its own layout stands
+/// in for `object`'s alone
+#[test]
+fn a_getstate_written_on_a_base_answers_for_the_classes_over_it() {
+    let source = "\
+class Base:
+    def __init__(self, a: int):
+        self.a = a
+
+    def __getstate__(self):
+        return {'base': self.a}
+
+    def __setstate__(self, state):
+        self.a = state['base'] + 100
+
+
+class Sub(Base):
+    def __init__(self, a: int, b: int):
+        super().__init__(a)
+        self.b = b
+
+
+class Again(Sub):
+    def __getstate__(self):
+        return ('again', super().__getstate__())
+
+
+class Assigned:
+    def __init__(self, a: int):
+        self.a = a
+
+    def _state(self):
+        return ('assigned', self.a)
+
+    __getstate__ = _state
+
+
+class AssignedSub(Assigned):
+    def __init__(self, a: int, b: int):
+        super().__init__(a)
+        self.b = b
+
+
+class Refused:
+    def __init__(self, a: int):
+        self.a = a
+
+    __getstate__ = None
+
+
+class RefusedSub(Refused):
+    def __init__(self, a: int, b: int):
+        super().__init__(a)
+        self.b = b
+
+
+class Slot:
+    __slots__ = ('s',)
+
+    def __init__(self, s: int):
+        self.s = s
+
+    def __getstate__(self):
+        return ('slot', self.s)
+
+
+class SlotSub(Slot):
+    def __init__(self, s: int, b: int):
+        super().__init__(s)
+        self.b = b
+
+
+class Plain:
+    def __init__(self, a: int):
+        self.a = a
+
+
+class PlainSub(Plain):
+    def __init__(self, a: int, b: int):
+        super().__init__(a)
+        self.b = b
+
+
+class Point:
+    __slots__ = ('x',)
+
+    def __init__(self, x: int):
+        self.x = x
+
+
+class PointSub(Point):
+    def __init__(self, x: int):
+        super().__init__(x)
+
+
+class Conn:
+    def __init__(self, host: str):
+        self.host = host
+
+    def __getstate__(self):
+        return object.__getstate__(self)
+
+
+class Pool(Conn):
+    def __init__(self, host: str, size: int):
+        super().__init__(host)
+        self.size = size
+
+
+class Row(list):
+    def __init__(self, a: int):
+        super().__init__()
+        self.a = a
+
+
+class RowSub(Row):
+    def __init__(self, a: int, b: int):
+        super().__init__(a)
+        self.b = b
+";
+    let shared = "\
+import copy, pickle
+def tried(f):
+    try:
+        return f()
+    except Exception as error:
+        return f'{type(error).__name__}: {error}'
+class Mixin:
+    def __getstate__(self):
+        return ('mixin',)
+def later(self):
+    return ('later', self.a)
+def through(self):
+    return ('through', super(m.PointSub, self).__getstate__())
+";
+    let calls = [
+        "answer = []
+for o in m.Base(1), m.Sub(1, 2), type('Over', (m.Sub,), {})(1, 2):
+    held = copy.copy(o)
+    answer += [o.__getstate__(), o.__reduce_ex__(2)[2], held.a, hasattr(held, 'b')]
+answer += [m.Again(1, 2).__getstate__()]",
+        "answer = [tried(o.__getstate__) for o in (m.Assigned(1), m.AssignedSub(1, 2), m.Refused(1), \
+         m.RefusedSub(1, 2), m.Slot(1), m.SlotSub(1, 2), m.Plain(1), m.PlainSub(1, 2), m.Point(1), \
+         m.PointSub(1))]",
+        "Mixed = type('Mixed', (m.PlainSub, Mixin), {})
+Over = type('Over', (Mixed,), {'__getstate__': lambda self: ('over', super(Over, self).__getstate__())})
+Slotted = type('Slotted', (m.PointSub, Mixin), {})
+answer = [Mixed(1, 2).__getstate__(), Over(1, 2).__getstate__(), Slotted(1).__getstate__()]",
+        // the written one may ask `object`, which reads the dict straight out of the instance
+        "Asks = type('Asks', (), {'__getstate__': lambda self: super(Asks, self).__getstate__()})
+answer = []
+for o in m.Pool('h', 2), *(type('Mixed', (c, Asks), {})(1, 2) for c in (m.PlainSub, m.RowSub)):
+    answer += [vars(copy.copy(o)), o.__getstate__()]
+    o.stray = 3
+    answer += [vars(copy.copy(o)), vars(copy.deepcopy(o)), o.__getstate__()]
+answer += [vars(pickle.loads(pickle.dumps(m.Pool('h', 2), p))) for p in range(6)]
+answer += [pickle.loads(pickle.dumps(vars(o))), copy.copy(vars(o)), copy.deepcopy(vars(o))]",
+        "m.Plain.__getstate__ = later
+m.PointSub.__getstate__ = through
+answer = [m.PlainSub(1, 2).__getstate__(), m.Plain(3).__getstate__(),
+          m.PointSub(4).__getstate__(), type('Slotted', (m.PointSub, Mixin), {})(5).__getstate__()]
+del m.Plain.__getstate__, m.PointSub.__getstate__
+answer += [m.PlainSub(1, 2).__getstate__(), m.PointSub(4).__getstate__()]
+del m.Base.__getstate__
+answer += [m.Sub(1, 2).__getstate__(), m.Again(1, 2).__getstate__()]",
+    ]
+    .map(|body| after(&format!("{shared}{body}")));
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    if let Some(compiled) = agree_python_built("statewritten", source, &calls) {
+        assert_compiled_methods(
+            &compiled,
+            "by_diff_statewritten",
+            &[
+                "Base.__getstate__",
+                "Sub.__init__",
+                "Again.__getstate__",
+                "PlainSub.__init__",
+            ],
+        );
+    }
+}
+
 /// a `__slots__` entry of a container subclass is a field of the instance and is settled in
 /// place as its instance dict is, whether the container can be written or not
 #[test]
