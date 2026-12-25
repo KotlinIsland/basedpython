@@ -14873,8 +14873,42 @@ static inline const char *By_TypeNameAsPython(PyTypeObject *type) {
  * a keyword given twice, while nothing is being handled. one a python `__getitem__` raised,
  * or one raised inside an `except` block, is already an exception object there and is left
  * as it is. `By_RaiseKeyError` raises exactly as the merge does, so the same question asked
- * of it gets python's answer */
-BY_COLD void By_KeywordsMergeError(PyObject *callee, PyObject *source) {
+ * of it gets python's answer
+ *
+ * from 3.15 python rewords what happened rather than what was raised. `twice` is the keyword
+ * the merge found already there, the one case that names it, and any other `KeyError` is
+ * left as it was raised. an `AttributeError` says the operand was no mapping only where it
+ * has no `keys` */
+#if PY_VERSION_HEX >= 0x030F0000
+BY_COLD void By_KeywordsMergeError(PyObject *callee, PyObject *source, PyObject *twice) {
+    if (twice != NULL) {
+        PyObject *name;
+        PyErr_Clear();
+        name = By_FunctionStr(callee);
+        if (name == NULL) return;
+        PyErr_Format(PyExc_TypeError, "%U got multiple values for keyword argument '%S'", name,
+                     twice);
+        Py_DECREF(name);
+    } else if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+        PyObject *raised = PyErr_GetRaisedException();
+        int has = PyObject_HasAttrStringWithError(source, "keys");
+        if (has > 0) {
+            PyErr_SetRaisedException(raised);
+            return;
+        }
+        if (has < 0) {
+            PyObject *asking = PyErr_GetRaisedException();
+            PyException_SetContext(asking, raised);
+            PyErr_SetRaisedException(asking);
+            return;
+        }
+        PyErr_Format(PyExc_TypeError, "Value after ** must be a mapping, not %T", source);
+        Py_DECREF(raised);
+    }
+}
+#else
+BY_COLD void By_KeywordsMergeError(PyObject *callee, PyObject *source, PyObject *twice) {
+    (void)twice;
     int attribute = PyErr_ExceptionMatches(PyExc_AttributeError);
     PyObject *type, *value, *traceback, *args, *name;
     PyObject *key = NULL;
@@ -14908,15 +14942,17 @@ BY_COLD void By_KeywordsMergeError(PyObject *callee, PyObject *source) {
     Py_XDECREF(value);
     Py_XDECREF(traceback);
 }
+#endif
 
 /* whether `key` may still be merged into a call's keywords, raising for one already there
  *
  * asked before the value is read, as python asks it: a mapping is never asked for the value
- * of a keyword given twice */
-static int By_KeywordIsFree(PyObject *keywords, PyObject *key) {
+ * of a keyword given twice, which is left in `twice` as a new reference */
+static int By_KeywordIsFree(PyObject *keywords, PyObject *key, PyObject **twice) {
     int present = PyDict_Contains(keywords, key);
     if (present < 0) return 0;
     if (present) {
+        *twice = Py_NewRef(key);
         By_RaiseKeyError(key);
         return 0;
     }
@@ -14930,6 +14966,7 @@ static int By_KeywordIsFree(PyObject *keywords, PyObject *key) {
  * `keys` says; anything else is asked for its keys and then for each value */
 static inline char By_MergeKeywords(PyObject *keywords, PyObject *source, PyObject *callee) {
     int failed = 0;
+    PyObject *twice = NULL;
     if (keywords == NULL || source == NULL || callee == NULL) return 2;
     if (PyDict_Check(source) && Py_TYPE(source)->tp_iter == PyDict_Type.tp_iter) {
         Py_ssize_t at = 0;
@@ -14937,7 +14974,8 @@ static inline char By_MergeKeywords(PyObject *keywords, PyObject *source, PyObje
         while (!failed && PyDict_Next(source, &at, &key, &value)) {
             Py_INCREF(key);
             Py_INCREF(value);
-            failed = !By_KeywordIsFree(keywords, key) || PyDict_SetItem(keywords, key, value) < 0;
+            failed = !By_KeywordIsFree(keywords, key, &twice)
+                     || PyDict_SetItem(keywords, key, value) < 0;
             Py_DECREF(value);
             Py_DECREF(key);
         }
@@ -14948,8 +14986,9 @@ static inline char By_MergeKeywords(PyObject *keywords, PyObject *source, PyObje
         Py_XDECREF(keys);
         failed = iterator == NULL;
         while (!failed && (key = PyIter_Next(iterator)) != NULL) {
-            PyObject *value = By_KeywordIsFree(keywords, key) ? PyObject_GetItem(source, key)
-                                                              : NULL;
+            PyObject *value = By_KeywordIsFree(keywords, key, &twice)
+                                  ? PyObject_GetItem(source, key)
+                                  : NULL;
             failed = value == NULL || PyDict_SetItem(keywords, key, value) < 0;
             Py_XDECREF(value);
             Py_DECREF(key);
@@ -14958,7 +14997,8 @@ static inline char By_MergeKeywords(PyObject *keywords, PyObject *source, PyObje
         failed = failed || PyErr_Occurred() != NULL;
     }
     if (!failed) return 0;
-    By_KeywordsMergeError(callee, source);
+    By_KeywordsMergeError(callee, source, twice);
+    Py_XDECREF(twice);
     return 2;
 }
 
