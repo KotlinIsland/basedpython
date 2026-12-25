@@ -104,7 +104,15 @@ def is_line(value: object) -> bool:
     return False
 
 
+def is_line_with_a_comma(value: object) -> bool:
+    match value:
+        case Line(*_,):
+            return True
+    return False
+
+
 assert is_line(line), "a lone star matches the class"
+assert is_line_with_a_comma(line), "with a comma after it as well"
 assert not is_line(Short(7, 8)), "and only the class"
 
 

@@ -147,7 +147,11 @@ impl ClassPatternStar<'_> {
         let deleted = match (following, preceding) {
             (Some(following), _) => TextRange::new(range.start(), following.start()),
             (None, Some(preceding)) => TextRange::new(preceding.end(), range.end()),
-            (None, None) => range,
+            // nothing is left between the parentheses, so no comma may be either
+            (None, None) => TextRange::new(
+                range.start(),
+                class_pattern.arguments.range().end() - TextSize::from(1),
+            ),
         };
         self.edits.push((deleted, String::new()));
     }
@@ -228,6 +232,12 @@ class Line:
     #[test]
     fn lone_star_matches_the_class_alone() {
         check("Line(*_)", "Line()");
+    }
+
+    #[test]
+    fn a_lone_star_takes_its_trailing_comma_with_it() {
+        check("Line(*_,)", "Line()");
+        check("Line(a, *_,)", "Line(a,)");
     }
 
     #[test]

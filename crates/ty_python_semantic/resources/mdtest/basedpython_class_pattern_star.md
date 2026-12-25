@@ -220,6 +220,21 @@ def f(pair: Pair):
             pass
 ```
 
+## A star in parentheses is not a subpattern
+
+Parentheses hold one pattern, and a star is not a pattern of its own.
+
+```by
+class Pair:
+    __match_args__ = ("first", "second")
+
+def f(pair: Pair):
+    match pair:
+        # error: [invalid-syntax] "Star pattern cannot be used here"
+        case Pair((*_)):
+            pass
+```
+
 ## Python does not have this form
 
 ```py

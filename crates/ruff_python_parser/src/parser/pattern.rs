@@ -437,6 +437,10 @@ impl Parser<'_> {
                 Some(parentheses),
             ));
         } else {
+            // a group holds one pattern, and `(*_)` without a comma is not a sequence
+            if self.options.is_basedpython && pattern.is_match_star() {
+                self.add_error(ParseErrorType::InvalidStarPatternUsage, &pattern);
+            }
             self.expect(parentheses.closing_kind());
         }
 
