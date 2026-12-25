@@ -585,6 +585,174 @@ while coin():
     nums.append(nums[0] + 1)
 ```
 
+## other bindings of the name
+
+a use that another binding of the name can reach as well is not fluid. it is read as any other name
+is, as the union of what its bindings are
+
+```py
+def _(verbose: bool):
+    rows = None
+    if verbose:
+        rows = ["title"]
+        rows.append(1)  # ok
+        reveal_type(rows)  # revealed: list[str | int]
+    reveal_type(rows)  # revealed: None | list[str | int]
+
+    rows[0]  # error: [not-subscriptable]
+```
+
+a test of the name narrows each binding
+
+```py
+def _(names: list[str]) -> str:
+    best = None
+    for name in names:
+        if name.startswith("a"):
+            best = [name]
+    reveal_type(best)  # revealed: None | list[str]
+    if best is None:
+        return "none"
+    reveal_type(best)  # revealed: list[str]
+    return best[0]
+```
+
+the other binding can be of any type
+
+```py
+def _(flag: bool, text: str) -> list[int]:
+    if flag:
+        rows = [0]
+    else:
+        rows = text
+    return rows  # error: [invalid-explicit-return]
+```
+
+the specialization is what the uses only it reaches made it, so a later one does not widen it
+
+```py
+def _(flag: bool):
+    rows = None
+    if flag:
+        rows = [1]
+    if rows is not None:
+        rows.append(2)  # ok
+        rows.append("a")  # error: [invalid-argument-type]
+```
+
+nor does a context such a use is in fix it, even where the declared type has room for both
+
+```py
+def _(flag: bool) -> dict[str, object] | None:
+    result = None
+    if flag:
+        result = {"id": 1}
+    return result  # error: [invalid-explicit-return]
+
+def _(flag: bool) -> dict[str, object] | None:
+    result: dict[str, object] | None = None
+    if flag:
+        result = {"id": 1}
+    return result  # ok
+```
+
+an empty collection that is only used beside another binding is a `list[Unknown]`, so it takes
+anything
+
+```py
+def strings() -> list[str]:
+    return ["a"]
+
+def _(flag: bool):
+    args = []
+    if flag:
+        args = strings()
+    args.append("s")  # ok
+    reveal_type(args)  # revealed: list[Unknown] | list[str]
+```
+
+one that replaces a parameter has the parameter's declared type instead
+
+```py
+def _(cache: list[int] | None = None):
+    if cache is None:
+        cache = []
+    cache.append(1)  # ok
+    reveal_type(cache)  # revealed: list[int]
+```
+
+an empty collection that a loop fills and starts again is a `list[Unknown]` as well
+
+```py
+def takes(xs: list[str]): ...
+def _(items: list[str]):
+    chunks: list[list[str]] = []
+    chunk = []
+    for item in items:
+        chunk.append(item)  # ok
+        takes(chunk)  # ok
+        if len(chunk) == 2:
+            chunks.append(chunk)  # ok
+            chunk = []
+    chunks.append(chunk)  # ok
+
+def _(items: list[str]):
+    chunk = []
+    for item in items:
+        chunk.append(item)  # ok
+        takes(chunk)  # ok
+        count, chunk = 0, list[str]()
+```
+
+an augmented assignment in a loop is another binding too, though it keeps the same list
+
+```py
+def _(files: list[str]):
+    command = []
+    for name in files:
+        command.append(name)  # ok
+        command += ["-v"]
+    reveal_type(command)  # revealed: list[Unknown]
+```
+
+the value of another scope counts as well: a `global` or `nonlocal` name, or a name in a class body,
+has it where the scope has not assigned one
+
+```py
+cache = None
+size = None
+
+def load(force: bool) -> dict[str, int]:
+    global cache
+    if force:
+        cache = {"a": 1}
+    reveal_type(cache)  # revealed: dict[str, int] | None
+    return cache  # error: [invalid-explicit-return]
+
+def outer(flag: bool):
+    rows = None
+
+    def inner():
+        nonlocal rows
+        if flag:
+            rows = [1]
+        reveal_type(rows)  # revealed: list[int] | None
+
+def _(flag: bool):
+    class C:
+        if flag:
+            size = [1]
+        reveal_type(size)  # revealed: list[int] | None
+
+names = None
+
+def always():
+    global names
+    names = [1]
+    names.append("a")  # ok
+    reveal_type(names)  # revealed: list[int | str]
+```
+
 ## a use in its own statement's argument position
 
 a widening event constrains the receiver of its own statement, but not the arguments: python

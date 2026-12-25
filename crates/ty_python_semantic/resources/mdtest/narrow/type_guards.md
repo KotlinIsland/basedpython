@@ -1602,7 +1602,7 @@ while True:
     else:
         value = {value}  # error: [possibly-unresolved-reference]
         bad: str = 42  # error: [invalid-assignment]
-    reveal_type(value)  # revealed: set[Divergent]
+    reveal_type(value)  # revealed: Divergent | set[Divergent]
 ```
 
 ## Recursive TypeIs targets with PEP 695 generics
@@ -1627,5 +1627,5 @@ while True:
         value = value.__str__  # error: [possibly-unresolved-reference]
     else:
         value = {value}  # error: [possibly-unresolved-reference]
-    reveal_type(value)  # revealed: set[Divergent]
+    reveal_type(value)  # revealed: Divergent | set[Divergent]
 ```

@@ -253,8 +253,11 @@ that nothing is put into, that is `list[Unknown]`
 - an instance attribute only counts uses through the first parameter of a method. `other.done`,
     and `self.done` in a lambda, are not counted. for a class attribute, neither are uses
     through the name of the class or in the methods of a subclass
-- a variable that is assigned in more than one place, such as both branches of an `if`, is not
-    fluid
+- a use that more than one assignment can reach, such as one after an `if` that assigns the variable
+    in both branches, does not change the type. the variable is a union of what the assignments
+    give it, so a list on one path and `None` on the other is a `list[int] | None`, and
+    `append("a")` is an error on it even after `if rows is not None`. annotate the variable to
+    give it a wider type
 - in a loop, a use affects the whole loop, including the lines above it
 - a value added to its own collection is only counted once: after `a.append([a[0]])` in a loop,
     `a` is a `list[int | list[int]]`

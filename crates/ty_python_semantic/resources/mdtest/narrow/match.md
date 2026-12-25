@@ -3864,7 +3864,7 @@ def match_mapping_capture_in_loop(flag: bool) -> None:
     while flag:
         match x:
             case {"value": x}:
-                reveal_type(x)  # revealed: int
+                reveal_type(x)  # revealed: object
 
 def match_builtin_positional_capture_in_loop(flag: bool, x: int) -> None:
     while flag:

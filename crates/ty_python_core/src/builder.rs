@@ -1591,12 +1591,26 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
     /// If the given use is of a fluid specialization candidate binding, returns the
     /// definition of the candidate.
+    ///
+    /// The candidate has to be the only binding that reaches the use. In
+    ///
+    /// ```py
+    /// rows = None
+    /// if verbose:
+    ///     rows = ["title"]
+    /// rows
+    /// ```
+    ///
+    /// the last `rows` can be `None`, which no use of the list says anything about. It is read as
+    /// any other name is, as the union of what its bindings are.
     fn fluid_candidate_binding(&self, use_id: ScopedUseId) -> Option<Definition<'db>> {
         let use_def = self.current_use_def_map();
 
-        use_def
+        let candidate = use_def
             .bindings_at_use(use_id)
             .filter_map(|binding| use_def.definition(binding.binding()).definition())
+            .exactly_one()
+            .ok()
             .filter(|definition| {
                 definition
                     .kind(self.db)
@@ -1604,11 +1618,25 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     .is_some_and(|assignment| {
                         is_fluid_specialization_candidate(assignment.value(self.module))
                     })
-            })
-            // TODO: Support uses that refer to multiple definitions. This currently seems to lead to
-            // cycle-related panics.
-            .exactly_one()
-            .ok()
+            })?;
+
+        let may_be_unbound = use_def
+            .bindings_at_use(use_id)
+            .any(|binding| use_def.definition(binding.binding()).definition().is_none());
+        (!may_be_unbound || !self.unbound_name_is_looked_up_elsewhere(candidate))
+            .then_some(candidate)
+    }
+
+    /// Whether the place `definition` binds in the current scope has the value of another scope
+    /// where the current one has not bound it: a `global` or `nonlocal` name, or any name in a
+    /// class body.
+    fn unbound_name_is_looked_up_elsewhere(&self, definition: Definition<'db>) -> bool {
+        definition.place(self.db).as_symbol().is_some_and(|symbol| {
+            let symbol = self.current_place_table().symbol(symbol);
+            symbol.is_global()
+                || symbol.is_nonlocal()
+                || self.scopes[self.current_scope()].kind().is_class()
+        })
     }
 
     /// Try to register a narrowing alias for a simple name assignment.
