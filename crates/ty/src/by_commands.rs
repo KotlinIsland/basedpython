@@ -8234,6 +8234,8 @@ def _leave_the_tests(terminal, warned):
     terminal.__class__ = Quiet
     # the path of a test's file, which pytest writes as the first of its tests starts without `-v`
     terminal.showfspath = False
+    # how far the run is, which pytest 8.0 writes as its last test finishes
+    terminal._show_progress_info = False
 
 
 def _ended(running):
