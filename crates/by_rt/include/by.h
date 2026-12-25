@@ -9501,7 +9501,17 @@ static int By_AdoptMethodTwins(PyObject *source, PyObject *target) {
         PyObject *wrapper = PyList_GET_ITEM(remade, at); /* borrowed */
         PyObject *method = PyObject_GetAttrString(wrapper, "__func__");
         PyObject *arguments = method == NULL ? NULL : PyTuple_Pack(1, method);
-        failed = arguments == NULL || Py_TYPE(wrapper)->tp_init(wrapper, arguments, NULL) < 0;
+        failed = arguments == NULL;
+#if PY_VERSION_HEX >= 0x030F0000
+        /* from 3.15 one given the callable it already wraps copies nothing, so it is given
+         * the definition first */
+        if (!failed) {
+            PyObject *twin = PyTuple_Pack(1, ((ByMethodObject *)method)->twin);
+            failed = twin == NULL || Py_TYPE(wrapper)->tp_init(wrapper, twin, NULL) < 0;
+            Py_XDECREF(twin);
+        }
+#endif
+        failed = failed || Py_TYPE(wrapper)->tp_init(wrapper, arguments, NULL) < 0;
         Py_XDECREF(arguments);
         Py_XDECREF(method);
     }
