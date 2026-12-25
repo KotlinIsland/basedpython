@@ -852,7 +852,7 @@ each flag and behaviour of `by run` and `by repl`, and what a run in place makes
 
 | `by run` / `by repl`                                                                          | what it does                                                                                                               |
 | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| the check gate, `--min-version`, `--python`, the lowering flags (`--soundness`, `--stamp`, …) | as `by build` checks and lowers, on the interpreter the program runs on: `prepare_run`                                     |
+| the check gate, `--min-version`, `--python`, the lowering flags (`--soundness`, `--stamp`, …) | as `by build` checks and lowers, but for `build.soundness`, on the program's interpreter: `prepare_run`                    |
 | `by run MODULE`, a package's `__main__`, `run.main`                                           | `python -m` semantics, the project's directories on `sys.path` where the checker reads them                                |
 | a project with no `.by` source                                                                | runs as one with any: nothing is transpiled, and a `.by` added while it runs is                                            |
 | `by run path/to/file`                                                                         | script semantics, the file's own directory first, then the project's directories where the checker reads them              |

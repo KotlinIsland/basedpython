@@ -15,6 +15,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use by_transforms::SoundnessPositions;
 use by_transforms::columns::{Columns, LineColumns};
 use by_transforms::config::Config;
 use by_transforms::functions::{Functions, GeneratedFunction};
@@ -28,7 +29,9 @@ use ruff_db::parsed::parsed_module;
 use ruff_db::source::source_text;
 use ruff_text_size::TextRange;
 use ty_project::baseline::retain_visible_diagnostics;
-use ty_project::metadata::options::{FloatLiteralLowering, Options};
+use ty_project::metadata::options::{
+    BuildSoundness, FloatLiteralLowering, Options, SoundnessPosition, SoundnessSet,
+};
 use ty_project::parallel::ParallelIteratorExt;
 use ty_project::{Db as _, ProjectDatabase};
 use ty_python_semantic::Db as _;
@@ -473,6 +476,37 @@ pub fn lazy_imports(options: &Options) -> bool {
         .as_ref()
         .and_then(|lowering| lowering.lazy_imports.as_deref().copied())
         .unwrap_or(true)
+}
+
+/// the runtime soundness checks a build of a project configured with `options` holds, where the
+/// command gives no `--soundness`
+pub fn build_soundness(options: &Options) -> SoundnessPositions {
+    let configured = options
+        .build
+        .as_ref()
+        .and_then(|build| build.soundness.as_deref());
+    let listed = match configured {
+        Some(BuildSoundness::Set(SoundnessSet::Default)) | None => {
+            return SoundnessPositions::defaults();
+        }
+        Some(BuildSoundness::Set(SoundnessSet::All)) => return SoundnessPositions::all(),
+        Some(BuildSoundness::Set(SoundnessSet::None)) => return SoundnessPositions::none(),
+        Some(BuildSoundness::Positions(listed)) => listed,
+    };
+    let mut positions = SoundnessPositions::none();
+    for position in listed {
+        let on = match position {
+            SoundnessPosition::GenericCalls => &mut positions.generic_calls,
+            SoundnessPosition::Projections => &mut positions.projections,
+            SoundnessPosition::Iterations => &mut positions.iterations,
+            SoundnessPosition::Assignments => &mut positions.assignments,
+            SoundnessPosition::Returns => &mut positions.returns,
+            SoundnessPosition::Arguments => &mut positions.arguments,
+            SoundnessPosition::Parameters => &mut positions.parameters,
+        };
+        *on = true;
+    }
+    positions
 }
 
 /// how a project configured with `options` spells a float or complex literal type in the python

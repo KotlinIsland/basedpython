@@ -32,7 +32,9 @@ use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_ranged_value::{RangedValue, ValueSource, ValueSourceGuard};
 use ruff_text_size::TextRange;
 use rustc_hash::FxHasher;
-use serde::{Deserialize, Serialize};
+use serde::de::value::SeqAccessDeserializer;
+use serde::de::{IntoDeserializer, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Display};
@@ -2709,6 +2711,111 @@ pub struct BuildOptions {
         "#
     )]
     pub version_from: Option<RangedValue<String>>,
+
+    /// The runtime soundness checks the built python holds.
+    ///
+    /// The value is `"default"`, `"all"`, which adds the `parameters` checks, `"none"`, or a
+    /// list of the positions to check: `"generic-calls"`, `"projections"`, `"iterations"`,
+    /// `"assignments"`, `"returns"`, `"arguments"` and `"parameters"`.
+    ///
+    /// This applies to wheels, editable installs, `by build` and `by compile`. `--soundness` on
+    /// the command line takes precedence. `by run` doesn't read it, so a project that ships
+    /// without the checks still runs with them there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#""default""#,
+        value_type = r#""default" | "all" | "none" | list[str]"#,
+        example = r#"
+            soundness = "none"
+        "#
+    )]
+    pub soundness: Option<RangedValue<BuildSoundness>>,
+}
+
+/// The runtime soundness checks a build holds: a named set, or the positions checked.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, get_size2::GetSize)]
+#[serde(untagged)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum BuildSoundness {
+    Set(SoundnessSet),
+    Positions(Vec<SoundnessPosition>),
+}
+
+// written out because a derived untagged enum reports a misspelled name only as matching no
+// variant, without the names there are
+impl<'de> Deserialize<'de> for BuildSoundness {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SoundnessVisitor;
+
+        impl<'de> Visitor<'de> for SoundnessVisitor {
+            type Value = BuildSoundness;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("`default`, `all`, `none`, or a list of positions to check")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<Self::Value, E> {
+                SoundnessSet::deserialize(name.into_deserializer())
+                    .map(BuildSoundness::Set)
+                    .map_err(|_: E| {
+                        E::custom(format_args!(
+                            "unknown soundness `{name}`, expected `default`, `all`, `none`, or a \
+                             list of positions such as `[\"returns\"]`"
+                        ))
+                    })
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
+                Vec::deserialize(SeqAccessDeserializer::new(sequence))
+                    .map(BuildSoundness::Positions)
+            }
+        }
+
+        deserializer.deserialize_any(SoundnessVisitor)
+    }
+}
+
+impl Combine for BuildSoundness {
+    fn combine_with(&mut self, _other: Self) {}
+
+    fn combine(self, _other: Self) -> Self {
+        self
+    }
+}
+
+/// A named set of runtime soundness checks.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, get_size2::GetSize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum SoundnessSet {
+    /// # Default
+    ///
+    /// Every position but `parameters`.
+    Default,
+
+    /// # All
+    ///
+    /// Every position, `parameters` among them.
+    All,
+
+    /// # None
+    ///
+    /// No checks.
+    None,
+}
+
+/// Where a runtime soundness check is made.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, get_size2::GetSize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum SoundnessPosition {
+    GenericCalls,
+    Projections,
+    Iterations,
+    Assignments,
+    Returns,
+    Arguments,
+    Parameters,
 }
 
 impl BuildOptions {

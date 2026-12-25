@@ -66,7 +66,9 @@ pub(crate) fn cmd_build_wheels(
     // one arriving after a `git` discovery has already run
     let mut stamps = by_stage::stamps::parse_explicit(&lowering.stamps)?;
     let lowering_options = SettledLowering::from(lowering);
-    let _ = parse_soundness(&lowering_options.soundness)?;
+    if let Some(soundness) = &lowering_options.soundness {
+        parse_soundness(soundness)?;
+    }
 
     // a release is one build, however many times the frontend is called inside
     // it. what it settles is settled here and handed down, so every wheel and

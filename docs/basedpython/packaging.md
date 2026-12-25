@@ -186,6 +186,16 @@ other litter, an editor's backup or swap file say, is named in `build.exclude`:
 exclude = ["**/*.swp"]
 ```
 
+## runtime checks
+
+the python in a wheel makes [runtime soundness checks](features/soundness.md) by default. to ship
+without them:
+
+```toml
+[tool.basedpython.build]
+soundness = "none"
+```
+
 ## a wheel for each python
 
 `uv build` produces one wheel, lowered to the oldest python the project supports.

@@ -482,8 +482,8 @@ pub(crate) enum Command {
         /// The lowering options a declined function's interpreted definition is
         /// transpiled with.
         ///
-        /// A declined function *runs* from that source, so these have to be the
-        /// same ones a `transpile` of the module would use or the two halves
+        /// A declined function *runs* from that source, so these are also the ones
+        /// the python written beside the extension is lowered with, or the two would
         /// disagree about what they check. `.py` sources are their own fallback
         /// and are unaffected.
         #[command(flatten)]
@@ -589,8 +589,9 @@ pub(crate) struct LoweringArgs {
     /// (adds the opt-in `parameters` entry checks), `none`, or a
     /// comma-separated subset of `generic-calls`, `projections`,
     /// `iterations`, `assignments`, `returns`, `arguments`, `parameters`
-    #[arg(long, value_name = "SPEC", default_value = "default")]
-    pub(crate) soundness: String,
+    /// [default: the project's `build.soundness` for `build` and `compile`, else `default`]
+    #[arg(long, value_name = "SPEC")]
+    pub(crate) soundness: Option<String>,
     /// wrap every function with a `raises` clause in a runtime guard that
     /// fails when it raises something the clause does not include
     #[arg(long)]

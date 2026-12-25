@@ -74,7 +74,7 @@ are skipped
 
 ## configuration
 
-`by run`, `by build` and `by transpile` have a `--soundness` option:
+`by run`, `by repl`, `by build`, `by compile` and `by transpile` have a `--soundness` option:
 
 ```sh
 by run --soundness all main                   # everything, including `parameters`
@@ -85,6 +85,28 @@ by transpile --soundness projections main.by  # only `projections`
 ```
 
 the value is `default`, `all`, `none`, or a list of positions separated by commas
+
+### in a build
+
+`build.soundness` sets the checks included in a wheel, an editable install, and the output of
+`by build` and `by compile`:
+
+```toml
+[tool.basedpython.build]
+soundness = "none"
+```
+
+it takes the same names, with positions written as a list:
+
+```toml
+[tool.basedpython.build]
+soundness = ["returns", "arguments"]
+```
+
+`--soundness` on the command line wins over it
+
+`by run` does not read it, so a project that ships without the checks still has them there. an
+editable install is a build, so `python` and `pytest` run without them
 
 ## what is checked
 

@@ -112,6 +112,8 @@ and not on pypi. uv and pip pass over it unless a pre-release is asked for, as t
 - a project with a `[tool.maturin]` table has its
     [rust extension](https://kotlinisland.github.io/basedpython/packaging/#a-rust-extension) compiled
     by `uv build`, into a wheel for the platform and python it was built with
+- [`build.soundness`](https://kotlinisland.github.io/basedpython/features/soundness/#in-a-build) sets
+    the runtime soundness checks a wheel is built with
 - a cast that checks nothing is lowered to its value, where it was a call of `typing.cast`
 - a call of a [reified generic](https://kotlinisland.github.io/basedpython/features/types-at-runtime/#reified-type-parameters-of-a-function)
     function is about four times faster, and so is one whose result has its type arguments checked

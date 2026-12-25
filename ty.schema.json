@@ -466,6 +466,17 @@
             }
           ]
         },
+        "soundness": {
+          "description": "The runtime soundness checks the built python holds.\n\nThe value is `\"default\"`, `\"all\"`, which adds the `parameters` checks, `\"none\"`, or a\nlist of the positions to check: `\"generic-calls\"`, `\"projections\"`, `\"iterations\"`,\n`\"assignments\"`, `\"returns\"`, `\"arguments\"` and `\"parameters\"`.\n\nThis applies to wheels, editable installs, `by build` and `by compile`. `--soundness` on\nthe command line takes precedence. `by run` doesn't read it, so a project that ships\nwithout the checks still runs with them there.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BuildSoundness"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "sources": {
           "description": "Whether the build output carries the `.by` sources alongside the python\nthey were transpiled into, with a `by.typed` marker naming them as the\nauthoritative surface.\n\nThis is what lets one basedpython project depend on another: a downstream\npython project reads the transpiled `.py` and is served perfectly, while a\ndownstream basedpython project reads the `.by` and keeps the declarations\nthat have no python spelling — `extension` blocks, `raises` clauses,\nread-only `let`, sum types.\n\nEnabled by default. Turn it off to ship python only.",
           "type": [
@@ -497,6 +508,20 @@
         }
       },
       "additionalProperties": false
+    },
+    "BuildSoundness": {
+      "description": "The runtime soundness checks a build holds: a named set, or the positions checked.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SoundnessSet"
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SoundnessPosition"
+          }
+        }
+      ]
     },
     "CommonAliases": {
       "type": "object",
@@ -4025,6 +4050,42 @@
           "description": "Use uv to synchronize a dedicated environment with the script's inline dependencies.",
           "type": "string",
           "const": "uv"
+        }
+      ]
+    },
+    "SoundnessPosition": {
+      "description": "Where a runtime soundness check is made.",
+      "type": "string",
+      "enum": [
+        "generic-calls",
+        "projections",
+        "iterations",
+        "assignments",
+        "returns",
+        "arguments",
+        "parameters"
+      ]
+    },
+    "SoundnessSet": {
+      "description": "A named set of runtime soundness checks.",
+      "oneOf": [
+        {
+          "title": "Default",
+          "description": "Every position but `parameters`.",
+          "type": "string",
+          "const": "default"
+        },
+        {
+          "title": "All",
+          "description": "Every position, `parameters` among them.",
+          "type": "string",
+          "const": "all"
+        },
+        {
+          "title": "None",
+          "description": "No checks.",
+          "type": "string",
+          "const": "none"
         }
       ]
     },

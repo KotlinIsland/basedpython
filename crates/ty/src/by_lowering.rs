@@ -12,8 +12,8 @@
 //! wheels of one release have to be one artifact set, and wheels lowered under
 //! different options are not that.
 //!
-//! Only `by build` reads this, because `by build` is the only command the
-//! backend runs. These options change what the emitted python *does*, so a
+//! Only `by build`, the one command the backend runs, and `by compile`, which
+//! writes the same tree, read this. These options change what the emitted python *does*, so a
 //! variable left in the environment must not quietly re-lower an unrelated
 //! `by transpile` that was given options of its own.
 //!
@@ -55,21 +55,15 @@ pub(crate) const SETTLED_LOWERING: &str = "BY_BUILD_LOWERING";
 /// [`by_stage::record::ConfigRecord`]: by_stage::record::ConfigRecord
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct SettledLowering {
-    /// Defaulted to the spelling the flag itself defaults to. An empty spec is
-    /// a valid one meaning *no checks at all*, so a missing field must not fall
-    /// back to `String::default`.
-    #[serde(default = "unset_soundness")]
-    pub(crate) soundness: String,
+    /// `None` where the release was given no `--soundness`, which leaves each build
+    /// inside it to the project's `build.soundness`. It is left out of the message
+    /// rather than written as `null`, which an older `by` reads as no message at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) soundness: Option<String>,
     #[serde(default)]
     pub(crate) runtime_raises_checks: bool,
     #[serde(default)]
     pub(crate) no_unique_loop_bindings: bool,
-}
-
-/// What `--soundness` means when nothing asked for anything, matching the
-/// flag's own `default_value`.
-fn unset_soundness() -> String {
-    "default".to_owned()
 }
 
 impl From<&LoweringArgs> for SettledLowering {
@@ -120,13 +114,13 @@ mod tests {
     #[test]
     fn settled_options_round_trip_through_the_variable() {
         let settled = SettledLowering {
-            soundness: "generic-calls,returns".to_owned(),
+            soundness: Some("generic-calls,returns".to_owned()),
             runtime_raises_checks: true,
             no_unique_loop_bindings: true,
         };
         let read = settled_from(Some(&serde_json::to_string(&settled).unwrap()))
             .expect("a release's own message reads back");
-        assert_eq!(read.soundness, "generic-calls,returns");
+        assert_eq!(read.soundness.as_deref(), Some("generic-calls,returns"));
         assert!(read.runtime_raises_checks);
         assert!(read.no_unique_loop_bindings);
     }
@@ -139,18 +133,21 @@ mod tests {
     #[test]
     fn options_written_by_an_older_by_still_read() {
         let read = settled_from(Some(r#"{"soundness":"none"}"#)).expect("the rest still reads");
-        assert_eq!(read.soundness, "none");
+        assert_eq!(read.soundness.as_deref(), Some("none"));
         assert!(!read.runtime_raises_checks);
         assert!(!read.no_unique_loop_bindings);
     }
 
     /// An empty spec is a valid one meaning *no checks*, so the absent case has
-    /// to land on the flag's own default rather than on `String::default`.
+    /// to stay absent, for the project's own setting to decide.
     #[test]
-    fn an_unstated_soundness_is_the_default_not_the_empty_spec() {
+    fn an_unstated_soundness_is_not_the_empty_spec() {
         let read = settled_from(Some(r#"{"runtime_raises_checks":true}"#)).expect("reads");
-        assert_eq!(read.soundness, "default");
+        assert_eq!(read.soundness, None);
         assert!(read.runtime_raises_checks);
+
+        let written = serde_json::to_string(&read).unwrap();
+        assert!(!written.contains("soundness"), "{written}");
     }
 
     /// Whatever else set the variable, this is not a reason to refuse to build.
@@ -167,13 +164,13 @@ mod tests {
     #[test]
     fn the_arguments_are_carried_across_unchanged() {
         let arguments = LoweringArgs {
-            soundness: "none".to_owned(),
+            soundness: Some("none".to_owned()),
             runtime_raises_checks: true,
             no_unique_loop_bindings: true,
             ..LoweringArgs::default()
         };
         let settled = SettledLowering::from(&arguments);
-        assert_eq!(settled.soundness, "none");
+        assert_eq!(settled.soundness.as_deref(), Some("none"));
         assert!(settled.runtime_raises_checks);
         assert!(settled.no_unique_loop_bindings);
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Context;
+use by_transforms::SoundnessPositions;
 use by_transforms::config::{Config, PythonVersion};
 use ruff_db::diagnostic::{
     Annotation, Diagnostic, DiagnosticId, DisplayDiagnosticConfig, LintName, ProgramIdentity,
@@ -103,16 +104,23 @@ impl LoweringArgs {
     /// Fold the lowering options this command was given into a config already
     /// carrying its target version.
     fn apply(&self, config: &mut Config, project: Option<&ResolvedProject>) -> anyhow::Result<()> {
-        self.fold(&SettledLowering::from(self), config, project)
+        self.fold(
+            &SettledLowering::from(self),
+            config,
+            project,
+            SoundnessPositions::defaults(),
+        )
     }
 
-    /// [`apply`](Self::apply) for `by build`, which is the only command a
-    /// `--wheels` release runs inside itself.
+    /// [`apply`](Self::apply) for what goes into the build tree, where the
+    /// project's `build.soundness` stands in for a `--soundness` nobody gave.
     ///
+    /// `by build` is also the only command a `--wheels` release runs inside itself.
     /// A release settles these once and hands them down, so a build that is one
     /// of several inside one lowers the way the release asked rather than the
     /// way its own command line reads — the backend passes no lowering options
-    /// on, so that command line is not the user's anyway.
+    /// on, so that command line is not the user's anyway. One that settled no
+    /// soundness leaves it to the command line and the project.
     ///
     /// Every other command keeps [`apply`](Self::apply). These options change
     /// what the emitted python does, and a variable left in the environment
@@ -123,9 +131,17 @@ impl LoweringArgs {
         config: &mut Config,
         project: &ResolvedProject,
     ) -> anyhow::Result<()> {
-        let settled = crate::by_lowering::settled_by_the_release()
+        let mut settled = crate::by_lowering::settled_by_the_release()
             .unwrap_or_else(|| SettledLowering::from(self));
-        self.fold(&settled, config, Some(project))
+        if settled.soundness.is_none() {
+            settled.soundness.clone_from(&self.soundness);
+        }
+        self.fold(
+            &settled,
+            config,
+            Some(project),
+            by_stage::emit::build_soundness(&project.options),
+        )
     }
 
     /// Fold settled lowering options into a config already carrying its target
@@ -134,11 +150,14 @@ impl LoweringArgs {
     /// The lowerings `project` configures belong to every command that emits
     /// python, so they are read here rather than at each command's own config.
     /// Without a project the transpiler's own defaults stand.
+    ///
+    /// `unasked_soundness` is what is checked where no `--soundness` was given.
     fn fold(
         &self,
         lowering: &SettledLowering,
         config: &mut Config,
         project: Option<&ResolvedProject>,
+        unasked_soundness: SoundnessPositions,
     ) -> anyhow::Result<()> {
         // destructured for the same reason the arguments are on the way in: an
         // option carried across but never applied is dropped just as quietly as
@@ -148,7 +167,10 @@ impl LoweringArgs {
             runtime_raises_checks,
             no_unique_loop_bindings,
         } = lowering;
-        config.soundness = parse_soundness(soundness)?;
+        config.soundness = match soundness {
+            Some(spec) => parse_soundness(spec)?,
+            None => unasked_soundness,
+        };
         config.runtime_raises_checks = *runtime_raises_checks;
         config.unique_loop_bindings = !*no_unique_loop_bindings;
         if let Some(project) = project {
@@ -1977,12 +1999,12 @@ pub(crate) fn cmd_compile(
     } = flags;
     options.annotate = options.annotate || annotate;
     // a declined function runs from the transpiled fallback, so it has to be
-    // transpiled with the same options a `transpile` of this module would use —
-    // otherwise the compiled half and the interpreted half check different things
+    // transpiled with the same options as the python this writes beside the
+    // extension — otherwise the two check different things
     let cwd = std::env::current_dir().context("failed to get current directory")?;
     let project = ResolvedProject::discover(&cwd, &source_roots)?;
     let mut fallback = Config::default();
-    lowering.apply(&mut fallback, Some(&project))?;
+    lowering.apply_for_build(&mut fallback, &project)?;
     // no target python: `by_build` transpiles the interpreted twin for whatever
     // interpreter the toolchain turns out to be, replacing this config's version
     // as it goes — so naming one here would stamp a python the output was not

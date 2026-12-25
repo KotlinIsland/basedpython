@@ -28729,6 +28729,171 @@ fn a_build_inside_a_release_lowers_the_way_the_release_settled() {
     );
 }
 
+/// `by` with `arguments` on `LOWERED_THREE_WAYS` in a project whose `build.soundness` is
+/// `soundness`, in the environment a release hands down where `settled` is given
+fn with_build_soundness(
+    soundness: &str,
+    arguments: &[&str],
+    settled: Option<&str>,
+) -> (tempfile::TempDir, std::process::Output) {
+    let dir = tempdir().expect("tempdir");
+    fs::write(dir.path().join("main.by"), LOWERED_THREE_WAYS).unwrap();
+    fs::write(
+        dir.path().join("basedpython.toml"),
+        format!("[build]\nsoundness = {soundness}\n"),
+    )
+    .unwrap();
+    let mut command = by_command();
+    command
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .env_remove("BY_BUILD_LOWERING")
+        .args(arguments)
+        .current_dir(dir.path());
+    if let Some(settled) = settled {
+        command.env("BY_BUILD_LOWERING", settled);
+    }
+    let output = command.output().expect("failed to spawn by");
+    (dir, output)
+}
+
+/// a wheel is built by a `by build` no user types the flags of, so what its checks are has to be
+/// something the project says. a `--soundness` that was given still wins, on the command line or
+/// from the release around the build, and a release given none leaves the project's standing
+#[test]
+fn a_build_holds_the_soundness_checks_the_project_configures() {
+    let checks = |soundness: &str, flags: &[&str], settled: Option<&str>| {
+        let arguments = [&["build", "--out", "build"], flags].concat();
+        let (dir, output) = with_build_soundness(soundness, &arguments, settled);
+        let stderr = output_text(&output.stderr);
+        assert!(output.status.success(), "by build failed:\n{stderr}");
+        fs::read_to_string(dir.path().join("build/main.py"))
+            .expect("emitted python")
+            .contains("_soundness_check(t(), str)")
+    };
+
+    assert!(!checks(r#""none""#, &[], None));
+    assert!(checks(r#""default""#, &[], None));
+    assert!(checks(r#""all""#, &[], None));
+    assert!(checks(r#"["returns", "generic-calls"]"#, &[], None));
+    assert!(!checks(r#"["returns"]"#, &[], None));
+    assert!(!checks("[]", &[], None));
+
+    assert!(checks(r#""none""#, &["--soundness", "default"], None));
+    assert!(!checks(r#""all""#, &["--soundness", "none"], None));
+
+    assert!(checks(r#""none""#, &[], Some(r#"{"soundness":"default"}"#)));
+    assert!(!checks(
+        r#""none""#,
+        &[],
+        Some(r#"{"runtime_raises_checks":true,"no_unique_loop_bindings":false}"#)
+    ));
+    assert!(checks(
+        r#""none""#,
+        &["--soundness", "default"],
+        Some(r#"{"runtime_raises_checks":true,"no_unique_loop_bindings":false}"#)
+    ));
+}
+
+/// the build's record spells the checks it was lowered with, which tells each set and each
+/// position apart
+#[test]
+fn each_build_soundness_is_the_one_of_its_name() {
+    for (soundness, recorded) in [
+        (r#""default""#, "default"),
+        (r#""all""#, "all"),
+        (r#""none""#, "none"),
+        (r#"["generic-calls"]"#, "generic-calls"),
+        (r#"["projections"]"#, "projections"),
+        (r#"["iterations"]"#, "iterations"),
+        (r#"["assignments"]"#, "assignments"),
+        (r#"["returns"]"#, "returns"),
+        (r#"["arguments"]"#, "arguments"),
+        (r#"["parameters"]"#, "parameters"),
+    ] {
+        let (dir, output) = with_build_soundness(soundness, &["build", "--out", "build"], None);
+        let stderr = output_text(&output.stderr);
+        assert!(output.status.success(), "by build failed:\n{stderr}");
+        let record: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("build/_by_build.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["config"]["soundness"], recorded);
+    }
+}
+
+/// a project's list of checks stands instead of the user's, rather than being added to it
+#[test]
+fn a_projects_build_soundness_replaces_the_users() {
+    let (_dir, project, by) = with_user_configuration(
+        "by_cli_build_soundness_of_user_and_project",
+        &[
+            ("basedpython.toml", "[build]\nsoundness = [\"returns\"]\n"),
+            ("main.by", "x = 1\n"),
+        ],
+        "[build]\nsoundness = [\"arguments\"]\n",
+    );
+    let output = by(&["build", "--out", "build"]);
+    let stderr = output_text(&output.stderr);
+    assert!(output.status.success(), "by build failed:\n{stderr}");
+    let record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(project.join("build/_by_build.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["config"]["soundness"], "returns");
+}
+
+/// a compiled module holds the python a declined function runs from, beside the python in the
+/// tree, and the two make the same checks
+#[test]
+fn a_compile_holds_the_soundness_checks_the_project_configures() {
+    for (soundness, checked) in [(r#""none""#, false), (r#""default""#, true)] {
+        let (dir, output) = with_build_soundness(soundness, &["compile", "--emit-c-only"], None);
+        if refused_for_python_version(&output) {
+            return;
+        }
+        let stderr = output_text(&output.stderr);
+        assert!(output.status.success(), "by compile failed:\n{stderr}");
+        for written in ["build/main.py", "build/main.c"] {
+            let text = fs::read_to_string(dir.path().join(written)).expect(written);
+            assert_eq!(
+                text.contains("_soundness_check(t(), str)"),
+                checked,
+                "{written} with {soundness}:\n{text}"
+            );
+        }
+    }
+}
+
+/// what a project ships without is still checked as it is developed
+#[test]
+fn only_a_build_takes_its_soundness_from_the_build_options() {
+    let (_dir, output) = with_build_soundness(r#""none""#, &["transpile", "main.by"], None);
+    let stderr = output_text(&output.stderr);
+    assert!(output.status.success(), "by transpile failed:\n{stderr}");
+    let emitted = output_text(&output.stdout);
+    assert!(emitted.contains("_soundness_check(t(), str)"), "{emitted}");
+}
+
+/// a misspelled check is refused with the names there are, rather than left out
+#[test]
+fn a_build_soundness_that_names_no_check_is_refused() {
+    for (soundness, expected) in [
+        (
+            r#""nonne""#,
+            "unknown soundness `nonne`, expected `default`, `all`, `none`, or a list of positions",
+        ),
+        (r#"["return"]"#, "unknown variant `return`, expected one of"),
+        (
+            "true",
+            "expected `default`, `all`, `none`, or a list of positions to check",
+        ),
+    ] {
+        let (_dir, output) = with_build_soundness(soundness, &["build", "--out", "build"], None);
+        let stderr = output_text(&output.stderr);
+        assert!(!output.status.success(), "{soundness} was accepted");
+        assert!(stderr.contains(expected), "{soundness}:\n{stderr}");
+    }
+}
+
 /// the two `by` executables in a release need not be the same build, because a
 /// project asks for `basedpython` by a lower bound and the backend prefers the
 /// one the frontend resolved. so a build has to read a message written by a

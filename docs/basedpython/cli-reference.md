@@ -58,7 +58,9 @@ to add a root permanently, set `environment.root` in the
 ## lowering options
 
 `by run`, `by repl`, `by build`, `by compile` and `by transpile` take these options.
-they change the emitted python, and never what the checker reports:
+they change the emitted python, and never what the checker reports. `by build` and `by compile`
+take the default of `--soundness` from
+[`build.soundness`](features/soundness.md#in-a-build):
 
 | option                      | what it does                                                                                                    |
 | --------------------------- | --------------------------------------------------------------------------------------------------------------- |

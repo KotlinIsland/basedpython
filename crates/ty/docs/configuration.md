@@ -1713,6 +1713,40 @@ project root. `exclude` takes precedence over `include`.
 
 ---
 
+### `soundness`
+
+The runtime soundness checks the built python holds.
+
+The value is `"default"`, `"all"`, which adds the `parameters` checks, `"none"`, or a
+list of the positions to check: `"generic-calls"`, `"projections"`, `"iterations"`,
+`"assignments"`, `"returns"`, `"arguments"` and `"parameters"`.
+
+This applies to wheels, editable installs, `by build` and `by compile`. `--soundness` on
+the command line takes precedence. `by run` doesn't read it, so a project that ships
+without the checks still runs with them there.
+
+**Default value**: `"default"`
+
+**Type**: `"default" | "all" | "none" | list[str]`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.build]
+    soundness = "none"
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [build]
+    soundness = "none"
+    ```
+
+---
+
 ### `sources`
 
 Whether the build output carries the `.by` sources alongside the python

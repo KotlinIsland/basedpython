@@ -100,7 +100,11 @@ pub(crate) fn cmd_collect_tests(
         head,
     } = match stage_in_place(
         None,
-        &LoweringArgs::default(),
+        // only the runner is wanted here, and nothing collected is checked as it runs
+        &LoweringArgs {
+            soundness: Some("none".to_owned()),
+            ..LoweringArgs::default()
+        },
         python,
         false,
         RunTarget::Module(Some(COLLECT_MODULE)),
