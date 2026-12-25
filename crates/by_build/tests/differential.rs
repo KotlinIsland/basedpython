@@ -29791,6 +29791,567 @@ def failed_size(o: Failed) -> int:
     );
 }
 
+/// classes whose fields python keeps in a dict their base brings with it: exceptions, and the
+/// other builtins whose instances have one
+const FIELDS_OVER_A_BASE_WITH_A_DICT: &str = "\
+from collections import OrderedDict
+from types import ModuleType, SimpleNamespace
+
+
+class Failed(Exception):
+    def __init__(self, code: int):
+        super().__init__(code)
+        self.code = code
+
+    def bump(self) -> int:
+        self.code = self.code + 1
+        return self.code
+
+    def drop(self) -> None:
+        del self.code
+
+
+class Deeper(Failed):
+    def __init__(self, code: int, why: str = 'why', ratio: float = 0.5):
+        super().__init__(code)
+        self.why = why
+        self.ratio = ratio
+
+    def told(self) -> str:
+        return self.why + str(self.code) + str(self.ratio)
+
+
+class Quiet(Deeper):
+    def loud(self) -> str:
+        return self.told() + '!'
+
+
+class Value(ValueError):
+    def __init__(self, held: object):
+        super().__init__(held)
+        self.held = held
+
+
+class Os(OSError):
+    def __init__(self, number: int, text: str):
+        super().__init__(number, text)
+        self.held = text
+
+
+class Import(ImportError):
+    def __init__(self, text: str):
+        super().__init__(text, name='n', path='p')
+        self.held = text
+
+
+class Attribute(AttributeError):
+    def __init__(self, text: str):
+        super().__init__(text)
+        self.held = text
+
+
+class Key(KeyError):
+    def __init__(self, key: object):
+        super().__init__(key)
+        self.held = key
+
+
+class Stop(StopIteration):
+    def __init__(self, held: object):
+        super().__init__(held)
+        self.held = held
+
+
+class Exit(SystemExit):
+    def __init__(self, status: int):
+        super().__init__(status)
+        self.held = status
+
+
+class Group(ExceptionGroup):
+    def __init__(self, text: str, members: list):
+        self.held = text
+
+
+class Decode(UnicodeDecodeError):
+    def __init__(self, codec: str, data: bytes, at: int, to: int, why: str):
+        super().__init__(codec, data, at, to, why)
+        self.held = at
+
+
+class Late(Exception):
+    def __init__(self, on: bool = False):
+        super().__init__(on)
+        if on:
+            self.held = 5
+
+    def read(self) -> int:
+        return self.held
+
+
+class Defaulted(Exception):
+    level = 3
+
+    def __init__(self, on: bool = False):
+        super().__init__(on)
+        if on:
+            self.level = 4
+
+    def read(self) -> int:
+        return self.level
+
+
+class Slotted(Exception):
+    __slots__ = ('held',)
+
+    def __init__(self, held: int):
+        super().__init__(held)
+        self.held = held
+
+
+class OverSlotted(Slotted):
+    def __init__(self, held: int, more: int = 2):
+        super().__init__(held)
+        self.more = more
+
+
+class Tight(Exception):
+    __slots__ = ('code',)
+
+    def __init__(self, code: int):
+        super().__init__(code)
+        self.code = code
+        self.held = 0
+
+    def put(self, held: int) -> int:
+        self.held = held
+        return self.held
+
+
+class OverTight(Tight):
+    def __init__(self, code: int):
+        super().__init__(code)
+        self.more = 1
+
+
+class Reduces(Exception):
+    def __init__(self, held: int):
+        super().__init__(held)
+        self.held = held
+
+    def __reduce__(self):
+        return (Reduces, (self.held + 10,))
+
+
+class GetState(Exception):
+    def __init__(self, held: int):
+        super().__init__(held)
+        self.held = held
+
+    def __getstate__(self):
+        return {'held': self.held + 100}
+
+
+class SetState(Exception):
+    def __init__(self, held: int):
+        super().__init__(held)
+        self.held = held
+
+    def __setstate__(self, state):
+        self.held = state['held'] * 2
+
+
+class Accessed(Exception):
+    def __init__(self, held: int):
+        super().__init__(held)
+        self._held = held
+
+    @property
+    def held(self) -> int:
+        return self._held
+
+    @held.setter
+    def held(self, value: int) -> None:
+        self._held = value
+
+
+class Names(SimpleNamespace):
+    def __init__(self, held: int = 1):
+        super().__init__(given=1)
+        self.held = held
+
+
+class Recent(OrderedDict):
+    def __init__(self, held: int = 3):
+        super().__init__()
+        self.held = held
+
+
+class Wrapped(staticmethod):
+    def __init__(self, f):
+        super().__init__(f)
+        self.held = 7
+
+
+class Made(ModuleType):
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.held = 7
+
+
+def twice(e: Failed) -> int:
+    return e.code + e.code
+
+
+def write(e: Failed, code: int) -> None:
+    e.code = code
+
+
+def caught(code: int) -> tuple[int, int]:
+    try:
+        raise Failed(code)
+    except Failed as e:
+        return e.code, e.bump()
+";
+
+/// one of each class of [`FIELDS_OVER_A_BASE_WITH_A_DICT`] that pickles
+const FIELDS_OVER_A_BASE_WITH_A_DICT_MADE: [&str; 23] = [
+    "m.Failed(3)",
+    "m.Deeper(3)",
+    "m.Quiet(3, 'q')",
+    "m.Value([1])",
+    "m.Os(2, 'no')",
+    "m.Import('i')",
+    "m.Attribute('a')",
+    "m.Key('k')",
+    "m.Stop(4)",
+    "m.Exit(5)",
+    "m.Group('g', [ValueError(1)])",
+    "m.Decode('utf-8', b'ab', 0, 1, 'why')",
+    "m.Late()",
+    "m.Late(True)",
+    "m.Defaulted()",
+    "m.Defaulted(True)",
+    "m.OverSlotted(6)",
+    "m.Tight(5)",
+    "m.OverTight(5)",
+    "m.Reduces(1)",
+    "m.GetState(1)",
+    "m.SetState(1)",
+    "m.Recent()",
+];
+
+/// the methods that say those classes were built, one to a class where it wrote one
+const FIELDS_OVER_A_BASE_WITH_A_DICT_COMPILED: [&str; 8] = [
+    "Failed.bump",
+    "Deeper.told",
+    "Quiet.loud",
+    "Late.read",
+    "Defaulted.read",
+    "Tight.put",
+    "Reduces.__reduce__",
+    "GetState.__getstate__",
+];
+
+/// below 3.12 there is nowhere past a builtin's instance to keep a field, so a module holding
+/// such a class runs from its interpreted definitions
+fn assert_fields_over_a_base_with_a_dict_compiled(dir: &Path, module: &str) {
+    if environment().is_some_and(|(_, toolchain)| supports(&toolchain, (3, 12))) {
+        assert_compiled_methods(dir, module, &FIELDS_OVER_A_BASE_WITH_A_DICT_COMPILED);
+    }
+}
+
+/// python keeps the fields of such a class in the dict its base brought, where the base's own
+/// code reads them: `BaseException.__reduce__` hands it over as the state. so a field changed
+/// after the instance was made is in every copy of it
+#[test]
+fn a_field_over_a_base_with_a_dict_is_in_every_copy() {
+    let calls: Vec<String> = FIELDS_OVER_A_BASE_WITH_A_DICT_MADE
+        .iter()
+        .map(|made| {
+            after(&format!(
+                "\
+import copy, pickle, re
+def told(o):
+    names = 'code', 'why', 'ratio', 'held', 'more', 'level', 'extra', 'errno', 'name', 'object'
+    return type(o).__name__, vars(o), getattr(o, 'args', None), [getattr(o, n, None) for n in names]
+def told_state(o):
+    reduced = str((o.__reduce__(), o.__reduce_ex__(2)))
+    return o.__getstate__(), re.sub(' at 0x[0-9a-f]+', '', reduced)
+o = {made}
+answer = [told(o), told_state(o)]
+for name, value in list(vars(o).items()):
+    setattr(o, name, {{int: 40, str: 'new', float: 2.25, list: [2]}}[type(value)])
+if hasattr(o, 'held') and 'held' not in vars(o):
+    o.held = 41
+o.extra = 'e'
+if isinstance(o, BaseException):
+    o.add_note('noted')
+answer += [told(o), told_state(o), told(copy.copy(o)), told(copy.deepcopy(o))]
+answer += [told(pickle.loads(pickle.dumps(o, protocol))) for protocol in range(6)]
+"
+            ))
+        })
+        .collect();
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    if let Some(compiled) =
+        agree_python_built("broughtcopies", FIELDS_OVER_A_BASE_WITH_A_DICT, &calls)
+    {
+        assert_fields_over_a_base_with_a_dict_compiled(&compiled, "by_diff_broughtcopies");
+    }
+}
+
+/// the instance's `__dict__` is the dict itself: a write through it is a write of the field,
+/// one assigned is the one read back, and one held outlives the instance
+#[test]
+fn a_field_over_a_base_with_a_dict_is_read_and_written_through_it() {
+    let mut calls = Vec::new();
+    for made in FIELDS_OVER_A_BASE_WITH_A_DICT_MADE {
+        calls.push(after(&format!(
+            "\
+import gc, weakref
+o = {made}
+d = o.__dict__
+answer = [type(d) is dict, d is vars(o), list(d)]
+for name in list(d):
+    d[name] = d[name]
+    del d[name]
+    answer.append((name, getattr(o, name, None)))
+    try:
+        delattr(o, name)
+    except AttributeError as error:
+        answer.append(str(error))
+    setattr(o, name, 9)
+    answer.append((d[name], getattr(o, name)))
+own = {{'code': 6, 'q': 1}}
+o.__dict__ = own
+own['r'] = 2
+answer += [o.__dict__ is own, o.code, o.q, o.r]
+try:
+    r = weakref.ref(o)
+except TypeError as error:
+    answer.append(str(error))
+    r = lambda: None
+o.me = o
+del o
+gc.collect()
+answer += [r() is None, sorted(own)]
+"
+        )));
+        calls.push(after(&format!(
+            "\
+import copy, gc, sys
+held = object()
+def go(times):
+    for _ in range(times):
+        o = {made}
+        o.stray = held
+        o.loop = [held, o]
+        if type(o) is m.Value:
+            o.held = o.loop
+        c = copy.copy(o)
+        o.__dict__ = {{'held': [o, held]}}
+        if isinstance(o, BaseException):
+            try:
+                raise o
+            except BaseException as e:
+                e.with_traceback(None)
+    o = c = None
+    gc.collect()
+    return sys.getrefcount(held), sys.getrefcount(type({made}))
+before = go(5)
+after = go(200)
+answer = [a - b for a, b in zip(after, before)]
+"
+        )));
+    }
+    calls.extend(
+        [
+            "e = m.Failed(1)
+d = vars(e)
+answer = [e.bump(), dict(d), m.twice(e)]
+m.write(e, 50)
+answer += [dict(d), m.twice(e)]
+d['code'] = 60
+answer += [m.twice(e), e.bump(), dict(d)]
+e.drop()
+answer.append(dict(d))
+for f in lambda: m.twice(e), e.bump, e.drop:
+    try:
+        f()
+    except AttributeError as error:
+        answer.append(str(error))
+m.write(e, 3)
+answer += [m.twice(e), m.caught(8)]
+",
+            "answer = m.Deeper(1).told(), m.Quiet(2, 'q', 1.5).loud(), m.Late(True).read()
+for f in lambda: m.Late().read(), lambda: m.twice(m.Failed.__new__(m.Failed)), lambda: m.Failed.code:
+    try:
+        f()
+    except AttributeError as error:
+        answer += (str(error),)
+",
+            // a class-level value is the class's own attribute, and the instance's stands
+            // ahead of it until it is deleted
+            "e = m.Defaulted(True)
+answer = [e.read(), m.Defaulted().read(), m.Defaulted.level, 'level' in vars(m.Defaulted)]
+del e.level
+m.Defaulted.level = 9
+answer += [e.read(), m.Defaulted().read(), m.Defaulted(True).read()]
+",
+            "o = m.Slotted(6)
+answer = [vars(o), o.held, o.__getstate__(), o.__reduce__()]
+o.held = 7
+o.extra = 1
+answer += [vars(o), o.held, vars(m.OverSlotted(1))]
+o = m.Tight(5)
+answer += [o.put(8), vars(o), o.code]
+",
+            "o = m.Accessed(1)
+o.held = 5
+answer = [o.held, vars(o)]
+vars(o)['_held'] = 6
+answer.append(o.held)
+",
+            "e = m.Failed(4)
+try:
+    try:
+        raise e from KeyError('cause')
+    finally:
+        e.code = 5
+except m.Failed as f:
+    answer = [f is e, repr(f.__cause__), f.__traceback__ is not None, vars(f)]
+    answer.append(f.with_traceback(None) is e and f.__traceback__)
+",
+            // a class python derives keeps its own names beside the fields, may put a value of
+            // the class under a field's name, and changes into the compiled class
+            "class Sub(m.Failed):
+    def __init__(self, code):
+        super().__init__(code)
+        self.more = 8
+class Tight(m.Failed):
+    __slots__ = 'own',
+class Under(m.Failed):
+    code = 77
+answer = []
+for c in Sub, Tight, Under:
+    o = c(4)
+    answer += [vars(o), m.twice(o), o.bump()]
+    del o.code
+    answer += [vars(o), getattr(o, 'code', None)]
+    o.code = 5
+    o.__class__ = m.Failed if c is not Tight else Tight
+    answer += [m.twice(o), vars(o)]
+",
+        ]
+        .map(after),
+    );
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    if let Some(compiled) =
+        agree_python_built("broughtviews", FIELDS_OVER_A_BASE_WITH_A_DICT, &calls)
+    {
+        assert_fields_over_a_base_with_a_dict_compiled(&compiled, "by_diff_broughtviews");
+    }
+}
+
+/// a base that is no exception reads the dict it brought as well: a namespace prints and
+/// compares it, and a module is looked up in it
+#[test]
+fn a_base_reads_the_fields_over_it_out_of_the_dict_it_brought() {
+    let calls = [
+        "o = m.Names(2)
+answer = [repr(o), o == m.Names(2), o == m.Names(3), vars(o)]
+o.held = 4
+answer += [repr(o), str(o.__reduce__())]
+",
+        "import copy, pickle
+o = m.Names(2)
+o.held = 4
+answer = [vars(c) for c in (copy.copy(o), copy.deepcopy(o), pickle.loads(pickle.dumps(o)))]
+",
+        "o = m.Wrapped(len)
+answer = [vars(o)['held'], o.held, o([1])]
+o.held = 8
+answer.append(vars(o)['held'])
+",
+        "o = m.Made('made')
+answer = [o.held, vars(o)['held'], sorted(vars(o))]
+vars(o)['held'] = 8
+answer.append(o.held)
+",
+    ]
+    .map(after);
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    if let Some(compiled) =
+        agree_python_built("broughtbases", FIELDS_OVER_A_BASE_WITH_A_DICT, &calls)
+    {
+        assert_fields_over_a_base_with_a_dict_compiled(&compiled, "by_diff_broughtbases");
+    }
+}
+
+/// the storage of an accessor block is a field like any other, so over a base that brings a dict
+/// it lives there
+#[test]
+fn an_accessor_block_keeps_its_storage_in_the_dict_its_base_brought() {
+    agree(
+        "broughtaccessor",
+        "\
+from types import SimpleNamespace
+
+class Cell(Exception):
+    var v: int
+        get() = field
+        set(given):
+            field = given
+
+    def __init__(self):
+        self.v = 4
+
+class Names(SimpleNamespace):
+    var v: str
+        get() = field
+        set(given):
+            field = given
+
+    def __init__(self):
+        self.v = \"n\"
+",
+        &[
+            "[(vars(o), o.v, [setattr(o, 'v', w), o.v], vars(o)) for o, w in ((m.Cell(), 9), (m.Names(), 'w'))]",
+            "vars(__import__('copy').copy([o := m.Cell(), setattr(o, 'v', 6)][0]))",
+        ],
+    );
+}
+
+/// the constructor written for an initial value over a base passes on whatever it is given, which
+/// is not compiled, and the interpreted class puts the value in the dict the base brought
+#[test]
+fn an_initial_value_over_a_base_that_brings_a_dict_is_left_interpreted() {
+    agree_leaving(
+        "broughtinit",
+        "\
+from types import SimpleNamespace
+
+class Cell(Exception):
+    var v: int = 4
+        get() = field
+        set(given):
+            field = given
+
+class Names(SimpleNamespace):
+    var v: str = \"n\"
+        get() = field
+        set(given):
+            field = given
+",
+        &[
+            "[(vars(o), o.v, [setattr(o, 'v', w), o.v], vars(o)) for o, w in ((m.Cell(), 9), (m.Names(), 'w'))]",
+            "vars(__import__('copy').copy([o := m.Cell(), setattr(o, 'v', 6)][0]))",
+        ],
+        &["Cell", "Names"],
+    );
+}
+
 /// `__getstate__` written on a base is the one python calls for an instance of every class over
 /// it, whatever those classes add. the one a compiled class publishes over its own layout stands
 /// in for `object`'s alone

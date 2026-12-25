@@ -361,14 +361,17 @@ pub fn emit_module(module: &ModuleIr) -> String {
     }
     let licensed: BTreeSet<String> = accessor_licences(module)
         .into_iter()
-        .chain(field_licences(module))
-        .map(|(class, _)| class)
+        .map(|(class, _)| class_licence(module, &class))
+        .chain(
+            field_licences(module)
+                .into_iter()
+                .map(|(class, _)| fields_licence(module, &class)),
+        )
         .collect();
-    for class in licensed {
+    for licence in licensed {
         let _ = writeln!(
             out,
-            "static ByAccessorLicence {} = BY_ACCESSOR_LICENCE_INIT;",
-            class_licence(module, &class)
+            "static ByAccessorLicence {licence} = BY_ACCESSOR_LICENCE_INIT;"
         );
     }
     for (class, field) in field_licences(module) {
@@ -1724,6 +1727,23 @@ fn emit_class_type(module: &ModuleIr, class: &ClassIr) -> String {
             "      if ({}) return -1;",
             error_check(&field.ty, "by_v")
         );
+        // a base bringing the dict the field lives in leaves the layout unwritten
+        let brought =
+            external_storage(module, class) && !held_in_a_slot(module, class, &field.name);
+        if brought {
+            let release = dec_ref(&field.ty, "by_v")
+                .map_or_else(String::new, |release| format!("          {release}\n"));
+            let _ = writeln!(
+                out,
+                "      if (By_BaseBringsDict(Py_TYPE(selfobj))) {{\n\
+                 \x20         PyObject *by_o = {};\n\
+                 {release}\
+                 \x20         if (By_InitBroughtField(selfobj, {}, by_o) < 0) return -1;\n\
+                 \x20     }} else {{",
+                box_borrowed(&field.ty, "by_v"),
+                c_string(&field.name),
+            );
+        }
         let storage = storage_name(module, class, &field.name);
         let (take, release) = old_value(module, field, &storage);
         if !take.is_empty() {
@@ -1747,6 +1767,9 @@ fn emit_class_type(module: &ModuleIr, class: &ClassIr) -> String {
         ));
         if !release.is_empty() {
             let _ = writeln!(out, "      {release}");
+        }
+        if brought {
+            out.push_str("      }\n");
         }
         out.push_str("    }\n");
     }
@@ -3724,13 +3747,18 @@ fn built_over_an_outside_base(module: &ModuleIr, class: &ClassIr) -> bool {
         && !stands_on_an_emitted_base(module, class)
 }
 
+/// whether this class appends fields that belong in a dict its base brings, where it brings
+/// one — see `By_BaseBringsDict`. `__slots__` takes no dict away that a base gave
+fn may_keep_fields_in_a_brought_dict(module: &ModuleIr, class: &ClassIr) -> bool {
+    built_over_an_outside_base(module, class)
+        && external_storage(module, class)
+        && dict_fields(module, class).next().is_some()
+}
+
 /// whether this class has a view over its appended fields to answer `__dict__` with, which
 /// module init publishes only where this module is what gave an instance its dict
 fn offers_a_dict_view(module: &ModuleIr, class: &ClassIr) -> bool {
-    built_over_an_outside_base(module, class)
-        && external_storage(module, class)
-        && !slots_declared_throughout(module, class)
-        && dict_fields(module, class).next().is_some()
+    may_keep_fields_in_a_brought_dict(module, class) && !slots_declared_throughout(module, class)
 }
 
 /// whether this class has a `__getstate__` to go with [`offers_a_dict_view`]: not where the
@@ -3798,6 +3826,21 @@ fn emit_instance_room(module: &ModuleIr, class: &ClassIr) -> String {
     } else {
         "NULL".to_string()
     };
+    let fields = if may_keep_fields_in_a_brought_dict(module, class) {
+        let mut published = String::new();
+        for field in
+            dict_fields(module, class).filter(|field| publishes_field(module, class, field))
+        {
+            let _ = write!(published, "{}, ", c_string(&field.name));
+        }
+        let _ = writeln!(
+            out,
+            "static const char *const {type_name}_dictheld[] = {{{published}NULL}};"
+        );
+        format!("{type_name}_dictheld")
+    } else {
+        "NULL".to_string()
+    };
     let getstate = if offers_a_state_method(module, class) {
         let _ = writeln!(
             out,
@@ -3810,7 +3853,7 @@ fn emit_instance_room(module: &ModuleIr, class: &ClassIr) -> String {
     };
     let _ = writeln!(
         out,
-        "static const By_InstanceRoom {type_name}_room = {{{asks}, {alloc}, {dict}, {getstate}}};"
+        "static const By_InstanceRoom {type_name}_room = {{{asks}, {alloc}, {dict}, {getstate}, {fields}}};"
     );
     out
 }
@@ -4926,6 +4969,22 @@ fn class_licence(module: &ModuleIr, class: &str) -> String {
         mangle(module.name.dotted()),
         mangle(class)
     )
+}
+
+/// the licence every field of `class` is reached under
+///
+/// the class's one licence, but for a class standing on a base from outside the module: where
+/// that base brings the dict the fields live in, no field is ever licensed, and that would
+/// refuse the class's properties along with them — see `By_BaseBringsDict`
+fn fields_licence(module: &ModuleIr, class: &str) -> String {
+    if class_named(module, class).is_some_and(|owner| inherits_layout(module, owner)) {
+        return format!(
+            "by_fields_stand_{}_{}",
+            mangle(module.name.dotted()),
+            mangle(class)
+        );
+    }
+    class_licence(module, class)
 }
 
 /// every `(class, field)` pair some read or write in this module tests
@@ -8816,7 +8875,7 @@ fn emit_op(module: &ModuleIr, function: &Function, op: &Op, error_target: ErrorE
                 local(*dest),
                 value_expr(src),
                 owner.type_name(module.name.dotted()),
-                class_licence(module, class),
+                fields_licence(module, class),
                 field_unheld(module, owner, field, src, &local(*dest)),
             )
         }
@@ -13304,6 +13363,20 @@ fn emit_module_init(module: &ModuleIr) -> String {
                 ),
             ));
         }
+        // and a class whose fields live in the dict its base brings, whose layout python
+        // would take for state it cannot see
+        for (slot, class) in twins.iter().enumerate() {
+            if may_keep_fields_in_a_brought_dict(module, class) {
+                adopt_init.push_str(&carry(
+                    slot,
+                    class,
+                    format!(
+                        "if (By_PublishBroughtState({}_OBJ) < 0) return -1;",
+                        class.type_name(module.name.dotted())
+                    ),
+                ));
+            }
+        }
         // and now that every type holds everything its body gave it, the methods those
         // values captured. this waits for the adoption because a table a factory installed
         // after the `class` statement is one of the values it has to reach
@@ -13704,9 +13777,16 @@ fn emit_module_init(module: &ModuleIr) -> String {
             } else {
                 "NULL".to_string()
             };
+            // the value stays a plain class attribute where the field is one of the instance's
+            // own dict, which is all python has
+            let unless_brought = if external_storage(module, class) {
+                format!("!By_BaseBringsDict((PyTypeObject *){type_name}_OBJ) && ")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 installed,
-                "    if (By_HoldFieldDefault((PyTypeObject *){type_name}_OBJ, {}, &{cell}, {type_name}_get_{}, {setter}, {type_name}_has_{}) < 0) return -1;",
+                "    if ({unless_brought}By_HoldFieldDefault((PyTypeObject *){type_name}_OBJ, {}, &{cell}, {type_name}_get_{}, {setter}, {type_name}_has_{}) < 0) return -1;",
                 c_string(&field.name),
                 mangle(&field.name),
                 mangle(&field.name)
@@ -13945,7 +14025,7 @@ fn emit_module_init(module: &ModuleIr) -> String {
     // put into the type's dict by `class_init`, so nothing can be asked about it before
     // that has run. every member a class licenses is armed into one scratch licence and
     // joined into the class's — see [`class_licence`]
-    let mut arm_members: BTreeMap<&str, String> = BTreeMap::new();
+    let mut arm_members: BTreeMap<String, String> = BTreeMap::new();
     for (class, name) in accessor_licences(module) {
         let arm = class_named(module, &class).and_then(|owner| {
             let property = owner
@@ -13967,11 +14047,13 @@ fn emit_module_init(module: &ModuleIr) -> String {
                 c_string(&name),
             ))
         });
-        let Some(owner) = class_named(module, &class) else {
+        if class_named(module, &class).is_none() {
             continue;
-        };
+        }
         let _ = writeln!(
-            arm_members.entry(owner.name.as_str()).or_default(),
+            arm_members
+                .entry(class_licence(module, &class))
+                .or_default(),
             "{}      By_JoinLicence(&by_version, &by_first, {});",
             arm.as_deref().unwrap_or(""),
             if arm.is_some() {
@@ -13997,7 +14079,9 @@ fn emit_module_init(module: &ModuleIr) -> String {
             )
         });
         let _ = writeln!(
-            arm_members.entry(owner.name.as_str()).or_default(),
+            arm_members
+                .entry(fields_licence(module, &class))
+                .or_default(),
             "{}      By_JoinLicence(&by_version, &by_first, {});",
             arm.as_deref().unwrap_or(""),
             if arm.is_some() {
@@ -14008,15 +14092,14 @@ fn emit_module_init(module: &ModuleIr) -> String {
         );
     }
     let mut arm_accessors = String::new();
-    for (class, members) in &arm_members {
+    for (licence, members) in &arm_members {
         let _ = writeln!(
             arm_accessors,
             "    {{ ByAccessorLicence by_member = BY_ACCESSOR_LICENCE_INIT;\n      \
              unsigned int by_version = 0u;\n      \
              int by_first = 1;\n\
              {members}      \
-             {}.version = by_version; }}",
-            class_licence(module, class)
+             {licence}.version = by_version; }}"
         );
     }
     let arm_fields = String::new();

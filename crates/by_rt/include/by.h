@@ -4130,6 +4130,9 @@ typedef struct {
      * goes with it, or NULL for a class appending none python would keep in the dict */
     PyGetSetDef *dict;
     PyMethodDef *getstate;
+    /* the fields python would keep in a dict the base brings which the class's own type
+     * publishes, up to a NULL, or NULL for a class with none */
+    const char *const *fields;
 } By_InstanceRoom;
 
 #define BY_ADDS_DICT 1
@@ -4406,6 +4409,36 @@ static inline void By_ClearRoomWeakrefs(PyObject *self, PyTypeObject *declared) 
     }
 }
 
+/* whether an instance of `type`, a class over a base from outside the module, keeps its
+ * attributes in a dict the base brings, rather than in one this module added
+ *
+ * the base's own C code reads and replaces that dict where it lies: `BaseException.__reduce__`
+ * hands it over as the state, and `SimpleNamespace` compares and prints it. so the fields of
+ * such a class are kept there and nowhere else, as python keeps them. the type publishes no
+ * descriptor for them, no licence for one is ever armed (see `By_ArmField`), and every access
+ * in compiled code takes the attribute protocol, which leaves the layout unwritten. a field
+ * the class names in `__slots__` is no part of that dict, and stays in the layout */
+static inline int By_BaseBringsDict(PyTypeObject *type) {
+#if PY_VERSION_HEX >= 0x030C0000
+    return type->tp_dictoffset != 0 && !(type->tp_flags & Py_TPFLAGS_MANAGED_DICT);
+#else
+    /* never asked: no class appends storage below 3.12 */
+    (void)type;
+    return 0;
+#endif
+}
+
+/* take the descriptors of `fields` out of a type whose base brings the dict they live in */
+static int By_UnpublishFields(PyTypeObject *type, const char *const *fields) {
+    for (; *fields != NULL; fields++) {
+        PyObject *held = PyDict_GetItemString(type->tp_dict, *fields);
+        if (held == NULL || !Py_IS_TYPE(held, &PyGetSetDescr_Type)) continue;
+        if (PyDict_DelItemString(type->tp_dict, *fields) < 0) return -1;
+    }
+    PyType_Modified(type);
+    return 0;
+}
+
 /* publish a getset on `type`, which may already refuse an assignment */
 static int By_PublishGetSet(PyTypeObject *type, PyGetSetDef *def) {
     PyObject *descriptor;
@@ -4479,10 +4512,15 @@ static int By_StateIsRefused(PyTypeObject *type) {
  * python's own two where the class added what they read. a class keeping fields answers with
  * a view over those as well wherever this module gave the instance its dict: that is what a
  * managed dict under a class appending storage says, since the base such a chain stands on is
- * a static type, and only a heap type has a managed one */
+ * a static type, and only a heap type has a managed one. where the base brings the dict, the
+ * fields are in it and the base's own answers are python's (see `By_BaseBringsDict`) */
 static int By_PublishRoom(PyTypeObject *type, const By_InstanceRoom *room, int added) {
     PyGetSetDef *dict = (added & BY_ADDS_DICT) ? by_class_statement.dict : NULL;
     PyMethodDef *getstate = NULL;
+    if (room->fields != NULL && By_BaseBringsDict(type)
+        && By_UnpublishFields(type, room->fields) < 0) {
+        return -1;
+    }
 #if PY_VERSION_HEX >= 0x030C0000
     if (room->dict != NULL && (type->tp_flags & Py_TPFLAGS_MANAGED_DICT)) {
         dict = room->dict;
@@ -12840,6 +12878,27 @@ static inline int By_PublishSlottedState(PyObject *type) {
     Py_DECREF(method);
     PyType_Modified(owner);
     return 0;
+}
+
+/* `By_PublishSlottedState` for a class over a base from outside the module that brings the dict
+ * its fields live in: the layout the class appends is unwritten there, and python takes it for
+ * C state it cannot see. what the base itself keeps can be such state, and is refused still */
+static inline int By_PublishBroughtState(PyObject *type) {
+    int refused;
+    if (type == NULL || !By_BaseBringsDict((PyTypeObject *)type)) return 0;
+    refused = By_StateIsRefused((PyTypeObject *)type);
+    if (refused != 0) return refused < 0 ? -1 : 0;
+    return By_PublishSlottedState(type);
+}
+
+/* write a field a generated `__init__` was handed into the dict the base brings: through the
+ * attribute, as the `__init__` python runs does. takes the reference */
+static inline int By_InitBroughtField(PyObject *self, const char *name, PyObject *value) {
+    PyObject *key = value == NULL ? NULL : PyUnicode_InternFromString(name);
+    int failed = key == NULL || PyObject_SetAttr(self, key, value) < 0;
+    Py_XDECREF(key);
+    Py_XDECREF(value);
+    return failed ? -1 : 0;
 }
 
 /* `object.__getstate__`, over the whole of an instance's state

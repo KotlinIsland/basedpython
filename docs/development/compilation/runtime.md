@@ -107,8 +107,13 @@ weakref.ref(Pair())  # TypeError: cannot create weak reference to 'Pair' object
 
 what the base has is only known once the module runs, so module init reads it off the base and
 asks for the rest as it builds the type, on every python version. an attribute the class assigns in its own `__init__`
-is a field, and `vars()`, `copy` and `pickle` name it beside the rest. over a base with a dict
-of its own `vars()` answers with that dict, which does not hold the fields:
+is a field, and `vars()`, `copy` and `pickle` name it beside the rest.
+
+over a base with a dict of its own the fields are kept in that dict and nowhere else, as python
+keeps them. every exception is such a base, and so are `OrderedDict`, `SimpleNamespace`,
+`ModuleType`, `staticmethod` and `classmethod`. the base's own code reads that dict where it lies:
+`BaseException.__reduce__` hands it to `copy` and `pickle`, and `SimpleNamespace` prints and
+compares it, so a field held anywhere else would be missing from both:
 
 ```python
 class Failed(Exception):
@@ -117,8 +122,18 @@ class Failed(Exception):
         self.code = code
 
 
-vars(Failed(3))  # python: {'code': 3}; compiled: {}
+e = Failed(3)
+vars(e)  # both: {'code': 3}
+e.code = 4
+copy.copy(e).code  # both: 4
 ```
+
+what such a class costs is the speed of a field. each read and write in compiled code goes
+through the attribute, as python's does, where a field of another class is at a fixed offset.
+the class has no descriptor for the field either, so nothing checks a value another module
+writes there: `e.code = "text"` is taken, as python takes it, and compiled code reading
+`e.code` as an `int` afterwards raises `TypeError`. a name the class declares in `__slots__`
+is held in a slot of the layout, as python holds it.
 
 the dict of a class that owns its layout is a **managed** one, which python keeps in the pre-header — so the
 struct, its base's prefix and every offset a compiled function reads are
