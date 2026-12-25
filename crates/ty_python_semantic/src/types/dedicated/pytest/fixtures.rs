@@ -47,7 +47,7 @@ use std::cmp::Ordering;
 
 use itertools::Either;
 use ruff_db::files::FileRange;
-use ruff_db::parsed::parsed_module;
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast::helpers::TypeModifier;
 use ruff_python_ast::visitor::{self, Visitor, walk_expr};
 use ruff_python_ast::{self as ast, PythonVersion, name::Name};
@@ -885,6 +885,7 @@ impl UnreadFixtures {
 }
 
 /// What a binding that is not a recognized fixture declaration may expose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 enum UnreadBinding {
     NotAFixture,
     /// A fixture named by the binding.
@@ -898,15 +899,22 @@ enum UnreadBinding {
 /// fixture of any name, since pytest names a fixture by the `name` its decorator gives before the
 /// attribute that holds it. a value typed `Any` is one such, while a name an import that fails
 /// binds is none (see [`ImportSource::Unresolved`]), and neither is a binding of pytest's own
-/// modules (see [`is_pytest_own_module`])
+/// modules (see [`is_pytest_own_module`]), nor an alias of names that hold none, however they are
+/// declared (see [`alias_holds`])
+///
+/// the binding's type is what the checker sees reach it, so an alias of a binding the checker does
+/// not reach may expose what that binding may, whatever its type
 fn unread_binding<'db>(db: &'db dyn Db, definition: Definition<'db>) -> UnreadBinding {
     if is_pytest_own_module(db, definition.program_file(db)) {
         return UnreadBinding::NotAFixture;
     }
     match unread_binding_by_kind(db, definition) {
         UnreadBinding::NotAFixture => UnreadBinding::NotAFixture,
-        _ if !may_hold_fixture_object(db, definition) => UnreadBinding::NotAFixture,
-        _ => UnreadBinding::AnyName,
+        _ if may_hold_fixture_object(db, definition) => UnreadBinding::AnyName,
+        _ => match alias_holds(db, definition) {
+            Some(AliasHolds::Unseen(binding)) => binding,
+            _ => UnreadBinding::NotAFixture,
+        },
     }
 }
 
@@ -983,13 +991,16 @@ fn unread_binding_by_kind<'db>(db: &'db dyn Db, definition: Definition<'db>) -> 
             let value = assignment.value(&module);
             if reads_failed_import(db, definition.program_file(db), value) {
                 UnreadBinding::NotAFixture
+            } else if let Some(unpack) = assignment.unpack() {
+                let target = assignment.target(&module).range();
+                unread_unpacked_value(unpack.target(db, &module), value, target)
             } else {
-                unread_value(value)
+                unread_assigned_value(db, definition, value)
             }
         }
         DefinitionKind::AnnotatedAssignment(assignment) => match assignment.value(&module) {
             Some(value) if !reads_failed_import(db, definition.program_file(db), value) => {
-                unread_value(value)
+                unread_assigned_value(db, definition, value)
             }
             _ => UnreadBinding::NotAFixture,
         },
@@ -1037,12 +1048,29 @@ fn imported_binding<'db>(
         scope,
         use_def_map(db, scope).end_of_scope_symbol_bindings(symbol),
     );
+    // the checker leaves these out of what it imports, though pytest may find them
+    for (name, unreached) in runtime_only_definitions(db, scope) {
+        if *name != imported_name {
+            continue;
+        }
+        let binding = match unreached.kind(db) {
+            DefinitionKind::ImportFrom(_) | DefinitionKind::StarImport(_) => {
+                imported_binding(db, *unreached, visited)
+            }
+            _ => runtime_only_binding(db, name, *unreached).1,
+        };
+        if !matches!(binding, UnreadBinding::NotAFixture) {
+            return UnreadBinding::OwnName;
+        }
+    }
     let mut binding = UnreadBinding::NotAFixture;
     for source in resolution.definitions().iter().copied() {
         if is_type_checking_only(db, source) {
             continue;
         }
-        if !exposures_contributed_by_definition(db, source, &imported_name).is_empty() {
+        if binds_from_nested_scopes(db, source)
+            || !exposures_contributed_by_definition(db, source, &imported_name).is_empty()
+        {
             return UnreadBinding::OwnName;
         }
         if !matches!(
@@ -1213,22 +1241,293 @@ fn reads_failed_import<'db>(
             _ => return false,
         };
     };
-    let Some(scope) = semantic_index(db, file).try_expression_scope_id(&ast::ExprRef::Name(name))
-    else {
-        return false;
-    };
-    let Some(use_id) = try_scoped_use_id(db, file, ast::ExprRef::Name(name)) else {
+    let Some(bindings) = bindings_read_by(db, file, name) else {
         return false;
     };
     // a name that may be unbound there may come from an enclosing scope or the builtins
-    let mut bindings = use_def_map(db, scope.to_scope_id(db, file))
-        .bindings_at_use(use_id)
-        .peekable();
+    let mut bindings = bindings.peekable();
     bindings.peek().is_some()
-        && bindings.all(|binding| match binding.binding {
+        && bindings.all(|binding| match binding {
             DefinitionState::Defined(definition) => is_unresolved_import(db, definition),
             DefinitionState::Undefined | DefinitionState::Deleted => false,
         })
+}
+
+/// what the assignment `definition` of `value` may expose: what [`unread_value`] reads off
+/// `value`, save that an alias of a name holds no fixture when none of the bindings it reads does
+/// (see [`alias_holds`])
+fn unread_assigned_value<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    value: &ast::Expr,
+) -> UnreadBinding {
+    if alias_holds(db, definition) == Some(AliasHolds::Nothing) {
+        return UnreadBinding::NotAFixture;
+    }
+    unread_value(value)
+}
+
+/// the name `definition` assigns to its target as it is, `source` in `alias = source` or
+/// `alias: T = source`, when it is an assignment of one name to another whose target then holds
+/// exactly the value `source` held there: no unpacking, no basedpython decorator applied to the
+/// value, and a module that is neither a stub nor basedpython, where an assignment to a declared
+/// type may convert the value (`__into__`, `__from__`), whatever file the declaration is in
+fn alias_source<'db, 'ast>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    module: &'ast ParsedModuleRef,
+) -> Option<&'ast ast::ExprName> {
+    let file = definition.file(db);
+    if file.is_stub(db) || file.source_type(db).is_basedpython() {
+        return None;
+    }
+    let (target, value) = match definition.kind(db) {
+        DefinitionKind::Assignment(assignment)
+            if assignment.unpack().is_none() && assignment.decorators(module).is_empty() =>
+        {
+            (assignment.target(module), assignment.value(module))
+        }
+        DefinitionKind::AnnotatedAssignment(assignment)
+            if assignment.decorators(module).is_empty() =>
+        {
+            (assignment.target(module), assignment.value(module)?)
+        }
+        _ => return None,
+    };
+    if !target.is_name_expr() {
+        return None;
+    }
+    value.as_name_expr()
+}
+
+/// what an alias (see [`alias_source`]) may hold, read off the bindings of its source
+#[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+enum AliasHolds {
+    /// no fixture: no binding of the source that may reach the alias holds one
+    Nothing,
+    /// what the alias's type allows: each binding of the source that may reach the alias where
+    /// pytest runs is one the checker infers it from
+    Typed,
+    /// what the alias's type allows, or what this says, which a binding of the source may expose
+    /// that the checker does not reach, and so leaves out of the alias's type
+    Unseen(UnreadBinding),
+}
+
+/// what the alias `definition` (see [`alias_source`]) may hold, or `None` when it is no alias.
+/// the alias holds the value one of its source's bindings bound, whatever its source is declared
+/// as, so it holds no fixture when none of them does
+///
+/// ```py
+/// _hidden: Any = None
+/// exposed = _hidden  # holds `None`, which no declaration changes
+///
+/// if TYPE_CHECKING:
+///     _typed = None
+/// else:
+///     _typed = make_fixture()
+/// also_exposed = _typed  # holds what pytest finds, which is not the checker's `None`
+/// ```
+///
+/// the source's bindings are those that reach the alias, an alias among them standing for its own
+/// source's, and each binding of the source's name that the checker does not reach and that may
+/// run where pytest runs (see [`runtime_only_definitions`]), wherever it is, since the checker
+/// leaves out what follows `if not TYPE_CHECKING:` when it reads which bindings reach a name. a
+/// binding only a type checker runs binds nothing. a source that may be unbound there is read from
+/// an enclosing scope or the builtins, which this does not follow, so its alias may hold what its
+/// type allows
+///
+/// the aliases of one scope that one reads are walked here, so aliases that read each other in a
+/// cycle, as `value = value` in a loop does, meet no cycle of this query. reading a binding that
+/// is no alias may still read this alias, as inferring a type may, and so may an import, as `x = y`
+/// in `m1` after `from m2 import y` does where `m2` binds `y = x` after `from m1 import x`. a
+/// fixture of any name is the safe start of that fixpoint, which leaves such a cycle holding what
+/// its type allows
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| Some(AliasHolds::Unseen(UnreadBinding::AnyName)),
+    heap_size = ruff_memory_usage::heap_size
+)]
+fn alias_holds<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<AliasHolds> {
+    let _home = super::project::HomeComputation::enter("pytest::fixtures::alias_holds");
+    let file = definition.program_file(db);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    alias_source(db, definition, &module)?;
+    let mut runtime_only: FxHashMap<&Name, Vec<Definition<'db>>> = FxHashMap::default();
+    for (name, unreached) in runtime_only_definitions(db, definition.scope(db)) {
+        runtime_only.entry(name).or_default().push(*unreached);
+    }
+    let unreached: FxHashSet<Definition<'db>> = runtime_only.values().flatten().copied().collect();
+    // the checker records no bindings for a read it does not reach
+    if unreached.contains(&definition) {
+        return Some(AliasHolds::Unseen(UnreadBinding::AnyName));
+    }
+    let mut holds = AliasHolds::Nothing;
+    let mut own_name_unseen = false;
+    let mut visited = FxHashSet::default();
+    let mut pending = vec![definition];
+    while let Some(alias) = pending.pop() {
+        if !visited.insert(alias) {
+            continue;
+        }
+        let Some(source) = alias_source(db, alias, &module) else {
+            continue;
+        };
+        let Some(reached) = bindings_read_by(db, file, source)
+            .and_then(|bindings| binding_definitions(db, bindings))
+        else {
+            holds = AliasHolds::Typed;
+            continue;
+        };
+        let unseen = runtime_only.get(&source.id).into_iter().flatten().copied();
+        for binding in reached.into_iter().chain(unseen) {
+            if is_type_checking_only(db, binding) {
+                continue;
+            }
+            if unreached.contains(&binding) {
+                match runtime_only_binding(db, &source.id, binding).1 {
+                    UnreadBinding::NotAFixture => {}
+                    UnreadBinding::OwnName => own_name_unseen = true,
+                    UnreadBinding::AnyName => {
+                        return Some(AliasHolds::Unseen(UnreadBinding::AnyName));
+                    }
+                }
+            } else if binds_from_nested_scopes(db, binding)
+                || fixture_declaration(db, binding).is_some()
+                || !exposures_contributed_by_definition(db, binding, &source.id).is_empty()
+            {
+                holds = AliasHolds::Typed;
+            } else if alias_source(db, binding, &module).is_some() {
+                pending.push(binding);
+            } else if !matches!(unread_binding(db, binding), UnreadBinding::NotAFixture) {
+                holds = AliasHolds::Typed;
+            }
+        }
+    }
+    Some(if own_name_unseen {
+        AliasHolds::Unseen(UnreadBinding::OwnName)
+    } else {
+        holds
+    })
+}
+
+/// returns whether `definition` stands for the writes nested scopes make to a name, whose type
+/// leaves out those the checker does not reach:
+///
+/// ```py
+/// def set_up() -> None:
+///     global _held
+///     if not TYPE_CHECKING:
+///         _held = helpers.given
+/// ```
+fn binds_from_nested_scopes(db: &dyn Db, definition: Definition<'_>) -> bool {
+    matches!(definition.kind(db), DefinitionKind::NestedBindings(_))
+}
+
+/// the definitions `bindings` stand for, each loop header standing for the bindings that reach its
+/// loop's back edge, or `None` when one of them leaves the name unbound
+///
+/// unlike [`DefinitionResolution`], this keeps the bindings the checker does not reach, which may
+/// run where pytest runs (see [`runtime_only_bindings`])
+fn binding_definitions<'db>(
+    db: &'db dyn Db,
+    bindings: impl Iterator<Item = DefinitionState<'db>>,
+) -> Option<Vec<Definition<'db>>> {
+    let mut pending: Vec<DefinitionState<'db>> = bindings.collect();
+    let mut headers = FxHashSet::default();
+    let mut definitions = Vec::new();
+    while let Some(binding) = pending.pop() {
+        let DefinitionState::Defined(definition) = binding else {
+            return None;
+        };
+        if let DefinitionKind::LoopHeader(header) = definition.kind(db) {
+            if headers.insert(definition) {
+                let use_def = use_def_map(db, definition.scope(db));
+                pending.extend(
+                    use_def
+                        .loop_header(header.loop_header_id())
+                        .bindings_for_place(header.place())
+                        .map(|live| use_def.definition(live.binding())),
+                );
+            }
+        } else if !definitions.contains(&definition) {
+            definitions.push(definition);
+        }
+    }
+    Some(definitions)
+}
+
+/// the bindings a read of `name`, written in `file`, may see, or `None` when it is not a read the
+/// semantic index records
+fn bindings_read_by<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    name: &ast::ExprName,
+) -> Option<impl Iterator<Item = DefinitionState<'db>>> {
+    let scope = semantic_index(db, file).try_expression_scope_id(&ast::ExprRef::Name(name))?;
+    let use_id = try_scoped_use_id(db, file, ast::ExprRef::Name(name))?;
+    Some(
+        use_def_map(db, scope.to_scope_id(db, file))
+            .bindings_at_use(use_id)
+            .map(|binding| binding.binding),
+    )
+}
+
+/// what the name at `name` may expose, which unpacking `value` into `targets` binds: what
+/// [`unread_value`] reads off the element a tuple or list display gives it
+///
+/// ```py
+/// _held, _count = helpers.given, 1  # `_held` is what `helpers.given` is, not a tuple
+/// ```
+fn unread_unpacked_value(targets: &ast::Expr, value: &ast::Expr, name: TextRange) -> UnreadBinding {
+    if targets.range() == name {
+        return unread_value(value);
+    }
+    // the elements of a string or of bytes are strings or integers
+    if value.is_literal_expr() || value.is_f_string_expr() {
+        return UnreadBinding::NotAFixture;
+    }
+    // an element that cannot be told apart is read as what it is taken from, save that a display
+    // holds no fixture itself while its elements may
+    let undecided = match unread_value(value) {
+        UnreadBinding::NotAFixture => UnreadBinding::OwnName,
+        binding => binding,
+    };
+    let (
+        ast::Expr::Tuple(ast::ExprTuple { elts: targets, .. })
+        | ast::Expr::List(ast::ExprList { elts: targets, .. }),
+        ast::Expr::Tuple(ast::ExprTuple { elts: values, .. })
+        | ast::Expr::List(ast::ExprList { elts: values, .. }),
+    ) = (targets, value)
+    else {
+        return undecided;
+    };
+    let Some(position) = targets
+        .iter()
+        .position(|target| target.range().contains_range(name))
+    else {
+        return undecided;
+    };
+    let target = &targets[position];
+    if let ast::Expr::Starred(starred) = target {
+        // a starred name is bound to a new list
+        return if starred.value.range() == name {
+            UnreadBinding::NotAFixture
+        } else {
+            undecided
+        };
+    }
+    if values.iter().any(ast::Expr::is_starred_expr) {
+        return undecided;
+    }
+    // a target after a starred one is given the element as far from the end as it is
+    let element = if targets[..position].iter().any(ast::Expr::is_starred_expr) {
+        values.iter().rev().nth(targets.len() - 1 - position)
+    } else {
+        values.get(position)
+    };
+    element.map_or(undecided, |element| {
+        unread_unpacked_value(target, element, name)
+    })
 }
 
 fn unread_value(value: &ast::Expr) -> UnreadBinding {

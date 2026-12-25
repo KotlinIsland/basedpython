@@ -29637,6 +29637,786 @@ def test_known(known) -> None:
     reveal_type(known)  # revealed: int
 ```
 
+### A declaration without a value binds nothing
+
+A name annotated without a value binds no attribute of the module, so pytest finds nothing under it,
+whatever it is declared as:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`declared/conftest.py`:
+
+```py
+from typing import Any
+
+annotated: Any
+```
+
+`declared/test_declared.py`:
+
+```py
+# error: [unknown-fixture] "No fixture named `annotated` is defined"
+def test_it(annotated, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### A name bound by unpacking holds its own element
+
+A tuple or list display gives each name of an unpacking one of its elements, so a name may hold a
+fixture though a tuple is none:
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.12"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`helpers.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def given() -> int:
+    return 1
+```
+
+`unpacked/conftest.py`:
+
+```py
+import helpers
+
+exposed, _count = helpers.given, 1
+(first, [second]), *others, last = (0, [helpers.given]), 1, 2, helpers.given
+```
+
+`unpacked/test_unpacked.py`:
+
+```py
+def test_it(exposed, second, last) -> None:  # no diagnostic
+    ...
+```
+
+and so may an alias of such a name:
+
+`alias/conftest.py`:
+
+```py
+import helpers
+
+_held, _count = helpers.given, 1
+exposed = _held
+```
+
+`alias/test_alias.py`:
+
+```py
+def test_it(exposed) -> None:  # no diagnostic
+    ...
+```
+
+Where no element may be a fixture, neither is the name bound to it, and a starred name is bound to a
+list:
+
+`plain/conftest.py`:
+
+```py
+first, second = 1, "two"
+third, *others = 3, 4, 5
+exposed = first
+```
+
+`plain/test_plain.py`:
+
+```py
+# error: [unknown-fixture] "No fixture named `first` is defined"
+# error: [unknown-fixture] "No fixture named `others` is defined"
+def test_it(first, others, exposed) -> None:  # error: [unknown-fixture] "No fixture named `exposed` is defined"
+    ...
+```
+
+An element of a value that is not a display is read off its type. Where the checker reaches no type,
+as after `if not TYPE_CHECKING:`, it may be a fixture of the name bound to it, so another name is
+still reported:
+
+`unreached/conftest.py`:
+
+```py
+import sys
+from typing import TYPE_CHECKING
+
+if not TYPE_CHECKING:
+    major, minor = sys.version_info[:2]
+```
+
+`unreached/test_unreached.py`:
+
+```py
+def test_it(major, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### An alias holds what its source holds, however the source is declared
+
+`alias = source` binds the value `source` holds where it is read. A declaration of `source` does not
+change that value: `_hidden` below holds `None`, whatever `Any` lets the checker take it for, so
+`exposed` holds no fixture, and a name nothing provides is reported:
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.12"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`hidden/conftest.py`:
+
+```py
+from typing import Any
+
+_hidden: Any = None
+exposed = _hidden
+```
+
+`hidden/test_hidden.py`:
+
+```py
+# error: [unknown-fixture] "No fixture named `exposed` is defined"
+def test_it(exposed, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+What the source holds is read where the alias reads it, so a binding of the source after the alias
+changes nothing, and an alias of a value that may be a fixture may hold one, under any name:
+
+`rebound_after/conftest.py`:
+
+```py
+import json
+
+_loaded = json.loads("{}")
+exposed = _loaded
+_loaded = None
+```
+
+`rebound_after/test_rebound_after.py`:
+
+```py
+def test_it(anything) -> None:  # no diagnostic
+    ...
+```
+
+An alias that reads itself, as one in a loop does, holds only what its other sources hold:
+
+`loop/conftest.py`:
+
+```py
+from typing import Any
+
+value: Any = None
+for _ in range(2):
+    value = value
+```
+
+`loop/test_loop.py`:
+
+```py
+def test_it(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+while one in a loop reads what a later pass of the loop binds:
+
+`helpers.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def given() -> int:
+    return 1
+```
+
+`loop_later/conftest.py`:
+
+```py
+from typing import Any
+
+import helpers
+
+_hidden: Any = None
+for _ in range(2):
+    exposed = _hidden
+    _hidden = helpers.given
+_hidden = None
+```
+
+`loop_later/test_loop_later.py`:
+
+```py
+def test_it(anything) -> None:  # no diagnostic
+    ...
+```
+
+A binding the checker does not reach may run where pytest runs, as one after `if not TYPE_CHECKING:`
+or in the `else` of `if TYPE_CHECKING:` does. The alias's type leaves it out, so the alias may hold
+a fixture whatever its type says, while a binding only a type checker runs binds nothing:
+
+`not_type_checking/conftest.py`:
+
+```py
+from typing import TYPE_CHECKING, Any
+
+import helpers
+
+_hidden: Any = None
+if not TYPE_CHECKING:
+    _hidden = helpers.given
+exposed = _hidden
+_hidden = None
+```
+
+`not_type_checking/test_not_type_checking.py`:
+
+```py
+def test_it(exposed, anything) -> None:  # no diagnostic
+    ...
+```
+
+`type_checking_else/conftest.py`:
+
+```py
+from typing import TYPE_CHECKING
+
+import helpers
+
+if TYPE_CHECKING:
+    _hidden = None
+else:
+    _hidden = helpers.given
+exposed = _hidden
+```
+
+A value read off a name or an attribute is taken for a fixture of the alias's own name, as it is
+where no alias reads it, so another name is still reported:
+
+`type_checking_else/test_type_checking_else.py`:
+
+```py
+def test_it(exposed, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+`type_checking_only/conftest.py`:
+
+```py
+from typing import TYPE_CHECKING, Any
+
+import helpers
+
+_hidden: Any = None
+if TYPE_CHECKING:
+    _hidden = helpers.given
+exposed = _hidden
+```
+
+`type_checking_only/test_type_checking_only.py`:
+
+```py
+# error: [unknown-fixture] "No fixture named `exposed` is defined"
+def test_it(exposed, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+So may one on a python version the checker does not check, here 3.12:
+
+`version/conftest.py`:
+
+```py
+import sys
+from typing import Any
+
+import helpers
+
+_hidden: Any = None
+if sys.version_info >= (3, 13):
+    _hidden = helpers.given
+exposed = _hidden
+_hidden = None
+```
+
+`version/test_version.py`:
+
+```py
+def test_it(exposed, anything) -> None:  # no diagnostic
+    ...
+```
+
+A function that binds the source with `global` may do so where the checker does not reach too:
+
+`global_write/conftest.py`:
+
+```py
+from typing import TYPE_CHECKING, Any
+
+import helpers
+
+_hidden: Any = None
+
+def set_up() -> None:
+    global _hidden
+    if not TYPE_CHECKING:
+        _hidden = helpers.given
+
+set_up()
+exposed = _hidden
+```
+
+`global_write/test_global_write.py`:
+
+```py
+def test_it(exposed) -> None:  # no diagnostic
+    ...
+```
+
+and so may the module a name is imported from, whether an alias reads that name or not:
+
+`slots.py`:
+
+```py
+from typing import TYPE_CHECKING, Any
+
+import helpers
+
+held: Any = None
+if not TYPE_CHECKING:
+    held = helpers.given
+```
+
+`imported/conftest.py`:
+
+```py
+from slots import held
+
+exposed = held
+```
+
+`imported/test_imported.py`:
+
+```py
+def test_it(exposed, held) -> None:  # no diagnostic
+    ...
+```
+
+A name that two modules only import from each other, where the checker does not reach, holds
+nothing:
+
+`one.py`:
+
+```py
+from typing import TYPE_CHECKING, Any
+
+slot: Any = None
+if not TYPE_CHECKING:
+    from two import slot
+```
+
+`two.py`:
+
+```py
+from typing import TYPE_CHECKING, Any
+
+slot: Any = None
+if not TYPE_CHECKING:
+    from one import slot
+```
+
+`import_cycle/conftest.py`:
+
+```py
+from one import slot
+
+exposed = slot
+```
+
+`import_cycle/test_import_cycle.py`:
+
+```py
+def test_it(exposed) -> None:  # error: [unknown-fixture] "No fixture named `exposed` is defined"
+    ...
+```
+
+A source that may be unbound, or deleted, in a class body is read from the module where the alias
+reads it, which may hold anything the alias's type allows. Here that is a fixture, which pytest
+reads off the class through `staticmethod`:
+
+`unbound/test_unbound.py`:
+
+```py
+from typing import Any
+
+import helpers
+
+def flag() -> bool:
+    return False
+
+_hidden = staticmethod(helpers.given)
+
+class TestUnbound:
+    if flag():
+        _hidden: Any = None
+    exposed = _hidden
+
+    def test_it(self, exposed, anything) -> None:  # no diagnostic
+        ...
+
+class TestDeleted:
+    _hidden: Any = None
+    if not flag():
+        del _hidden
+    exposed = _hidden
+
+    def test_it(self, exposed, anything) -> None:  # no diagnostic
+        ...
+
+def test_outside(exposed) -> None:  # error: [unknown-fixture] "No fixture named `exposed` is defined"
+    ...
+```
+
+An alias of a fixture, or of another alias of one, holds that fixture, which pytest finds under the
+alias's name too:
+
+`fixture/conftest.py`:
+
+```py
+import pytest
+
+from helpers import given
+
+@pytest.fixture
+def made() -> str:
+    return ""
+
+exposed = given
+again = exposed
+also_made = made
+```
+
+`fixture/test_fixture.py`:
+
+```py
+from typing import reveal_type
+
+def test_it(exposed, again, also_made) -> None:
+    reveal_type(exposed)  # revealed: int
+    reveal_type(again)  # revealed: int
+    reveal_type(also_made)  # revealed: str
+
+def test_missing(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+### In basedpython an alias of a declared type may hold a converted value
+
+A basedpython assignment to a declared type converts the value it assigns where the two types call
+for it, so the target holds what `__into__` gives back rather than its source's value, and the alias
+rule does not apply:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`helpers.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def given() -> int:
+    return 1
+```
+
+`conftest.by`:
+
+```by
+from _pytest.fixtures import FixtureFunctionDefinition
+
+import helpers
+
+class Source:
+    def __into__(self) -> FixtureFunctionDefinition:
+        return helpers.given
+
+hidden: Source = Source()
+exposed: FixtureFunctionDefinition = hidden
+```
+
+`test_converted.py`:
+
+```py
+def test_it(exposed, anything) -> None:  # no diagnostic
+    ...
+```
+
+### A plugin's names declared `Any` and assigned from an import that may fail
+
+A plugin may declare names `Any` and assign them what an import gives, or `None` where that import
+fails, as pytest-rerunfailures does with names pytest 9 added. Each of them holds a class, an object
+that is no fixture, or `None`, so the plugin hides no missing fixture:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`/.venv/<path-to-site-packages>/_pytest/subtests.py`:
+
+```py
+class SubtestReport: ...
+class StashKey: ...
+
+failed_subtests_key = StashKey()
+```
+
+`/.venv/<path-to-site-packages>/pytest_rerun.py`:
+
+```py
+from typing import Any
+
+failed_subtests_key: Any
+SubtestReport: Any
+_failed_subtests_key: Any = None
+_SubtestReport: Any = None
+
+try:
+    from _pytest.subtests import SubtestReport as _SubtestReport
+    from _pytest.subtests import failed_subtests_key as _failed_subtests_key
+except ImportError:
+    pass
+
+failed_subtests_key = _failed_subtests_key
+SubtestReport = _SubtestReport
+```
+
+`/.venv/<path-to-site-packages>/pytest_rerun-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+rerun = pytest_rerun
+```
+
+`test_rerun.py`:
+
+```py
+def test_it(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
 ### pytest's own backports hold no fixture
 
 Below python 3.11, pytest's own modules and anyio's plugin import `ExceptionGroup` from the
