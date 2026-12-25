@@ -1597,6 +1597,14 @@ impl PytestVersion {
         (self.major, self.minor) > (major, minor)
             || ((self.major, self.minor) == (major, minor) && (self.patch > 0 || !self.labelled))
     }
+
+    /// whether this has what release `major.minor.0` brought, or `None` for a pre-release of it,
+    /// which may have been made before or after the change
+    pub(super) fn has_change_of(self, major: u64, minor: u64) -> Option<bool> {
+        let pre_release =
+            (self.major, self.minor, self.patch) == (major, minor, 0) && self.labelled;
+        (!pre_release).then(|| self.is_at_least(major, minor))
+    }
 }
 
 /// the version of the pytest installed in `program`'s environment, read off the `version_tuple`

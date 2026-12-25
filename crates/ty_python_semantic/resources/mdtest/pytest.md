@@ -27618,7 +27618,7 @@ def test_it(from_root, from_tests, shared, anything) -> None:
 
 ### `pytest_plugins` in a `conftest.py`
 
-A `conftest.py` names further plugins in `pytest_plugins`: modules, or the names of entry points.
+A `conftest.py` names further plugins in `pytest_plugins`:
 
 ```toml
 [environment]
@@ -27680,6 +27680,371 @@ pytest_plugins = ["fixtures.shared"]
 ```py
 def test_it(shared) -> None:
     reveal_type(shared)  # revealed: bytes
+```
+
+### `pytest_plugins` names an entry point
+
+From pytest 9.2, a name in `pytest_plugins` is an entry point's where one has it, as after `-p`:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0)
+```
+
+`/.venv/<path-to-site-packages>/widgets/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/widgets/plugin.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = widgets.plugin
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --disable-plugin-autoload
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["widgets"]
+```
+
+`test_widgets.py`:
+
+```py
+from widgets.plugin import Widget
+
+def test_it(widget, gadget) -> None:  # error: [unknown-fixture] "No fixture named `gadget` is defined"
+    reveal_type(widget)  # revealed: Widget
+```
+
+### `pytest_plugins` names only modules before pytest 9.2
+
+An earlier pytest imports the module of that name, which here declares no fixture:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 1, 1)
+```
+
+`/.venv/<path-to-site-packages>/widgets/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/widgets/plugin.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = widgets.plugin
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --disable-plugin-autoload
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["widgets"]
+```
+
+`test_widgets.py`:
+
+```py
+def test_it(widget) -> None: ...  # error: [unknown-fixture] "No fixture named `widget` is defined"
+```
+
+### `pytest_plugins` names an entry point under a pytest of unknown version
+
+Which of the two pytest loads is then not known, so no name is reported:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/widgets/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/widgets/plugin.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = widgets.plugin
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --disable-plugin-autoload
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["widgets"]
+```
+
+`test_widgets.py`:
+
+```py
+def test_it(widget, gadget) -> None: ...  # ok
+```
+
+### `pytest_plugins` names an entry point under a pre-release of pytest 9.2
+
+A pre-release may have been made before the change, so which of the two it loads is not known:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 2, 0, "rc1")
+```
+
+`/.venv/<path-to-site-packages>/widgets/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/widgets/plugin.py`:
+
+```py
+import pytest
+
+class Widget: ...
+
+@pytest.fixture
+def widget() -> Widget:
+    return Widget()
+```
+
+`/.venv/<path-to-site-packages>/widgets-1.0.dist-info/entry_points.txt`:
+
+```text
+[pytest11]
+widgets = widgets.plugin
+```
+
+`pytest.ini`:
+
+```text
+[pytest]
+addopts = --disable-plugin-autoload
+```
+
+`conftest.py`:
+
+```py
+pytest_plugins = ["widgets"]
+```
+
+`test_widgets.py`:
+
+```py
+def test_it(widget, gadget) -> None: ...  # ok
 ```
 
 ### A plugin module of the project is read as a `conftest.py` is

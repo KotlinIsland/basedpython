@@ -35,7 +35,8 @@ class and its bases, then the module, then the `conftest.py` files above it, the
 - `@pytest_asyncio.fixture` declares a fixture too
 - fixtures of pytest and of installed plugins have the return types they declare. a plugin fixture
     without a return type is untyped
-- a plugin named in `pytest_plugins` counts, and one that `addopts` disables does not
+- a plugin named in `pytest_plugins` counts, and one that `addopts` disables does not. from pytest 9.2
+    the name can be that of an entry point, such as `xdist`
 - parameters that `mock.patch` fills are not fixtures
 - a name that a `parametrize` mark passes directly is not looked up as a fixture
 

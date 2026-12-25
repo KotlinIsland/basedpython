@@ -20,6 +20,9 @@
 //! the default `prepend` import mode (`_pytest.pathlib.import_path`), so a plugin can live beside
 //! the `conftest.py` that names it
 //!
+//! a `-p <name>` names an entry point or a module. so does `pytest_plugins` from pytest 9.2, and
+//! only a module before
+//!
 //! a module whose `pytest_plugins` is bound in branches registers the plugins of whichever binding
 //! it ends with. the plugins of every binding form one group, as the entry points do, and a name
 //! only some of them register leaves later registrations of it undetermined
@@ -89,7 +92,7 @@ use super::config::{
     IssuedWarning, MarkerOptions, PluginArgument, PytestConfiguration, project_root,
     pytest_configurations,
 };
-use super::fixtures::{end_of_scope_definition, is_unresolved_import};
+use super::fixtures::{end_of_scope_definition, installed_pytest_version, is_unresolved_import};
 use super::generated::{GENERATE_TESTS_HOOK, GeneratedArguments, module_generated_arguments};
 use super::marks::MarkArguments;
 use crate::Db;
@@ -548,6 +551,9 @@ pub(super) enum UnreadablePlugin {
     /// a plugin named by `-p` or `pytest_plugins` that may or may not be one of pytest's own, as
     /// `_pytest.config.builtin_plugins` cannot be read
     Name(Box<str>),
+    /// a name in a module's `pytest_plugins` that is an entry point's, which only pytest 9.2 and
+    /// later look up there, where the installed version is not known or is a pre-release of 9.2
+    EntryPointOrModule(Box<str>),
     /// a `pytest11` entry point whose object, in a module that resolves, is not a module or class
     /// that can be read
     EntryPoint(Box<str>),
@@ -571,6 +577,10 @@ impl std::fmt::Display for UnreadablePlugin {
             Self::Name(name) => write!(
                 f,
                 "whether the plugin `{name}` is pytest's own is not known"
+            ),
+            Self::EntryPointOrModule(name) => write!(
+                f,
+                "whether the plugin `{name}` is an entry point or a module is not known"
             ),
             Self::EntryPoint(name) => {
                 write!(f, "the `pytest11` entry point `{name}` cannot be read")
@@ -927,6 +937,15 @@ enum Provenance {
     Other,
 }
 
+/// what names a plugin pytest imports by name
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NamedBy {
+    /// `-p <name>` in the arguments
+    Argument,
+    /// the `pytest_plugins` of a module
+    Module,
+}
+
 /// a model of `PytestPluginManager` while a session registers its plugins
 struct Session<'db> {
     db: &'db dyn Db,
@@ -1083,7 +1102,7 @@ impl<'db> Session<'db> {
         let conditional = std::mem::replace(&mut self.conditional, true);
         for names in bindings {
             for name in names {
-                self.import_plugin(name, true);
+                self.import_plugin(name, NamedBy::Module);
             }
         }
         self.conditional = conditional;
@@ -1115,7 +1134,7 @@ impl<'db> Session<'db> {
             Some([]) => {}
             Some([names]) => {
                 for name in names {
-                    self.import_plugin(name, true);
+                    self.import_plugin(name, NamedBy::Module);
                 }
             }
             Some(bindings) => self.consider_alternatives(bindings),
@@ -1134,7 +1153,7 @@ impl<'db> Session<'db> {
     }
 
     /// `PytestPluginManager.import_plugin`
-    fn import_plugin(&mut self, name: &str, consider_entry_points: bool) {
+    fn import_plugin(&mut self, name: &str, named_by: NamedBy) {
         if self.blocked.contains(name) {
             return;
         }
@@ -1152,13 +1171,30 @@ impl<'db> Session<'db> {
             return;
         }
 
-        if consider_entry_points {
+        // what a module's `pytest_plugins` names is only ever imported as a module before pytest 9.2
+        let considers_entry_points = match named_by {
+            NamedBy::Argument => Some(true),
+            NamedBy::Module => installed_pytest_version(self.db, self.program)
+                .and_then(|version| version.has_change_of(9, 2)),
+        };
+        if considers_entry_points != Some(false) {
             let entry_points: Vec<_> =
                 entry_point_index(self.db, self.program.resolver_environment(self.db))
                     .group(PYTEST_ENTRY_POINT_GROUP)
                     .iter()
                     .filter(|entry_point| &*entry_point.name == name)
                     .collect();
+            // an entry point for the module of its own name is the same plugin either way
+            if considers_entry_points.is_none()
+                && entry_points.iter().any(|entry_point| {
+                    !entry_point
+                        .object_reference()
+                        .is_some_and(|(module, attributes)| module == name && attributes.is_empty())
+                })
+            {
+                self.mark_unreadable(UnreadablePlugin::EntryPointOrModule(name.into()));
+                return;
+            }
             match entry_points.as_slice() {
                 [] => {}
                 [entry_point] => {
@@ -1305,7 +1341,7 @@ impl<'db> Session<'db> {
         if !name.starts_with("pytest_") {
             self.blocked.remove(format!("pytest_{name}").as_str());
         }
-        self.import_plugin(name, true);
+        self.import_plugin(name, NamedBy::Argument);
     }
 
     /// pluggy's `set_blocked`, which also unregisters a plugin already registered under `name`
