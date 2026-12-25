@@ -23414,6 +23414,54 @@ fn build_writes_its_lowering_into_its_marker() {
     );
 }
 
+/// the marker names each file a `[[overrides]]` table gives an exit setting of its own, under every
+/// name the build ships it by, as a project reading it would take it for the project's otherwise
+#[test]
+fn build_names_the_files_with_an_exit_setting_of_their_own_in_its_marker() {
+    let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"my-lib\"\nversion = \"0.1.0\"\n\
+         \n[[tool.basedpython.overrides]]\ninclude = [\"my_lib/compat/**\", \"other/**\"]\n\
+         \n[tool.basedpython.overrides.analysis]\ntruthy-exit-suppression = false\n\
+         \n[[tool.basedpython.overrides]]\ninclude = [\"my_lib/same.py\"]\n\
+         \n[tool.basedpython.overrides.analysis]\ntruthy-exit-suppression = true\n",
+    )
+    .unwrap();
+    let package = dir.path().join("my_lib");
+    fs::create_dir_all(package.join("compat")).unwrap();
+    for file in [
+        "__init__.by",
+        "same.py",
+        "compat/__init__.py",
+        "compat/files.by",
+    ] {
+        fs::write(package.join(file), "").unwrap();
+    }
+    fs::write(package.join("compat/notes.txt"), "").unwrap();
+
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .arg("build")
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+
+    let stderr = output_text(&output.stderr);
+    assert!(output.status.success(), "by build failed:\n{stderr}");
+    let marker = fs::read_to_string(dir.path().join("build/my_lib/by.typed")).unwrap();
+    assert_eq!(
+        marker.parse::<toml::Table>().unwrap(),
+        "[analysis]\ntruthy-exit-suppression = true\n\
+         [[overrides]]\n\
+         files = [\"compat/__init__.py\", \"compat/files.by\", \"compat/files.py\"]\n\
+         [overrides.analysis]\ntruthy-exit-suppression = false\n"
+            .parse::<toml::Table>()
+            .unwrap(),
+        "{marker}"
+    );
+}
+
 /// a package the build emitted is marked as basedpython's even when the project
 /// exports nothing: the file's presence is what marks it
 #[test]

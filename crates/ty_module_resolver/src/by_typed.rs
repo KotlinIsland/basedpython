@@ -20,11 +20,12 @@
 //!
 //! And it says how the distribution's exit methods were annotated: with
 //! `analysis.truthy-exit-suppression`, `-> bool | None` says an exit method may swallow
-//! an exception, where python code at large writes it on one that swallows nothing.
+//! an exception, where python code at large writes it on one that swallows nothing. A
+//! project can set that for some of its files only, so the marker names the files that differ.
 
-use ruff_db::files::{directory_listing, system_path_to_file};
+use ruff_db::files::{File, directory_listing, system_path_to_file};
 use ruff_db::source::source_text;
-use ruff_db::system::SystemPath;
+use ruff_db::system::{SystemPath, SystemPathBuf};
 use rustc_hash::FxHashMap;
 
 use crate::db::Db;
@@ -50,6 +51,9 @@ pub struct Marker {
     /// whether the distribution was checked with `analysis.truthy-exit-suppression`. a marker
     /// that doesn't say leaves its exit methods to the typing specification's rule
     truthy_exit_suppression: bool,
+    /// the files the distribution was checked with another `analysis.truthy-exit-suppression`
+    /// for, relative to the marker's directory, each with its own
+    truthy_exit_overrides: FxHashMap<SystemPathBuf, bool>,
 }
 
 impl Marker {
@@ -78,22 +82,43 @@ impl Marker {
             .and_then(toml::Value::as_bool)
             .unwrap_or_default();
 
-        let truthy_exit_suppression = table
-            .get("analysis")
-            .and_then(toml::Value::as_table)
-            .and_then(|analysis| analysis.get("truthy-exit-suppression"))
-            .and_then(toml::Value::as_bool)
-            .unwrap_or_default();
+        let truthy_exit_suppression = truthy_exit_suppression_in(&table).unwrap_or_default();
+
+        let mut truthy_exit_overrides = FxHashMap::default();
+        for entry in table
+            .get("overrides")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_table)
+        {
+            let (Some(files), Some(setting)) = (
+                entry.get("files").and_then(toml::Value::as_array),
+                truthy_exit_suppression_in(entry),
+            ) else {
+                continue;
+            };
+            truthy_exit_overrides.extend(
+                files
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(|file| (SystemPathBuf::from(file), setting)),
+            );
+        }
+        truthy_exit_overrides.shrink_to_fit();
 
         Self {
             exported_dependencies: exported,
             lowering_compatibility,
             truthy_exit_suppression,
+            truthy_exit_overrides,
         }
     }
 
     /// The text of a marker that declares `exported`, and the build's
     /// `lowering.compatibility` and `analysis.truthy-exit-suppression` where they were set.
+    /// `truthy_exit_exceptions` are the files whose `analysis.truthy-exit-suppression` is the
+    /// opposite of the build's, relative to the marker's directory with `/` between their names.
     ///
     /// This is the other end of `parse`, and the only thing that writes a
     /// `by.typed`'s contents: what a build stages is what a consumer reads back.
@@ -101,6 +126,7 @@ impl Marker {
         exported: &[impl AsRef<str>],
         lowering_compatibility: bool,
         truthy_exit_suppression: bool,
+        truthy_exit_exceptions: &[String],
     ) -> String {
         let mut table = toml::Table::new();
         if !exported.is_empty() {
@@ -119,27 +145,38 @@ impl Marker {
             table.insert("lowering".to_string(), toml::Value::Table(lowering));
         }
         if truthy_exit_suppression {
-            let mut analysis = toml::Table::new();
-            analysis.insert(
-                "truthy-exit-suppression".to_string(),
-                toml::Value::Boolean(true),
+            table.insert("analysis".to_string(), truthy_exit_analysis(true));
+        }
+        if !truthy_exit_exceptions.is_empty() {
+            let files = truthy_exit_exceptions
+                .iter()
+                .map(|file| toml::Value::String(file.clone()))
+                .collect();
+            let mut entry = toml::Table::new();
+            entry.insert("files".to_string(), toml::Value::Array(files));
+            entry.insert(
+                "analysis".to_string(),
+                truthy_exit_analysis(!truthy_exit_suppression),
             );
-            table.insert("analysis".to_string(), toml::Value::Table(analysis));
+            table.insert(
+                "overrides".to_string(),
+                toml::Value::Array(vec![toml::Value::Table(entry)]),
+            );
         }
 
         table.to_string()
     }
 
-    /// Whether the distribution's `.by` sources were lowered with
-    /// `lowering.compatibility`.
-    pub fn lowering_compatibility(&self) -> bool {
-        self.lowering_compatibility
-    }
-
-    /// Whether the distribution's exit methods swallow wherever their return type may be
-    /// truthy, as `analysis.truthy-exit-suppression` has it.
-    pub fn truthy_exit_suppression(&self) -> bool {
-        self.truthy_exit_suppression
+    /// The settings the file at `relative`, below the marker's directory, was built with.
+    fn settings_of(&self, relative: &SystemPath) -> BuiltSettings {
+        BuiltSettings {
+            lowering_compatibility: self.lowering_compatibility,
+            truthy_exit_suppression: self
+                .truthy_exit_overrides
+                .get(relative)
+                .copied()
+                .unwrap_or(self.truthy_exit_suppression),
+        }
     }
 
     /// The dependencies this distribution declares part of its interface.
@@ -160,10 +197,49 @@ impl Marker {
         self.exported_dependencies.is_empty()
             && !self.lowering_compatibility
             && !self.truthy_exit_suppression
+            && self.truthy_exit_overrides.is_empty()
     }
 }
 
-/// What the `by.typed` of the package a file was built into declares.
+/// What the `analysis` table of `table` sets `truthy-exit-suppression` to.
+fn truthy_exit_suppression_in(table: &toml::Table) -> Option<bool> {
+    table
+        .get("analysis")?
+        .as_table()?
+        .get("truthy-exit-suppression")?
+        .as_bool()
+}
+
+/// An `analysis` table that sets `truthy-exit-suppression` to `setting`.
+fn truthy_exit_analysis(setting: bool) -> toml::Value {
+    let mut analysis = toml::Table::new();
+    analysis.insert(
+        "truthy-exit-suppression".to_string(),
+        toml::Value::Boolean(setting),
+    );
+    toml::Value::Table(analysis)
+}
+
+/// What the `by.typed` at `file` declares.
+///
+/// A marker can name every file of its package, and is asked about each class with an exit method
+/// the package declares.
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+fn marker_in(db: &dyn Db, file: File) -> Marker {
+    Marker::parse(&source_text(db, file))
+}
+
+/// The settings a file of a distribution was built with, as far as its `by.typed` says.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BuiltSettings {
+    /// Whether the distribution's `.by` sources were lowered with `lowering.compatibility`.
+    pub lowering_compatibility: bool,
+    /// Whether the file's exit methods swallow wherever their return type may be truthy, as
+    /// `analysis.truthy-exit-suppression` has it.
+    pub truthy_exit_suppression: bool,
+}
+
+/// What the `by.typed` of the package a file was built into says it was built with.
 ///
 /// A build writes a marker into each package it ships, so a file under a marked
 /// package is one a build produced, and the nearest marker above it is the one that
@@ -173,7 +249,7 @@ impl Marker {
 /// still that build's. A file only the project's own search paths reach is lowered as
 /// the project says, wherever a marker sits among its sources. `None` for a file no
 /// marked package holds.
-pub fn built_marker(db: &dyn Db, file: ResolverFile<'_>) -> Option<Marker> {
+pub fn built_settings(db: &dyn Db, file: ResolverFile<'_>) -> Option<BuiltSettings> {
     let path = file.file(db).path(db).as_system_path()?;
     search_paths(db, file.environment(db), ModuleResolveMode::Runtime)
         .filter(|search_path| search_path.can_contain_third_party_code())
@@ -192,11 +268,13 @@ pub fn built_marker(db: &dyn Db, file: ResolverFile<'_>) -> Option<Marker> {
                         &["__init__.py", "__init__.pyi", "__init__.by", "__init__.byi"],
                     )
                 {
-                    nearest = Some(directory.join(BY_TYPED));
+                    nearest = Some(directory.clone());
                 }
             }
-            let marker = system_path_to_file(db, nearest?).ok()?;
-            Some(Marker::parse(&source_text(db, marker)))
+            let marked = nearest?;
+            let marker = system_path_to_file(db, marked.join(BY_TYPED)).ok()?;
+            let relative = path.strip_prefix(&marked).ok()?;
+            Some(marker_in(db, marker).settings_of(relative))
         })
 }
 
@@ -273,12 +351,12 @@ fn index_markers(
             let Ok(marker) = system_path_to_file(db, site_packages.join(path)) else {
                 continue;
             };
-            let marker = Marker::parse(&source_text(db, marker));
+            let marker = marker_in(db, marker);
             if marker.is_empty() {
                 continue;
             }
 
-            markers.insert(distribution, marker);
+            markers.insert(distribution, marker.clone());
             break;
         }
     }
@@ -329,7 +407,7 @@ mod tests {
 
     #[test]
     fn what_is_rendered_is_what_is_read_back() {
-        let rendered = Marker::render(&["numpy", "python-dateutil"], true, true);
+        let rendered = Marker::render(&["numpy", "python-dateutil"], true, true, &[]);
         let marker = Marker::parse(&rendered);
 
         assert_eq!(
@@ -339,18 +417,23 @@ mod tests {
                 DistributionName::new("python-dateutil")
             ]
         );
-        assert!(marker.lowering_compatibility());
-        assert!(marker.truthy_exit_suppression());
+        assert_eq!(
+            marker.settings_of(SystemPath::new("a.by")),
+            BuiltSettings {
+                lowering_compatibility: true,
+                truthy_exit_suppression: true,
+            }
+        );
     }
 
     #[test]
     fn a_marker_says_how_its_distribution_was_lowered() {
         let nothing: [&str; 0] = [];
-        assert!(Marker::parse(&Marker::render(&nothing, true, false)).lowering_compatibility());
+        assert!(Marker::parse(&Marker::render(&nothing, true, false, &[])).lowering_compatibility);
         // a marker that doesn't say was built with the default lowering
         for text in ["", "exported-dependencies = [\"numpy\"]\n", "lowering = 1"] {
             assert!(
-                !Marker::parse(text).lowering_compatibility(),
+                !Marker::parse(text).lowering_compatibility,
                 "`{text}` should declare the default lowering",
             );
         }
@@ -359,12 +442,45 @@ mod tests {
     #[test]
     fn a_marker_says_how_its_exit_methods_are_read() {
         let nothing: [&str; 0] = [];
-        assert!(Marker::parse(&Marker::render(&nothing, false, true)).truthy_exit_suppression());
+        assert!(Marker::parse(&Marker::render(&nothing, false, true, &[])).truthy_exit_suppression);
         for text in ["", "[lowering]\ncompatibility = true\n", "analysis = 1"] {
             assert!(
-                !Marker::parse(text).truthy_exit_suppression(),
+                !Marker::parse(text).truthy_exit_suppression,
                 "`{text}` should leave exit methods to the typing specification",
             );
+        }
+    }
+
+    #[test]
+    fn a_marker_names_the_files_whose_exit_methods_are_read_otherwise() {
+        let nothing: [&str; 0] = [];
+        let differs = ["compat/files.by".to_string()];
+        for setting in [true, false] {
+            let marker = Marker::parse(&Marker::render(&nothing, false, setting, &differs));
+            let read = |file| {
+                marker
+                    .settings_of(SystemPath::new(file))
+                    .truthy_exit_suppression
+            };
+
+            assert_eq!(read("compat/files.by"), !setting);
+            // the file is named in full: neither its name alone nor another suffix is it
+            assert_eq!(read("files.by"), setting);
+            assert_eq!(read("compat/files.py"), setting);
+            assert!(!marker.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_override_that_is_not_one_says_nothing() {
+        for text in [
+            "overrides = 1",
+            "overrides = [1]",
+            "[[overrides]]\nfiles = [\"a.by\"]\n",
+            "[[overrides]]\n[overrides.analysis]\ntruthy-exit-suppression = true\n",
+            "[[overrides]]\nfiles = [1]\n[overrides.analysis]\ntruthy-exit-suppression = true\n",
+        ] {
+            assert_eq!(Marker::parse(text), Marker::default(), "`{text}`");
         }
     }
 
@@ -373,7 +489,7 @@ mod tests {
         // the file's presence is what marks the package, so it is written even
         // when there is nothing to put in it
         let nothing: [&str; 0] = [];
-        assert_eq!(Marker::render(&nothing, false, false), "");
+        assert_eq!(Marker::render(&nothing, false, false, &[]), "");
     }
 
     #[test]

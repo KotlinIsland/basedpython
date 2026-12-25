@@ -78,7 +78,7 @@ use ruff_python_ast::{self as ast, NodeIndex};
 use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
-use ty_module_resolver::{ResolverFile, built_marker, stub_file_to_real_module};
+use ty_module_resolver::{ResolverFile, built_settings, stub_file_to_real_module};
 use ty_python_core::ProgramFile;
 use ty_python_core::definition::Definition;
 use ty_python_core::scope::ScopeId;
@@ -1019,8 +1019,8 @@ impl<'db> ClassLiteral<'db> {
         if !source.source_type(db).is_basedpython() || source.is_stub(db) {
             return false;
         }
-        let compatibility = match built_marker(db, runs) {
-            Some(marker) => marker.lowering_compatibility(),
+        let compatibility = match built_settings(db, runs) {
+            Some(built) => built.lowering_compatibility,
             None => db.analysis_settings(source).compatibility,
         };
         !compatibility

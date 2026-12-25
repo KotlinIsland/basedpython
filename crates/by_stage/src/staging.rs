@@ -1212,7 +1212,7 @@ fn extension_module(path: &Path) -> Option<(&Path, &str)> {
 }
 
 /// A relative path with `/` separators, whatever the platform.
-fn portable(path: &Path) -> String {
+pub fn portable(path: &Path) -> String {
     path.components()
         .filter_map(|component| component.as_os_str().to_str())
         .collect::<Vec<_>>()

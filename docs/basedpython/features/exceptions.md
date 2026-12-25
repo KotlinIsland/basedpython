@@ -282,8 +282,8 @@ def f() raises Never:
 
 the typing specification has a different rule, because python code often writes `-> bool | None`
 on an exit method that suppresses nothing: only `bool` and `True` can suppress. the standard
-library is read by that rule, and so is a dependency, unless it was built with
-`truthy-exit-suppression` on. so a parameter annotated `AbstractContextManager[None]` suppresses
+library is read by that rule, and so is a file of a dependency, unless it was built with
+`truthy-exit-suppression` on for that file. so a parameter annotated `AbstractContextManager[None]` suppresses
 nothing. write `AbstractContextManager[None, bool]` when it may
 
 `truthy-exit-suppression` is on under the default

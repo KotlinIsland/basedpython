@@ -371,6 +371,124 @@ def declared(manager: based.Manager):
     reveal_type(x)  # revealed: 1
 ```
 
+## a dependency can differ from file to file
+
+a project can turn the setting on or off for some of its files. its `by.typed` names them, and each
+is read as it was built:
+
+```toml
+[analysis]
+truthy-exit-suppression = true
+
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/based/__init__.py`:
+
+```py
+class Manager:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *_: object) -> bool | None: ...
+```
+
+`/.venv/<path-to-site-packages>/based/compat/files.py`:
+
+```py
+class Manager:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *_: object) -> bool | None: ...
+```
+
+`/.venv/<path-to-site-packages>/based/by.typed`:
+
+```text
+[analysis]
+truthy-exit-suppression = true
+
+[[overrides]]
+files = ["compat/files.py"]
+
+[overrides.analysis]
+truthy-exit-suppression = false
+```
+
+`main.by`:
+
+```by
+import based
+from based.compat import files
+
+def project_wide(manager: based.Manager):
+    x = 1
+    with manager:
+        raise ValueError
+    reveal_type(x)  # revealed: 1
+
+def overridden(manager: files.Manager):
+    x = 1
+    with manager:
+        raise ValueError
+    reveal_type(x)  # revealed: Never
+```
+
+## a dependency can turn the setting on for one file
+
+the same holds for a dependency that leaves the setting off and turns it on for a file:
+
+```toml
+[analysis]
+truthy-exit-suppression = false
+
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/plain/__init__.py`:
+
+```py
+class Manager:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *_: object) -> bool | None: ...
+```
+
+`/.venv/<path-to-site-packages>/plain/based.py`:
+
+```py
+class Manager:
+    def __enter__(self) -> None: ...
+    def __exit__(self, *_: object) -> bool | None: ...
+```
+
+`/.venv/<path-to-site-packages>/plain/by.typed`:
+
+```text
+[[overrides]]
+files = ["based.py"]
+
+[overrides.analysis]
+truthy-exit-suppression = true
+```
+
+`main.by`:
+
+```by
+import plain
+from plain import based
+
+def project_wide(manager: plain.Manager):
+    x = 1
+    with manager:
+        raise ValueError
+    reveal_type(x)  # revealed: Never
+
+def overridden(manager: based.Manager):
+    x = 1
+    with manager:
+        raise ValueError
+    reveal_type(x)  # revealed: 1
+```
+
 ## without the setting
 
 the project's own exit methods follow the typing specification, where `bool | None` swallows

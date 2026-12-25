@@ -51,7 +51,7 @@ use by_stage::sourcemap::{
     BY_SOURCEMAP_FILENAME, OwnCode, TracebackEntry, sourcemap_module, stage_module,
     write_sourcemap_module,
 };
-use by_stage::staging::{RunStart, Staging, TreeLayout, laid_out_transpile};
+use by_stage::staging::{RunStart, Staging, TreeLayout, laid_out_transpile, portable};
 use by_stage::verbatim::stage_verbatim;
 
 /// The transpile config for a command whose `--min-version` is optional.
@@ -1158,14 +1158,43 @@ fn runtime_source(requirements: &by_transforms::RuntimeRequirements) -> String {
     }
 }
 
+/// The python and basedpython files laid out below `directory` that the project sets
+/// `analysis.truthy-exit-suppression` differently for than for itself, relative to `directory`
+/// with `/` between their names. A `.by` source and the python made of it are two of them.
+fn truthy_exit_exceptions(
+    db: &ProjectDatabase,
+    staging: &Staging,
+    directory: &Path,
+) -> Vec<String> {
+    let project = db.project().settings(db).analysis().truthy_exit_suppression;
+    let mut exceptions: Vec<String> = staging
+        .laid_out()
+        .filter_map(|(destination, source)| {
+            let relative = destination.strip_prefix(directory).ok()?;
+            let extension = relative.extension()?.to_str()?;
+            if !matches!(extension, "py" | "pyi" | "by" | "byi") {
+                return None;
+            }
+            let file = system_path_to_file(db, SystemPath::from_std_path(source)?).ok()?;
+            let setting =
+                ty_python_semantic::Db::analysis_settings(db, file).truthy_exit_suppression;
+            (setting != project).then(|| portable(relative))
+        })
+        .collect();
+    exceptions.sort();
+    exceptions
+}
+
 /// Write the `by.typed` marker into every package the build ships.
 ///
-/// The marker says two things to a project that installs this one, and both are
+/// The marker says three things to a project that installs this one, and all are
 /// things nothing else can tell it. Its presence says the `.by` beside a module is
 /// the authoritative surface, to be read in preference to the python it was
 /// transpiled into — the same bargain `py.typed` strikes for inline annotations.
 /// Its contents say which of this project's dependencies are part of its own
-/// interface, which a `pyproject.toml` cannot, because nothing installs one.
+/// interface, which a `pyproject.toml` cannot, because nothing installs one. And they
+/// say how its sources were lowered and its exit methods are read, naming the files
+/// that differ from the rest.
 ///
 /// Only the packages the project *ships* are marked, and they are read off what
 /// was written rather than off the source layout — a `tests` package beside `src`
@@ -1179,19 +1208,17 @@ fn stage_by_typed_markers(
 ) -> anyhow::Result<()> {
     let analysis = db.project().settings(db).analysis();
     let exported = analysis.exported_dependencies.clone().unwrap_or_default();
-    // written whether or not the `.by` sources went with it: the precedence claim
-    // is vacuous without them — nothing to prefer — but the export declaration is
-    // not, and a python-only build still has dependencies it hands out on purpose
-    // and how the `.by` sources were lowered and the exit methods annotated, which a project
-    // reading them can't otherwise know
-    let marker = ty_module_resolver::Marker::render(
-        &exported,
-        analysis.compatibility,
-        analysis.truthy_exit_suppression,
-    );
-
     let packages = staged_packages(db, staging, roots, root);
     for directory in marked_directories(staging, &packages) {
+        // written whether or not the `.by` sources went with it: the precedence claim is vacuous
+        // without them, as there is nothing to prefer, but a python-only build still has
+        // dependencies it hands out on purpose, and exit methods to say how to read
+        let marker = ty_module_resolver::Marker::render(
+            &exported,
+            analysis.compatibility,
+            analysis.truthy_exit_suppression,
+            &truthy_exit_exceptions(db, staging, &directory),
+        );
         staging.write(&directory.join(ty_module_resolver::BY_TYPED), None, &marker)?;
     }
 

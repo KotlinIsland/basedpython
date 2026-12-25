@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use ruff_python_ast as ast;
-use ty_module_resolver::{SearchPath, built_marker, file_to_module};
+use ty_module_resolver::{SearchPath, built_settings, file_to_module};
 use ty_python_core::{EvaluationMode, ProgramFile, Truthiness};
 
 /// What a context manager does with an exception raised inside its suite.
@@ -95,8 +95,8 @@ fn reads_exits_by_truthiness(db: &dyn Db, declared_in: Option<ProgramFile<'_>>) 
             && !search_path.is_some_and(SearchPath::is_site_packages)
     }) && db.is_project_source(file);
     if !in_project {
-        if let Some(marker) = built_marker(db, declared_in.resolver_file(db)) {
-            return marker.truthy_exit_suppression();
+        if let Some(built) = built_settings(db, declared_in.resolver_file(db)) {
+            return built.truthy_exit_suppression;
         }
         // a file no import reaches is one the project checks itself
         if !search_path.is_none_or(SearchPath::is_first_party) {
