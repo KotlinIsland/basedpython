@@ -324,6 +324,13 @@ impl System for LSPSystem {
         }
     }
 
+    fn may_run_project_code(&self) -> bool {
+        match self.workspace_trust {
+            WorkspaceTrust::Trusted => self.native_system.may_run_project_code(),
+            WorkspaceTrust::Untrusted => false,
+        }
+    }
+
     fn dyn_clone(&self) -> Box<dyn System> {
         Box::new(self.clone())
     }

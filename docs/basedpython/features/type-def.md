@@ -352,7 +352,7 @@ for a type parameter of a class or a type alias this is not reported, and the de
 - checking the body does not run it, and does not run another type function that the body applies to get a
     value, as in `return Other[X]`
 - when the environment variable `BY_NO_TYPE_FUNCTIONS` is set, no type function is run, and each application is
-    an error
+    an error. the same goes for a workspace your editor does not trust
 
 ## transpilation
 

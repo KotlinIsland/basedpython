@@ -846,6 +846,7 @@ executing a type function runs arbitrary code with the checker's authority, so
     stub, or the standard library is refused and degrades to the declared return
 - **`BY_NO_TYPE_FUNCTIONS=1`** disables execution entirely — for CI on an
     untrusted pull request, or any "check this snippet" surface
+- the language server executes none in an untrusted workspace
 
 this is the environment-variable form of the [trust](#trust) design above; the
 per-package allowlist and a real CLI flag are still to come.

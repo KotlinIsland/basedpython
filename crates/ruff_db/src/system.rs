@@ -126,6 +126,12 @@ pub trait System: Debug + Sync + Send {
         None
     }
 
+    /// Returns whether analysing the project may run code the project holds, such as the body of a
+    /// `type def`.
+    fn may_run_project_code(&self) -> bool {
+        true
+    }
+
     /// Reads the content of the file at `path` into a [`String`].
     fn read_to_string(&self, path: &SystemPath) -> Result<String>;
 

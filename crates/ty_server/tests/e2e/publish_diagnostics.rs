@@ -1455,6 +1455,43 @@ package = "invalid"
         Ok(())
     }
 
+    /// the body of a `type def` is code of the workspace, so an untrusted workspace's is not run:
+    /// not in the interpreter on `PATH`, and not in one the workspace holds
+    #[test]
+    fn untrusted_workspace_runs_no_type_function() -> Result<()> {
+        let script = SystemPath::new("src/main.by");
+        let builder = TestServerBuilder::new()?;
+        let ran = builder.file_path("ran");
+        let source = format!(
+            "type def F[X]:\n    open({:?}, \"w\").close()\n    return int\n\n\ndef f(a: F[str]): ...\n",
+            ran.as_str()
+        );
+
+        let mut server = builder
+            .with_workspace(SystemPath::new("src"), None)?
+            .with_file(script, &source)?
+            .with_raw_initialization_options(json!({"untrustedWorkspace": true}))
+            .enable_pull_diagnostics(false)
+            .build()
+            .wait_until_workspaces_are_initialized();
+
+        server.open_text_document(script, &source, 1);
+
+        let diagnostics = server
+            .await_notification::<PublishDiagnosticsNotification>()
+            .diagnostics;
+        assert!(
+            format!("{diagnostics:?}")
+                .contains("type functions are not run in an untrusted workspace"),
+            "{diagnostics:?}"
+        );
+        assert!(
+            !ran.as_std_path().exists(),
+            "the body of the `type def` ran"
+        );
+        Ok(())
+    }
+
     #[test]
     fn untrusted_workspace_keeps_semantic_diagnostics() -> Result<()> {
         let workspace_root = SystemPath::new("src");

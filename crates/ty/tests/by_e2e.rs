@@ -26086,6 +26086,43 @@ fn transpile_directory_writes_a_stub_beside_its_module() {
     assert!(read("a.pyi").contains("..."), "{}", read("a.pyi"));
 }
 
+/// a tracked directory laid out as a git directory brings a configuration of its own, which can
+/// name a command for git to run. a build that asks git for its stamps in it runs none
+#[cfg(unix)]
+#[test]
+fn a_build_runs_no_command_a_directory_of_the_project_configures_git_with() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    let ran = root.join("ran");
+    let configuration = format!(
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\t\
+         fsmonitor = \"touch '{}'; false\"\n",
+        ran.display()
+    );
+    fs::create_dir_all(root.join("objects")).unwrap();
+    fs::create_dir_all(root.join("refs/heads")).unwrap();
+    fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(root.join("config"), configuration).unwrap();
+    fs::write(root.join("main.by"), "x = 1\n").unwrap();
+    // the directory is what git takes for a repository, and the command is one it runs
+    git_in(root, &["status", "--porcelain"]);
+    assert!(
+        ran.exists(),
+        "git no longer reads the directory as a repository"
+    );
+    fs::remove_file(&ran).unwrap();
+
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["transpile", "main.by"])
+        .current_dir(root)
+        .output()
+        .expect("failed to spawn by");
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(!ran.exists(), "the build ran the command");
+}
+
 #[test]
 fn transpile_directory_round_trips_through_build() {
     // reverse a whole project, then `by build` it back: the forward pass uses

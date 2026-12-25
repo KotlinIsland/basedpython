@@ -202,6 +202,10 @@ impl System for TestSystem {
         Some(self)
     }
 
+    fn may_run_project_code(&self) -> bool {
+        self.system().may_run_project_code()
+    }
+
     fn read_directory<'a>(
         &'a self,
         path: &SystemPath,

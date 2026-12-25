@@ -157,12 +157,21 @@ pub(crate) const NO_TYPE_FUNCTIONS: &str = "BY_NO_TYPE_FUNCTIONS";
 ///
 /// `BY_NO_TYPE_FUNCTIONS=1` disables execution entirely, for checking untrusted
 /// code (CI on a pull request, a web playground) where even first-party code
-/// should not run.
+/// should not run. A system says the same of a project it does not trust, as the language
+/// server does in an untrusted workspace.
 fn execution_is_permitted(db: &dyn Db, file: File) -> Result<(), String> {
     if std::env::var_os(NO_TYPE_FUNCTIONS).is_some() {
         return Err(
             "type functions are disabled (`BY_NO_TYPE_FUNCTIONS` is set), so this \
              application uses the declared return type"
+                .to_string(),
+        );
+    }
+
+    if !db.system().may_run_project_code() {
+        return Err(
+            "type functions are not run in an untrusted workspace, so this application uses the \
+             declared return type"
                 .to_string(),
         );
     }

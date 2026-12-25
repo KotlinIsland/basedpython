@@ -187,8 +187,18 @@ fn built_at_from(epoch: Option<&str>) -> String {
 /// Each of those is a real situation a build runs in — a source distribution
 /// unpacked from a package index has no `.git` at all — and none of them is an error here.
 /// The declaration is what decides whether a missing stamp is fatal.
+///
+/// A project can hold files its author did not write, and git runs the command a repository's
+/// configuration names as `core.fsmonitor`. A directory of tracked files laid out as a bare
+/// repository is one to git, so only a repository with a `.git` is read, and no monitor is run.
+/// Without the optional locks `git status` leaves the index as it is, and so runs no hook for a
+/// change of it. A clean filter the repository's own configuration names is still run, since
+/// `git status` answers wrongly without it.
 fn git(project_root: &Path, arguments: &[&str]) -> Option<String> {
     let output = Command::new("git")
+        .arg("--no-optional-locks")
+        .args(["-c", "safe.bareRepository=explicit"])
+        .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(project_root)
         .args(arguments)
