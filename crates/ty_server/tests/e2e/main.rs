@@ -98,6 +98,8 @@ mod workspace_folders;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -145,6 +147,13 @@ use ty_project::UseUv;
 #[cfg(feature = "test-uv")]
 use ty_project::uv_test_env_vars;
 use ty_server::{ByProgram, ClientOptions, CommandLine, LogLevel, Server, init_logging};
+
+/// How long to wait for what the server is going to send, when no test says otherwise.
+///
+/// A message that comes ends the wait, so only a test that fails waits this long, and the limit is
+/// for a machine too busy to run the server for seconds at a time. A test that checks that nothing
+/// comes uses a short wait of its own, since it waits all of it each time it passes.
+pub(crate) const PATIENCE: Duration = Duration::from_mins(1);
 
 /// Number of times to retry receiving a message before giving up
 const RETRY_COUNT: usize = 5;
@@ -862,17 +871,16 @@ impl TestServer {
     /// It will wait for `timeout` duration for a message to arrive. If no message is received
     /// within that time, it will return an error.
     ///
-    /// If `timeout` is `None`, it will use a default timeout of 10 second.
+    /// If `timeout` is `None`, it will wait for [`PATIENCE`].
     fn receive(&mut self, timeout: Option<Duration>) -> Result<(), ReceiveError> {
-        static DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-
         let receiver = self.client_connection.as_ref().unwrap().receiver.clone();
-        let message = receiver
-            .recv_timeout(timeout.unwrap_or(DEFAULT_TIMEOUT))
-            .map_err(|err| match err {
-                RecvTimeoutError::Disconnected => ReceiveError::ServerDisconnected,
-                RecvTimeoutError::Timeout => ReceiveError::Timeout,
-            })?;
+        let message =
+            receiver
+                .recv_timeout(timeout.unwrap_or(PATIENCE))
+                .map_err(|err| match err {
+                    RecvTimeoutError::Disconnected => ReceiveError::ServerDisconnected,
+                    RecvTimeoutError::Timeout => ReceiveError::Timeout,
+                })?;
 
         self.handle_message(message);
 
@@ -2058,6 +2066,39 @@ impl TestServerBuilder {
             fs::create_dir_all(parent.as_std_path())?;
         }
         fs::write(file_path.as_std_path(), content.as_ref())?;
+        Ok(self)
+    }
+
+    /// Put the executable `script`, a file of `tests/e2e/scripts`, at `path` in the test directory.
+    ///
+    /// The first run of an executable that was just written can be held before it starts while the
+    /// operating system assesses the file. macOS does this, for a second on an idle machine and for
+    /// most of a minute on a busy one. So `path` is a symbolic link to the one committed script,
+    /// which is assessed once rather than once per test, and the script is run here for as long as
+    /// that takes, before anything waits for the server to run it. A script finds what the test
+    /// writes beside it through `$0`, which is the path of the link.
+    #[cfg(unix)]
+    pub(crate) fn with_script(self, path: impl AsRef<SystemPath>, script: &str) -> Result<Self> {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/e2e/scripts")
+            .join(script);
+        let link = self.file_path(path);
+        if let Some(parent) = link.parent() {
+            fs::create_dir_all(parent.as_std_path())?;
+        }
+        // as writing a file does, this replaces what a test put there before
+        match fs::remove_file(link.as_std_path()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        std::os::unix::fs::symlink(&source, link.as_std_path())?;
+        let status = std::process::Command::new(link.as_std_path())
+            .arg("--warm-up")
+            .status()
+            .with_context(|| format!("failed to run {}", source.display()))?;
+        if !status.success() {
+            return Err(anyhow!("{} did not run: {status}", source.display()));
+        }
         Ok(self)
     }
 

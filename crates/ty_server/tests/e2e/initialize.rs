@@ -699,11 +699,7 @@ fn missing_virtual_env_does_not_panic() -> Result<()> {
 
 /// a uv that writes down that it ran, then fails as a uv that cannot answer does
 #[cfg(unix)]
-const RECORDING_UV: &str = "\
-#!/bin/sh
-printf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/uv-ran\"
-exit 1
-";
+const RECORDING_UV: &str = "uv_failing.sh";
 
 /// a server started with uv's workspace discovery on, for the workspace `project`, whose
 /// `pyproject.toml` is `pyproject`, with a uv that writes down each time it runs
@@ -711,16 +707,12 @@ exit 1
 fn server_asking_a_recording_uv(
     pyproject: &str,
 ) -> Result<(crate::TestServer, std::path::PathBuf)> {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-
     let builder = TestServerBuilder::new()?
         .with_workspace(SystemPath::new("project"), None)?
         .with_file(SystemPath::new("project/pyproject.toml"), pyproject)?
         .with_file(SystemPath::new("project/main.py"), "x = 1\n")?
-        .with_file(SystemPath::new("uv"), RECORDING_UV)?;
+        .with_script(SystemPath::new("uv"), RECORDING_UV)?;
     let uv = builder.file_path(SystemPath::new("uv"));
-    fs::set_permissions(uv.as_std_path(), fs::Permissions::from_mode(0o755))?;
     let ran = builder
         .file_path(SystemPath::new("uv-ran"))
         .into_std_path_buf();

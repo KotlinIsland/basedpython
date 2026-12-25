@@ -26,7 +26,7 @@ use crate::diagnostic_snapshots::{
 use crate::pull_diagnostics::{
     assert_workspace_diagnostics_suspends_for_long_polling, send_workspace_diagnostic_request,
 };
-use crate::{ServerMessageError, TestServer, TestServerBuilder};
+use crate::{PATIENCE, ServerMessageError, TestServer, TestServerBuilder};
 
 const LIB_INT: &str = "def make() -> int:\n    return 1\n";
 const LIB_STR: &str = "def make() -> str:\n    return ''\n";
@@ -488,7 +488,7 @@ fn a_request_held_open_is_answered_after_a_change_the_server_saw() -> Result<()>
 
     server.write_file(broken, "x: int = ''\n")?;
     let report = server
-        .try_await_response::<WorkspaceDiagnosticRequest>(&long_poll, Some(Duration::from_secs(10)))
+        .try_await_response::<WorkspaceDiagnosticRequest>(&long_poll, Some(PATIENCE))
         .unwrap_or_else(|error| panic!("the request held open was not answered: {error}"));
     assert_eq!(report.items.len(), 1, "{report:#?}");
 

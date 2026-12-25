@@ -18,7 +18,7 @@ use ty_server::{ClientOptions, DiagnosticMode};
 use crate::diagnostic_snapshots::{
     condensed_document_diagnostic_snapshot, condensed_workspace_diagnostic_snapshot,
 };
-use crate::{AwaitResponseError, TestServer, TestServerBuilder};
+use crate::{AwaitResponseError, PATIENCE, TestServer, TestServerBuilder};
 
 #[test]
 fn on_did_open() -> Result<()> {
@@ -1677,7 +1677,7 @@ def hello() -> str:
 
     for id in [first, second] {
         let report = server
-            .try_await_response::<WorkspaceDiagnosticRequest>(&id, Some(Duration::from_secs(10)))
+            .try_await_response::<WorkspaceDiagnosticRequest>(&id, Some(PATIENCE))
             .unwrap_or_else(|err| panic!("request {id} was not answered: {err}"));
         assert_eq!(report.items.len(), 1, "{report:#?}");
     }

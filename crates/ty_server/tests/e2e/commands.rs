@@ -111,16 +111,12 @@ fn awaited_report(server: &mut TestServer) -> String {
 /// child inherits from whoever spawned it and so says nothing about where the
 /// child actually is.
 #[cfg(unix)]
-const UV_STUB: &str = "\
-#!/bin/sh
-{ pwd -P; printf '%s\\n' \"$@\"; } > \"$(dirname \"$0\")/recorded\"
-";
+const UV_STUB: &str = "uv_recording_its_command.sh";
 
 #[cfg(unix)]
 #[test]
 fn adding_a_dependency_runs_uv_in_the_project() -> Result<()> {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     let builder = TestServerBuilder::new()?
         .with_workspace(SystemPath::new("src"), None)?
@@ -128,10 +124,9 @@ fn adding_a_dependency_runs_uv_in_the_project() -> Result<()> {
             SystemPath::new("src/pyproject.toml"),
             "[project]\nname = \"mine\"\ndependencies = []\n",
         )?
-        .with_file(SystemPath::new("uv"), UV_STUB)?;
+        .with_script(SystemPath::new("uv"), UV_STUB)?;
 
     let uv = builder.file_path(SystemPath::new("uv"));
-    fs::set_permissions(uv.as_std_path(), fs::Permissions::from_mode(0o755))?;
 
     let root = builder.file_path(SystemPath::new("src"));
     let recorded = builder.file_path(SystemPath::new("recorded"));
@@ -206,17 +201,11 @@ fn adding_a_dependency_to_a_directory_that_is_no_project_is_refused() -> Result<
 /// to here, and it is written outside the editor, which is the point: nothing told
 /// the server it appeared.
 #[cfg(unix)]
-const UV_INSTALLING_STUB: &str = "\
-#!/bin/sh
-echo 'x: int = 1' > \"$(dirname \"$0\")/src/numpy.py\"
-";
+const UV_INSTALLING_STUB: &str = "uv_installing_numpy.sh";
 
 #[cfg(unix)]
 #[test]
 fn what_uv_installed_is_picked_up_when_it_finishes() -> Result<()> {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-
     let foo = SystemPath::new("src/foo.py");
     let foo_content = "import numpy\n";
 
@@ -227,10 +216,9 @@ fn what_uv_installed_is_picked_up_when_it_finishes() -> Result<()> {
             "[project]\nname = \"mine\"\ndependencies = []\n",
         )?
         .with_file(foo, foo_content)?
-        .with_file(SystemPath::new("uv"), UV_INSTALLING_STUB)?;
+        .with_script(SystemPath::new("uv"), UV_INSTALLING_STUB)?;
 
     let uv = builder.file_path(SystemPath::new("uv"));
-    fs::set_permissions(uv.as_std_path(), fs::Permissions::from_mode(0o755))?;
 
     let root = builder.file_path(SystemPath::new("src"));
 
@@ -272,13 +260,7 @@ fn what_uv_installed_is_picked_up_when_it_finishes() -> Result<()> {
 /// `manage.py makemigrations` says. the test collection the server starts in the background is
 /// none of what it records
 #[cfg(unix)]
-const MANAGE_STUB: &str = r#"#!/bin/sh
-[ "$1" = collect-tests ] && exit 0
-{ pwd -P; printf '%s\n' "$@"; } > "$(dirname "$0")/recorded"
-echo "Migrations for 'app':"
-echo "  app/migrations/0001_initial.py"
-exit 0
-"#;
+const MANAGE_STUB: &str = "by_running_manage.sh";
 
 /// a django project whose models module is `models`, with an interpreter the editor chose, as
 /// the python extension chooses one: an environment the server finds only because it was told.
@@ -345,14 +327,7 @@ fn django_project(
 /// `builder` with a [`MANAGE_STUB`] at `path`, which records into `recorded` beside it
 #[cfg(unix)]
 fn with_stub(builder: TestServerBuilder, path: &SystemPath) -> Result<TestServerBuilder> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let builder = builder.with_file(path, MANAGE_STUB)?;
-    std::fs::set_permissions(
-        builder.file_path(path).as_std_path(),
-        std::fs::Permissions::from_mode(0o755),
-    )?;
-    Ok(builder)
+    builder.with_script(path, MANAGE_STUB)
 }
 
 /// `builder` with a virtual environment at `prefix` whose interpreter is a [`MANAGE_STUB`], for

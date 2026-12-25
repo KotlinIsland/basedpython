@@ -17,7 +17,7 @@ use ruff_db::system::SystemPath;
 use ty_server::ClientOptions;
 
 use crate::notebook::NotebookBuilder;
-use crate::{AwaitResponseError, TestServer, TestServerBuilder, text_hash};
+use crate::{AwaitResponseError, PATIENCE, TestServer, TestServerBuilder, text_hash};
 
 /// `by/syntaxOutline`, in json throughout, as a client sends it.
 enum SyntaxOutline {}
@@ -250,7 +250,7 @@ fn a_request_about_a_cell_names_the_cell_text() -> Result<()> {
         "textHash": text_hash("y = x\n"),
     }));
     let tokens = server
-        .try_await_response::<SemanticTokens>(&id, Some(Duration::from_secs(5)))
+        .try_await_response::<SemanticTokens>(&id, Some(PATIENCE))
         .unwrap_or_else(|error| panic!("the cell was not answered: {error}"))
         .expect("semantic tokens for the cell");
     assert!(
@@ -350,7 +350,7 @@ fn a_request_whose_text_never_comes_is_answered_in_the_end() -> Result<()> {
     let mut server = server()?;
     let id =
         server.send_request::<SyntaxOutline>(outline_params(&server, Some(&text_hash(EDITED))));
-    match server.try_await_response::<SyntaxOutline>(&id, Some(Duration::from_secs(30))) {
+    match server.try_await_response::<SyntaxOutline>(&id, Some(PATIENCE)) {
         Err(AwaitResponseError::RequestFailed(error)) => {
             assert_eq!(error.code, ErrorCode::ServerCancelled as i32);
         }

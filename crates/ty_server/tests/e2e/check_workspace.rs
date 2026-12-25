@@ -21,7 +21,7 @@ use crate::pull_diagnostics::{
     assert_workspace_diagnostics_suspends_for_long_polling, send_workspace_diagnostic_request,
     shutdown_and_await_workspace_diagnostic,
 };
-use crate::{AwaitResponseError, TestServer, TestServerBuilder};
+use crate::{AwaitResponseError, PATIENCE, TestServer, TestServerBuilder};
 
 /// the request as a client sends it
 enum CheckWorkspace {}
@@ -42,13 +42,13 @@ fn params(previous_result_ids: Vec<PreviousResultId>) -> WorkspaceDiagnosticPara
     }
 }
 
-/// asks, and waits no longer than a request that is answered straight away takes
+/// asks for a check that is answered rather than held open
 fn check(
     server: &mut TestServer,
     previous_result_ids: Vec<PreviousResultId>,
 ) -> Result<WorkspaceDiagnosticReport, AwaitResponseError> {
     let id = server.send_request::<CheckWorkspace>(params(previous_result_ids));
-    server.try_await_response::<CheckWorkspace>(&id, Some(Duration::from_secs(10)))
+    server.try_await_response::<CheckWorkspace>(&id, Some(PATIENCE))
 }
 
 fn workspace_server(files: &[(&str, &str)], mode: DiagnosticMode) -> Result<TestServer> {
@@ -166,7 +166,7 @@ fn the_report_comes_whole_in_the_response() -> Result<()> {
         ..params(Vec::new())
     });
     let report = server
-        .try_await_response::<CheckWorkspace>(&id, Some(Duration::from_secs(10)))
+        .try_await_response::<CheckWorkspace>(&id, Some(PATIENCE))
         .expect("answered");
     assert_eq!(result_ids(&report).len(), 3, "{report:#?}");
 
@@ -188,8 +188,6 @@ fn the_report_comes_whole_in_the_response() -> Result<()> {
 #[cfg(unix)]
 mod a_script_environment_being_set_up {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
     use std::time::{Duration, Instant};
 
     use anyhow::{Result, bail};
@@ -203,21 +201,11 @@ mod a_script_environment_being_set_up {
     use crate::pull_diagnostics::{
         assert_workspace_diagnostics_suspends_for_long_polling, send_workspace_diagnostic_request,
     };
-    use crate::{AwaitResponseError, TestServer, TestServerBuilder};
+    use crate::{AwaitResponseError, PATIENCE, TestServer, TestServerBuilder};
 
     /// run beside the script, it says it has started, waits to be released, and fails, which
-    /// ends the setup with an environment that has an error rather than one that is pending.
-    /// asked for its version, it answers at once, which is how the test runs it first
-    const UV: &str = "#!/bin/sh
-[ \"$1\" = --version ] && exit 0
-touch started
-i=0
-while [ ! -e release ] && [ \"$i\" -lt 3000 ]; do
-    sleep 0.01
-    i=$((i + 1))
-done
-exit 1
-";
+    /// ends the setup with an environment that has an error rather than one that is pending
+    const UV: &str = "uv_waiting_for_release.sh";
 
     /// the stand-in `uv`'s two signals, as files beside the script
     struct Setup {
@@ -227,7 +215,7 @@ exit 1
 
     impl Setup {
         fn wait_until_started(&self) -> Result<()> {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + PATIENCE;
             while !self.started.as_std_path().exists() {
                 if Instant::now() > deadline {
                     bail!("the script's environment setup never started");
@@ -262,18 +250,8 @@ exit 1
                 "src/script.py",
                 "# /// script\n# dependencies = []\n# ///\n",
             )?
-            .with_file("bin/uv", UV)?;
+            .with_script("bin/uv", UV)?;
         let uv = builder.file_path("bin/uv");
-        fs::set_permissions(uv.as_std_path(), fs::Permissions::from_mode(0o755))?;
-        // the first run of an executable that was just written can be held before it starts
-        // while the operating system assesses the file. macOS does, and holds it for longer than
-        // `wait_until_started` waits while other new executables are being run, as the rest of
-        // the test suite runs them. so the test runs it once itself, for as long as that takes,
-        // and what `wait_until_started` waits for is the server alone
-        let warmed = Command::new(uv.as_std_path()).arg("--version").status()?;
-        if !warmed.success() {
-            bail!("the stand-in `uv` did not run: {warmed}");
-        }
         let setup = Setup {
             started: builder.file_path("src/started"),
             release: builder.file_path("src/release"),
@@ -291,7 +269,7 @@ exit 1
         id: &RequestId,
     ) -> WorkspaceDiagnosticReport {
         server
-            .try_await_response::<R>(id, Some(Duration::from_secs(10)))
+            .try_await_response::<R>(id, Some(PATIENCE))
             .unwrap_or_else(|err| panic!("request {id} was not answered: {err}"))
     }
 
@@ -307,7 +285,7 @@ exit 1
     }
 
     fn assert_refused(server: &mut TestServer, id: &RequestId, code: ErrorCode) {
-        match server.try_await_response::<CheckWorkspace>(id, Some(Duration::from_secs(10))) {
+        match server.try_await_response::<CheckWorkspace>(id, Some(PATIENCE)) {
             Err(AwaitResponseError::RequestFailed(error)) => {
                 assert_eq!(error.code, code as i32, "{error:?}");
             }

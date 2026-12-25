@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::program_model::TestItems;
 use crate::test_cases::with_pytest_environment;
-use crate::{Arrival, AwaitResponseError, TestServer, TestServerBuilder};
+use crate::{Arrival, AwaitResponseError, PATIENCE, TestServer, TestServerBuilder};
 
 enum TestItemsChanged {}
 
@@ -60,37 +60,7 @@ impl Notification for TestItemsChanged {
 /// process that outlives it, whose pid it writes to `spawned.<n>`, with a `generate` beside it,
 /// it writes the same `gen_cases.py` into the project each time, while there is a `hold`
 /// beside it, it waits, and with a `speak` beside it, it runs it as it ends
-const COLLECT_STUB: &str = r#"#!/bin/sh
-here="$(dirname "$0")"
-out=""
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --out) out="$2"; shift 2 ;;
-        --python) shift 2 ;;
-        *) shift ;;
-    esac
-done
-echo "collect" >> "$here/collections"
-n=$(wc -l < "$here/collections" | tr -d ' ')
-if [ -f "$here/generate" ]; then
-    echo "CASES = [1]" > "$here/../project/gen_cases.py"
-fi
-if [ -f "$here/spawn" ]; then
-    sleep 300 &
-    echo $! > "$here/spawned.$n"
-fi
-while [ -f "$here/hold" ]; do
-    sleep 0.05
-done
-if [ -f "$here/answer.$n.json" ]; then
-    cp "$here/answer.$n.json" "$out"
-else
-    cp "$here/answer.json" "$out"
-fi
-if [ -f "$here/speak" ]; then
-    . "$here/speak"
-fi
-"#;
+const COLLECT_STUB: &str = "by_collect_tests.sh";
 
 const TEST_A: &str = "\
 import pytest
@@ -136,16 +106,10 @@ fn stand_in(
     answer: &Value,
     options: Option<Value>,
 ) -> Result<TestServerBuilder> {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut builder = with_pytest_environment(builder, "(9, 2, 0)")?
         .with_file(SystemPath::new("project/tests/test_a.py"), TEST_A)?
-        .with_file(SystemPath::new("by/by"), COLLECT_STUB)?
+        .with_script(SystemPath::new("by/by"), COLLECT_STUB)?
         .with_file(SystemPath::new("by/answer.json"), answer.to_string())?;
-    std::fs::set_permissions(
-        builder.file_path(SystemPath::new("by/by")).as_std_path(),
-        std::fs::Permissions::from_mode(0o755),
-    )?;
     let by = builder.file_path(SystemPath::new("by/by"));
     builder = builder.with_by_executable(&by);
     if let Some(options) = options {
@@ -230,7 +194,7 @@ fn ids(items: &Value) -> Vec<String> {
 fn whole_project_news(server: &mut TestServer) {
     let started = std::time::Instant::now();
     loop {
-        let left = Duration::from_secs(10).saturating_sub(started.elapsed());
+        let left = PATIENCE.saturating_sub(started.elapsed());
         let told = server
             .try_await_notification::<TestItemsChanged>(Some(left))
             .expect("the client is told to ask about the whole project");
@@ -425,7 +389,7 @@ fn the_latest_request_says_where_the_tests_are_from() -> Result<()> {
         2,
     );
     let changed = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the file's tests changed");
     let uri = server.file_uri("project/tests/test_a.py");
     assert_eq!(changed, json!({ "uri": uri.as_str() }));
@@ -651,11 +615,11 @@ fn a_save_collects_the_project_again_and_tells_the_client() -> Result<()> {
     server.write_file("project/tests/test_a.py", &edited)?;
     server.save_text_document("project/tests/test_a.py");
     let coming = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told a collection is coming");
     assert_eq!(coming, json!({}));
     let changed = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the file's tests changed");
     let uri = server.file_uri("project/tests/test_a.py");
     assert_eq!(changed, json!({ "uri": uri.as_str() }));
@@ -695,7 +659,7 @@ fn an_unsaved_edit_of_a_collected_file_tells_the_client() -> Result<()> {
         2,
     );
     let changed = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the file's tests changed");
     let uri = server.file_uri("project/tests/test_a.py");
     assert_eq!(changed, json!({ "uri": uri.as_str() }));
@@ -826,7 +790,7 @@ fn an_edit_that_changes_the_tests_read_from_the_text_tells_the_client() -> Resul
         2,
     );
     let changed = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the file's tests changed");
     let uri = server.file_uri("project/tests/test_a.py");
     assert_eq!(changed, json!({ "uri": uri.as_str() }));
@@ -1164,10 +1128,7 @@ fn wait_for(server: &TestServer, path: &str) -> String {
         {
             return text.trim().to_owned();
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "{path} never came"
-        );
+        assert!(started.elapsed() < PATIENCE, "{path} never came");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1175,7 +1136,7 @@ fn wait_for(server: &TestServer, path: &str) -> String {
 /// whether the process `pid` is running, waiting a while for it to end
 fn still_running(pid: &str) -> bool {
     let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(10) {
+    while started.elapsed() < PATIENCE {
         let running = std::process::Command::new("kill")
             .args(["-0", pid])
             .stderr(std::process::Stdio::null())
@@ -1309,9 +1270,9 @@ fn a_module_changed_on_disk_collects_the_project_again() -> Result<()> {
 
     server.write_file("project/src/helpers.by", "let x: int = 1\n")?;
     server.did_change_watched_file("project/src/helpers.by", lsp_types::FileChangeType::Changed);
-    server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
-        .expect("the client is told the tests changed");
+    // the collection coming, and then come
+    whole_project_news(&mut server);
+    whole_project_news(&mut server);
     let all = settled(&mut server, &json!({}));
     assert_eq!(all.get("collectionUnavailable"), None, "{all:#}");
     assert_eq!(all["files"][0]["source"], "pytest", "{all:#}");
@@ -1653,7 +1614,7 @@ fn until_collected(server: &mut TestServer, count: usize) {
             return;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(30),
+            started.elapsed() < PATIENCE,
             "{count} collections never came: {:?}",
             collections(server)
         );
@@ -1753,7 +1714,7 @@ fn the_news_a_request_waited_for_is_of_the_whole_project() -> Result<()> {
         lsp_types::FileChangeType::Changed,
     );
     let coming = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told a collection is coming");
     assert_eq!(coming, json!({}));
     let uri = server.file_uri("project/tests/test_a.py");
@@ -1765,7 +1726,7 @@ fn the_news_a_request_waited_for_is_of_the_whole_project() -> Result<()> {
         if alone["collecting"] == json!(true) && collections(&server).len() == 2 {
             break;
         }
-        assert!(started.elapsed() < Duration::from_secs(30), "{alone:#}");
+        assert!(started.elapsed() < PATIENCE, "{alone:#}");
         std::thread::sleep(Duration::from_millis(20));
     }
     std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
@@ -1853,7 +1814,7 @@ fn a_collection_a_request_asks_for_is_told_of_by_its_answer() -> Result<()> {
     let alone = server.await_response::<TestItems>(&id).expect("an answer");
     assert_eq!(alone["collecting"], json!(true), "{alone:#}");
     let told = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the other project is collecting");
     assert_eq!(told, json!({}));
     no_news(&mut server);
@@ -1890,7 +1851,7 @@ fn the_news_follows_the_response_to_the_request_that_caused_it() -> Result<()> {
     let id = server.send_request::<TestItems>(json!({ "testCollection": "static" }));
     server.await_response::<TestItems>(&id).expect("an answer");
     server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the collection will not come");
     let told = Arrival::Notification(TestItemsChanged::METHOD.as_str().to_owned());
     let arrivals = server.arrivals();
@@ -1941,7 +1902,7 @@ fn until_collected_asking_about(server: &mut TestServer, uri: &Uri, count: usize
             return;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(30),
+            started.elapsed() < PATIENCE,
             "{count} collections never came"
         );
         std::thread::sleep(Duration::from_millis(50));
@@ -1971,17 +1932,17 @@ fn an_edit_is_told_of_after_any_collection() -> Result<()> {
         2,
     );
     server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told of the edit after a collection it asked about one file of");
 
     std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
     server.save_text_document("project/tests/test_a.py");
     server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told a collection is coming");
     let started = std::time::Instant::now();
     while collections(&server).len() < 3 {
-        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        assert!(started.elapsed() < PATIENCE, "no collection");
         std::thread::sleep(Duration::from_millis(20));
     }
     edit(
@@ -1992,7 +1953,7 @@ fn an_edit_is_told_of_after_any_collection() -> Result<()> {
     );
     std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
     server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told of the edit a collection finished after");
     drain_news(&mut server);
     Ok(())
@@ -2015,7 +1976,7 @@ fn an_edit_right_after_a_first_answer_of_one_file_is_told_of() -> Result<()> {
         2,
     );
     let changed = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told of the edit");
     assert_eq!(changed, json!({ "uri": uri.as_str() }));
     Ok(())
@@ -2229,7 +2190,7 @@ fn a_collection_that_changes_nothing_tells_the_client_it_ended() -> Result<()> {
     server.save_text_document("project/tests/test_a.py");
     for told in ["is coming", "ended"] {
         let told = server
-            .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+            .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
             .unwrap_or_else(|error| panic!("the client is told the collection {told}: {error:?}"));
         assert_eq!(told, json!({}));
     }
@@ -2241,7 +2202,7 @@ fn a_collection_that_changes_nothing_tells_the_client_it_ended() -> Result<()> {
 /// as a client that asks each time it is told does: says whether the answer has `collecting`
 fn answer_news(server: &mut TestServer) -> bool {
     let told = server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the tests may have changed");
     assert_eq!(told, json!({}), "news of the whole project");
     let answer = server
@@ -2319,13 +2280,13 @@ fn a_collection_asked_for_again_while_one_is_coming_tells_the_client_once() -> R
     assert!(answer_news(&mut server), "the collection is coming");
     let started = std::time::Instant::now();
     while collections(&server).len() < 2 {
-        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        assert!(started.elapsed() < PATIENCE, "no collection");
         std::thread::sleep(Duration::from_millis(20));
     }
 
     server.save_text_document("project/tests/test_a.py");
     while collections(&server).len() < 3 {
-        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        assert!(started.elapsed() < PATIENCE, "no collection");
         std::thread::sleep(Duration::from_millis(20));
     }
     no_news(&mut server);
@@ -2396,7 +2357,7 @@ fn an_answer_after_an_unavailable_collection_says_one_is_coming() -> Result<()> 
     assert!(coming["collectionUnavailable"].is_string(), "{coming:#}");
     std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
     server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the collection has come");
     let collected = server
         .send_request_await::<TestItems>(json!({}))
@@ -2423,7 +2384,7 @@ impl Request for CollectTests {
 /// the answer to the `by/collectTests` request `id`, once the collection it started has finished
 fn collect_tests_answer(server: &mut TestServer, id: &lsp_server::RequestId) -> Value {
     server
-        .try_await_response::<CollectTests>(id, Some(Duration::from_secs(30)))
+        .try_await_response::<CollectTests>(id, Some(PATIENCE))
         .unwrap_or_else(|error| panic!("an answer: {error:?}"))
         .unwrap_or(Value::Null)
 }
@@ -2466,7 +2427,7 @@ fn a_request_collects_the_project_again() -> Result<()> {
     let second = collection_output(&mut server)["startedAt"].clone();
     assert!(second.is_string() && second != first, "{first} {second}");
     server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the collection ended");
 
     let uri = server.file_uri("project/tests/test_a.py");
@@ -2494,7 +2455,7 @@ fn a_request_while_a_collection_runs_starts_another() -> Result<()> {
     let id = server.send_request::<CollectTests>(json!({}));
     let started = std::time::Instant::now();
     while collections(&server).len() < 2 {
-        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        assert!(started.elapsed() < PATIENCE, "no collection");
         std::thread::sleep(Duration::from_millis(20));
     }
     std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
@@ -2567,7 +2528,7 @@ fn a_request_collects_once_while_the_tests_are_read_from_the_text() -> Result<()
         2,
     );
     server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told of the edit");
     let read = server
         .send_request_await::<TestItems>(json!({}))
@@ -2622,7 +2583,7 @@ fn a_request_waiting_as_the_server_shuts_down_is_answered() -> Result<()> {
     let spawned = wait_for(&server, "by/spawned.1");
 
     let shutdown = server.send_request::<lsp_types::ShutdownRequest>(());
-    match server.try_await_response::<CollectTests>(&id, Some(Duration::from_secs(10))) {
+    match server.try_await_response::<CollectTests>(&id, Some(PATIENCE)) {
         Err(AwaitResponseError::RequestFailed(error)) => {
             assert_eq!(error.code, ErrorCode::ServerCancelled as i32, "{error:?}");
         }
@@ -2649,15 +2610,15 @@ fn a_request_cancelled_leaves_its_collection_to_finish() -> Result<()> {
     std::fs::write(server.file_path("by/hold").as_std_path(), "")?;
     let id = server.send_request::<CollectTests>(json!({}));
     server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the collection is coming");
     let started = std::time::Instant::now();
     while collections(&server).len() < 2 {
-        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        assert!(started.elapsed() < PATIENCE, "no collection");
         std::thread::sleep(Duration::from_millis(20));
     }
     server.cancel(&id);
-    match server.try_await_response::<CollectTests>(&id, Some(Duration::from_secs(10))) {
+    match server.try_await_response::<CollectTests>(&id, Some(PATIENCE)) {
         Err(AwaitResponseError::RequestFailed(error)) => {
             assert_eq!(error.code, ErrorCode::RequestCanceled as i32, "{error:?}");
         }
@@ -2665,7 +2626,7 @@ fn a_request_cancelled_leaves_its_collection_to_finish() -> Result<()> {
     }
     std::fs::remove_file(server.file_path("by/hold").as_std_path())?;
     server
-        .try_await_notification::<TestItemsChanged>(Some(Duration::from_secs(10)))
+        .try_await_notification::<TestItemsChanged>(Some(PATIENCE))
         .expect("the client is told the collection ended");
     let collected = server
         .send_request_await::<TestItems>(json!({}))
@@ -2698,7 +2659,7 @@ fn a_request_cancelled_while_the_tests_are_read_from_the_text_ends_its_collectio
     let id = server.send_request::<CollectTests>(json!({}));
     let requested = wait_for(&server, "by/spawned.1");
     server.cancel(&id);
-    match server.try_await_response::<CollectTests>(&id, Some(Duration::from_secs(10))) {
+    match server.try_await_response::<CollectTests>(&id, Some(PATIENCE)) {
         Err(AwaitResponseError::RequestFailed(error)) => {
             assert_eq!(error.code, ErrorCode::RequestCanceled as i32, "{error:?}");
         }
@@ -2747,7 +2708,7 @@ fn a_request_waits_across_a_move_to_pytest_s_collection_and_back() -> Result<()>
         .expect("an answer");
     let started = std::time::Instant::now();
     while collections(&server).len() < 2 {
-        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        assert!(started.elapsed() < PATIENCE, "no collection");
         std::thread::sleep(Duration::from_millis(20));
     }
     let read = server
@@ -2801,7 +2762,7 @@ fn a_request_collects_the_project_named_or_every_project() -> Result<()> {
         .expect("an answer");
     let started = std::time::Instant::now();
     while projects(&server).len() < 2 {
-        assert!(started.elapsed() < Duration::from_secs(30), "no collection");
+        assert!(started.elapsed() < PATIENCE, "no collection");
         std::thread::sleep(Duration::from_millis(20));
     }
     drain_news(&mut server);
@@ -2828,7 +2789,7 @@ fn a_request_with_parameters_that_are_not_an_object_is_refused() -> Result<()> {
     let mut server = builder.build().wait_until_workspaces_are_initialized();
     for params in [json!([]), json!({ "foo": 1 })] {
         let id = server.send_request::<CollectTests>(params.clone());
-        match server.try_await_response::<CollectTests>(&id, Some(Duration::from_secs(10))) {
+        match server.try_await_response::<CollectTests>(&id, Some(PATIENCE)) {
             Err(AwaitResponseError::RequestFailed(error)) => {
                 assert_eq!(
                     error.code,
