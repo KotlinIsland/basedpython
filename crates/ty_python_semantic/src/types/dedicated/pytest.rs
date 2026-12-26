@@ -1119,7 +1119,17 @@ fn lookup_at_node<'db>(
 /// what the fixture `fixture`, found by `name` for the tests collected under `node`, finds when it
 /// asks for the name itself: the fixture it overrides. a fixture none of the node's classes or
 /// modules gives is a plugin's, behind which only other plugins' are found: none where no other
-/// plugin provides one, and `None` otherwise, as their order among the plugins is not read
+/// plugin provides one, and `None` otherwise, as their order among the plugins is not read. `None`
+/// too for a fixture another of the name shadows in the scope that holds both, as pytest registers
+/// both, and which of the scope's fixtures is behind which is not read:
+///
+/// ```py
+/// @pytest.fixture(name="db")
+/// def first(): ...
+///
+/// @pytest.fixture(name="db")
+/// def second(db): ...  # given `first`, which overrides a `db` further out
+/// ```
 fn overridden_fixture<'db>(
     db: &'db dyn Db,
     node: &nodes::CollectionNode<'db>,
@@ -1130,6 +1140,11 @@ fn overridden_fixture<'db>(
         .chain(searched_conftests(db, node.module).iter().copied())
         .collect();
     let Some(position) = registered_position(db, &node.classes, &modules, name, fixture) else {
+        if node.fixture_scopes(db).any(|scope| {
+            fixtures::exposed_fixtures(db, scope).any(|exposed| exposed == (name, fixture))
+        }) {
+            return None;
+        }
         return matches!(
             fixtures::plugin_fixtures(db, node.module, name, Some(fixture)),
             fixtures::PluginFixtures::Missing

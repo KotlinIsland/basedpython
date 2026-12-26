@@ -65,7 +65,7 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 
 use super::abstractness::{Abstractness, definition_abstractness};
 use super::arguments::{fixture_argument_names, is_patched};
-use super::chains::{asked_names, may_ask_for, may_ask_for_name};
+use super::chains::{asked_names, may_ask_for, may_ask_for_name, may_finish_for};
 use super::closure::{
     ANYIO_BACKEND, added_fixture_names, fixture_requests, is_async, serving_scopes,
     usefixtures_names,
@@ -215,7 +215,7 @@ pub(super) fn site_values<'db>(
                 // values whenever it is asked for, whatever is being set up
                 if found && from_fixtures && tree.open {
                     for value in levels_reaching(db, &node, definition, name) {
-                        values.push((node.clone(), test, value));
+                        values.push((node.clone(), test, value.clone()));
                     }
                 }
             }
@@ -332,7 +332,7 @@ pub(super) fn fixture_value_values<'db>(
         // (see `site_values`)
         if found && from_fixtures && tree.open && test != definition {
             for value in levels_reaching(db, &node, definition, name) {
-                values.push((node.clone(), test, value));
+                values.push((node.clone(), test, value.clone()));
             }
         }
     }
@@ -373,13 +373,41 @@ pub(super) fn abstract_fixtures<'db>(
 /// fixtures may be set up in any order: the fixture the lookup finds from the node, and the one
 /// further out than each fixture of the name that may ask for `fixture`, itself or through others,
 /// while it is still being set up. a fixture of the name asks for the one it overrides, and a level
-/// further out is set up only while every level before it is, each having asked for the name
+/// further out is set up only while every level before it is, each having asked for the name. a
+/// level that cannot be set up while those before it and `fixture` are gives nothing (see
+/// [`may_finish_for`])
 fn levels_reaching<'db>(
     db: &'db dyn Db,
     node: &CollectionNode<'db>,
     fixture: Definition<'db>,
     name: &Name,
-) -> Vec<SiteValue<'db>> {
+) -> &'db [SiteValue<'db>] {
+    super::project::assert_outside_home("pytest::verification::levels_reaching");
+    levels_reaching_query(db, LevelRequest::new(db, node, fixture, name))
+}
+
+/// a request of a name that a fixture makes at the items of a node
+#[salsa::interned(debug, heap_size = ruff_memory_usage::heap_size)]
+struct LevelRequest<'db> {
+    #[returns(ref)]
+    node: CollectionNode<'db>,
+    #[returns(copy)]
+    fixture: Definition<'db>,
+    #[returns(ref)]
+    name: Name,
+}
+
+/// see [`levels_reaching`]
+#[salsa::tracked(
+    returns(deref),
+    cycle_initial = |_, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn levels_reaching_query<'db>(
+    db: &'db dyn Db,
+    request: LevelRequest<'db>,
+) -> Box<[SiteValue<'db>]> {
+    let (node, fixture, name) = (request.node(db), request.fixture(db), request.name(db));
     let mut values = Vec::new();
     let mut levels = Levels::new(db, node, name);
     let mut index = 0;
@@ -387,6 +415,9 @@ fn levels_reaching<'db>(
     let mut reachable = true;
     // whether the level may be being set up when `fixture` asks
     let mut set_up = true;
+    // the fixtures of the levels before, which are being set up when `fixture` is given this one.
+    // which of several that are equally viable is being set up is not known, so none of them is held
+    let mut outer: Vec<Definition<'db>> = Vec::new();
     loop {
         let level = levels.at(index).clone();
         let FixtureLookup::Found(found) = &level.lookup else {
@@ -401,8 +432,14 @@ fn levels_reaching<'db>(
             values.extend(site_value(levels.at(index + 1)));
             break;
         }
-        if reachable {
+        let fixtures: Vec<Definition<'db>> = found.iter().map(|(level, _)| *level).collect();
+        if reachable
+            && (level.dynamic.is_some() || may_finish_for(db, node, &fixtures, fixture, &outer))
+        {
             values.extend(site_value(&level));
+        }
+        if let [only] = *fixtures {
+            outer.push(only);
         }
         reachable = set_up
             && found
@@ -417,7 +454,7 @@ fn levels_reaching<'db>(
         }
         index += 1;
     }
-    values
+    values.into_boxed_slice()
 }
 
 /// the value a request takes from `level`, `None` where it is pytest's own `request` and no

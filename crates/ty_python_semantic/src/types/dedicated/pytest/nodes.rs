@@ -107,6 +107,29 @@ pub(super) struct CollectionNode<'db> {
     pub(super) open: bool,
 }
 
+impl<'db> CollectionNode<'db> {
+    /// the scopes a test of the node finds fixtures in, before those of the plugins: its classes,
+    /// its module and its conftests
+    pub(super) fn fixture_scopes(
+        &self,
+        db: &'db dyn Db,
+    ) -> impl Iterator<Item = FixtureSearchScope<'db>> {
+        self.classes
+            .iter()
+            .filter_map(move |class| original_class_type(db, *class))
+            .map(FixtureSearchScope::Class)
+            .chain(
+                std::iter::once(self.module)
+                    .chain(
+                        searched_conftests(db, self.module)
+                            .iter()
+                            .map(|(conftest, _)| *conftest),
+                    )
+                    .map(move |module| FixtureSearchScope::Scope(global_scope(db, module))),
+            )
+    }
+}
+
 /// the names a `parametrize` mark of a test may pass to it directly
 #[derive(Debug, Clone, Default, Eq, PartialEq, Hash, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct DirectNames {

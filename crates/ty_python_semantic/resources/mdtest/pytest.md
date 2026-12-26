@@ -7601,6 +7601,229 @@ def test_x(workdir) -> None:
     reveal_type(workdir)  # revealed: bytes
 ```
 
+## A fixture is not passed one that cannot be set up without it
+
+An autouse fixture that hands `request` to a function may ask for any fixture, in any order, so what
+a fixture asks for is checked at each fixture of the name that pytest may give it:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, autouse: bool = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, autouse: bool = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+def use(request) -> None: ...
+@pytest.fixture(autouse=True)
+def opener(request) -> None:
+    use(request)
+
+@pytest.fixture
+def flow() -> bytes:
+    return b""
+
+@pytest.fixture
+def outer() -> int:
+    return 0
+```
+
+`TestDirect.flow` asks for `helper`. Where `helper` is asked for first, asking for that `flow` leads
+back to `helper`, which pytest refuses as a recursive dependency. So `helper` is only ever passed
+the `flow` of `conftest.py`:
+
+`test_direct.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def helper(flow: bytes) -> int:  # ok
+    return 1
+
+class TestDirect:
+    @pytest.fixture
+    def flow(self, helper) -> str:
+        return ""
+
+    def test_flow(self, flow: str) -> None: ...
+```
+
+It may lead back through another fixture:
+
+`test_through.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def helper(flow: bytes) -> int:  # ok
+    return 1
+
+@pytest.fixture
+def middle(helper) -> int:
+    return 1
+
+class TestThrough:
+    @pytest.fixture
+    def flow(self, middle) -> str:
+        return ""
+
+    def test_flow(self, flow: str) -> None: ...
+```
+
+Where `conftest.py` has a fixture of the asking one's name too, the class's `flow` is given that
+one, and can be set up:
+
+`test_overriding.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+# error: [inconsistent-fixture-type] "Fixture `outer` is set up for `test_flow` collected under `test_overriding.py::TestOverriding`, where `flow` provides `str`, but its body was typed with `bytes`"
+def outer(flow: bytes) -> int:
+    return 1
+
+class TestOverriding:
+    @pytest.fixture
+    def flow(self, outer) -> str:
+        return ""
+
+    def test_flow(self, flow: str) -> None: ...
+```
+
+A name passed to `getfixturevalue` may not be asked for, so it does not rule the fixture out:
+
+`test_dynamic.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+# error: [inconsistent-fixture-type] "Fixture `helper` is set up for `test_flow` collected under `test_dynamic.py::TestDynamic`, where `flow` provides `str`, but its body was typed with `bytes`"
+def helper(flow: bytes) -> int:
+    return 1
+
+class TestDynamic:
+    @pytest.fixture
+    def flow(self, request) -> str:
+        if False:
+            request.getfixturevalue("helper")
+        return ""
+
+    def test_flow(self, flow: str) -> None: ...
+```
+
+pytest registers a fixture for each module and each name that holds it, so it sets up one that is
+held twice again while it is being set up. Here `shared` asks for `flow`, which asks for `shared`,
+which is given the other one:
+
+`held/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+# error: [inconsistent-fixture-type] "Fixture `shared` is set up for `test_flow` collected under `held/test_imported.py::TestImported`, where `flow` provides `str`, but its body was typed with `bytes`"
+def shared(flow: bytes) -> int:
+    return 1
+```
+
+`held/test_imported.py`:
+
+```py
+import pytest
+from held.conftest import shared
+
+class TestImported:
+    @pytest.fixture
+    def flow(self, shared) -> str:
+        return ""
+
+    def test_flow(self, flow: str) -> None: ...
+```
+
+`test_two_names.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+# error: [inconsistent-fixture-type] "Fixture `helper` is set up for `test_flow` collected under `test_two_names.py::TestTwoNames`, where `flow` provides `str`, but its body was typed with `bytes`"
+def helper(flow: bytes) -> int:
+    return 1
+
+other_helper = helper
+
+class TestTwoNames:
+    @pytest.fixture
+    def flow(self, helper) -> str:
+        return ""
+
+    def test_flow(self, flow: str) -> None: ...
+```
+
+Two fixtures of one module may have one name, where the later one is given the earlier:
+
+`test_same_name.py`:
+
+```py
+import pytest
+
+@pytest.fixture(name="helper")
+# error: [inconsistent-fixture-type] "Fixture `first` is set up for `test_flow` collected under `test_same_name.py::TestSameName`, where `flow` provides `str`, but its body was typed with `bytes`"
+def first(flow: bytes) -> int:
+    return 1
+
+@pytest.fixture(name="helper")
+def second(helper) -> int:
+    return 1
+
+class TestSameName:
+    @pytest.fixture
+    def flow(self, helper) -> str:
+        return ""
+
+    def test_flow(self, flow: str) -> None: ...
+```
+
 ## A test that asks for `request` may use any fixture it sees
 
 `request.getfixturevalue` looks a fixture up for the test by a name the checker does not read, so a

@@ -3780,18 +3780,28 @@ pub(super) fn fixture_name_candidates<'db>(
     name_candidates.into_boxed_slice()
 }
 
-/// the names `search_scope` exposes fixtures under, the shadowed ones among them, which a lookup of
-/// each decides
-pub(super) fn exposed_names<'db>(
+/// the fixtures `search_scope` exposes, each with the name it exposes it under, once for every
+/// attribute of every scope of a class's hierarchy that holds it: pytest registers a fixture for
+/// each attribute it finds one in. the shadowed ones are among them, which a lookup of each name
+/// decides
+pub(super) fn exposed_fixtures<'db>(
     db: &'db dyn Db,
     search_scope: FixtureSearchScope<'db>,
-) -> impl Iterator<Item = &'db Name> {
+) -> impl Iterator<Item = (&'db Name, Definition<'db>)> {
     search_scope.scopes(db).flat_map(move |scope| {
         fixture_name_candidates(db, scope)
             .iter()
             .flat_map(|candidate| &candidate.exposures)
-            .map(|exposure| &exposure.name)
+            .map(|exposure| (&exposure.name, exposure.fixture))
     })
+}
+
+/// the names `search_scope` exposes fixtures under (see [`exposed_fixtures`])
+pub(super) fn exposed_names<'db>(
+    db: &'db dyn Db,
+    search_scope: FixtureSearchScope<'db>,
+) -> impl Iterator<Item = &'db Name> {
+    exposed_fixtures(db, search_scope).map(|(name, _)| name)
 }
 
 /// Returns fixture exposures reachable from the resolved definitions for one symbol.
