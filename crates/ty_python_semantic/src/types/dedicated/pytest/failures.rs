@@ -44,7 +44,7 @@ use super::cases::{
 };
 use super::collection::is_pytest_test_file;
 use super::config::{IdOptions, LongStringIds};
-use super::fixtures::{PytestVersion, installed_pytest_version};
+use super::fixtures::{PytestVersion, gives_back_its_argument, installed_pytest_version};
 use super::generated::{GENERATE_TESTS_HOOK, HookEffects, class_hook_effects, module_hook_effects};
 use super::markers;
 use super::marks::{self, MarkArguments, MarkReading};
@@ -915,7 +915,8 @@ fn marked_fixtures<'db>(db: &'db dyn Db, module: ProgramFile<'db>) -> Vec<(Failu
 /// the mark the decorators of `function`, which `definition` defines, apply to a fixture, with its
 /// name: the decorator just above `pytest.fixture`, which is applied to the fixture it makes, or
 /// else the one just below it when every decorator below it is a mark, so that the marks are
-/// applied to the function itself, whose marks `pytest.fixture` refuses
+/// applied to the function itself, whose marks `pytest.fixture` refuses. a decorator that gives back
+/// what it is given is passed over (see [`gives_back_its_argument`])
 fn fixture_mark<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
@@ -961,18 +962,17 @@ fn fixture_mark<'db>(
             _ => None,
         }
     };
-    if let Some(above) = fixture
-        .checked_sub(1)
-        .and_then(|above| decorators.get(above))
+    let changes = |decorator: &&ast::Decorator| !gives_back_its_argument(db, definition, decorator);
+    if let Some(above) = decorators[..fixture].iter().rev().find(changes)
         && let Some(found) = mark(above)
     {
         return Some(found);
     }
-    let below = &decorators[fixture + 1..];
-    if below.iter().all(|decorator| mark(decorator).is_some()) {
-        return below.first().and_then(mark);
-    }
-    None
+    let mut below = decorators[fixture + 1..].iter().filter(changes);
+    let found = below.next().and_then(mark)?;
+    below
+        .all(|decorator| mark(decorator).is_some())
+        .then_some(found)
 }
 
 /// finds the `def` statements of a module and of the class bodies in it, each with whether

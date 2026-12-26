@@ -601,7 +601,8 @@ fn definition_body_scope<'db>(db: &'db dyn Db, definition: Definition<'db>) -> S
 
 /// the `__name__` of the function the module `file` binds to `name`, as pytest's fixture decorator
 /// leaves it: the name of the `def`, when `name` is bound once, to a function decorated by nothing
-/// or by the fixture decorator alone, and nothing in the module may change its `__name__`
+/// or by the fixture decorator alone, besides what gives back what it is given, and nothing in the
+/// module may change its `__name__`
 ///
 /// pytest's fixture decorator gives back the function itself before pytest 8.4, and since then an
 /// object `functools.update_wrapper` gives the function's `__name__`
@@ -619,9 +620,14 @@ pub(super) fn function_name_attribute<'db>(
     };
     let module = parsed_module(db, file.python_file(db)).load(db);
     let node = function.node(&module);
-    match node.decorator_list.as_slice() {
-        [] => {}
-        [_] if super::fixtures::fixture_declaration(db, *definition).is_some() => {}
+    let changing = node
+        .decorator_list
+        .iter()
+        .filter(|decorator| !super::fixtures::gives_back_its_argument(db, *definition, decorator))
+        .count();
+    match changing {
+        0 => {}
+        1 if super::fixtures::fixture_declaration(db, *definition).is_some() => {}
         _ => return None,
     }
     let mut uses = FunctionUses {

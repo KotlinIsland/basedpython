@@ -3994,25 +3994,8 @@ pub(super) fn fixture_declaration<'db>(
 
     let module = parsed_module(db, definition.python_file(db)).load(db);
     let function = function_ref.node(&module);
-    let first_decorator = &function.decorator_list.first()?.expression;
-    let expression = if is_static_method_of_class(db, definition, function) {
-        // Pytest discovers fixtures on plugin classes through class attribute access. For
-        // example:
-        //
-        // ```py
-        // class LegacyTmpdirPlugin:
-        //     @staticmethod
-        //     @fixture
-        //     def tmpdir(): ...
-        // ```
-        //
-        // Accessing `LegacyTmpdirPlugin.tmpdir` invokes the `@staticmethod` descriptor and exposes
-        // the fixture wrapper beneath it. Inspect the inner decorator to match that lookup.
-        let fixture_decorator = function.decorator_list.get(1)?;
-        &fixture_decorator.expression
-    } else {
-        first_decorator
-    };
+    let position = exposed_decorator(db, definition, function)?;
+    let expression = &function.decorator_list.get(position)?.expression;
     let (callee, arguments) = match expression {
         ast::Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments)),
         expression => (expression, None),
@@ -4193,8 +4176,9 @@ fn literal_fixture_name(arguments: &ast::Arguments) -> FixtureName {
 
 /// Returns the function a fixture declaration wraps, when nothing else stands between the fixture
 /// and it: a function decorated by nothing but the fixture decorator, and in a class perhaps a
-/// `staticmethod` above it, a `staticmethod` or `classmethod` right below it, or an
-/// `abstractmethod`, or the function an assignment applies the fixture decorator to
+/// `staticmethod` above it, or a `staticmethod` or `classmethod` below it, or the function an
+/// assignment applies the fixture decorator to. Decorators that give back what they are given (see
+/// [`gives_back_its_argument`]) may be anywhere among them
 ///
 /// A decorator below the fixture's changes what the fixture calls, so the function's own
 /// annotations no longer say what the fixture provides. pytest calls the function a `staticmethod`
@@ -4214,21 +4198,10 @@ pub(super) fn fixture_function<'db>(
 ) -> Option<FunctionType<'db>> {
     let _home = super::project::HomeComputation::enter("pytest::fixtures::fixture_function");
     let module = parsed_module(db, definition.python_file(db)).load(db);
-    let (function, decorators) = match definition.kind(db) {
-        // a `staticmethod` above the fixture's decorator gives back what it holds
+    let (function, applied) = match definition.kind(db) {
         DefinitionKind::Function(function) => {
-            let node = function.node(&module);
-            let static_method = is_static_method_of_class(db, definition, node);
-            let fixture_position = usize::from(static_method);
-            let descriptor_below = definition.scope(db).node(db).scope_kind() == ScopeKind::Class
-                && node
-                    .decorator_list
-                    .get(fixture_position + 1)
-                    .is_some_and(|decorator| is_method_descriptor(db, definition, decorator));
-            (
-                definition,
-                1 + fixture_position + usize::from(descriptor_below),
-            )
+            let position = exposed_decorator(db, definition, function.node(&module))?;
+            (definition, position + 1)
         }
         DefinitionKind::Assignment(assignment) => {
             let value = unwrap_static_method(db, definition, assignment.value(&module));
@@ -4243,21 +4216,36 @@ pub(super) fn fixture_function<'db>(
         return None;
     };
     let node = function_ref.node(&module);
-    let written = node
+    let mut below = node
         .decorator_list
+        .get(applied..)?
         .iter()
-        .filter(|decorator| !passes_function(db, function, decorator))
-        .count();
-    if written != decorators {
+        .filter(|decorator| !gives_back_its_argument(db, function, decorator));
+    let holds_function = match below.next() {
+        None => true,
+        // pytest reads the fixture's function through a `staticmethod` or `classmethod` below the
+        // fixture's decorator
+        Some(decorator) => {
+            applied > 0
+                && function.scope(db).node(db).scope_kind() == ScopeKind::Class
+                && is_method_descriptor(db, function, decorator)
+                && below.next().is_none()
+        }
+    };
+    if !holds_function {
         return None;
     }
     infer_definition_types(db, function).function_type(function)
 }
 
-/// returns whether `decorator` of the function `definition` defines gives back the function it is
-/// given. `abc.abstractmethod` marks the function it is given abstract and gives it back, as does
-/// `.by`'s `abstract` modifier, so pytest still calls the function they decorate
-fn passes_function<'db>(
+/// returns whether `decorator` of the function `definition` defines gives back the very object it is
+/// given. `abc.abstractmethod`, `typing.override`, `typing.final` and `typing.no_type_check` set an
+/// attribute on it at most, so pytest finds the fixture they are given, and calls the function they
+/// are given, as if they were not there. `abstractmethod` raises where it is given a `staticmethod`
+/// or `classmethod`, and then the module holds no fixture at all. a `.by` modifier is written as one
+/// of them, or as nothing. `abstract` also puts a wrapper around the method, which matters only
+/// while the class is abstract, and pytest collects no test from an abstract class
+pub(super) fn gives_back_its_argument<'db>(
     db: &'db dyn Db,
     definition: Definition<'db>,
     decorator: &ast::Decorator,
@@ -4271,17 +4259,56 @@ fn passes_function<'db>(
                     .source_type(db)
                     .is_basedpython() =>
         {
-            name.id == "abstract"
+            matches!(
+                name.id.as_str(),
+                "abstract" | "final" | "open" | "override" | "public"
+            )
         }
         expression => matches!(
             function_known_decorators(db, definition).expression_type(expression),
             Some(Type::FunctionLiteral(decorator))
                 if matches!(
                     decorator.known(db),
-                    Some(KnownFunction::AbstractMethod | KnownFunction::Abstract)
+                    Some(
+                        KnownFunction::AbstractMethod
+                            | KnownFunction::Abstract
+                            | KnownFunction::Final
+                            | KnownFunction::NoTypeCheck
+                            | KnownFunction::Override
+                    )
                 )
         ),
     }
+}
+
+/// the position of the decorator of `function`, which `definition` defines, whose result pytest
+/// finds as the attribute: the outermost one that does not give back what it is given (see
+/// [`gives_back_its_argument`]), or the next where that is the `staticmethod` of a method. reading
+/// the attribute off the class goes through that descriptor, to what it holds:
+///
+/// ```py
+/// class LegacyTmpdirPlugin:
+///     @staticmethod
+///     @fixture
+///     def tmpdir(): ...
+/// ```
+fn exposed_decorator<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    function: &ast::StmtFunctionDef,
+) -> Option<usize> {
+    let mut making = function
+        .decorator_list
+        .iter()
+        .enumerate()
+        .filter(|(_, decorator)| !gives_back_its_argument(db, definition, decorator));
+    let (position, decorator) = making.next()?;
+    if definition.scope(db).node(db).scope_kind() == ScopeKind::Class
+        && is_static_method_decorator(db, definition, decorator)
+    {
+        return making.next().map(|(position, _)| position);
+    }
+    Some(position)
 }
 
 /// the callable pytest calls for the fixture the function `definition` defines declares where
@@ -4307,9 +4334,9 @@ pub(super) fn decorated_fixture_callable<'db>(
     if matches!(source, super::FixtureSource::InstalledPlugin) && node.returns.is_none() {
         return None;
     }
-    // a `staticmethod` above the fixture's decorator gives back what it holds
-    let fixture_position = usize::from(is_static_method_of_class(db, definition, node));
-    let below = node.decorator_list.get(fixture_position + 1..)?;
+    let below = node
+        .decorator_list
+        .get(exposed_decorator(db, definition, node)? + 1..)?;
     if below.is_empty()
         || (definition.scope(db).node(db).scope_kind() == ScopeKind::Class
             && below
@@ -4321,7 +4348,7 @@ pub(super) fn decorated_fixture_callable<'db>(
     let inference = infer_definition_types(db, definition);
     let mut callable = Type::FunctionLiteral(inference.function_type(definition)?);
     for decorator in below.iter().rev() {
-        if passes_function(db, definition, decorator) {
+        if gives_back_its_argument(db, definition, decorator) {
             continue;
         }
         callable = inference
@@ -4362,20 +4389,6 @@ pub(super) fn declared_parameter_names<'db>(
             .map(|parameter| parameter.name().id.clone())
             .collect(),
     )
-}
-
-/// returns whether the function `definition` defines is a method of a class whose outermost
-/// decorator is `staticmethod`
-fn is_static_method_of_class<'db>(
-    db: &'db dyn Db,
-    definition: Definition<'db>,
-    function: &ast::StmtFunctionDef,
-) -> bool {
-    definition.scope(db).node(db).scope_kind() == ScopeKind::Class
-        && function
-            .decorator_list
-            .first()
-            .is_some_and(|decorator| is_static_method_decorator(db, definition, decorator))
 }
 
 /// returns whether the function `definition` defines is a method of a class that pytest calls

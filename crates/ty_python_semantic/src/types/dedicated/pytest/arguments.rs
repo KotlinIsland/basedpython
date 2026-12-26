@@ -20,7 +20,7 @@ use ty_python_core::semantic_index;
 use ty_module_resolver::KnownModule;
 
 use super::RoleReading;
-use super::fixtures::is_known_class_instance;
+use super::fixtures::{gives_back_its_argument, is_known_class_instance};
 use super::is_pytest_fixture;
 use crate::Db;
 use crate::place::known_module_symbol;
@@ -500,8 +500,10 @@ impl<'db> Decorators<'_, 'db> {
         // whether the decorators so far give back the `def` itself
         let mut is_def = true;
         for decorator in decorators.iter().rev() {
-            if self.is_mark(decorator) {
-                // a mark stores itself on the function and gives it back
+            // a mark stores itself on the function and gives it back
+            if self.is_mark(decorator)
+                || gives_back_its_argument(self.db, self.definition, decorator)
+            {
                 continue;
             }
             if wrapping.descriptor.is_some() {
@@ -521,7 +523,7 @@ impl<'db> Decorators<'_, 'db> {
                 _ => match self.mock_patch(decorator) {
                     MockPatch::Passes(supplied) => wrapping.patched += supplied,
                     MockPatch::Unread => return None,
-                    MockPatch::NotAPatch if is_def && self.gives_back_its_argument(decorator) => {
+                    MockPatch::NotAPatch if is_def && self.gives_back_the_def(decorator) => {
                         continue;
                     }
                     MockPatch::NotAPatch => return None,
@@ -537,7 +539,9 @@ impl<'db> Decorators<'_, 'db> {
     fn above_fixture(&self, decorators: &[ast::Decorator]) -> Option<bool> {
         let mut unbound = false;
         for decorator in decorators.iter().rev() {
-            if self.is_mark(decorator) {
+            if self.is_mark(decorator)
+                || gives_back_its_argument(self.db, self.definition, decorator)
+            {
                 continue;
             }
             match self.decorator_type(decorator) {
@@ -564,7 +568,7 @@ impl<'db> Decorators<'_, 'db> {
 
     /// whether `decorator`, applied to the `def`, gives back that very function: its type says the
     /// call returns the type of the function, which nothing but the function inhabits
-    fn gives_back_its_argument(&self, decorator: &ast::Decorator) -> bool {
+    fn gives_back_the_def(&self, decorator: &ast::Decorator) -> bool {
         let (Some(decorator), Some(function)) = (self.decorator_type(decorator), self.function)
         else {
             return false;

@@ -2186,6 +2186,50 @@ def test_identity_over_patch(getcwd, missing) -> None:  # ok
     ...
 ```
 
+`typing.override`, `typing.final`, `typing.no_type_check` and `abc.abstractmethod` give back
+whatever they are given, a patched function or a `staticmethod` as much as a `def`:
+
+`test_given_back.py`:
+
+```py
+from typing import final
+from unittest.mock import patch
+
+import pytest
+
+class TestGivenBack:
+    @final
+    @patch("os.getcwd")
+    def test_patched(self, getcwd, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+    @final
+    @staticmethod
+    def test_static(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        ...
+    @pytest.fixture
+    @final
+    @staticmethod
+    def held(missing) -> int:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        return 1
+```
+
+So does a modifier of a `.by` method:
+
+`test_modifiers.by`:
+
+```by
+import pytest
+
+class TestModified:
+    @pytest.fixture
+    public def opened(self, missing) -> int:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        return 1
+
+    @pytest.fixture
+    final static def held(missing) -> int:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+        return 1
+```
+
 ## Test methods of a test class
 
 pytest collects the `test*` methods of a `Test*` class that has no `__init__` or `__new__` of its
@@ -4796,6 +4840,107 @@ class TestHeldStr(TestHeld):
         return "one"
 ```
 
+`typing.override`, `typing.final` and `abc.abstractmethod` give back what they are given, a function
+or the fixture made of it, so pytest finds the fixture and calls its function on whichever side of
+the fixture decorator they are:
+
+`test_marked.py`:
+
+```py
+import abc
+from typing import final
+
+import pytest
+import typing_extensions
+from typing_extensions import override
+
+class TestBase:
+    @pytest.fixture
+    def value(self) -> int:
+        return 1
+
+class TestBelow(TestBase):
+    @pytest.fixture
+    @override
+    def value(self) -> str:  # error: [incompatible-method-override] "Invalid override of fixture `value`"
+        return "one"
+
+class TestAbove(TestBase):
+    @override
+    @pytest.fixture(scope="function")
+    def value(self) -> str:  # error: [incompatible-method-override] "Invalid override of fixture `value`"
+        return "one"
+
+class TestBoth(TestBase):
+    @typing_extensions.override
+    @pytest.fixture
+    @final
+    def value(self) -> str:  # error: [incompatible-method-override] "Invalid override of fixture `value`"
+        return "one"
+
+    def test_value(self, value) -> None:
+        reveal_type(value)  # revealed: str
+
+class TestHeld(TestBase):
+    @pytest.fixture
+    @override
+    @staticmethod
+    def value() -> str:  # error: [incompatible-method-override] "Invalid override of fixture `value`"
+        return "one"
+
+class Abstract(abc.ABC):
+    @abc.abstractmethod
+    @pytest.fixture
+    def value(self) -> int: ...
+
+class TestConcrete(Abstract):
+    @override
+    @pytest.fixture
+    def value(self) -> int:  # ok
+        return 1
+
+    # error: [invalid-fixture-type] "Fixture `value` provides `int`, but the parameter is annotated `str`"
+    def test_value(self, value: str) -> None: ...
+```
+
+What pytest finds under a decorator that may give back something else is not known:
+
+`test_other.py`:
+
+```py
+import pytest
+
+def replaced(function: object) -> object:
+    return pytest.fixture(lambda: "one")
+
+class TestReplaced:
+    @replaced
+    @pytest.fixture
+    def value(self) -> int:
+        return 1
+
+    # error: [unverifiable-fixture-type] "`TestReplaced` may hold a fixture `value` the checker does not read"
+    def test_value(self, value: str) -> None: ...
+```
+
+A `.by` modifier is written as one of these decorators:
+
+`test_modifiers.by`:
+
+```by
+import pytest
+
+class TestBase:
+    @pytest.fixture
+    def value(self) -> int:
+        return 1
+
+class TestModified(TestBase):
+    @pytest.fixture
+    override def value(self) -> str:  # error: [incompatible-method-override] "Invalid override of fixture `value`"
+        return "one"
+```
+
 ### Where `fixture` returns the function
 
 Before pytest 8.4, `fixture` returns the function it is given, which the override check compares
@@ -4930,6 +5075,43 @@ class TestHeldStr(TestHeld):
     @pytest.fixture
     @staticmethod
     def static_value() -> str:  # error: [incompatible-method-override] "Invalid override of fixture `static_value`"
+        return "one"
+```
+
+`typing.override` gives back what it is given on either side of the fixture decorator:
+
+`test_marked.py`:
+
+```py
+import pytest
+from typing_extensions import override
+
+class TestBase:
+    @pytest.fixture
+    def value(self) -> int:
+        return 1
+
+class TestBelow(TestBase):
+    @pytest.fixture
+    @override
+    def value(self) -> str:  # error: [incompatible-method-override] "Invalid override of fixture `value`"
+        return "one"
+
+class TestAbove(TestBase):
+    @override
+    @pytest.fixture
+    def value(self) -> str:  # error: [incompatible-method-override] "Invalid override of fixture `value`"
+        return "one"
+
+    def test_value(self, value) -> None:
+        reveal_type(value)  # revealed: str
+
+class TestStatic(TestBase):
+    @override
+    @staticmethod
+    @override
+    @pytest.fixture
+    def value() -> str:  # error: [incompatible-method-override] "Invalid override of fixture `value`"
         return "one"
 ```
 
@@ -20920,6 +21102,31 @@ if TYPE_CHECKING:
     @pytest.mark.skip
     @pytest.fixture
     def typed() -> int:
+        return 1
+```
+
+`typing.final` gives back what it is given, so the mark reaches the fixture past it:
+
+`test_final.py`:
+
+```py
+from typing import final
+
+import pytest
+
+class TestFinal:
+    # error: [marked-fixture] "the mark `skip` cannot be applied to the fixture `above`"
+    @pytest.mark.skip
+    @final
+    @pytest.fixture
+    def above(self) -> int:
+        return 1
+
+    @pytest.fixture
+    @final
+    # error: [marked-fixture] "the mark `skip` cannot be applied to the fixture `below`"
+    @pytest.mark.skip
+    def below(self) -> int:
         return 1
 ```
 

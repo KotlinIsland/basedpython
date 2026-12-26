@@ -62,6 +62,8 @@ in strict mode. anyio runs them for tests that use its `anyio_backend` fixture
 decorators below `@pytest.fixture` are applied first. the fixture is untyped when the decorated
 result could be a generator or a coroutine
 
+`@override`, `@final` and `@abstractmethod` can be above or below `@pytest.fixture`
+
 a shared base class can declare an abstract fixture that each test class provides:
 
 ```by
