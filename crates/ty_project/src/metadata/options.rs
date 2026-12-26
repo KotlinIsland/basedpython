@@ -8,6 +8,7 @@ use crate::metadata::python_version::SupportedPythonVersion;
 use crate::metadata::settings::{BuildSettings, OverrideSettings, SrcSettings};
 use crate::{Db, UseUv};
 
+use super::PackagingEnvironment;
 use super::settings::{EditorSettings, Override, Settings, TerminalSettings};
 use crate::metadata::value::{RelativeGlobPattern, RelativePathBuf};
 use crate::uv::WorkspaceMember;
@@ -327,6 +328,10 @@ impl Options {
     /// is configured, and one that is already a root, or is no directory, is left out
     ///
     /// `user_packages` are searched with the packages of the python environment
+    ///
+    /// `packaging_environment` is what [`ProjectMetadata::set_packaging_environment`] set
+    ///
+    /// [`ProjectMetadata::set_packaging_environment`]: super::ProjectMetadata::set_packaging_environment
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn to_program_settings<Strategy: MisconfigurationStrategy>(
         &self,
@@ -335,6 +340,7 @@ impl Options {
         workspace_members: &[WorkspaceMember],
         source_roots: &[SystemPathBuf],
         user_packages: Option<&UserPackages>,
+        packaging_environment: Option<&PackagingEnvironment>,
         system: &dyn System,
         vendored: &VendoredFileSystem,
         strategy: &Strategy,
@@ -371,6 +377,29 @@ impl Options {
             !matches!(context, OptionsContext::Script(_)) || self.script_uses_uv() != Some(true);
         let python_environment = match self.python_environment(context.configuration_root(), system)
         {
+            configured if packaging_environment.is_some() => {
+                // an environment that is not there yet is no error: a fresh checkout and an
+                // unpacked source distribution have none, and the build has its own. nor is one
+                // that happens to be active the project's
+                let own = match configured {
+                    Ok(None) => context.project_root().map_or(Ok(None), |root| {
+                        PythonEnvironment::new(
+                            root.join(".venv"),
+                            SysPrefixPathOrigin::LocalVenv,
+                            system,
+                        )
+                        .map(Some)
+                    }),
+                    configured => configured,
+                };
+                Ok(own
+                    .unwrap_or_else(|error| {
+                        tracing::debug!("Packaging without the project's environment: {error}");
+                        None
+                    })
+                    // nor one that is only half made, with no directory for packages yet
+                    .filter(|own| own.site_packages_paths(system).is_ok()))
+            }
             Ok(None) if allow_environment_fallback => {
                 PythonEnvironment::discover(context.project_root(), system)
                     .map_err(ToProgramSettingsError::PythonEnvironmentDiscovery)
@@ -393,7 +422,14 @@ impl Options {
             })?
             .flatten();
 
-        let self_environment = if allow_environment_fallback {
+        let self_environment = if let Some(packaging) = packaging_environment {
+            // ahead of the project's own environment, which can be older than what the project
+            // declares: `uv sync` builds the project before it updates the environment
+            Some((
+                SitePackagesPaths::from_directories(&packaging.directories, system),
+                true,
+            ))
+        } else if allow_environment_fallback {
             self_environment_search_paths(
                 python_environment
                     .as_ref()
@@ -454,7 +490,13 @@ impl Options {
                         python_environment.python_version_from_metadata()
                     })
                     .cloned()
-                    .or_else(|| site_packages_paths.python_version_from_layout());
+                    .or_else(|| match packaging_environment {
+                        Some(packaging) => Some(PythonVersionWithSource {
+                            version: packaging.python_version,
+                            source: PythonVersionSource::Cli,
+                        }),
+                        None => site_packages_paths.python_version_from_layout(),
+                    });
 
                 inferred_python_version.map(PythonVersionResolution::Inferred)
             })

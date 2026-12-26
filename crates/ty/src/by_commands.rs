@@ -19,6 +19,7 @@ use ruff_ranged_value::RangedValue;
 use ruff_text_size::TextRange;
 use rustc_hash::FxHashSet;
 use ty_project::baseline::retain_visible_diagnostics;
+use ty_project::metadata::PackagingEnvironment;
 use ty_project::metadata::options::{EnvironmentOptions, Options, OutputFormat};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::{Db, ProjectDatabase, ProjectMetadata};
@@ -55,7 +56,8 @@ use by_stage::sourcemap::{
     write_sourcemap_module,
 };
 use by_stage::staging::{
-    RunStart, Staging, TreeLayout, laid_out_transpile, portable, transpiled_extension,
+    RunStart, Staging, TreeLayout, laid_out_transpile, portable, shipped_sources,
+    transpiled_extension,
 };
 use by_stage::verbatim::stage_verbatim;
 
@@ -436,6 +438,7 @@ pub(crate) fn stage_in_place(
         &mut Emit {
             config: &config,
             gate,
+            answers_for: None,
             rebuilder: &rebuilder,
             requirements: &mut requirements,
             runtime: Some(&mut layout),
@@ -1898,12 +1901,17 @@ pub(crate) fn cmd_command_line_flags() -> anyhow::Result<ExitStatus> {
 }
 
 #[expect(clippy::print_stderr)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is an option of the command"
+)]
 pub(crate) fn cmd_build(
     min_version: Option<&str>,
     lowering: &LoweringArgs,
     out: Option<&Path>,
     print_manifest: bool,
     layout: Option<TreeLayout>,
+    packaging: Option<PackagingEnvironment>,
     output_format: OutputFormat,
     source_roots: &[SystemPathBuf],
 ) -> anyhow::Result<ExitStatus> {
@@ -1917,7 +1925,11 @@ pub(crate) fn cmd_build(
         );
     }
     let cwd = std::env::current_dir().context("failed to get current directory")?;
-    let project = ResolvedProject::discover(&cwd, source_roots)?;
+    let is_packaging = packaging.is_some();
+    let mut project = ResolvedProject::discover(&cwd, source_roots)?;
+    if let Some(environment) = packaging {
+        project.discovered = project.discovered.packaged_in(environment);
+    }
     let mut config = version_config(min_version, Some(&project))?;
     lowering.apply_for_build(&mut config, &project)?;
     let target = config.min_version.to_string();
@@ -1929,6 +1941,9 @@ pub(crate) fn cmd_build(
         build_project_db(&project.discovered, BY_SOURCES, Some(&out))?;
     let file_count = handles.len();
     let roots = module_roots(&db, &root);
+    // the build environment holds what the project declares it needs, and not what its tests do, so
+    // packaging answers for the files that ship
+    let shipped = is_packaging.then(|| shipped_sources(&db, &root, &roots, &handles));
     let mut staging = Staging::laid_out_as(&out, layout_of_tree, &db, &root);
     // `build/` outlives the build that wrote it — it is what a test runner, a
     // debugger or an editor plugin sees — so the sourcemap goes with it. this is
@@ -1944,6 +1959,7 @@ pub(crate) fn cmd_build(
         &mut Emit {
             config: &config,
             gate: CheckGate::ParseErrorsOnly,
+            answers_for: shipped.as_ref(),
             rebuilder: &rebuilder,
             requirements: &mut requirements,
             runtime: Some(&mut layout),
@@ -2415,6 +2431,7 @@ pub(crate) fn cmd_compile(
         &mut Emit {
             config: &tree_config,
             gate: CheckGate::ParseErrorsOnly,
+            answers_for: None,
             rebuilder: &rebuilder,
             requirements: &mut requirements,
             runtime: Some(&mut layout),
@@ -3088,6 +3105,7 @@ fn forward_dir(
         &mut Emit {
             config,
             gate: CheckGate::ParseErrorsOnly,
+            answers_for: None,
             rebuilder: &rebuilder,
             requirements: &mut by_transforms::RuntimeRequirements::default(),
             // the output lands in the source tree itself, where a runtime file
@@ -13873,6 +13891,7 @@ fn compilable_files(root: &Path) -> Vec<PathBuf> {
 /// deciding would be two answers to "what does this project transpile to", and
 /// the one thing a re-stage has to promise is that its bytes are the bytes the
 /// build wrote.
+#[expect(clippy::print_stderr)]
 fn render_check_and_transpile(
     db: &ProjectDatabase,
     handles: &[(PathBuf, ruff_db::files::File)],
@@ -13883,6 +13902,12 @@ fn render_check_and_transpile(
     let emitted = by_stage::emit::check_and_transpile(db, handles, emit, consume)?;
     if !emitted.diagnostics.is_empty() {
         render_diagnostics_as(format, db, &emitted.diagnostics)?;
+    }
+    if format.is_human_readable() && !emitted.left_out.is_empty() {
+        eprintln!("not built, as `by check` reports an error in each and no wheel ships it:");
+        for source in &emitted.left_out {
+            eprintln!("  {}", source.display());
+        }
     }
     Ok(transpile_status(&emitted))
 }

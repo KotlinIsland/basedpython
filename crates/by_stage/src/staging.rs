@@ -823,6 +823,30 @@ pub(crate) fn shipped_directories(
     })
 }
 
+/// those of `sources`, basedpython sources of the project `db` holds, rooted at `root` with the
+/// module roots `roots`, that a wheel of it ships: each one the build lays out in a directory the
+/// wheel ships
+///
+/// it asks where the build puts the file rather than [`WheelTree::ships`], which says no of a
+/// symlink: a source that is one is transpiled, and what it is transpiled to ships
+pub fn shipped_sources(
+    db: &ProjectDatabase,
+    root: &Path,
+    roots: &[PathBuf],
+    sources: &[(PathBuf, File)],
+) -> HashSet<File> {
+    let wheel = WheelContents::of(db, root);
+    sources
+        .iter()
+        .filter(|(source, _)| {
+            let relative = laid_out_destination(TreeLayout::Wheel, roots, root, source);
+            // a module at the top of the tree is in no package
+            relative.components().nth(1).is_some() && wheel.lays_out(&relative, source)
+        })
+        .map(|(_, file)| *file)
+        .collect()
+}
+
 fn unshippable_module_of(
     db: &ProjectDatabase,
     root: &SystemPath,

@@ -26258,20 +26258,27 @@ def build_editable(out, settings=None):
 
     /// what the backend's hook `hook` makes of `project` in `out`
     fn build(&self, project: &Path, hook: &str, out: &Path) -> std::process::Output {
+        self.command(project, hook, out)
+            .output()
+            .expect("python runs")
+    }
+
+    /// the command that runs the backend's hook `hook` on `project`, into `out`
+    fn command(&self, project: &Path, hook: &str, out: &Path) -> Command {
         let program = format!(
             "import sys\nsys.path[:0] = sys.argv[1:3]\nimport basedpython.build as backend\n\
              print(backend.{hook}(sys.argv[3]))"
         );
-        without_user_configuration(&mut Command::new(&self.python))
+        let mut command = Command::new(&self.python);
+        without_user_configuration(&mut command)
             .args(["-c", &program])
             .args(&self.modules)
             .arg(out)
             .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
             .envs(cache_home(test_cache_home()))
             .env_remove(EnvVars::VIRTUAL_ENV)
-            .current_dir(project)
-            .output()
-            .expect("python runs")
+            .current_dir(project);
+        command
     }
 
     /// the artifact the backend's hook `hook` makes of `project`
@@ -26378,6 +26385,266 @@ print('\\n'.join(names))";
 const PACKAGED: &str = "[build-system]\nrequires = [\"basedpython\"]\n\
                         build-backend = \"basedpython.build\"\n\n[project]\nname = \"s\"\n\
                         version = \"0\"\nrequires-python = \">=3.11\"\n";
+
+/// the backend checks a project against the packages of the environment it runs in, which has what
+/// the project depends on, and then against the project's own environment: an empty `.venv`, as
+/// `uv sync` leaves one until the project is built, and an `environment.python` that is not there
+/// yet keep nothing from being found, and an active environment is not read
+#[test]
+fn a_build_finds_the_packages_of_the_environment_it_runs_in() {
+    let scratch = Scratch::new("by_cli_packaging_environment");
+    let Some(install) = Packaging::new(&scratch.join("environment")) else {
+        return;
+    };
+    let installed = |site_packages: &Path, name: &str, contents: &str| {
+        write_project(
+            site_packages,
+            &[
+                (&format!("{name}/__init__.py"), contents),
+                (&format!("{name}/py.typed"), ""),
+                (
+                    &format!("{name}-1.dist-info/METADATA"),
+                    &format!("Metadata-Version: 2.1\nName: {name}\nVersion: 1\n"),
+                ),
+            ],
+        );
+    };
+    installed(&install.site_packages, "declared", "SIZE: int = 1\n");
+
+    let project = |name: &str, configuration: &str, main: &str| {
+        let project = scratch.join(name);
+        write_project(
+            &project,
+            &[
+                (
+                    "pyproject.toml",
+                    &format!("{PACKAGED}dependencies = [\"declared\"]\n{configuration}"),
+                ),
+                ("src/s/__init__.by", main),
+            ],
+        );
+        project
+    };
+    let main = "import declared\n\nsize: int = declared.SIZE\n";
+    let hooks = ["build_wheel", "build_editable", "build_sdist"];
+
+    let fresh = project("fresh", "", main);
+    let unmade = project(
+        "unmade",
+        "\n[tool.ty.environment]\npython = \".venv\"\n",
+        main,
+    );
+    for hook in hooks {
+        install.built(&fresh, hook);
+        install.built(&unmade, hook);
+    }
+
+    let empty = project("empty", "", main);
+    if environment_with_pth(&empty.join(".venv"), "").is_none() {
+        return;
+    }
+    for hook in hooks {
+        install.built(&empty, hook);
+    }
+
+    // what the project declares is read ahead of an older one its own environment has, and what
+    // its author installed besides is found there
+    let own = project(
+        "own",
+        "",
+        "import declared\nimport besides\n\nsize: int = declared.SIZE + besides.SIZE\n",
+    );
+    let site_packages = environment_with_pth(&own.join(".venv"), "").unwrap();
+    installed(&site_packages, "declared", "SIZE: str = \"\"\n");
+    installed(&site_packages, "besides", "SIZE: int = 1\n");
+    for hook in hooks {
+        install.built(&own, hook);
+    }
+
+    let missing = project("missing", "", "import besides\n\nprint(besides.SIZE)\n");
+    let refused = install
+        .command(&missing, "build_wheel", &scratch.join("refused"))
+        .env(EnvVars::VIRTUAL_ENV, own.join(".venv"))
+        .output()
+        .expect("python runs");
+    assert!(!refused.status.success(), "{refused:?}");
+    let reported = output_text(&refused.stderr);
+    assert!(reported.contains("import-not-found"), "{reported}");
+    assert!(reported.contains("`besides`"), "{reported}");
+}
+
+/// where a project names no python, neither in `requires-python` nor by an environment of its own,
+/// it is built for the one the build runs on, wherever the build's packages are. an environment
+/// that is only half made, with no directory for packages, is none
+#[test]
+fn a_build_is_for_the_python_it_runs_on_where_the_project_names_none() {
+    let scratch = Scratch::new("by_cli_packaging_python");
+    let project = scratch.join("project");
+    let packages = scratch.join("packages");
+    write_project(&packages, &[("declared/__init__.py", "SIZE: int = 1\n")]);
+    write_project(
+        &project,
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"s\"\nversion = \"0\"\n",
+            ),
+            (
+                ".venv/pyvenv.cfg",
+                "home = /nonexistent\nversion = 3.11.1\n",
+            ),
+            (
+                "src/s/__init__.by",
+                "import json\nimport declared\n\nprint(json.dumps(declared.SIZE))\n",
+            ),
+        ],
+    );
+    let built_on = |version: &str| {
+        let out = scratch.join(version);
+        let built = by_command()
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .args(["build", "--layout", "wheel", "--packaging", version])
+            .arg("--packages-from")
+            .arg(&packages)
+            .arg("--out")
+            .arg(&out)
+            .current_dir(&project)
+            .output()
+            .expect("failed to spawn by");
+        assert!(built.status.success(), "{built:?}");
+        fs::read_to_string(out.join("s/__init__.py")).unwrap()
+    };
+    let older = built_on("3.13");
+    assert!(!older.contains("lazy import"), "{older}");
+    let newer = built_on("3.15");
+    assert!(newer.contains("lazy import json"), "{newer}");
+}
+
+/// a build fails on an error in what the wheel ships and on no other: the tests of a project import
+/// what the environment it is packaged in has no reason to have. the source distribution holds them
+/// all the same. in an editable install one with an error raises when it is imported, as it would be
+/// lowered without the types of what was not found, and the build says which those are
+#[test]
+fn a_build_fails_only_on_an_error_in_what_the_wheel_ships() {
+    let scratch = Scratch::new("by_cli_packaging_unshipped");
+    let Some(install) = Packaging::new(&scratch.join("environment")) else {
+        return;
+    };
+    let project = scratch.join("project");
+    write_project(
+        &project,
+        &[
+            ("pyproject.toml", PACKAGED),
+            ("src/s/__init__.by", "size: int = 1\n"),
+            (
+                "src/loose.by",
+                "import not_installed\n\nnot_installed.go()\n",
+            ),
+            (
+                "tests/conftest.by",
+                "import not_installed\n\nwrong: int = not_installed.go()\n",
+            ),
+            ("tests/broken.by", "def f(:\n"),
+            // what imports one with an error resolves to it in the tree too, and to no other
+            // module of its name
+            (
+                "tests/sound.by",
+                "from tests.conftest import wrong\n\nprint(wrong)\n",
+            ),
+            ("tests/__init__.by", ""),
+            (
+                "graphlib.by",
+                "import not_installed\n\nnot_installed.go()\n",
+            ),
+            ("tool.by", "import graphlib\n\nprint(graphlib)\n"),
+        ],
+    );
+    let out = scratch.join("dist");
+    for hook in ["build_wheel", "build_sdist", "build_editable"] {
+        let built = install.build(&project, hook, &out);
+        assert!(built.status.success(), "{hook}: {built:?}");
+        let reported = output_text(&built.stderr);
+        assert!(!reported.contains("not_installed"), "{hook}: {reported}");
+        assert!(reported.contains("invalid-syntax"), "{hook}: {reported}");
+        let (_, left_out) = reported.split_once("not built, as").expect(&reported);
+        for source in ["loose.by", "conftest.by", "broken.by"] {
+            assert!(left_out.contains(source), "{hook}: {reported}");
+        }
+    }
+    let held = install.names(&out.join("s-0.tar.gz"));
+    for source in ["src/loose.by", "tests/conftest.by", "tests/broken.by"] {
+        assert!(held.contains(&format!("s-0/{source}")), "{held:?}");
+    }
+    let build = project.join("build");
+    for source in [
+        "src/loose.by",
+        "tests/conftest.by",
+        "tests/broken.by",
+        "graphlib.by",
+    ] {
+        let python = fs::read_to_string(build.join(source).with_extension("py")).unwrap();
+        assert!(
+            python.starts_with("raise RuntimeError(") && python.contains(source),
+            "{python}"
+        );
+    }
+    for module in ["tests.sound", "tool"] {
+        let imported = Command::new(&install.python)
+            .args(["-c", &format!("import {module}")])
+            .current_dir(&build)
+            .output()
+            .expect("python runs");
+        let raised = output_text(&imported.stderr);
+        assert!(raised.contains("RuntimeError"), "{module}: {raised}");
+        assert!(raised.contains("run `by build`"), "{module}: {raised}");
+    }
+
+    // `by build` run by hand answers for the whole project
+    let by_hand = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["build", "--out"])
+        .arg(scratch.join("by-hand"))
+        .current_dir(&project)
+        .output()
+        .expect("failed to spawn by");
+    assert!(!by_hand.status.success(), "{by_hand:?}");
+    assert!(
+        output_text(&by_hand.stderr).contains("not_installed"),
+        "{by_hand:?}"
+    );
+
+    fs::write(project.join("src/s/shipped.by"), "wrong: int = \"\"\n").unwrap();
+    let refused = install.build(&project, "build_wheel", &out);
+    assert!(!refused.status.success(), "{refused:?}");
+    let reported = output_text(&refused.stderr);
+    assert!(reported.contains("shipped.by"), "{reported}");
+    fs::remove_file(project.join("src/s/shipped.by")).unwrap();
+
+    // a module at the top of a root inside a package is laid out at the top of the tree, which is
+    // not in the wheel
+    write_project(
+        &project,
+        &[
+            (
+                "pyproject.toml",
+                &format!("{PACKAGED}\n[tool.ty.environment]\nroot = [\"src\", \"src/s/vendor\"]\n"),
+            ),
+            ("src/s/vendor/nested.by", "wrong: int = \"\"\n"),
+        ],
+    );
+    install.built(&project, "build_wheel");
+
+    // a source that is a symlink is transpiled into the package that holds it, and ships
+    #[cfg(unix)]
+    {
+        let linked = project.join("src/s/linked.by");
+        std::os::unix::fs::symlink("../../tests/conftest.by", &linked).unwrap();
+        let refused = install.build(&project, "build_wheel", &out);
+        assert!(!refused.status.success(), "{refused:?}");
+        let reported = output_text(&refused.stderr);
+        assert!(reported.contains("linked.by"), "{reported}");
+    }
+}
 
 /// a project with a rust extension is packaged by `maturin`, which compiles the crate: the wheel is
 /// tagged for the interpreter, and holds the module compiled for it beside the transpiled python. a

@@ -538,6 +538,7 @@ fn interpreted(root: &Path) -> BTreeMap<String, String> {
         &mut Emit {
             config: &config(),
             gate: CheckGate::ParseErrorsOnly,
+            answers_for: None,
             rebuilder: &rebuilder,
             requirements: &mut RuntimeRequirements::default(),
             runtime: None,

@@ -104,6 +104,22 @@ impl Hash for SitePackagesPath {
 }
 
 impl SitePackagesPaths {
+    /// the directories `paths`, each of which holds installed packages, in order, leaving out one
+    /// that does not exist
+    pub fn from_directories<P: AsRef<SystemPath>>(
+        paths: impl IntoIterator<Item = P>,
+        system: &dyn System,
+    ) -> Self {
+        Self(
+            paths
+                .into_iter()
+                .filter_map(|path| system.canonicalize_path(path.as_ref()).ok())
+                .filter(|path| system.is_directory(path))
+                .map(|path| SitePackagesPath::new(path, None))
+                .collect(),
+        )
+    }
+
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

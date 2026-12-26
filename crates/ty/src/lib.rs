@@ -47,12 +47,12 @@ use salsa::Database;
 use ty_combine::Combine;
 use ty_project::api_lock::{api_lock_target, read_api_lock};
 use ty_project::baseline::retain_visible_diagnostics;
-use ty_project::metadata::Options;
 use ty_project::metadata::options::EnvironmentOptions;
 use ty_project::metadata::options::ProjectManager;
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::settings::TerminalSettings;
 use ty_project::metadata::value::RelativePathBuf;
+use ty_project::metadata::{Options, PackagingEnvironment};
 use ty_project::watch::ProjectWatcher;
 use ty_project::{
     ChangeResult, CollectReporter, Db, ProgressReporter, Project, ScriptEnvironmentAvailability,
@@ -269,6 +269,8 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             out,
             print_manifest,
             layout,
+            packaging,
+            packages_from,
             output_format,
             lowering,
             source_roots,
@@ -284,6 +286,10 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
                     layout.map(|layout| match layout {
                         args::BuildLayout::Wheel => by_stage::staging::TreeLayout::Wheel,
                         args::BuildLayout::Mirror => by_stage::staging::TreeLayout::Mirror,
+                    }),
+                    packaging.map(|python_version| PackagingEnvironment {
+                        python_version,
+                        directories: packages_from,
                     }),
                     output_format.map(Into::into).unwrap_or_default(),
                     &source_roots.roots,

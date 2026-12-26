@@ -516,6 +516,7 @@ pub(crate) fn transpile_for_running(
             &mut Emit {
                 config,
                 gate: CheckGate::AllErrors,
+                answers_for: None,
                 rebuilder,
                 requirements,
                 // a module goes into a program whose modules are laid out already, so what this

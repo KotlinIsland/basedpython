@@ -8,6 +8,7 @@ use ruff_db::files::FileRootKind;
 use ruff_db::files::system_path_to_file;
 use ruff_db::system::{System, SystemPath, SystemPathBuf};
 use ruff_db::vendored::VendoredFileSystem;
+use ruff_python_ast::PythonVersion;
 use ruff_ranged_value::{RangedValue, ValueSource};
 use std::sync::Arc;
 use thiserror::Error;
@@ -32,6 +33,17 @@ pub mod pyproject;
 pub mod python_version;
 pub mod settings;
 pub mod value;
+
+/// the environment a build backend packages a project in
+#[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub struct PackagingEnvironment {
+    /// the python the backend runs on, which the project is checked for where neither its
+    /// configuration nor its own environment says one
+    pub python_version: PythonVersion,
+    /// the directories its packages are installed in, in the order python searches them
+    pub directories: Vec<SystemPathBuf>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 #[cfg_attr(test, derive(serde::Serialize))]
@@ -78,6 +90,10 @@ pub struct ProjectMetadata {
     #[cfg_attr(test, serde(skip))]
     user_packages: Option<UserPackages>,
 
+    /// what [`Self::set_packaging_environment`] set
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    packaging_environment: Option<PackagingEnvironment>,
+
     #[cfg_attr(test, serde(skip))]
     uv_workspace: UvWorkspace,
 
@@ -100,6 +116,7 @@ impl ProjectMetadata {
             fallback_options: None,
             source_roots: Vec::new(),
             user_packages: None,
+            packaging_environment: None,
             uv_workspace: UvWorkspace::default(),
             build_backend: None,
         }
@@ -133,6 +150,7 @@ impl ProjectMetadata {
             fallback_options: None,
             source_roots: Vec::new(),
             user_packages: None,
+            packaging_environment: None,
             uv_workspace: UvWorkspace::default(),
             build_backend: None,
         })
@@ -193,6 +211,7 @@ impl ProjectMetadata {
             fallback_options: None,
             source_roots: Vec::new(),
             user_packages: None,
+            packaging_environment: None,
             uv_workspace: UvWorkspace::default(),
             build_backend: None,
         })
@@ -425,6 +444,8 @@ impl ProjectMetadata {
         self.fallback_options.clone_from(&previous.fallback_options);
         self.source_roots.clone_from(&previous.source_roots);
         self.user_packages.clone_from(&previous.user_packages);
+        self.packaging_environment
+            .clone_from(&previous.packaging_environment);
         self.user_configuration
             .clone_from(&previous.user_configuration);
         self
@@ -624,6 +645,16 @@ impl ProjectMetadata {
         self.user_packages.as_ref()
     }
 
+    /// has the project checked as its build backend packages it: against the packages of
+    /// `environment`, which the build runs in, then against the project's own environment, which is
+    /// the one it configures or its `.venv`, where it has one
+    ///
+    /// the build's environment holds what the project declares, and the project's own holds
+    /// whatever its author installed besides. an active environment is neither
+    pub fn set_packaging_environment(&mut self, environment: PackagingEnvironment) {
+        self.packaging_environment = Some(environment);
+    }
+
     /// Returns project or script option layers from highest to lowest precedence.
     ///
     /// `options` is the raw project or script configuration, and `uv_options` is its corresponding
@@ -760,6 +791,7 @@ impl MergedOptions<'_> {
             self.metadata.uv_workspace_members(),
             &self.metadata.source_roots,
             self.metadata.user_packages(),
+            self.metadata.packaging_environment.as_ref(),
             system,
             vendored,
             strategy,

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.metadata
 import io
 import json
 import os
@@ -87,7 +88,8 @@ class BuildError(Exception):
 def get_requires_for_build_wheel(
     config_settings: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    return _packaging_requirements(Path.cwd())
+    project_root = Path.cwd()
+    return _packaging_requirements(project_root) + _checking_requirements(project_root)
 
 
 def get_requires_for_build_sdist(
@@ -95,13 +97,14 @@ def get_requires_for_build_sdist(
 ) -> list[str]:
     # a source distribution compiles nothing, so it needs no `maturin`, nor the rust
     # toolchain `maturin` reads a project's metadata with
-    return [UV_BUILD_REQUIREMENT]
+    return [UV_BUILD_REQUIREMENT, *_checking_requirements(Path.cwd())]
 
 
 def get_requires_for_build_editable(
     config_settings: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    return _packaging_requirements(Path.cwd())
+    project_root = Path.cwd()
+    return _packaging_requirements(project_root) + _checking_requirements(project_root)
 
 
 def prepare_metadata_for_build_wheel(
@@ -157,7 +160,7 @@ def build_editable(
     # is packaged from a tree laid out as a wheel installs the project
     tree = Path.cwd() / EDITABLE_STAGING_DIRECTORY
     packager = _packager(Path.cwd(), config_settings, editable=True)
-    arguments = ["build", "--out", str(tree)]
+    arguments = ["build", "--out", str(tree), *_packaging_arguments()]
     if packager.lowered_for:
         arguments += ["--min-version", packager.lowered_for]
     with _restored_on_failure(tree, _recorded_compiled(tree)):
@@ -333,6 +336,7 @@ def _stage(staging: Path, python_version: str | None = None) -> Staged:
         "--print-manifest",
         "--layout",
         "wheel",
+        *_packaging_arguments(),
     ]
     if python_version:
         arguments += ["--min-version", python_version]
@@ -1159,6 +1163,86 @@ def _packaging_requirements(project_root: Path) -> list[str]:
     return requirements
 
 
+def _checking_requirements(project_root: Path) -> list[str]:
+    """What checking the project needs installed: the dependencies it declares, which its
+    modules import and whose types decide how they are lowered.
+
+    One on an extra of the project itself stands for what that extra lists, as the build
+    can't need its own result."""
+    project = _read_document(project_root).get("project", {})
+    if not isinstance(project, dict):
+        raise BuildError("`project` in `pyproject.toml` is not a table")
+    name = project.get("name", "")
+    if not isinstance(name, str):
+        raise BuildError("`project.name` in `pyproject.toml` is not a string")
+    extras = project.get("optional-dependencies", {})
+    if not isinstance(extras, dict):
+        raise BuildError(
+            "`project.optional-dependencies` in `pyproject.toml` is not a table"
+        )
+    return _without_itself(
+        _normalized_name(name),
+        _requirement_list(project.get("dependencies", []), "project.dependencies"),
+        {
+            _normalized_name(extra): _requirement_list(
+                listed, f"project.optional-dependencies.{extra}"
+            )
+            for extra, listed in extras.items()
+        },
+    )
+
+
+def _requirement_list(value: object, key: str) -> list[str]:
+    """`value`, what `pyproject.toml` has at `key`, which is to be a list of requirements."""
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise BuildError(f"`{key}` in `pyproject.toml` is not a list of strings")
+    return value
+
+
+def _without_itself(
+    own: str,
+    requirements: Sequence[str],
+    extras: Mapping[str, Sequence[str]],
+    within: frozenset[str] = frozenset(),
+) -> list[str]:
+    """`requirements` with each one on `own`, the project they are of, replaced by what the
+    `extras` it names list. `within` is the extras being replaced, one of which can name
+    another that names it back."""
+    needed: list[str] = []
+    for requirement in requirements:
+        if _requirement_name(requirement) != own:
+            needed.append(requirement)
+            continue
+        reference, marker = _split_marker(requirement)
+        named = re.match(r"[^\[@]*\[([^\]]*)\]", reference)
+        for extra in named[1].split(",") if named else ():
+            extra = _normalized_name(extra.strip())
+            if extra in within:
+                continue
+            listed = _without_itself(
+                own, extras.get(extra, ()), extras, within | {extra}
+            )
+            needed += [_with_marker(item, marker) for item in listed]
+    return needed
+
+
+def _split_marker(requirement: str) -> tuple[str, str]:
+    """A requirement without its environment marker, and the marker, empty where it has none.
+
+    A url can hold a `;` of its own, so the one that ends a url follows a space."""
+    direct = re.match(r"[^;@]*@", requirement)
+    parts = re.split(r"\s;" if direct else ";", requirement, maxsplit=1)
+    return parts[0].strip(), parts[1].strip() if len(parts) > 1 else ""
+
+
+def _with_marker(requirement: str, marker: str) -> str:
+    """`requirement`, needed only where `marker` holds too."""
+    if not marker:
+        return requirement
+    reference, own = _split_marker(requirement)
+    return f"{reference} ; {f'({own}) and ({marker})' if own else marker}"
+
+
 def _rust_requirement() -> list[str]:
     """What `maturin` installs a rust toolchain with where there is none, asked for
     as `maturin`'s own `get_requires_for_build_wheel` does."""
@@ -1484,7 +1568,7 @@ def _merged_dependencies(
 
 def _requirement_name(requirement: str) -> str:
     """The distribution a requirement names, normalized."""
-    name = re.split(r"[\s<>=!~;\[(]", requirement.strip(), maxsplit=1)[0]
+    name = re.split(r"[\s<>=!~;\[(@]", requirement.strip(), maxsplit=1)[0]
     return _normalized_name(name)
 
 
@@ -1675,7 +1759,6 @@ def _run_by(*arguments: str) -> str:
         [executable, *arguments],
         stdout=subprocess.PIPE,
         check=False,
-        env=_checked_environment(),
     )
     if completed.returncode != 0:
         raise BuildError(
@@ -1684,19 +1767,25 @@ def _run_by(*arguments: str) -> str:
     return completed.stdout.decode("utf-8")
 
 
-def _checked_environment() -> dict[str, str]:
-    """The environment `by` runs in: this process's, but for the virtual environment a build
-    frontend runs this backend in and names as the active one.
+def _packaging_arguments() -> list[str]:
+    """The arguments that have `by build` check the project as it is packaged: on this python
+    where the project says no other, against the directories packages are installed in here,
+    which hold what the build required, then against the project's own environment, and
+    failing on the files a wheel ships.
 
-    That environment holds the build's requirements, and is never one the wheel is installed
-    into: the project is checked against its own environment, as `by check` run in the project
-    checks it, so that what the build refuses is what the check reports, a package another
-    distribution there installs too among it."""
-    environment = dict(os.environ)
-    active = environment.get("VIRTUAL_ENV")
-    if active and Path(active).resolve() == Path(sys.prefix).resolve():
-        del environment["VIRTUAL_ENV"]
-    return environment
+    The directories are named, as `by` can't tell them from where it is installed: `pip` puts
+    what `[build-system] requires` names in one, and what the hooks above ask for in another."""
+    project_root = Path.cwd().resolve()
+    directories: dict[str, None] = {}
+    for distribution in importlib.metadata.distributions():
+        directory = Path(str(distribution.locate_file(""))).resolve()
+        if directory != project_root:
+            directories[str(directory)] = None
+    major, minor = sys.version_info[:2]
+    return [
+        f"--packaging={major}.{minor}",
+        *(f"--packages-from={path}" for path in directories),
+    ]
 
 
 def _by_executable() -> str:

@@ -69,6 +69,7 @@ from basedpython.build import (
     BuildError,
     Staged,
     _check_crate_is_carried,
+    _checking_requirements,
     _crate_manifest,
     _discard_compiled,
     _is_beside,
@@ -77,6 +78,7 @@ from basedpython.build import (
     _maturin_tables,
     _MaturinPackager,
     _merged_dependencies,
+    _packaging_arguments,
     _packaging_requirements,
     _prebuilt_extensions,
     _python_tag,
@@ -710,6 +712,117 @@ def test_a_project_with_a_rust_extension_needs_maturin(tmp_path: Path):
     requirements = _packaging_requirements(extension)
     assert requirements[0].startswith("maturin")
     assert not any(needed.startswith("uv_build") for needed in requirements)
+
+
+def test_the_build_needs_what_the_project_depends_on(tmp_path: Path):
+    project = write_project(
+        tmp_path,
+        '[project]\nname = "My.Thing"\nversion = "1"\n'
+        'dependencies = ["attrs>=23", "my-thing[extra]", "tomli; python_version < \'3.11\'"]\n'
+        '[dependency-groups]\ndev = ["pytest"]\n',
+    )
+    needed = ["attrs>=23", "tomli; python_version < '3.11'"]
+    assert _checking_requirements(project) == needed
+
+
+def test_a_dependency_on_an_extra_of_the_project_is_what_the_extra_lists(
+    tmp_path: Path,
+):
+    project = write_project(
+        tmp_path,
+        """[project]
+name = "My.Thing"
+version = "1"
+dependencies = [
+    "my_thing[Yaml, all]; os_name == 'posix'",
+    "my-thing@https://example.invalid/thing.whl",
+    "my-thing[missing]",
+]
+
+[project.optional-dependencies]
+yaml = ["pyyaml>=6", "tomli; python_version < '3.11'"]
+all = ["my-thing[all]", "direct @ https://example.invalid/a;b.whl"]
+unused = ["rich"]
+""",
+    )
+    assert _checking_requirements(project) == [
+        "pyyaml>=6 ; os_name == 'posix'",
+        "tomli ; (python_version < '3.11') and (os_name == 'posix')",
+        "direct @ https://example.invalid/a;b.whl ; os_name == 'posix'",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("written", "reported"),
+    [
+        ("project = []\n", "`project`"),
+        ("[project]\nname = 1\n", "`project.name`"),
+        ('[project]\ndependencies = "attrs"\n', "`project.dependencies`"),
+        ("[project]\ndependencies = [1]\n", "`project.dependencies`"),
+        ('[project.dependencies]\nattrs = "*"\n', "`project.dependencies`"),
+        (
+            "[project]\noptional-dependencies = []\n",
+            "`project.optional-dependencies`",
+        ),
+        (
+            '[project.optional-dependencies]\na = "attrs"\n',
+            "`project.optional-dependencies.a`",
+        ),
+    ],
+)
+def test_a_malformed_dependency_is_reported(
+    written: str, reported: str, tmp_path: Path
+):
+    with pytest.raises(BuildError, match=re.escape(reported)):
+        _ = _checking_requirements(write_project(tmp_path, written))
+
+
+def test_a_build_names_each_directory_packages_are_installed_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """`pip` puts what `[build-system] requires` names in one, and what the hooks ask for in
+    another. the project's own directory can hold the metadata of an old install."""
+    root = tmp_path.resolve()
+    project, overlay, normal = root / "project", root / "overlay", root / "normal"
+    for directory, name in [
+        (project, "thing"),
+        (overlay, "basedpython"),
+        (overlay, "uv_build"),
+        (normal, "attrs"),
+    ]:
+        metadata = directory / f"{name}-1.dist-info" / "METADATA"
+        metadata.parent.mkdir(parents=True)
+        _ = metadata.write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 1\n")
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, "path", [str(project), str(overlay), str(normal)])
+    major, minor = sys.version_info[:2]
+    assert _packaging_arguments() == [
+        f"--packaging={major}.{minor}",
+        f"--packages-from={overlay}",
+        f"--packages-from={normal}",
+    ]
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        basedpython.build.get_requires_for_build_wheel,
+        basedpython.build.get_requires_for_build_editable,
+        basedpython.build.get_requires_for_build_sdist,
+    ],
+)
+def test_each_hook_asks_for_what_the_project_depends_on(
+    hook: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # a source distribution is laid out by the same checked build a wheel is
+    monkeypatch.chdir(
+        write_project(
+            tmp_path,
+            '[project]\nname = "thing"\nversion = "1"\ndependencies = ["attrs"]\n',
+        )
+    )
+    assert hook()[-1] == "attrs"
+    assert hook()[0].startswith("uv_build")
 
 
 def test_the_paths_of_the_maturin_table_are_made_absolute(tmp_path: Path):

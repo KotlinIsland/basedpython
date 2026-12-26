@@ -28,6 +28,7 @@ use ruff_db::system::{OsSystem, System, SystemPath, SystemPathBuf};
 use ruff_python_ast::PythonVersion;
 use ruff_ranged_value::RangedValue;
 use ty_module_resolver::UNBUILT_DIRECTORIES;
+use ty_project::metadata::PackagingEnvironment;
 use ty_project::metadata::options::{EnvironmentOptions, Options, Rules};
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::value::RelativePathBuf;
@@ -341,6 +342,14 @@ impl DiscoveredProject {
         relative_to: &SystemPath,
     ) -> Self {
         self.metadata.set_source_roots(roots, relative_to);
+        self
+    }
+
+    /// the same project, checked as its build backend packages it in `environment`, see
+    /// [`ProjectMetadata::set_packaging_environment`]
+    #[must_use]
+    pub fn packaged_in(mut self, environment: PackagingEnvironment) -> Self {
+        self.metadata.set_packaging_environment(environment);
         self
     }
 

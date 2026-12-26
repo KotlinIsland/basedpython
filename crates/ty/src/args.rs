@@ -306,6 +306,15 @@ pub(crate) enum Command {
         /// and `mirror` keeps every file at its path in the project.
         #[arg(long, value_name = "LAYOUT", hide = true)]
         layout: Option<BuildLayout>,
+        /// Build as the packaging backend does, which runs on python VERSION: check the project
+        /// against the packages in each `--packages-from`, then against its own environment where
+        /// it has one, and fail only on an error in a file a wheel ships. VERSION is the python
+        /// checked for where neither the project nor its environment says one.
+        #[arg(long, value_name = "VERSION", hide = true, conflicts_with = "wheels")]
+        packaging: Option<ruff_python_ast::PythonVersion>,
+        /// A directory packages are installed in for the build, repeated for each one.
+        #[arg(long, value_name = "DIR", hide = true, requires = "packaging")]
+        packages_from: Vec<SystemPathBuf>,
         /// The format to print the build's diagnostics in, as `by check` takes it.
         ///
         /// They go to stderr whatever the format, among the lines saying what

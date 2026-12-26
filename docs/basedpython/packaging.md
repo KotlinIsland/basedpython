@@ -139,6 +139,67 @@ the `by.typed` marker is shipped either way, because it also declares which of t
 project's dependencies are part of its interface (see
 [declared dependencies](features/dependencies.md))
 
+## what a build is checked against
+
+`uv build` and `pip install` build a project in an environment made for the build, and `by` checks
+the project there before packaging it. the project's `dependencies` are installed for the
+build, so it needs no `.venv`:
+
+```toml
+[project]
+dependencies = ["attrs"]
+```
+
+an error in a `.by` file the wheel ships fails the build. an error anywhere else, such as in a
+`tests/` directory beside `src/`, does not, so the build doesn't need `pytest`. the build
+says which files it did not build, and `by check` reports what is wrong in them
+
+a shipped module can need a package that is not in `dependencies`: one from an optional
+dependency, one with a marker that leaves it out on the python that runs the build, or a
+stub package such as `types-pyyaml`. name it in `build-system.requires` too, so that the
+build has it:
+
+```toml
+[project.optional-dependencies]
+yaml = ["pyyaml"]
+
+[build-system]
+requires = ["basedpython", "pyyaml", "types-pyyaml"]
+build-backend = "basedpython.build"
+```
+
+the project's `environment.python`, or its `.venv`, is used as well where there is one,
+after the packages of the build. another environment that happens to be active is not used
+
+### building without isolation
+
+a build fails where one of the `dependencies` can't be installed for it, as when two
+projects depend on each other, or when a package is on no index. install what the build
+needs yourself, and build in that environment:
+
+```sh
+pip install basedpython "uv_build>=0.9,<10"
+pip install --no-build-isolation .
+```
+
+with uv, name the projects in
+[`no-build-isolation-package`](https://docs.astral.sh/uv/reference/settings/#no-build-isolation-package),
+and make `basedpython` and `uv_build` dependencies of the workspace, or of a dependency
+group. install them first:
+
+```toml
+[tool.uv]
+no-build-isolation-package = ["app", "core"]
+```
+
+```sh
+uv sync --no-install-workspace
+uv sync --all-packages
+```
+
+where `app` imports `core`, `core` has to be installed before `app` is built. add
+`uv sync --all-packages --no-install-package app` between the two
+
 ## choosing what goes in
 
 `src.exclude` leaves files out of the project, so they are not checked, built or shipped:
@@ -381,6 +442,10 @@ uv sync
 
 installs the project so that it is imported from `build/`. run `by build` after each
 edit to refresh it
+
+the first `uv sync` builds the project before it installs a dependency group such as `dev`,
+so a test that imports `pytest` is not built yet. importing it from `build/` raises an error
+that says to run `by build`
 
 an editable install provides the same packages as the project's wheel. tests, scripts
 and modules at the top of the project root are in `build/` too, but they are not

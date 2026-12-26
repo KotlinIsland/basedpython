@@ -38,7 +38,8 @@ use ty_python_semantic::Db as _;
 
 use crate::project::Rebuilder;
 use crate::runtime::{RuntimeLayout, RuntimePackage};
-use crate::staging::transpiled_module_path;
+use crate::sourcemap::py_str_literal;
+use crate::staging::{portable, transpiled_module_path};
 
 /// How much of the check outcome blocks emitting output.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,6 +95,9 @@ pub struct Emitted {
     /// each module that was not emitted, as it could not be read, parsed or transpiled, in the
     /// order of the handles. a gate that stops at the first failure has at most that one
     pub not_emitted: Vec<NotEmitted>,
+    /// each source with an error that does not fail the command, and was emitted as a module that
+    /// raises, in the order of the handles ([`Emit::answers_for`])
+    pub left_out: Vec<PathBuf>,
 }
 
 /// a module [`check_and_transpile`] did not emit, as its source could not be read or parsed, or
@@ -110,6 +114,15 @@ pub struct Emit<'a> {
     /// what the transpiler lowers for. its `runtime_module` is settled per file
     pub config: &'a Config,
     pub gate: CheckGate,
+    /// the files whose errors fail the command, or `None` for every one
+    ///
+    /// any other file is transpiled only where nothing in it is an error: an import that was not
+    /// found gives the names it binds no type, and python lowered without their types can do
+    /// something else than the source says. one with an error is emitted as a module that raises when
+    /// it is imported, and named in [`Emitted::left_out`], and of its diagnostics only those that
+    /// say it can't be transpiled at all are reported. for [`CheckGate::ParseErrorsOnly`], as a
+    /// program runs only when all of it checks
+    pub answers_for: Option<&'a HashSet<File>>,
     pub rebuilder: &'a Rebuilder,
     /// what the emitted python needs that the standard library does not provide
     pub requirements: &'a mut by_transforms::RuntimeRequirements,
@@ -162,6 +175,7 @@ pub fn check_and_transpile(
     let Emit {
         config,
         gate,
+        answers_for,
         rebuilder,
         requirements,
         runtime,
@@ -169,7 +183,13 @@ pub fn check_and_transpile(
         root,
     } = emit;
     let gate = *gate;
-    let (mut all_diagnostics, unusable) = check_all(db, handles);
+    let answers_for = |file: &File| answers_for.is_none_or(|files| files.contains(file));
+    let Checked {
+        diagnostics: mut all_diagnostics,
+        unusable,
+        reported_an_error,
+        mut left_out,
+    } = check_all(db, handles, answers_for);
     // running a program is all-or-nothing: a module that does not check would
     // be imported by one that does. producing artifacts is not — a file mid-edit
     // must not take down the build of every unrelated module, which is exactly
@@ -185,10 +205,11 @@ pub fn check_and_transpile(
             diagnostics: all_diagnostics,
             blocked: true,
             not_emitted: Vec::new(),
+            left_out: Vec::new(),
         });
     }
 
-    let mut ok = unusable.is_empty();
+    let mut ok = !reported_an_error && !unusable.iter().any(|(_, file, _)| answers_for(file));
     let mut not_emitted: Vec<NotEmitted> = unusable
         .iter()
         .map(|(by_path, file, diagnostics)| NotEmitted {
@@ -203,7 +224,9 @@ pub fn check_and_transpile(
     let layout = runtime.as_deref();
     let jobs: Vec<Job<'_>> = handles
         .iter()
-        .filter(|(_, file)| !unusable.iter().any(|(_, unusable, _)| unusable == file))
+        .filter(|(_, file)| {
+            !left_out.contains(file) && !unusable.iter().any(|(_, unusable, _)| unusable == file)
+        })
         .map(|(by_path, file)| Job {
             by_path,
             file: *file,
@@ -295,34 +318,87 @@ pub fn check_and_transpile(
             uncompilable: Uncompilable::syntax_error(db, job.file, Some(&failure)),
         });
         all_diagnostics.push(failure);
-        ok = false;
+        if answers_for(&job.file) {
+            ok = false;
+        } else {
+            left_out.insert(job.file);
+        }
         if gate == CheckGate::AllErrors {
             break;
         }
     }
 
-    let reported_an_error = all_diagnostics
-        .iter()
-        .any(|d| d.severity() >= Severity::Error);
     // a module that could not be read or parsed is put among the handles' order with the ones
     // whose transpile failed
     let order = |file: &File| handles.iter().position(|(_, handle)| handle == file);
     not_emitted.sort_by_cached_key(|module| order(&module.file));
+    let left_out: Vec<PathBuf> = handles
+        .iter()
+        .filter(|(_, file)| left_out.contains(file))
+        .map(|(by_path, file)| {
+            consume(&Transpiled {
+                by_path,
+                by_source: source_text(db, *file).as_str(),
+                python: &left_out_module(root, by_path),
+                line_map: &[],
+                columns: &[],
+                functions: &[],
+            })?;
+            Ok(by_path.clone())
+        })
+        .collect::<anyhow::Result<_>>()?;
     Ok(Emitted {
-        ok: ok && !reported_an_error,
+        ok,
         diagnostics: all_diagnostics,
         blocked: false,
         not_emitted,
+        left_out,
     })
 }
 
-/// every diagnostic the check of `handles` reports but those a baseline suppresses, which `by
-/// check` does not show either, and the files among them that cannot be transpiled at all, each
-/// with the diagnostics that say so
+/// the python of `source`, a file of the project rooted at `root` with an error the command does
+/// not answer for ([`Emit::answers_for`]): importing it raises, saying what to do
+///
+/// it takes the place of the module so that the name is not free: what imports it would otherwise
+/// find another module of the name, as the standard library's `graphlib` for a `graphlib.by`. it is
+/// no `ImportError`, which a program can take for a missing optional module. a stub is read by
+/// type checkers alone, and says that what it declares is not known
+fn left_out_module(root: &Path, source: &Path) -> String {
+    if source
+        .extension()
+        .is_some_and(|extension| extension == "byi")
+    {
+        return "from typing import Any\n\ndef __getattr__(name: str) -> Any: ...\n".to_owned();
+    }
+    let named = portable(source.strip_prefix(root).unwrap_or(source));
+    format!(
+        "raise RuntimeError({})\n",
+        py_str_literal(&format!(
+            "`{named}` had an error when the project was packaged, so it was not built: run `by build`"
+        ))
+    )
+}
+
+/// what [`check_all`] found
+struct Checked {
+    /// every diagnostic to report
+    diagnostics: Vec<Diagnostic>,
+    /// the files that cannot be transpiled at all, each with the diagnostics that say so
+    unusable: Vec<Unusable>,
+    /// whether a file the command answers for has an error reported
+    reported_an_error: bool,
+    /// the files the command does not answer for that have an error
+    left_out: HashSet<File>,
+}
+
+/// checks `handles`. a diagnostic a baseline suppresses is left out, as `by check` leaves it out,
+/// and so is each one in a file the command does not answer for that does not keep the file from
+/// being transpiled ([`Emit::answers_for`])
 fn check_all(
     db: &ProjectDatabase,
     handles: &[(PathBuf, ruff_db::files::File)],
-) -> (Vec<Diagnostic>, Vec<Unusable>) {
+    answers_for: impl Fn(&File) -> bool,
+) -> Checked {
     // the same fan-out `by check` uses. two separate wins, and it took measuring
     // several variants to tell them apart: the fan-out is worth about half the
     // wall time, and the rest — a 10x drop in *total* cpu — comes from
@@ -358,6 +434,8 @@ fn check_all(
         .collect();
     let mut all_diagnostics: Vec<Diagnostic> = Vec::new();
     let mut unusable: Vec<Unusable> = Vec::new();
+    let mut reported_an_error = false;
+    let mut left_out = HashSet::default();
     for ((by_path, file), mut diags) in handles.iter().zip(checked) {
         let unusable_source: Vec<Diagnostic> = diags
             .iter()
@@ -368,9 +446,23 @@ fn check_all(
             unusable.push((by_path.clone(), *file, unusable_source));
         }
         retain_visible_diagnostics(&mut diags);
+        let has_an_error = diags.iter().any(|d| d.severity() >= Severity::Error);
+        if answers_for(file) {
+            reported_an_error |= has_an_error;
+        } else {
+            if has_an_error {
+                left_out.insert(*file);
+            }
+            diags.retain(is_unusable_source);
+        }
         all_diagnostics.extend(diags);
     }
-    (all_diagnostics, unusable)
+    Checked {
+        diagnostics: all_diagnostics,
+        unusable,
+        reported_an_error,
+        left_out,
+    }
 }
 
 /// a file that cannot be transpiled at all, with the diagnostics that say why
@@ -392,7 +484,11 @@ pub(crate) fn check_running(
     db: &ProjectDatabase,
     handles: &[(PathBuf, ruff_db::files::File)],
 ) -> Vec<Diagnostic> {
-    let (diagnostics, unusable) = check_all(db, handles);
+    let Checked {
+        diagnostics,
+        unusable,
+        ..
+    } = check_all(db, handles, |_| true);
     if blocks_running(&diagnostics, &unusable) {
         diagnostics
     } else {
