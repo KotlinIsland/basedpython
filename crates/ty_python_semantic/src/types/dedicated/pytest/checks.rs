@@ -28,12 +28,12 @@ use super::nodes::CollectionNode;
 use super::values::{self, PassedValue};
 use super::verification::{self, SiteFixture, SiteValue};
 use super::{
-    FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, FixtureResolution, ParametrizedValue,
-    ResolvedFixture, UnknownFixture, direct_fixture_call, fixture_value_type, home_lookup,
-    injected_parameter_type, is_fixture_request, is_own_name, missing_request_param, missing_under,
-    node_id, parametrized_values, parametrized_values_at_home, report_unknown_fixture,
-    request_param_site, requested_fixture_names, requests_may_be_recursive, resolution_of,
-    resolve_fixture, scope_mismatch, test_marks_may_be_unread,
+    FIXTURE_STACK_RED_ZONE, FIXTURE_STACK_SIZE, FixtureLookup, FixtureResolution,
+    ParametrizedValue, ResolvedFixture, UnknownFixture, direct_fixture_call, fixture_value_type,
+    home_lookup, injected_parameter_type, is_fixture_request, is_own_name, missing_request_param,
+    missing_under, node_id, parametrized_values, parametrized_values_at_home, passed_request,
+    report_unknown_fixture, request_param_site, requested_fixture_names, requests_may_be_recursive,
+    resolution_of, resolve_fixture, scope_mismatch, test_marks_may_be_unread,
 };
 use super::{Unread, UnreadScope, fixtures, plugins, relative_path};
 use crate::types::context::InferContext;
@@ -223,11 +223,18 @@ impl<'db, 'a> Checks<'db, 'a> {
                 report_unknown_fixture(db, builder, name, UnknownFixture::Under(node, class));
             }
 
-            if home_reached
-                && let FixtureResolution::Resolved(fixture) =
-                    resolution_of(db, self.env, self.file, home_lookup(db, function, name))
-            {
-                self.check_fixture_annotation(scope, parameter, name, range, &fixture);
+            if home_reached {
+                let lookup = home_lookup(db, function, name);
+                if let FixtureResolution::Resolved(mut fixture) =
+                    resolution_of(db, self.env, self.file, lookup)
+                {
+                    if matches!(lookup, FixtureLookup::Request)
+                        && let Some(passed) = passed_request(db, self.env, function)
+                    {
+                        fixture.provided_type = Some(passed);
+                    }
+                    self.check_fixture_annotation(scope, parameter, name, range, &fixture);
+                }
             }
             match resolve_fixture(db, self.env, function, name) {
                 FixtureResolution::Resolved(_) | FixtureResolution::Undetermined => {}

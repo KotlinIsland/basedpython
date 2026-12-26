@@ -46,6 +46,68 @@ def test_bad(tmp_path: int) -> None:  # error: [invalid-fixture-type]
     ...
 ```
 
+## The `request` of a fixture and of a test
+
+pytest passes a fixture a `SubRequest` and a test a `TopRequest`, each a private subclass of the
+public `FixtureRequest`. A fixture may annotate its `request` as either class it is an instance of,
+or as a union that holds one:
+
+`test_request.py`:
+
+```py
+import pytest
+from _pytest.fixtures import SubRequest, TopRequest
+
+@pytest.fixture(params=[1, 2])
+def number(request: SubRequest) -> int:  # ok
+    return request.param
+
+@pytest.fixture
+def public(request: pytest.FixtureRequest) -> int:  # ok
+    return 1
+
+@pytest.fixture
+def either(request: SubRequest | None) -> int:  # ok
+    return 1
+
+@pytest.fixture
+# error: [invalid-fixture-type] "Fixture `request` provides `SubRequest`, but the parameter is annotated `TopRequest`"
+def swapped(request: TopRequest) -> int:
+    return 1
+```
+
+So may a test, a method included:
+
+`test_top_request.py`:
+
+```py
+from _pytest.fixtures import SubRequest, TopRequest
+
+def test_top(request: TopRequest) -> None: ...  # ok
+
+class TestMethod:
+    def test_method(self, request: TopRequest) -> None: ...  # ok
+
+# error: [invalid-fixture-type] "Fixture `request` provides `TopRequest`, but the parameter is annotated `SubRequest`"
+def test_swapped(request: SubRequest) -> None: ...
+```
+
+One that is not annotated is typed as the public class:
+
+`test_unannotated_request.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def unannotated(request) -> int:
+    reveal_type(request)  # revealed: FixtureRequest
+    return 1
+
+def test_unannotated(request, unannotated) -> None:
+    reveal_type(request)  # revealed: FixtureRequest
+```
+
 ## Fixture type mismatch across a conftest
 
 A fixture defined in `conftest.py` resolves for a test in a sibling file; a parameter annotation the

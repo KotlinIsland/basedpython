@@ -276,20 +276,42 @@ fn resolution_of<'db>(
         }
         // `request` is injected by pytest itself rather than defined as a fixture function; its
         // type is `FixtureRequest`
-        FixtureLookup::Request => {
-            let request =
-                known_module_symbol(db, env, KnownModule::PytestFixtures, "FixtureRequest")
-                    .place
-                    .ignore_possibly_undefined()
-                    .and_then(|request| request.to_instance_approximation(db, env));
-            FixtureResolution::Resolved(ResolvedFixture {
-                provided_type: request,
-                definition: None,
-            })
-        }
+        FixtureLookup::Request => FixtureResolution::Resolved(ResolvedFixture {
+            provided_type: request_instance(db, env, "FixtureRequest"),
+            definition: None,
+        }),
         FixtureLookup::Undetermined(_) => FixtureResolution::Undetermined,
         FixtureLookup::Missing => FixtureResolution::Missing,
     }
+}
+
+/// an instance of the class `name` of pytest's own requests, where the installed pytest has it
+fn request_instance<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    name: &str,
+) -> Option<Type<'db>> {
+    known_module_symbol(db, env, KnownModule::PytestFixtures, name)
+        .place
+        .ignore_possibly_undefined()
+        .and_then(|request| request.to_instance_approximation(db, env))
+}
+
+/// the `request` pytest passes `function`: a `SubRequest` when it is a fixture and a `TopRequest`
+/// when it is a test. both are private subclasses of `FixtureRequest`, the public class an
+/// unannotated `request` is typed as, so only an annotation is held against them. `None` where
+/// `function` is neither, or the installed pytest has no such class
+fn passed_request<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    function: FunctionType<'db>,
+) -> Option<Type<'db>> {
+    let class = match collected_role(db, function)? {
+        FunctionFrameworkRole::PytestTest => "TopRequest",
+        FunctionFrameworkRole::PytestFixture => "SubRequest",
+        FunctionFrameworkRole::Composable => return None,
+    };
+    request_instance(db, env, class)
 }
 
 /// whether pytest fills the parameter `name` of `function`, a test or a fixture, from a fixture:
@@ -3645,10 +3667,7 @@ fn request_owner<'db>(
     if receiver.id != "request" {
         return None;
     }
-    let request = known_module_symbol(db, env, KnownModule::PytestFixtures, "FixtureRequest")
-        .place
-        .ignore_possibly_undefined()?
-        .to_instance_approximation(db, env)?;
+    let request = request_instance(db, env, "FixtureRequest")?;
     if !receiver_type.is_subtype_of(db, env, request) {
         return None;
     }
