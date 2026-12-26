@@ -189,8 +189,8 @@ fn ids(items: &Value) -> Vec<String> {
 }
 
 /// waits for the client to be told to ask about the whole project again, after any news of one
-/// file alone: a file written and not collected yet is `unsaved`, which the client is told of
-/// before the collection comes
+/// file alone: a file written and not collected yet is `editedSinceCollected`, which the client is
+/// told of before the collection comes
 fn whole_project_news(server: &mut TestServer) {
     let started = std::time::Instant::now();
     loop {
@@ -255,7 +255,7 @@ fn the_tests_are_what_pytest_collected() -> Result<()> {
     };
     assert_eq!(file["source"], "pytest");
     assert_eq!(file["runner"], "pytest");
-    assert_eq!(file.get("unsaved"), None);
+    assert_eq!(file.get("editedSinceCollected"), None);
     assert_eq!(
         outline(&file["tests"]),
         [
@@ -569,7 +569,7 @@ fn a_file_django_runs_is_read_from_the_text() -> Result<()> {
 
 /// saving a test file collects the project again, and the client is told the tests of the file,
 /// the one file whose tests changed, changed. until then, a text that differs from what was
-/// collected is `unsaved`, and still answered from the collection
+/// collected is `editedSinceCollected`, and still answered from the collection
 #[test]
 fn a_save_collects_the_project_again_and_tells_the_client() -> Result<()> {
     let builder = builder(&json!({}), None)?;
@@ -604,7 +604,11 @@ fn a_save_collects_the_project_again_and_tells_the_client() -> Result<()> {
     let unsaved = server
         .send_request_await::<TestItems>(json!({}))
         .expect("an answer");
-    assert_eq!(unsaved["files"][0]["unsaved"], json!(true), "{unsaved:#}");
+    assert_eq!(
+        unsaved["files"][0]["editedSinceCollected"],
+        json!(true),
+        "{unsaved:#}"
+    );
     assert_eq!(
         ids(&unsaved["files"][0]["tests"]),
         ids(&before["files"][0]["tests"])
@@ -628,7 +632,11 @@ fn a_save_collects_the_project_again_and_tells_the_client() -> Result<()> {
     let after = server
         .send_request_await::<TestItems>(json!({ "uri": uri }))
         .expect("an answer");
-    assert_eq!(after["files"][0].get("unsaved"), None, "{after:#}");
+    assert_eq!(
+        after["files"][0].get("editedSinceCollected"),
+        None,
+        "{after:#}"
+    );
     assert_eq!(
         outline(&after["files"][0]["tests"]),
         ["function test_one @ 5", "function test_new @ 0"]
@@ -636,8 +644,9 @@ fn a_save_collects_the_project_again_and_tells_the_client() -> Result<()> {
     Ok(())
 }
 
-/// an edit left unsaved changes what pytest collected from the file, which is `unsaved` and at the
-/// declarations the text has, and the client is told, for that file, though nothing is collected
+/// an edit left unsaved changes what pytest collected from the file, which is
+/// `editedSinceCollected` and at the declarations the text has, and the client is told, for that
+/// file, though nothing is collected
 #[test]
 fn an_unsaved_edit_of_a_collected_file_tells_the_client() -> Result<()> {
     let builder = builder(&json!({}), None)?;
@@ -667,7 +676,11 @@ fn an_unsaved_edit_of_a_collected_file_tells_the_client() -> Result<()> {
     let alone = server
         .send_request_await::<TestItems>(json!({ "uri": uri }))
         .expect("an answer");
-    assert_eq!(alone["files"][0]["unsaved"], json!(true), "{alone:#}");
+    assert_eq!(
+        alone["files"][0]["editedSinceCollected"],
+        json!(true),
+        "{alone:#}"
+    );
     assert_eq!(
         outline(&alone["files"][0]["tests"])[..2],
         ["function test_one @ 5", "function check_two @ -"],
@@ -1205,8 +1218,8 @@ fn a_save_collects_the_files_that_import_the_file_saved() -> Result<()> {
         ],
         "{all:#}"
     );
-    // the news of the file open in the client, `unsaved` until the collection came, which is
-    // looked at a debounce after the last change
+    // the news of the file open in the client, `editedSinceCollected` until the collection
+    // came, which is looked at a debounce after the last change
     drain_news(&mut server);
     Ok(())
 }
@@ -1506,7 +1519,11 @@ fn an_error_of_a_parametrize_mark_is_at_the_mark() -> Result<()> {
     let edited = server
         .send_request_await::<TestItems>(json!({ "uri": uri }))
         .expect("an answer");
-    assert_eq!(edited["files"][0]["unsaved"], json!(true), "{edited:#}");
+    assert_eq!(
+        edited["files"][0]["editedSinceCollected"],
+        json!(true),
+        "{edited:#}"
+    );
     assert_eq!(
         edited["files"][0]["tests"][0]["kind"], "error",
         "{edited:#}"

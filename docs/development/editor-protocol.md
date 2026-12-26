@@ -2551,7 +2551,7 @@ it:
 - once a collection an answer said was coming will not come, as one the tests being taken to
     the text ended
 - once an edit, saved or not, changed the answer, as an edit of a file pytest collected makes the
-    file `unsaved` and puts its tests at the declarations its text has
+    file `editedSinceCollected` and puts its tests at the declarations its text has
 
 it has the `uri` of the file when the tests of that file were all that changed, and none when the
 client should ask about the whole project again, as when a collection becomes due, or after one
@@ -2580,8 +2580,8 @@ text by the server, which runs nothing. a file is one or the other, never both:
     `.by` module runs its transpiled python, whose places are not its text's. otherwise a case is
     at the parameter set the text has for it, and at none when the text has none, as for one a
     hook makes, one of a test a hook or a fixture's `params` parametrizes too, or one whose sets
-    a hook changed. an item pytest has at no line of its file, and every item of a file with an
-    unsaved edit, is at the declaration the text has for its node id. the ids and the order are
+    a hook changed. an item pytest has at no line of its file, and every item of a file that is
+    `editedSinceCollected`, is at the declaration the text has for its node id. the ids and the order are
     pytest's: the files are in the order of their first tests, a file that only failed to collect
     after them, and a file read from the text after those, by its uri. within a file the tests are
     grouped under the classes they are collected in and the cases under their test, each group
@@ -2590,8 +2590,8 @@ text by the server, which runs nothing. a file is one or the other, never both:
     their first cases. an item whose node id is not its file's followed by `::`, as a plugin may
     make one, is in no file, and so not in the answer
 
-- a file whose text differs from the text pytest collected from, an unsaved edit, has
-    `unsaved` `true`, and still lists what was collected
+- a file whose text differs from the text pytest collected from has `editedSinceCollected`
+    `true`, whether the edit is saved or not, and still lists what was collected
 
 - a file that failed to collect has an item of `kind` `error`, named by the file or the class
     that failed, with pytest's report as its `message`, its `summary` where pytest gives one,

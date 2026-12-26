@@ -7,7 +7,7 @@
 //! answers from the last one, with `collecting` while another is coming, and the client is sent
 //! `by/testItemsChanged` as one is asked for and once it has come. Before the first has come,
 //! the files are read from the text. A file whose text differs from the text it was collected
-//! from is marked `unsaved`, and still answered from what was collected.
+//! from is marked `editedSinceCollected`, and still answered from what was collected.
 //!
 //! Collecting imports every test module, and importing a module runs whatever it does at the top
 //! level, so in a workspace the client does not trust, when the client asks for it with
@@ -119,9 +119,10 @@ pub(crate) struct TestFile {
     manage: Option<Uri>,
     /// Where the tests are from: `pytest`'s collection, or `static`, read from the text.
     source: String,
-    /// Whether the file's text differs from the text pytest collected it from.
+    /// Whether the file's text differs from the text pytest collected it from: it has been edited
+    /// since, and saved or not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    unsaved: bool,
+    edited_since_collected: bool,
     /// The module-level classes and functions, in source order, or as pytest orders them.
     tests: Vec<TestItem>,
 }
@@ -487,7 +488,7 @@ fn file_alone(
                     manage: manage(db, file),
                     uri,
                     source: PYTEST.to_owned(),
-                    unsaved: false,
+                    edited_since_collected: false,
                     tests: Vec::new(),
                 },
             }
@@ -497,7 +498,7 @@ fn file_alone(
             manage: manage(db, file),
             uri,
             source: STATIC.to_owned(),
-            unsaved: false,
+            edited_since_collected: false,
             tests: static_tests(db, file, ty_ide::test_runner(db, file), read, encoding),
         },
     }
@@ -601,7 +602,7 @@ fn every_file(
                     manage: manage(db, file),
                     uri,
                     source: STATIC.to_owned(),
-                    unsaved: false,
+                    edited_since_collected: false,
                     tests,
                 },
                 text_hash(source_text(db, file).as_str()),
@@ -749,7 +750,7 @@ fn pytest_file(
     read: Vec<TestItem>,
     encoding: PositionEncoding,
 ) -> TestFile {
-    let unsaved = collected
+    let edited_since_collected = collected
         .text_hash
         .is_some_and(|hash| hash != text_hash(source_text(db, file).as_str()));
     let mut known = HashMap::new();
@@ -760,7 +761,7 @@ fn pytest_file(
         encoding,
         read,
         known,
-        unsaved,
+        edited_since_collected,
         calls: OnceCell::new(),
     };
     TestFile {
@@ -768,7 +769,7 @@ fn pytest_file(
         manage: manage(db, file),
         uri,
         source: PYTEST.to_owned(),
-        unsaved,
+        edited_since_collected,
         tests: collected
             .nodes
             .iter()
@@ -821,7 +822,7 @@ struct Places<'a> {
     /// the ranges of each of them, by its id
     known: HashMap<String, (Option<Range>, Option<Range>)>,
     /// whether the text differs from what pytest collected from, whose lines it then may not have
-    unsaved: bool,
+    edited_since_collected: bool,
     /// the calls of the text, by where each is, once a case is looked for in one
     calls: OnceCell<FxHashMap<TextRange, WrittenCall>>,
 }
@@ -862,13 +863,13 @@ impl Places<'_> {
                 .unwrap_or_default(),
             },
             NodeKind::Class | NodeKind::Function => match node.line {
-                Some(line) if !self.unsaved => self.declared_at(line),
+                Some(line) if !self.edited_since_collected => self.declared_at(line),
                 _ => by_id(),
             }
             .unwrap_or_default(),
         };
         let cases = match (node.kind, node.line) {
-            (NodeKind::Function, Some(_)) if !self.unsaved => {
+            (NodeKind::Function, Some(_)) if !self.edited_since_collected => {
                 Cases::Of(range.and_then(|range| read_test(&self.read, range)))
             }
             _ => Cases::ById,
@@ -920,7 +921,7 @@ impl Places<'_> {
     /// made with. the call is where python says it ran, which is the text only of a python
     /// source, not of the transpiled python of a `.by` module
     fn mark_call(&self, mark: &WrittenMark) -> Option<(TextRange, &WrittenCall)> {
-        if self.unsaved || self.file.source_type(self.db) != PySourceType::Python {
+        if self.edited_since_collected || self.file.source_type(self.db) != PySourceType::Python {
             return None;
         }
         let source = source_text(self.db, self.file);
@@ -968,7 +969,7 @@ impl Places<'_> {
 
     /// the whole of the 0-based `line`, while the text is what pytest collected from
     fn line_range(&self, line: u32) -> Option<Range> {
-        if self.unsaved {
+        if self.edited_since_collected {
             return None;
         }
         let source = source_text(self.db, self.file);
@@ -1285,8 +1286,8 @@ fn test_items(db: &ProjectDatabase, file: File, encoding: PositionEncoding) -> V
 
 /// looks at whether an edit changed the answer since it was last looked at, and tells the client
 /// when it did: the tests read from the text, and what pytest collected from a file whose text
-/// now differs from the text it collected from, which is `unsaved` and at the declarations the
-/// text has. an edit cancels it, and the change it is asks for it again
+/// now differs from the text it collected from, which is `editedSinceCollected` and at the
+/// declarations the text has. an edit cancels it, and the change it is asks for it again
 pub(in crate::server) fn check_edited_test_items() -> Task {
     Task::background(BackgroundSchedule::Worker, None, |session: &Session| {
         let snapshot = session.snapshot_session();

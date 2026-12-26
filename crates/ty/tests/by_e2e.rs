@@ -34682,7 +34682,7 @@ fn the_server_places_an_error_of_a_parametrize_mark_at_the_mark() {
     let edited = server.settled_test_items(&serde_json::json!({"uri": uri}));
     server.shutdown();
     let file = &edited["files"][0];
-    assert_eq!(file["unsaved"], true, "{edited:#}");
+    assert_eq!(file["editedSinceCollected"], true, "{edited:#}");
     assert_eq!(file["tests"][0]["kind"], "error", "{edited:#}");
     assert_eq!(file["tests"][0].get("range"), None, "{edited:#}");
 }
