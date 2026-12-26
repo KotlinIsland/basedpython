@@ -195,6 +195,7 @@ use crate::types::tuple::{
 use crate::types::type_alias::{
     ManualPEP695TypeAliasType, PEP695TypeAliasType, type_alias_arguments,
 };
+use crate::types::type_fn::type_parameter_in_body;
 use crate::types::typed_dict::{
     TypedDictAssignmentKind, TypedDictKeyAssignment, TypedDictOpenness,
 };
@@ -278,6 +279,7 @@ pub(crate) mod return_value_use;
 mod subscript;
 mod suspicious_conditions;
 mod type_call;
+mod type_def;
 mod type_expression;
 mod type_form;
 mod typed_dict;
@@ -6977,7 +6979,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.infer_definition(assignment);
         } else {
             // Non-name assignment targets are inferred as ordinary expressions, not definitions.
-            if let Ok(result_ty) = self.infer_augment_assignment(assignment) {
+            if let Ok(result_ty) = self.infer_augment_assignment(assignment)
+                && !self.is_type_def_operator_result(result_ty)
+            {
                 let target = assignment.target.as_ref();
                 match target {
                     ast::Expr::Attribute(attribute) => {
@@ -7519,7 +7523,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn infer_return_statement(&mut self, ret: &ast::StmtReturn) {
         let db = self.db();
         let env = self.program_environment();
-        let tcx = if ret.value.is_some() {
+        let tcx = if ret.value.is_some() && !self.is_type_def_scope() {
             nearest_enclosing_function(db, self.index, self.scope()).map_or_default(|func| {
                 // When inferring expressions within a function body,
                 // the expected type passed should be the "raw" type,
@@ -9617,6 +9621,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             ast::Expr::IpyEscapeCommand(_) => {
                 todo_type!("Ipy escape command support")
             }
+            ast::Expr::CallableType(callable) if self.context.is_in_type_def() => {
+                self.infer_callable_in_type_def(callable)
+            }
             ast::Expr::CallableType(_) => {
                 // callable-type syntax only valid in annotation position; in value context
                 // the type expression inference path is responsible
@@ -9682,6 +9689,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     && self.is_deferred_fluid_use(candidate_def, expression.into()))
             {
                 ty = self.fluid_type_at_use(candidate_def, ast::ExprRef::from(expression), ty, tcx);
+                ty = self.name_in_type_def(
+                    expression.as_name_expr().map(|name| &name.id),
+                    ty,
+                    Some(candidate_def),
+                );
             }
 
             // basedpython: a value the context rejects is not shared with it, so a failed
@@ -10570,12 +10582,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         &mut self,
         tuple: &ast::ExprTuple,
         is_type_form: bool,
+        expected: Option<NamedTupleSpec<'db>>,
     ) -> Type<'db> {
         let env = self.program_environment();
 
         let db = self.db();
         let mut fields: Vec<NamedTupleField<'db>> = Vec::with_capacity(tuple.elts.len());
         for (i, elt) in tuple.elts.iter().enumerate() {
+            let tcx = TypeContext::preference(
+                expected
+                    .and_then(|expected| expected.fields(db).get(i))
+                    .map(|field| field.ty),
+            );
             let (field_name, ty) = match elt {
                 ast::Expr::Named(named) => {
                     let name_str = named
@@ -10589,7 +10607,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         // value form preserves literal types so a tuple
                         // literal like `(1, name="a")` reveals
                         // `(1, name="a")` not `(int, name=str)`
-                        self.infer_expression(&named.value, TypeContext::default())
+                        self.infer_expression(&named.value, tcx)
                     };
                     (name_str, ty)
                 }
@@ -10597,7 +10615,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     let ty = if is_type_form {
                         self.infer_type_expression(other)
                     } else {
-                        self.infer_expression(other, TypeContext::default())
+                        self.infer_expression(other, tcx)
                     };
                     (format!("arg{i}"), ty)
                 }
@@ -10655,7 +10673,29 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         literals.found
     }
 
-    /// whether each element of the plain tuple literal `tuple`, inferred against its
+    /// whether the anonymous named tuple literal `tuple` is written with the names of `fields`
+    fn anon_named_tuple_names_match(
+        tuple: &ast::ExprTuple,
+        fields: &[NamedTupleField<'db>],
+    ) -> bool {
+        tuple.elts.len() == fields.len()
+            && tuple
+                .elts
+                .iter()
+                .zip(fields)
+                .enumerate()
+                .all(|(index, (elt, field))| {
+                    match elt
+                        .as_named_expr()
+                        .and_then(|named| named.target.as_name_expr())
+                    {
+                        Some(name) => name.id == field.name,
+                        None => field.name.as_str() == format!("arg{index}"),
+                    }
+                })
+    }
+
+    /// whether each element of the tuple literal `tuple`, inferred against its
     /// field's type, is assignable to it. inferred speculatively, so nothing is
     /// recorded for the literal
     fn anon_named_tuple_fields_accept(
@@ -10671,8 +10711,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .iter()
             .zip(spec.fields(db).iter())
             .all(|(elt, field)| {
+                let value = match elt {
+                    ast::Expr::Named(named) if tuple.is_anon_named_tuple_value => &*named.value,
+                    elt => elt,
+                };
                 speculative
-                    .infer_expression(elt, TypeContext::preference(Some(field.ty)))
+                    .infer_expression(value, TypeContext::preference(Some(field.ty)))
                     .is_assignable_to(db, env, field.ty)
             })
     }
@@ -10715,17 +10759,35 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // E.g. `a = (name: str, age: int)` is a type-alias-like expression
         // whose value is the class object for the synthesized `NamedTuple`.
         if tuple.is_anon_named_tuple {
-            let class_lit =
-                self.synthesize_anon_named_tuple_class(tuple, /* is_type_form = */ true);
-            return class_lit;
+            return self.reading_values_as_types(|builder| {
+                builder
+                    .synthesize_anon_named_tuple_class(tuple, /* is_type_form = */ true, None)
+            });
         }
         // basedpython anonymous named tuple value literal: `(name=v, ...)`.
         // Each field's value type is inferred from the value expression; the
         // result type is an *instance* of the synthesized `NamedTuple` class
         // so attribute access (`a.name`) resolves the correct field type.
         if tuple.is_anon_named_tuple_value {
-            let class_lit =
-                self.synthesize_anon_named_tuple_class(tuple, /* is_type_form = */ false);
+            // `(a=[])` is a `(a: list[int])` where that is expected, and `[]` a `list[int]`
+            let expected = tcx.expected_type().and_then(|annotation| {
+                let accepting: Vec<_> =
+                    anon_named_tuple::expected_anon_named_tuples(db, env, annotation)
+                        .into_iter()
+                        .map(|(_, spec)| spec)
+                        .filter(|spec| {
+                            Self::anon_named_tuple_names_match(tuple, spec.fields(db))
+                                && self.anon_named_tuple_fields_accept(tuple, *spec)
+                        })
+                        .collect();
+                match accepting.as_slice() {
+                    [spec] => Some(*spec),
+                    _ => None,
+                }
+            });
+            let class_lit = self.synthesize_anon_named_tuple_class(
+                tuple, /* is_type_form = */ false, expected,
+            );
             let literal_instance = class_lit
                 .to_instance_approximation(self.db(), env)
                 .unwrap_or(class_lit);
@@ -10736,14 +10798,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             // the runtime accepts. with several that accept it, none is chosen: the
             // literal one is still assignable to each
             if let Some(annotation) = tcx.expected_type()
-                && let [(target, _)] =
+                && let [(target, spec)] =
                     anon_named_tuple::expected_anon_named_tuples(db, env, annotation)
                         .into_iter()
                         .filter(|(target, _)| literal_instance.is_assignable_to(db, env, *target))
                         .collect::<Vec<_>>()
                         .as_slice()
+                && let Some((_, literal)) =
+                    anon_named_tuple::anon_named_tuple_class(db, env, literal_instance)
             {
-                return *target;
+                let written = literal.fields(db).iter().map(|field| field.ty);
+                return self.anon_named_tuple_with_solved_fields(*target, *spec, written, tcx);
             }
             return literal_instance;
         }
@@ -10798,10 +10863,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     ));
                 }
                 [(target, spec)] => {
-                    for (elt, field) in tuple.elts.iter().zip(spec.fields(db).iter()) {
-                        self.infer_expression(elt, TypeContext::preference(Some(field.ty)));
-                    }
-                    return *target;
+                    let written: Vec<_> = tuple
+                        .elts
+                        .iter()
+                        .zip(spec.fields(db))
+                        .map(|(elt, field)| {
+                            self.infer_expression(elt, TypeContext::preference(Some(field.ty)))
+                        })
+                        .collect();
+                    return self.anon_named_tuple_with_solved_fields(*target, *spec, written, tcx);
                 }
                 ambiguous => {
                     self.report_ambiguous_anon_named_tuple(tuple, ambiguous);
@@ -10848,6 +10918,46 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
 
         result.unwrap_or_else(|| self.infer_tuple_expression_impl(tuple, tcx, None))
+    }
+
+    /// basedpython: `target`, an anonymous named tuple a literal is built as, with the type that is
+    /// `written` for each field whose type a call has yet to solve: `(a=1)` given to a parameter
+    /// `(a: T)` says what `T` is. `tcx` is what the literal is expected to be. where a call solved it
+    /// from the literal, the literal is still what says so: `(a="q")` is no wider than it was
+    fn anon_named_tuple_with_solved_fields(
+        &self,
+        target: Type<'db>,
+        spec: NamedTupleSpec<'db>,
+        written: impl IntoIterator<Item = Type<'db>>,
+        tcx: TypeContext<'db>,
+    ) -> Type<'db> {
+        let db = self.db();
+        let env = self.program_environment();
+        let is_unsolved =
+            |ty: Type<'db>| tcx.has_solved_fields() || ty.has_unspecialized_type_var(db, env);
+        let fields = spec.fields(db);
+        if !fields.iter().any(|field| is_unsolved(field.ty)) {
+            return target;
+        }
+        let fields = fields
+            .iter()
+            .zip(written)
+            .map(|(field, written)| NamedTupleField {
+                ty: if is_unsolved(field.ty) {
+                    written
+                } else {
+                    field.ty
+                },
+                ..field.clone()
+            })
+            .collect();
+        let class =
+            anon_named_tuple::anon_named_tuple_of_fields(db, env, self.program_file(), fields);
+        Type::instance(
+            db,
+            env,
+            ClassType::NonGeneric(ClassLiteral::DynamicNamedTuple(class)),
+        )
     }
 
     /// Infers a tuple literal against one member of its expected union. Returns `None` when
@@ -12366,9 +12476,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // types learned for the collection. Until collection-use constraints are represented as
         // projected constraint sets, avoid leaking those method-local typevars into the inferred
         // collection literal type.
+        //
+        // basedpython: a type parameter of a `type def` is no variable in its body, but a type that
+        // the body is given
         if any_over_type(db, env, constraint, false, |ty| {
             ty.as_typevar().is_some_and(|typevar| {
                 !receiver_generic_context.contains(self.db(), typevar.identity(self.db()))
+                    && !self.is_type_def_parameter(typevar)
             })
         }) {
             return None;
@@ -12650,6 +12764,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     fn report_refutable_splat_arguments(&mut self, call: &ast::ExprCall, bindings: &Bindings<'db>) {
         let db = self.db();
         let env = self.program_environment();
+        if self.context.fails_where_applied() {
+            return;
+        }
         for (argument_index, argument) in call.arguments.iter_source_order().enumerate() {
             let ast::ArgOrKeyword::Arg(ast::Expr::Starred(starred)) = argument else {
                 continue;
@@ -12757,6 +12874,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // let the `None` ride out to the end of the chain
         let (callable_type, in_chain) =
             self.basedpython_chain_receiver(&call_expression.func, callable_type);
+
+        // `set()` holds nothing, as `[]` does
+        let tcx = if call_expression.arguments.is_empty()
+            && matches!(callable_type, Type::ClassLiteral(_))
+            && self.settings().sound_types
+        {
+            tcx.for_empty_value(self.db(), env)
+        } else {
+            tcx
+        };
 
         // a constructor call assigned to an attribute (`self.done = Future()`) is a standalone
         // expression, whose inference is where a fluid candidate's creation type is recorded
@@ -15988,7 +16115,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     fn infer_name_load(&mut self, name_node: &ast::ExprName, tcx: TypeContext<'db>) -> Type<'db> {
-        self.infer_name_load_with_definition(name_node, tcx).0
+        let (ty, definition) = self.infer_name_load_with_definition(name_node, tcx);
+        self.name_in_type_def(Some(&name_node.id), ty, definition)
     }
 
     /// Resolve a name once, retaining its definition for type-alias interpretation.
@@ -16057,6 +16185,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         };
 
         let resolved_after_fallback = resolved
+            .or_fall_back_to(db, env, || {
+                self.reassigned_type_parameter(symbol_name)
+                    .map_or(Place::Undefined, Place::bound)
+                    .into()
+            })
             // basedpython only: the names that mean a module member the file
             // never imported — `Mapping`, `Character`, the `dynamic` spelling of
             // `Any`, the return-value markers. the transpiler lowers each of
@@ -16229,6 +16362,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return None;
         }
         let owner = match typevar.definition(db)?.scope(db).node(db) {
+            NodeWithScopeKind::FunctionTypeParameters(function)
+                if ast::helpers::is_type_def(function.node(self.module())) =>
+            {
+                TypeParamReification::TypeDef
+            }
             NodeWithScopeKind::FunctionTypeParameters(_) => TypeParamReification::Function,
             NodeWithScopeKind::ClassTypeParameters(_) => TypeParamReification::Class,
             _ => return None,
@@ -16247,6 +16385,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             && !bound_typevar.is_reified_class_typevar(db)
         {
             return None;
+        }
+        if matches!(owner, TypeParamReification::TypeDef) {
+            return Some(type_parameter_in_body(db, env, bound_typevar));
         }
         let element = TypeFormType::from_type_expression(db, Type::object());
         Some(if kind.is_typevartuple() {
@@ -16271,7 +16412,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// records a site whose runtime reads are asked about once the file is inferred. what a string
     /// annotation holds never runs, and its nodes belong to its own parse rather than the module's
     fn record_runtime_read(&self, site: RuntimeReadSite) {
-        if !self.in_string_annotation() {
+        // nor is anything of the body of a `type def` in the module that runs
+        if !self.in_string_annotation() && !self.context.is_in_type_def() {
             self.context.record_runtime_read_check(site);
         }
     }
@@ -16712,8 +16854,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         tcx: TypeContext<'db>,
     ) -> (Type<'db>, Option<Definition<'db>>) {
         let (ty, definition) = self.infer_name_load_with_definition(name, tcx);
+        let ty = self.name_in_type_def(Some(&name.id), ty, definition);
         self.check_underscore_name_load(name);
         let ty = self.check_repeated_underscore_read(name, ty);
+        if let Some(applicable) = self.type_function_in_body(ty) {
+            return (applicable, definition);
+        }
         // basedpython: a `type def` has no runtime existence — the
         // declaration is erased when transpiling — so naming one in a value
         // position would emit python that raises `NameError`
@@ -17123,6 +17269,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 self.infer_maybe_standalone_expression(&attribute.value, TypeContext::default())
             }
         };
+        let value_type = self.receiver_in_type_def(&attribute.value, value_type);
+        if self.is_module_member_applying(value_type, attribute) {
+            return Ok(TypeAndQualifiers::new(
+                Type::unknown(),
+                TypeOrigin::Inferred,
+                TypeQualifiers::empty(),
+            ));
+        }
         let (value_type, in_chain) = self.basedpython_chain_receiver(&attribute.value, value_type);
         self.infer_attribute_load_chained(attribute, value_type, in_chain)
     }
@@ -17738,7 +17892,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         } = attribute;
 
         match ctx {
-            ExprContext::Load => self.infer_attribute_expression_load(attribute).inner_type(),
+            ExprContext::Load => {
+                let ty = self.infer_attribute_expression_load(attribute).inner_type();
+                self.type_function_in_body(ty).unwrap_or(ty)
+            }
             ExprContext::Store => {
                 if self.infer_super_keyword(value).is_none() {
                     self.infer_expression(value, TypeContext::default());
@@ -18293,6 +18450,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 _ => false,
             }
         };
+        if op == ast::UnaryOp::Invert
+            && let Some(complement) = self.type_def_complement(operand_type)
+        {
+            return complement;
+        }
         let fallback_unary_expression_type = || {
             let unary_dunder_method = match op {
                 ast::UnaryOp::Invert => "__invert__",
@@ -18927,6 +19089,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         }
                     }),
                 };
+                let comparison = comparison.or_else(|error| {
+                    builder
+                        .type_def_ordering(left_ty, *op, right_ty, range)
+                        .ok_or(error)
+                });
                 let ty = comparison.unwrap_or_else(|error| {
                     report_unsupported_comparison(
                         &builder.context,

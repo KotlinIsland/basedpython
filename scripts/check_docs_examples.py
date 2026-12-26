@@ -11,7 +11,7 @@ wrong, and run this with `--write` to record what is left
 """
 
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.13"
 # dependencies = []
 # ///
 
@@ -210,6 +210,12 @@ def snapshot(by: Path) -> str:
         extensions = shutil.copytree(EXTENSIONS, Path(packages) / EXTENSIONS.name)
         # its wheel has the marker that makes the checker read the `.by` source
         (extensions / "by.typed").touch()
+        # and the python the source transpiles to, which the body of a `type def` runs
+        source = str(EXTENSIONS / "__init__.by")
+        module = run(by, directory, "transpile", "--min-version", "3.13", source)
+        if module.returncode:
+            sys.exit(f"`{EXTENSIONS.name}` does not transpile:\n{module.stderr}")
+        (extensions / "__init__.py").write_text(module.stdout, encoding="utf-8")
         for example in found:
             text = "\n".join(example.lines) + "\n"
             (directory / example.file).write_text(text, encoding="utf-8")

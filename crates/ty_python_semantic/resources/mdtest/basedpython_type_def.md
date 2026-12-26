@@ -4,7 +4,8 @@ a `type def` is a function from types to a type. it is applied with `[]` in a ty
 the application is evaluated by *executing the body* in a real python interpreter.
 
 an application whose arguments are all known is evaluated (and memoized); one that still mentions a
-type parameter stays symbolic until specialization. the body itself is not yet type-checked — see
+type parameter stays symbolic until specialization. the body is checked as any function is, with a
+`TypeInfo` for each type parameter, and what it returns is checked by the type it names — see
 `docs/development/type-def-design.md` for the full design and what remains.
 
 **these tests execute `python3`**, which must be on `PATH`. a type function is only executed when it
@@ -648,6 +649,7 @@ a class made in the body is not one the program has.
 type def Made[X]:
     class Inner: ...
 
+    # error: [invalid-explicit-return] "A `type def` returns a type: `<class 'Inner'>` is not a type"
     return Inner
 
 # error: [invalid-type-form] "`Inner` is a class made in the body, which the program does not have"
@@ -675,6 +677,7 @@ type def IsNested[X]:
     return X <= Nested
 
 type def Extra[X]:
+    # error: [not-subscriptable]
     return Plain[X]
 
 def f(a: Applied[int], b: IsNested[list[list[str]]], c: IsNested[list[str]]):
@@ -933,6 +936,7 @@ type def Helped[X]:
     return both(X, Sized)
 
 type def Unhelped[X]:
+    # error: [invalid-argument-type]
     return both(int, str)
 
 def i(a: Helped[int]):
@@ -998,12 +1002,14 @@ name, since a body that compares the two has made a mistake. nor does something 
 
 ```by
 type def Text[X]:
+    # error: [unsupported-operator]
     return "a" | None
 
 type def Small[X]:
     return X.literal <= 3
 
 type def Set[X]:
+    # error: [unsupported-operator]
     return {1} & int
 
 # snapshot: invalid-type-form
@@ -1016,9 +1022,9 @@ error[invalid-type-form]: `Text` could not be evaluated: Traceback (most recent 
     return "a" | None
            ~~~~^~~~~~
 TypeError: unsupported operand type(s) for |: 'str' and 'NoneType'
-  --> src/mdtest_snippet.by:52:10
+  --> src/mdtest_snippet.by:54:10
    |
-52 | def i(a: Text[int]): ...
+54 | def i(a: Text[int]): ...
    |          ^^^^^^^^^
 ```
 
@@ -1038,6 +1044,7 @@ type def MadeClass[X]:
     class A: ...
 
     try:
+        # error: [unsupported-operator]
         return A < 3
     except TypeError:
         return "caught"
@@ -1063,6 +1070,7 @@ type def Unstubbed[X]:
 type def Uncaught[X]:
     class A: ...
 
+    # error: [unsupported-operator]
     return ~A
 
 def l(a: MadeClass[int], b: MadeMember[int], c: Unstubbed[int]):
@@ -1080,10 +1088,12 @@ to an object that has the reflected one.
 ```by
 type def Unasked[X]:
     class Raises:
+        # error: [override-raise]
         def __getattribute__(self, name):
             raise RuntimeError(name)
 
     try:
+        # error: [unsupported-operator]
         return Raises() < 3
     except TypeError:
         return "caught"
@@ -1118,6 +1128,7 @@ type def Namespace[X]:
 
     class Meta(type):
         @classmethod
+        # error: [incompatible-method-override]
         def __prepare__(cls, name, bases):
             return collections.defaultdict(lambda: 7)
 
@@ -1125,6 +1136,7 @@ type def Namespace[X]:
             return namespace["a"]
 
     class A(metaclass=Meta):
+        # error: [unresolved-reference]
         a = missing | 8
 
     return A
@@ -1206,27 +1218,33 @@ def g(a: Nested[int]): ...
 
 ```by
 type def If[X]:
+    # error: [unsupported-bool-conversion]
     if X:
         return int
     return str
 
 type def Not[X]:
+    # error: [unsupported-bool-conversion]
     return not X
 
 type def And[X]:
+    # error: [unsupported-bool-conversion]
     return X and str
 
 type def Or[X]:
+    # error: [unsupported-bool-conversion]
     return X or str
 
 type def Any[*Xs]:
     return any(Xs)
 
 type def While[X]:
+    # error: [unsupported-bool-conversion]
     while X:
         return int
 
 type def Made[X]:
+    # error: [unsupported-bool-conversion]
     return int if ~int else str
 
 # error: [invalid-type-form] "TypeError: `int` is a type, which is neither true nor false. compare it with `==` or `<=`, and combine types with `|`, `&` and `~`"
@@ -1469,9 +1487,11 @@ type def Limit[X]:
     return Outer.limit
 
 type def Missing[X]:
+    # error: [missing-attribute]
     return Outer.nothing
 
 type def Asked[X]:
+    # error: [missing-attribute]
     return Outer.members
 
 def f(a: IsRed[Color.RED], b: IsRed[Color.BLUE], c: Described[Color.BLUE], d: Within[int]):
@@ -1494,6 +1514,7 @@ an argument is not the class it is a type of: what an instance of it has is in `
 
 ```by
 type def Red[X]:
+    # error: [missing-attribute]
     return X.RED
 
 # error: [invalid-type-form] "AttributeError: 'TypeInfo' object has no attribute 'RED'"
@@ -1546,7 +1567,7 @@ type def Row[X]:
 def f(a: Names[int], b: Related[int], c: Applied[int], d: Parts[int], e: Row[int]):
     reveal_type(a)  # revealed: ("Base", "Base.Inner", True, True)
     reveal_type(b)  # revealed: (True, False, True, False, False)
-    reveal_type(c)  # revealed: (list[Base], type[Base], Base | None, (Base, /) -> Child, Box[Base])
+    reveal_type(c)  # revealed: (list[Base], type[Base], Base | None, (Base) -> Child, Box[Base])
     reveal_type(d)  # revealed: (True, True)
     reveal_type(e.child)  # revealed: Child | None
 ```
@@ -1639,12 +1660,15 @@ class Documented:
     class _Hidden: ...
 
 type def Read[X]:
+    # error: [used-underscore-name]
     return (Documented.__doc__, Base.__doc__, Documented._Hidden)
 
 type def Joined[X]:
+    # error: [unsupported-operator]
     return Base | {1}
 
 type def Iterated[X]:
+    # error: [invalid-argument-type]
     return tuple(Base)
 
 def l(a: Read[int]):
@@ -1661,6 +1685,7 @@ the body does not run the module, so there is no class to make an instance or a 
 
 ```by
 type def Instance[X]:
+    # error: [invalid-explicit-return]
     return Base()
 
 type def Subclass[X]:
@@ -1744,6 +1769,7 @@ type def Values[X]:
     return (Mixed.TUPLE.value, Mixed.CLASS.value, Mixed.CLASS.value == Base, Mixed.BUILTIN.value === int)
 
 type def Unknown[X]:
+    # error: [invalid-explicit-return] "`list[int]` is not a type"
     return Mixed.LIST.value
 
 def i(a: Values[int]):
@@ -1775,6 +1801,7 @@ type def Own[X]:
     return str(Loud.A)
 
 type def Attribute[X]:
+    # error: [missing-attribute]
     return Level.LOW.literal
 
 def k(a: Instances[int], b: Written[int]):
@@ -1791,6 +1818,8 @@ def m(a: Attribute[int]): ...
 an enum with a single member is that member.
 
 ```by
+from enum import Enum
+
 class One(Enum):
     ONLY = 1
 
@@ -1978,6 +2007,7 @@ result outside it would make what was checked there wrong.
 
 ```by
 type def Wrong[X] -> int:
+    # error: [invalid-explicit-return]
     return str
 
 # error: [invalid-type-form] "it returned `str`, which is not assignable to its declared return type `int`"
@@ -2126,4 +2156,880 @@ type def F[
 
 def f(a: F[int, str]):
     reveal_type(a)  # revealed: dict[int, str]
+```
+
+## a type parameter is a `TypeInfo` in the body
+
+the body is checked, and is told what each type parameter is there: a `TypeInfo` of the argument. a
+`*Xs` is a tuple of them.
+
+```by
+type def One[X]:
+    reveal_type(X)  # revealed: TypeInfo[X, Any]
+    return X
+
+type def Some[*Xs]:
+    reveal_type(Xs)  # revealed: (*: TypeInfo[Unknown, Any])
+    return Xs
+```
+
+the bound says what `literal` is. an argument with no value has `None`, which one that has to be a
+literal type is not.
+
+```by
+type def Bounded[X: int]:
+    reveal_type(X.literal)  # revealed: int | None
+    return X
+
+type def Next[X: literal int]:
+    reveal_type(X.literal)  # revealed: int
+    return X.literal + 1
+
+type def Upper[X: literal str]:
+    reveal_type(X.literal)  # revealed: str
+    return X.literal.upper()
+```
+
+`X.literal` is only a value where there is one:
+
+```by
+type def Doubled[X: int]:
+    # error: [unsupported-operator]
+    return X.literal * 2
+
+type def DoubledIfKnown[X: int]:
+    if X.literal is None:
+        return X
+    return X.literal * 2  # ok
+```
+
+## a `TypeInfo` only does what one can do
+
+```by
+type def Missing[X]:
+    # error: [missing-attribute] "Object of type `TypeInfo[X, Any]` has no attribute `nope`"
+    return X.nope
+
+type def Length[X]:
+    # error: [invalid-argument-type]
+    return len(X)
+
+type def Added[X]:
+    # error: [unsupported-operator]
+    return X + 1
+
+type def Truth[X]:
+    # error: [unsupported-bool-conversion]
+    if X:
+        return int
+    return str
+
+type def Each[X]:
+    # error: [not-iterable]
+    return [x for x in X][0]
+```
+
+what only some arguments get wrong is not reported in the body, since applying it runs it and
+reports what went wrong:
+
+```by
+type def Configured[Key]:
+    import os
+
+    return str if os.environ.get(Key.literal) else None  # ok
+
+type def Rotated[*Xs]:
+    head, *tail = Xs  # ok
+    return tuple[(*tail, head)]
+
+type def OnlyFirst[*Xs]:
+    def first(head, rest=None):
+        return head
+
+    return first(*Xs)  # ok
+
+def f(a: Rotated[int, str]):
+    reveal_type(a)  # revealed: (str, int)
+```
+
+a type that has a name has a `str` for it:
+
+```by
+type def Handler[X]:
+    return "on_" + X.name + X.module.upper() + X.qualname
+
+def g(a: Handler[int]):
+    reveal_type(a)  # revealed: "on_intBUILTINSint"
+```
+
+## a function that a body calls is checked against its argument
+
+```by
+def double(n: int) -> int:
+    return n * 2
+
+type def Wrong[X]:
+    # error: [invalid-argument-type]
+    return double(X)
+
+type def Right[X: literal int]:
+    return double(X.literal)  # ok
+
+type def Local[X]:
+    def first(types: tuple[object, ...]) -> object:
+        return types[0]
+
+    # error: [invalid-argument-type]
+    return first(1)
+
+type def Undefined[X]:
+    # error: [unresolved-reference]
+    return undefined
+```
+
+the function a body calls can say that it takes a type:
+
+```by
+from _basedpython_extensions import TypeInfo
+
+type def Optional[X]:
+    def with_none(t: TypeInfo) -> TypeInfo:
+        return t | None
+
+    # error: [invalid-argument-type]
+    with_none(1)
+    return with_none(X)  # ok
+```
+
+and a function outside a body can put it in the brackets of a type, as python does:
+
+```by
+from _basedpython_extensions import TypeInfo
+
+def listed(t: TypeInfo):
+    return list[t]  # ok
+
+type def Listed[X]:
+    return listed(X)
+
+def f(a: Listed[int]):
+    reveal_type(a)  # revealed: list[int]
+```
+
+## a type parameter can be assigned to
+
+the assignment makes the name a variable of the body, as it does the parameter of a function. until
+it is made, the name is the argument.
+
+```by
+type def Bare[X]:
+    X &= ~None
+    return X
+
+type def Nested[X]:
+    for _ in range(2):
+        X = list[X]
+    return X
+
+def f(a: Bare[int | None], b: Nested[int]):
+    reveal_type(a)  # revealed: int
+    reveal_type(b)  # revealed: list[list[int]]
+
+type def Shown[X]:
+    X &= ~None
+    reveal_type(X)  # revealed: TypeInfo[X & not None, Any]
+    return X
+```
+
+## what an operator between types gives
+
+an operator on a `TypeInfo` gives another, and so does one that python has not got for the operands,
+where they name types.
+
+```by
+type def Joined[X]:
+    reveal_type(X | None)  # revealed: TypeInfo[X | None, Any]
+    reveal_type(int | X)  # revealed: TypeInfo[int | X, Any]
+    reveal_type(X & int)  # revealed: TypeInfo[X & int, Any]
+    reveal_type(~X)  # revealed: TypeInfo[not X, Any]
+    reveal_type(int & str)  # revealed: TypeInfo[Never, Any]
+    reveal_type(~int)  # revealed: TypeInfo[not int, Any]
+    reveal_type((int, str) | None)  # revealed: TypeInfo[(int, str) | None, Any]
+    return X
+```
+
+an ordering is a `bool`, whose value is not worked out:
+
+```by
+type def Ordered[X]:
+    reveal_type(X <= int)  # revealed: bool
+    reveal_type(bool <= int)  # revealed: bool
+    reveal_type(bool <= int <= object)  # revealed: bool
+    reveal_type(None <= X)  # revealed: bool
+    reveal_type((int, str) >= X)  # revealed: bool
+    return X
+```
+
+where python has the operator, it is python's:
+
+```by
+type def Pythons[X]:
+    reveal_type(1 | 2)  # revealed: 3
+    reveal_type(1 <= 2)  # revealed: True
+    reveal_type(~1)  # revealed: -2
+    reveal_type({1} | {2})  # revealed: set[int]
+    return X
+```
+
+two plain values are not made into types, and a value that names none is not either:
+
+```by
+type def Plain[X]:
+    # error: [unsupported-operator]
+    "a" | None
+    # error: [unsupported-operator]
+    None <= 3
+    # error: [unsupported-operator]
+    {1} & int
+    # error: [unsupported-operator]
+    ~[1]
+    # error: [unsupported-operator]
+    int <= [1]
+    # error: [unsupported-operator]
+    X | {1}
+    # error: [unsupported-operator]
+    X & [1]
+    # error: [unsupported-operator]
+    {1} | X
+    return X
+```
+
+an operand that is one of several types is each of them in turn:
+
+```by
+type def Either[X]:
+    kind = int if X <= int else None
+    reveal_type(kind | X)  # revealed: TypeInfo[int | X, Any] | TypeInfo[None | X, Any]
+    return kind | X
+```
+
+an operand that is only known to be some type is one all the same:
+
+```by
+type def ClassOf[X] -> int | None:
+    kind = type(X.literal)
+    return kind | None  # ok
+
+type def Pair[X]:
+    return (X.args[0], int) | None
+
+type def Arguments[X]:
+    return X.args | None
+
+type def Below[X]:
+    return ~(X.args[0], int) if (X.args[0], int) <= tuple else None
+
+type def Folded[X]:
+    result = None
+    for argument in X.args:
+        result = result | (argument, str)
+    result |= (X.args[0], bytes)
+    return result
+
+def f(a: ClassOf[1], b: Pair[list[str]], c: Arguments[list[str]], d: Below[list[str]], e: Folded[list[str]]):
+    reveal_type(a)  # revealed: int | None
+    reveal_type(b)  # revealed: (str, int) | None
+    reveal_type(c)  # revealed: (str,) | None
+    reveal_type(d)  # revealed: not (str, int)
+    reveal_type(e)  # revealed: None | (str, str) | (str, bytes)
+```
+
+outside a `type def`, an operator between classes stays python's:
+
+```by
+def outside():
+    # error: [unsupported-operator]
+    int & str
+    # error: [unsupported-operator]
+    bool <= int
+```
+
+## what is in the brackets is a value
+
+an annotation in a body is a type expression, but `list[t]` in an expression is given what `t`
+holds.
+
+```by
+type def Picked[X: literal str]:
+    kinds = {"int": int, "str": str}
+    return list[kinds[X.literal]]
+
+type def Parts[X]:
+    return tuple[X.args]
+
+type def Sum[X]:
+    return list[1 | 2]
+
+type def Shown[X]:
+    reveal_type(list[1 | 2])  # revealed: <class 'list[3]'>
+    reveal_type(list[X])  # revealed: <class 'list[X]'>
+    reveal_type(dict[str, X | None])  # revealed: <class 'dict[str, X | None]'>
+    reveal_type(tuple[int, ...])  # revealed: <class '(*: int)'>
+    return X
+
+def f(a: Picked["int"], b: Parts[dict[str, int]], c: Sum[int]):
+    reveal_type(a)  # revealed: list[int]
+    reveal_type(b)  # revealed: (str, int)
+    reveal_type(c)  # revealed: list[3]
+```
+
+so are the parts of a named tuple and of a callable:
+
+```by
+type def Row[X]:
+    return (id: int, value: X.args[0])
+
+type def Getter[X]:
+    return (X) -> X.args[0]
+
+def g(a: Row[list[str]], b: Getter[list[str]]):
+    reveal_type(a)  # revealed: (id: int, value: str)
+    reveal_type(b)  # revealed: (list[str]) -> str
+```
+
+and the fields of one that the body works out:
+
+```by
+from typing import NamedTuple, TypedDict
+
+type def Fields[X]:
+    return NamedTuple("Fields", [(f"field{i}", t) for i, t in enumerate(X.args)])
+
+def h(a: Fields[dict[str, int]]):
+    reveal_type(a.field0)  # revealed: str
+```
+
+what a field is given may be worked out by a function, which gives back a value too:
+
+```by
+def itself(t):
+    return t
+
+type def Inner[X]:
+    def replaced(t):
+        return list[replaced(t.args[0])] if t <= list else t | None
+
+    return NamedTuple("Inner", [("a", list[itself(X)]), ("b", replaced(X)), ("c", X & ~None)])
+
+def i(a: Inner[list[int]]):
+    reveal_type(a.a)  # revealed: list[list[int]]
+    reveal_type(a.b)  # revealed: list[int | None]
+    reveal_type(a.c)  # revealed: list[int]
+```
+
+## a type def in the body of another
+
+the body of the other is not asked what it returns, and nothing is applied while a body is checked.
+
+```by
+type def Declared[X] -> int:
+    return int
+
+type def Undeclared[X]:
+    return str
+
+type def Applies[X]:
+    reveal_type(Declared)  # revealed: TypeFunction[int]
+    reveal_type(Declared[X])  # revealed: TypeInfo[int, Any]
+    reveal_type(Undeclared[X])  # revealed: TypeInfo[Any, Any]
+    # error: [not-iterable]
+    for _ in Declared:
+        pass
+    return Declared[X]
+
+type def Unwrapped[X]:
+    if X <= list:
+        return Unwrapped[X.args[0]]
+    return X
+```
+
+## what a body returns names a type
+
+`return int` returns a class, and the application is the type the class names. a value that names no
+type is reported where it is returned, whether or not the `type def` has a `->`.
+
+```by
+type def Names[X]:
+    if X == int:
+        return X  # ok
+    if X == str:
+        return list[X]  # ok
+    if X == bytes:
+        return 1  # ok
+    return None  # ok
+
+type def Set[X]:
+    # error: [invalid-explicit-return] "A `type def` returns a type: `set[TypeInfo[X, Any]]` is not a type"
+    return {X}
+
+type def Generates[X]:  # error: [invalid-explicit-return] "`GeneratorType[Unknown, Unknown, Unknown]` is not a type"
+    yield X
+
+type def OneOf[X]:
+    # error: [invalid-explicit-return] "A `type def` returns a type: `list[str]` is not a type"
+    return X.name.split(".") if X.name is not None else None
+
+type def ListIn[X]:
+    # error: [invalid-explicit-return]
+    return (int, [X])
+```
+
+a function in the body returns to the body, so what it returns need not name a type:
+
+```by
+type def Helped[X]:
+    def names() -> list[str]:
+        return list(X.members)
+
+    return str if names() else None
+```
+
+a `TypeError` turns the arguments away, and is no result:
+
+```by
+type def Integer[X] -> int:
+    if X <= int:
+        return X  # ok
+    return TypeError("not an integer")  # ok
+
+type def Raised[X]:
+    # error: [invalid-explicit-return] "A `type def` returns a type: `final ValueError` is not a type"
+    return ValueError("not an integer")
+```
+
+## what a body returns is checked against `->`
+
+the type that the value names has to be assignable to the declared one.
+
+```by
+type def Wrong[X] -> int:
+    # error: [invalid-explicit-return] "Return type does not match returned value: expected `int`, found `str`"
+    return str
+
+type def Right[X] -> int | str:
+    if X <= int:
+        return bool  # ok
+    if X <= str:
+        return "a"  # ok
+    return str if X <= bytes else int  # ok
+
+type def OneIsWrong[X] -> int | str:
+    # error: [invalid-explicit-return] "expected `int | str`, found `bytes`"
+    return int if X <= int else bytes
+
+type def Operators[X] -> int | None:
+    if X <= int:
+        return bool | None  # ok
+    # error: [invalid-explicit-return] "expected `int | None`, found `str | None`"
+    return str | None
+```
+
+nothing is known of an argument in the body, so it may be what is declared:
+
+```by
+type def Same[X] -> int:
+    return X
+
+type def Without[X] -> int:
+    return X & ~None
+
+type def Listed[X] -> list[int]:
+    return list[X]
+
+type def Part[X] -> int:
+    return X.args[0]
+
+type def Itself[X] -> X:
+    return int
+
+type def Packed[*Xs] -> (int, str):
+    return Xs
+
+type def WithNone[X] -> int:
+    # error: [invalid-explicit-return] "expected `int`, found `X | None`"
+    return X | None
+
+type def MadeByItsMetaclass[X] -> int:
+    class Meta(type):
+        def __new__(cls, name, bases, namespace):
+            return int
+
+    class Made(metaclass=Meta): ...
+
+    return Made  # ok
+```
+
+a named tuple is its fields, whichever way the body makes it:
+
+```by
+from typing import NamedTuple
+
+type def Row[X] -> (id: int, value: X):
+    return (id: int, value: X)
+
+type def Called[X] -> (id: int, value: str):
+    return NamedTuple("Called", [("id", int), ("value", X)])
+
+type def Written[X] -> (id: int, value: str):
+    class Written(NamedTuple):
+        id: int
+        value: X
+
+    return Written
+
+type def WrongField[X] -> (id: int, value: str):
+    # error: [invalid-explicit-return] "expected `(id: int, value: str)`, found `(id: str, value: X)`"
+    return NamedTuple("WrongField", [("id", str), ("value", X)])
+
+def rows(a: Row[bytes], b: Called[str], c: Written[str]):
+    reveal_type(a)  # revealed: (id: int, value: bytes)
+    reveal_type(b)  # revealed: (id: int, value: str)
+    reveal_type(c)  # revealed: (id: int, value: str)
+```
+
+a value that is only known to be an `int` names one of the literal types, which is wrong only where
+none of them would do:
+
+```by
+type def Next[X: literal int] -> 5 | 6:
+    return X.literal + 1
+
+type def Text[X: literal int] -> str:
+    # error: [invalid-explicit-return] "expected `str`, found `int`"
+    return X.literal + 1
+```
+
+falling off the end returns `None`:
+
+```by
+# error: [invalid-implicit-return]
+type def Sometimes[X] -> int:
+    if X <= int:
+        return int
+
+# error: [invalid-implicit-return]
+type def Never[X] -> int:
+    pass
+
+type def NoneIsDeclared[X] -> int | None:  # ok
+    if X <= int:
+        return int
+
+type def Undeclared[X]:  # ok
+    if X <= int:
+        return int
+```
+
+the value is not converted, and is not read as the declared type would have it:
+
+```by
+type def Sum[X] -> 3:
+    return 1 | 2  # ok
+
+type def Flag[X] -> int:
+    return True  # ok
+```
+
+an application is still checked against what is declared, with the arguments it is given:
+
+```by
+def f(
+    a: Same[bool],
+    # error: [invalid-type-form] "it returned `str`, which is not assignable to its declared return type `int`"
+    b: Same[str],
+):
+    reveal_type(a)  # revealed: bool
+```
+
+## a callable can be declared to be returned
+
+a type parameter that only a declared callable mentions is still a parameter of the `type def`.
+
+```by
+type def Handler[X] -> (X) -> X:
+    return (X) -> X
+
+def f(a: Handler[int]):
+    reveal_type(a)  # revealed: (int) -> int
+
+def generic[T](t: T) -> Handler[T]:
+    raise NotImplementedError
+
+def g(text: str):
+    reveal_type(generic(text))  # revealed: (str) -> str
+```
+
+## a declared return type can apply another type def
+
+what is declared is then known where the arguments are.
+
+```by
+type def Element[X]:
+    return X.args[0]
+
+type def First[X] -> Element[X]:
+    return X.args[0]  # ok
+
+type alias_of[T] = Element[T]
+
+type def Aliased[X] -> alias_of[X]:
+    return alias_of[X]  # ok
+
+type def Applies[X]:
+    return First[X]
+
+type def Shown[X]:
+    reveal_type(First[X])  # revealed: TypeInfo[Any, Any]
+    return X
+
+def f(a: First[list[int]], b: Aliased[list[str]], c: Applies[list[bytes]]):
+    reveal_type(a)  # revealed: int
+    reveal_type(b)  # revealed: str
+    reveal_type(c)  # revealed: bytes
+```
+
+a type def that is declared to return itself is not known until it is applied:
+
+```by
+type def Nested[X] -> list[Nested[X]]:
+    return list[X]
+
+type def Left[X] -> list[Right[X]]:
+    return list[X]
+
+type def Right[X] -> list[Left[X]]:
+    return list[X]
+
+type def Uses[X]:
+    reveal_type(Nested[X])  # revealed: TypeInfo[Any, Any]
+    return Left[X]
+```
+
+## an argument is looked up by the type it is
+
+`X in {int, str}` asks whether `X` equals one of the types, and a `TypeInfo` says itself what it
+equals.
+
+```by
+type def Known[X]:
+    names = {int: "int", str: "str"}
+    if X in {int, str}:
+        return names[X]
+    return names.get(X, "other")
+
+def f(a: Known[int], b: Known[bytes]):
+    reveal_type(a)  # revealed: "int"
+    reveal_type(b)  # revealed: "other"
+```
+
+a class is looked up among arguments the same way:
+
+```by
+class Base: ...
+
+type def HasInt[*Xs]:
+    return int in Xs
+
+type def IsBase[X]:
+    return Base in X.mro
+
+type def Position[*Xs]:
+    positions = {x: i for i, x in enumerate(Xs)}
+    first = positions.pop(str)
+    return (first, positions[int], positions.get(bytes, "none"), [*Xs].index(int))
+
+def g(a: HasInt[str, int], b: IsBase[Base], c: Position[str, int]):
+    reveal_type(a)  # revealed: True
+    reveal_type(b)  # revealed: True
+    reveal_type(c)  # revealed: (0, 1, "none", 1)
+```
+
+## a collection of types
+
+a list, a set or a dict a body makes holds arguments beside classes and the types of an operator.
+
+```by
+type def Collected[X]:
+    found = [int]
+    found.append(X)
+    found.append(X | None)
+    return tuple[tuple(found)]
+
+type def Looked[X]:
+    kinds = {"a": int}
+    kinds["b"] = X
+    kinds.update({"c": X.args[0]})
+    return kinds["b"]
+
+type def Seen[X]:
+    seen = {int}
+    seen.add(X)
+    return X in seen
+
+def f(a: Collected[str], b: Looked[list[int]], c: Seen[str]):
+    reveal_type(a)  # revealed: (int, str, str | None)
+    reveal_type(b)  # revealed: list[int]
+    reveal_type(c)  # revealed: True
+```
+
+whichever way it is made and added to:
+
+```by
+type def Added[*Xs]:
+    out = [int]
+    out += Xs
+    out.append(bytes)
+    return tuple[tuple(out)]
+
+type def Merged[X]:
+    fields = {"id": int}
+    fields |= {"value": X}
+    fields["other"] = list[X]
+    return tuple[tuple(fields.values())]
+
+type def FromComprehension[X]:
+    found = [t for t in (int, str)]
+    found.append(X)
+    fields = {str(n): t for n, t in enumerate(found)}
+    fields["extra"] = bytes
+    kinds = {t for t in (int, str)}
+    kinds.add(X)
+    return tuple[tuple(fields.values())]
+
+type def FromConstructor[*Xs]:
+    out = list(Xs)
+    out += [int]
+    pairs = [("a", int)]
+    pairs += [("b", Xs[0])]
+    return tuple[(*out, *(t for _, t in pairs))]
+
+def g(a: Added[str], b: Merged[str], c: FromComprehension[bool], d: FromConstructor[str]):
+    reveal_type(a)  # revealed: (int, str, bytes)
+    reveal_type(b)  # revealed: (int, str, list[str])
+    reveal_type(c)  # revealed: (int, str, bool, bytes)
+    reveal_type(d)  # revealed: (str, int, int, str)
+```
+
+an empty one inside another takes a type too:
+
+```by
+type def Grouped[*Xs]:
+    groups = {}
+    for x in Xs:
+        groups.setdefault(x.name, []).append(x)
+    lists = {"a": []}
+    lists["a"].append(Xs[0])
+    return tuple[(*groups["int"], *lists["a"])]
+
+def h(a: Grouped[int, str]):
+    reveal_type(a)  # revealed: (int, int)
+```
+
+what is in it is still checked, and a collection of other values is an ordinary one:
+
+```by
+type def Checked[X]:
+    found = [X]
+    # error: [missing-union-attribute]
+    found[0].nope
+    counts = {"a": 1}
+    counts |= {"b": 2}
+    # error: [invalid-argument-type]
+    counts[b"a"]
+    return X
+```
+
+## what is looked up in a table of types is one of them
+
+without a `->`, an application whose arguments are not known yet is one of the types that the body
+can be seen to return.
+
+```by
+KINDS = {"integer": int, "string": str}
+
+type def Kind[X]:
+    return KINDS[X.literal]
+
+type def KindOrBytes[X]:
+    return KINDS.get(X.literal, bytes)
+
+type def OptionalKind[X]:
+    return KINDS[X.literal] | None
+
+type def Later[X]:
+    kinds = {"a": int}
+    kinds["b"] = str
+    return kinds[X.literal]
+
+def f[T](a: Kind[T], b: KindOrBytes[T], c: OptionalKind[T], d: Later[T]):
+    reveal_type(a)  # revealed: int | str
+    reveal_type(b)  # revealed: int | str | bytes
+    reveal_type(c)  # revealed: int | None | str
+    reveal_type(d)  # revealed: int | str
+    # error: [missing-attribute]
+    a.nope
+```
+
+## what only some of the types in a table allow
+
+which type a body looks up is known where it is applied, so a subscript that one of them allows, or
+an operator between two of them, is not reported in the body.
+
+```by
+from functools import reduce
+from operator import or_
+
+KINDS = {"int": int, "list": list}
+
+type def Of[Name, X]:
+    return KINDS[Name.literal][X]
+
+type def Any_[X]:
+    return reduce(or_, [X, None])
+
+def f(a: Of["list", int], b: Any_[int]):
+    reveal_type(a)  # revealed: list[int]
+    reveal_type(b)  # revealed: int | None
+
+# error: [invalid-type-form]
+def g(a: Of["int", int]): ...
+
+type def Neither[X]:
+    kinds = {"int": int, "str": str}
+    # error: [not-subscriptable]
+    # error: [not-subscriptable]
+    return kinds[X.literal][X]
+```
+
+## a recursive type alias in a union
+
+```by
+type Json = int | list[Json]
+type Nested[T] = (T, Nested[list[T]] | None)
+
+type def OptionalJson[X]:
+    return Json | None
+
+type def OptionalNested[X]:
+    return Nested[X] | None
+
+type def InSet[X]:
+    return X in {int, str}
+
+def f(a: OptionalJson[int], b: OptionalNested[int]):
+    reveal_type(a)  # revealed: int | list[Json] | None
+    reveal_type(b)  # revealed: (int, Nested[list[int]] | None) | None
+
+# error: [invalid-type-form] "cannot be looked up in a set or a dict"
+def g(a: InSet[Json]): ...
 ```

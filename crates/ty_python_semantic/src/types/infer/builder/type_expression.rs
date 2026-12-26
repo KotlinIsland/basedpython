@@ -250,6 +250,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
     /// Infer the type of a type expression.
     pub(super) fn infer_type_expression(&mut self, expression: &ast::Expr) -> Type<'db> {
+        if let Some(ty) = self.infer_value_read_as_type(expression) {
+            return ty;
+        }
         let ty = self.infer_type_expression_unstored(expression);
         self.store_expression_type(expression, ty);
         ty
@@ -1358,8 +1361,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 // identical anonymous named tuples in the same file resolve
                 // to the same class.
                 if tuple.is_anon_named_tuple {
-                    let class_lit = self
-                        .synthesize_anon_named_tuple_class(tuple, /* is_type_form = */ true);
+                    let class_lit = self.synthesize_anon_named_tuple_class(
+                        tuple, /* is_type_form = */ true, None,
+                    );
                     return class_lit
                         .to_instance_approximation(self.db(), env)
                         .unwrap_or(class_lit);
@@ -2451,7 +2455,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .insert(ast::ExprRef::from(callable).into(), callable_type);
     }
 
-    fn infer_callable_arrow(
+    pub(super) fn infer_callable_arrow(
         &mut self,
         callable: &ast::ExprCallableType,
         receiver: Option<&ast::ExprName>,

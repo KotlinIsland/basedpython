@@ -492,6 +492,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // let the `None` ride out to the end of the chain
         let (value_ty, in_chain) = self.basedpython_chain_receiver(&subscript.value, value_ty);
 
+        if let Some(ty) = self.infer_type_def_subscript(value_ty, &subscript.slice) {
+            return Ok(self.basedpython_chain_result(subscript, ty, in_chain));
+        }
+
         // basedpython: what a written specialization's type arguments go on to be used for, and
         // what the names it is written with hold where it runs, is asked once the file is inferred
         if matches!(

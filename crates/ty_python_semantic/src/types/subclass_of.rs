@@ -71,6 +71,7 @@ subclass_of_storage! {
     UnspecializedTypeVar => Dynamic(DynamicType::UnspecializedTypeVar),
     PendingTypeVar => Dynamic(DynamicType::PendingTypeVar),
     UnknownLambdaParameter => Dynamic(DynamicType::UnknownLambdaParameter),
+    OpenElement => Dynamic(DynamicType::OpenElement),
     InvalidConcatenateUnknown => Dynamic(DynamicType::InvalidConcatenateUnknown),
     AmbiguousOverload => Dynamic(DynamicType::AmbiguousOverload),
     Todo(t: TodoType) => Dynamic(DynamicType::Todo(t)),

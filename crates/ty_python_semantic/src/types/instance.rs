@@ -337,7 +337,11 @@ pub(super) fn walk_nominal_instance_type<'db, V: super::visitor::TypeVisitor<'db
         }
         NominalInstanceInner::Object => {}
         NominalInstanceInner::NonTuple(class) => {
-            visitor.visit_type(db, class.class(db).into());
+            let class = class.class(db);
+            visitor.visit_type(db, class.into());
+            for field in class.anonymous_fields(db) {
+                visitor.visit_type(db, field.ty);
+            }
         }
         NominalInstanceInner::SysVersionInfo => {}
         NominalInstanceInner::Regex(regex) => visitor.visit_type(db, regex.class(db).into()),
@@ -561,7 +565,10 @@ impl<'db> NominalInstanceType<'db> {
         match self.0.kind() {
             NominalInstanceInner::ExactTuple(_) => true,
             NominalInstanceInner::SysVersionInfo | NominalInstanceInner::Object => false,
-            NominalInstanceInner::NonTuple(class) => class.class(db).is_generic(),
+            NominalInstanceInner::NonTuple(class) => {
+                let class = class.class(db);
+                class.is_generic() || !class.anonymous_fields(db).is_empty()
+            }
             NominalInstanceInner::Regex(regex) => regex.class(db).is_generic(),
             NominalInstanceInner::FreshGenerator(fresh) => fresh.class(db).is_generic(),
         }

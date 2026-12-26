@@ -14,6 +14,7 @@ mod rule_selection;
 mod scripts;
 mod server;
 mod type_checking_preset;
+mod type_functions;
 mod uv_workspace;
 mod version;
 

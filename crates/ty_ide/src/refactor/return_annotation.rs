@@ -220,6 +220,31 @@ mod tests {
         );
     }
 
+    /// the `->` of a `type def` is the type an application gives, where its body returns a class
+    #[test]
+    fn a_type_def_is_annotated_with_the_type_its_body_names() {
+        assert_snapshot!(
+            RefactorTest::basedpython(
+                "
+                type def <CURSOR>F[X]:
+                    if X <= int:
+                        return list[X]
+                    return str
+                ",
+            )
+            .apply(RefactorKind::AddReturnAnnotation),
+            @"
+        Add return annotation `-> list[X] | str`
+        ---
+
+        type def F[X] -> list[X] | str:
+            if X <= int:
+                return list[X]
+            return str
+        "
+        );
+    }
+
     #[test]
     fn annotated_function_is_not_offered() {
         assert_snapshot!(annotate(

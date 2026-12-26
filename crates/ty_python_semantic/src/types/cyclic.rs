@@ -48,6 +48,8 @@ pub enum TypeIdentity<'db> {
     NewTypeInstance(Definition<'db>),
     GrowingProtocol(Definition<'db>),
     GrowingTypeAlias(Definition<'db>),
+    /// A union with a growing type alias as a member, see [`Type::to_relation_identity`].
+    GrowingUnion(Definition<'db>),
     GrowingTypedDict(Definition<'db>),
     GrowingRecursive(Definition<'db>),
     Other(Type<'db>),
@@ -91,6 +93,49 @@ impl<'db> Type<'db> {
             }
             (Type::Recursive(a), Type::Recursive(b)) => a.definition(db) == b.definition(db),
             _ => false,
+        }
+    }
+
+    /// The members of a union that are type aliases whose specialization can keep changing.
+    pub(crate) fn growing_alias_members(
+        self,
+        db: &'db dyn Db,
+    ) -> impl Iterator<Item = TypeAliasType<'db>> {
+        self.as_union()
+            .filter(|union| union.has_aliases(db))
+            .into_iter()
+            .flat_map(|union| union.elements(db))
+            .filter_map(|element| match element {
+                Type::TypeAlias(alias)
+                    if matches!(
+                        element.to_type_identity(db),
+                        TypeIdentity::GrowingTypeAlias(_)
+                    ) =>
+                {
+                    Some(*alias)
+                }
+                _ => None,
+            })
+    }
+
+    /// The identity that a comparison of two types stops on.
+    ///
+    /// A union is compared by what the aliases in it stand for, so for
+    /// `type N[T] = tuple[T, N[list[T]] | None]` it is the union that a comparison comes back to,
+    /// and never the alias itself.
+    pub(crate) fn to_relation_identity(self, db: &'db dyn Db) -> TypeIdentity<'db> {
+        self.growing_alias_members(db).next().map_or_else(
+            || self.to_type_identity(db),
+            |alias| TypeIdentity::GrowingUnion(alias.definition(db)),
+        )
+    }
+
+    /// Returns `false` if `self` and `other` cannot have the same relation identity, as
+    /// [`Type::may_share_type_identity`] does for the type identity.
+    pub(crate) fn may_share_relation_identity(self, db: &'db dyn Db, other: Self) -> bool {
+        match (self, other) {
+            (Type::Union(a), Type::Union(b)) => a == b || a.has_aliases(db) && b.has_aliases(db),
+            _ => self.may_share_type_identity(db, other),
         }
     }
 
@@ -839,11 +884,15 @@ impl<'db> HasIdentity<'db> for (Type<'db>, Type<'db>) {
     type Id = (TypeIdentity<'db>, TypeIdentity<'db>);
 
     fn may_share_identity(&self, db: &'db dyn Db, other: &Self) -> bool {
-        self.0.may_share_type_identity(db, other.0) && self.1.may_share_type_identity(db, other.1)
+        self.0.may_share_relation_identity(db, other.0)
+            && self.1.may_share_relation_identity(db, other.1)
     }
 
     fn to_identity(&self, db: &'db dyn Db) -> Self::Id {
-        (self.0.to_type_identity(db), self.1.to_type_identity(db))
+        (
+            self.0.to_relation_identity(db),
+            self.1.to_relation_identity(db),
+        )
     }
 }
 

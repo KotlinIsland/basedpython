@@ -2152,7 +2152,8 @@ fn run_takes_an_installed_module_ahead_of_an_editable_install_s() {
 /// a module of either kind checks against and runs against: a function a return value marker
 /// decorates runs as it would undecorated, an annotation reads as the range it names, and the
 /// distribution's `Character` is the class a `.by` module constructs where it writes none,
-/// whichever of the two is defined first
+/// whichever of the two is defined first. its `TypeInfo` is the class of the arguments of a
+/// `type def`
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -2216,6 +2217,27 @@ fn a_module_runs_against_the_basedpython_extensions_distribution() {
              print(\"__isabstractmethod__\" in vars(Shape))\n",
         ),
         ("characters.by", "made_here: Character = \"a\"\n"),
+        (
+            "fields.by",
+            "from basedpython_extensions import TypeInfo\n\
+             \n\
+             class Base:\n    name: str = \"\"\n\
+             \n\
+             def names(t: TypeInfo) -> list[str]:\n\
+             \x20   return [name for name in t.members if not name.startswith(\"_\")]\n\
+             \n\
+             type def First[X]:\n\
+             \x20   if not isinstance(X, TypeInfo):\n\
+             \x20       return TypeError(\"another `TypeInfo`\")\n\
+             \x20   return names(X)[0]\n\
+             \n\
+             type def FirstOfBase[X]:\n\
+             \x20   return names(TypeInfo.of(Base))[0]\n\
+             \n\
+             a: First[Base] = \"name\"\n\
+             b: FirstOfBase[int] = \"name\"\n\
+             print(a, b)\n",
+        ),
         (
             "distribution_first.by",
             "from basedpython_extensions import Character\n\
@@ -2328,6 +2350,9 @@ fn a_module_runs_against_the_basedpython_extensions_distribution() {
         "['area', 'name'] 1.0 square\nFalse\n",
         "{ran:?}"
     );
+    let ran = by(&["run", "fields"]);
+    assert!(ran.status.success(), "the `type def` runs\n{ran:?}");
+    assert_eq!(output_text(&ran.stdout), "name name\n", "{ran:?}");
     for module in ["distribution_first", "runtime_first"] {
         let ran = by(&["run", module]);
         assert!(ran.status.success(), "`by run {module}` runs\n{ran:?}");

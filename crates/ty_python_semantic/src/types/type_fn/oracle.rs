@@ -26,6 +26,7 @@ use crate::types::tuple::{Tuple, TupleSpec, TupleSpecBuilder, TupleType};
 use crate::types::type_fn::process::Worker;
 use crate::types::type_fn::program::{Named, TypeFnProgram, type_fn_program};
 use crate::types::type_fn::{TypeFnOutcome, bind_type_arguments, execution_is_permitted};
+use crate::types::visitor::any_over_type_including_alias_arguments;
 use crate::types::{
     ClassBase, ClassLiteral, IntersectionType, KnownClass, KnownInstanceType, ProgramEnvironment,
     SubclassOfType, Type, TypeContext, UnionType,
@@ -626,6 +627,10 @@ impl<'db, 'a> Conversation<'db, 'a> {
             "qualname": qualname,
             "literal": literal,
             "structural": matches!(ty, Type::ProtocolInstance(_) | Type::TypedDict(_)),
+            // following the arguments of one of these comes back to it, or never ends
+            "recursive": any_over_type_including_alias_arguments(db, env, ty, |ty| {
+                matches!(ty, Type::TypeAlias(alias) if alias.is_recursive(db))
+            }),
             "display": ty.display(db, env).to_string(),
         })
     }
@@ -1020,13 +1025,11 @@ impl<'db, 'a> Conversation<'db, 'a> {
         let class = match origin["k"].as_str() {
             Some("type") => match self.lookup(&origin["v"]) {
                 Some(Named::Class(class)) => Some(class),
-                Some(Named::Alias(alias)) if let Some(context) = alias.generic_context(db) => {
-                    let arguments =
-                        super::fit_arguments(db, env, alias.name(db), context, &arguments)?;
-                    let specialized = alias.apply_specialization(db, |context| {
-                        context.specialize(db, arguments.into_vec())
-                    });
-                    return Ok(Type::TypeAlias(specialized).resolve_type_alias(db));
+                Some(Named::Alias(alias))
+                    if let Some(specialized) =
+                        super::specialize_alias(db, env, alias, &arguments) =>
+                {
+                    return Ok(Type::TypeAlias(specialized?).resolve_type_alias(db));
                 }
                 // `list` passed as an argument is `list[Unknown]`, which can still be given one
                 Some(Named::Type(ty)) if self.has_no_arguments(ty) => self.class_of(ty),
@@ -1047,14 +1050,8 @@ impl<'db, 'a> Conversation<'db, 'a> {
         if class.is_known(db, KnownClass::Tuple) {
             return Ok(Type::tuple(TupleType::new(db, env.program(db), arguments)));
         }
-        let Some(generic_context) = class.generic_context(db) else {
-            return Err(format!("`{}` takes no type arguments", class.name(db)));
-        };
-        let arguments = super::fit_arguments(db, env, class.name(db), generic_context, &arguments)?;
-        let specialized = class.apply_specialization(db, |generic_context| {
-            generic_context.specialize(db, arguments.into_vec())
-        });
-        Ok(Type::instance(db, env, specialized))
+        super::specialize_class(db, env, class, &arguments)
+            .map(|specialized| Type::instance(db, env, specialized))
     }
 
     /// Whether `ty` is a generic class whose type arguments have not been given.

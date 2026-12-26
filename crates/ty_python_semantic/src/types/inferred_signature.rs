@@ -36,6 +36,7 @@ use crate::types::ProgramEnvironment;
 use crate::types::call::{CallArguments, CallError};
 use crate::types::callable::CallableType;
 use crate::types::constraints::{ConstraintSetBuilder, max_constructor_and_typevar_depth};
+use crate::types::context::is_in_type_def;
 use crate::types::function::OverloadLiteral;
 use crate::types::inferred_narrowing::with_narrowed_members;
 use crate::types::narrow::{NarrowingConstraint, infer_narrowing_constraints};
@@ -600,6 +601,7 @@ pub(crate) fn body_parameter_constraints<'db>(
         captured: FxHashSet::default(),
         single_bindings,
         in_nested_scope: false,
+        in_type_def: is_in_type_def(index, &module, body_scope.file_scope_id(db)),
     };
     collector.visit_body(&node.body);
 
@@ -1309,6 +1311,9 @@ struct UseCollector<'db, F> {
     /// whether the walk is inside a comprehension, whose expressions belong to a scope of its own
     /// and so are none of this scope's business
     in_nested_scope: bool,
+    /// whether the walk is in the body of a `type def`, where an operator between types needs no
+    /// method of its operands
+    in_type_def: bool,
 }
 
 impl<'db, F> UseCollector<'db, F>
@@ -2277,7 +2282,10 @@ where
             // on its own — `"%s" % attr` runs entirely through `str.__mod__`, and `str` has no
             // `__rmod__` for `attr` to be required to have
             Expr::BinOp(binary) => {
-                if let Some(dunder) = runtime_dunder(binary.op) {
+                if let Some(dunder) = runtime_dunder(binary.op)
+                    && !(self.in_type_def
+                        && matches!(binary.op, ast::Operator::BitOr | ast::Operator::BitAnd))
+                {
                     if let Some(path) = self.path(&binary.left) {
                         self.record_operator(&path, dunder, &[Some(&*binary.right)], required);
                         self.accounted_for(&binary.left);
@@ -2291,6 +2299,7 @@ where
 
             Expr::UnaryOp(unary) => {
                 if let Some(dunder) = unary_dunder(unary.op)
+                    && !(self.in_type_def && unary.op == ast::UnaryOp::Invert)
                     && let Some(path) = self.path(&unary.operand)
                 {
                     self.record_operator(&path, dunder, &[], required);
@@ -2326,6 +2335,10 @@ where
                             if !self.dunder_accepts_anything(left, right, "__contains__") {
                                 accounted[index] = false;
                             }
+                            accounted[index + 1] = false;
+                        }
+                        _ if self.in_type_def => {
+                            accounted[index] = false;
                             accounted[index + 1] = false;
                         }
                         _ => match (comparison_dunder(*op), self.path(left)) {

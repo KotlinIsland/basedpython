@@ -557,6 +557,15 @@ impl<'db, 'expr, 'a, const N: usize> CollectionInferenceBuilder<'db, '_, 'expr, 
         (self.infer_elt_expression)(self.builder, (index, elt, tcx))
     }
 
+    /// basedpython: under `sound-types` an *empty* collection literal has element type `Never`
+    /// even outside fluid mode, so `first([])` solves `T` to `Never` rather than leaking
+    /// `Unknown` into the call. Only emptiness qualifies — a non-empty literal's element
+    /// typevar also reaches the fallback for an unsolved one while a type context drives the
+    /// solve, and pinning it to `Never` there would discard the context's answer.
+    fn is_sound_empty_literal(&self) -> bool {
+        self.elts.is_empty() && self.builder.settings().sound_types
+    }
+
     fn infer_element_context(&mut self) {
         let db = self.builder.db();
         let env = self.builder.program_environment();
@@ -568,7 +577,12 @@ impl<'db, 'expr, 'a, const N: usize> CollectionInferenceBuilder<'db, '_, 'expr, 
         //
         // For example, we only want the `list[int]` from `annotation: list[int] | None` if
         // `collection_ty` is `list`.
-        let tcx = self.tcx.map(|annotation| {
+        let context = if self.is_sound_empty_literal() {
+            self.tcx.for_empty_value(db, env)
+        } else {
+            self.tcx
+        };
+        let tcx = context.map(|annotation| {
             let collection_ty = collection_class.to_instance(db, env);
             annotation
                 .discard_disjoint_union_elements(db, env, collection_ty, *inferable)
@@ -841,19 +855,12 @@ impl<'db, 'expr, 'a, const N: usize> CollectionInferenceBuilder<'db, '_, 'expr, 
             None
         };
 
-        // basedpython: under `sound-types` an *empty* collection literal has element type `Never`
-        // even outside fluid mode, so `first([])` solves `T` to `Never` rather than leaking
-        // `Unknown` into the call. Only emptiness qualifies — a non-empty literal's element
-        // typevar also reaches the fallback below while a type context drives the solve, and
-        // pinning it to `Never` there would discard the context's answer.
-        let sound_empty_literal = self.elts.is_empty() && self.builder.settings().sound_types;
-
         // In fluid mode, an element typevar with no constraints comes from an empty collection
         // literal (e.g. `a = []`). Solve it to `Never` — the precise element type of an empty
         // collection — rather than the gradual `Unknown`; later uses widen it from there.
         // Under a pending context the enclosing call infers the literal again with its
         // solution, see `unsolved_typevar_solution`.
-        let unsolved_element = (fluid_def.is_some() || sound_empty_literal).then(|| {
+        let unsolved_element = (fluid_def.is_some() || self.is_sound_empty_literal()).then(|| {
             if tcx.is_pending() {
                 Type::Dynamic(DynamicType::PendingTypeVar)
             } else {

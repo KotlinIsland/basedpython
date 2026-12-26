@@ -100,6 +100,7 @@ use crate::types::signatures::{
     Parameters, ReturnCallableTypeVarScope, Signature, SignatureRaises,
 };
 use crate::types::stub_implementation::{stub_names_self, stub_return_type, stub_signatures};
+use crate::types::type_fn::returned_type;
 use crate::types::variance::{VarianceInferable, VarianceOrigin, VarianceTerm};
 use crate::types::visitor::any_over_type;
 use crate::types::{
@@ -1768,7 +1769,13 @@ impl<'db> OverloadLiteral<'db> {
                 raw_signature.return_ty = ty;
             }
             ReturnTypeSource::Body => {
-                raw_signature.return_ty = inferred_return_type(db, self);
+                raw_signature.return_ty =
+                    if self.has_known_decorator(db, FunctionDecorators::TYPE_FN) {
+                        // the return type of a `type def` is the type an application of it has
+                        returned_type(db, self).unwrap_or_else(Type::unknown)
+                    } else {
+                        inferred_return_type(db, self)
+                    };
 
                 // basedpython: a returned expression says more than its own type does —
                 // `return a is int` tells every caller what a truthy result means about the

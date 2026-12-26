@@ -85,7 +85,9 @@ use crate::types::signatures::{
 };
 use crate::types::tuple::{TupleLength, TupleSpec, TupleSpecBuilder, TupleType, VariableSegment};
 use crate::types::type_alias::walk_type_alias_arguments;
-use crate::types::type_fn::{rejected_application, signature_applies_type_fn};
+use crate::types::type_fn::{
+    rejected_application, signature_applies_type_fn, with_open_parameters,
+};
 use crate::types::typed_dict::{TypedDictFieldBuilder, TypedDictOpenness, TypedDictSchema};
 use crate::types::typevar::ParamSpecAttrKind;
 
@@ -5961,6 +5963,38 @@ impl<'db> CallableBinding<'db> {
             })
             .collect::<Vec<_>>();
 
+        // basedpython: `kinds.get(name, bytes)` takes the default of its own type, and not the one
+        // of the type of the values, where only the chance that a collection of types holds other
+        // ones lets it be one of those
+        let accepts_what_is_held = |slots: &[OverloadFilterSlot<'db>]| {
+            slots.iter().all(|slot| {
+                let Type::Union(parameter) = slot.parameter else {
+                    return true;
+                };
+                let open = Type::Dynamic(DynamicType::OpenElement);
+                !parameter.elements(db).contains(&open)
+                    || slot.argument.is_assignable_to(
+                        db,
+                        env,
+                        parameter.filter(db, |element| *element != open),
+                    )
+            })
+        };
+        let matching_overload_slots = if matching_overload_slots
+            .iter()
+            .any(|(_, slots)| accepts_what_is_held(slots))
+        {
+            let (accepting, others) = matching_overload_slots
+                .into_iter()
+                .partition::<Vec<_>, _>(|(_, slots)| accepts_what_is_held(slots));
+            for (index, _) in others {
+                self.overloads[index].mark_as_unmatched_overload();
+            }
+            accepting
+        } else {
+            matching_overload_slots
+        };
+
         let max_slot_count = matching_overload_slots
             .iter()
             .map(|(_, slots)| slots.len())
@@ -6006,8 +6040,8 @@ impl<'db> CallableBinding<'db> {
             .collect::<Box<[_]>>();
         let prefix_len =
             OverloadFilter::new(db, env.program(db), candidates).covering_prefix_len(db);
-        for &index in &matching_overload_indexes[prefix_len..] {
-            self.overloads[index].mark_as_unmatched_overload();
+        for (index, _) in &matching_overload_slots[prefix_len..] {
+            self.overloads[*index].mark_as_unmatched_overload();
         }
 
         // Once this filtering process is applied for all arguments, examine the return types of
@@ -11310,9 +11344,8 @@ pub(crate) enum ArgumentTypeContext<'db> {
         raw_parameter_type: Type<'db>,
         /// The expected parameter type, possibly specialized from the call expression's context.
         context: TypeContext<'db>,
-        /// basedpython: whether the raw parameter type spells out the class's type argument
-        /// rather than naming it with a type variable. See [`Type::prescribes_type_arguments`].
-        prescribes_type_arguments: bool,
+        /// basedpython: the origin of `context` where it is not the raw parameter type.
+        specialized_origin: ArgumentContextOrigin,
     },
 
     ParamSpec {
@@ -11331,12 +11364,12 @@ impl<'db> ArgumentTypeContext<'db> {
     fn standard(
         raw_parameter_type: Type<'db>,
         context: TypeContext<'db>,
-        prescribes_type_arguments: bool,
+        specialized_origin: ArgumentContextOrigin,
     ) -> Self {
         Self::Standard {
             raw_parameter_type,
             context,
-            prescribes_type_arguments,
+            specialized_origin,
         }
     }
 
@@ -11358,14 +11391,14 @@ impl<'db> ArgumentTypeContext<'db> {
             Self::Standard {
                 raw_parameter_type,
                 mut context,
-                prescribes_type_arguments,
+                specialized_origin,
             } => {
                 // a generic parameter's context is specialized from the arguments of
                 // this very call, so it does not observe the argument from outside
-                context.argument_origin = if prescribes_type_arguments {
-                    ArgumentContextOrigin::Prescribed
-                } else if context.expected_type() != Some(raw_parameter_type) {
-                    ArgumentContextOrigin::Solved
+                context.argument_origin = if specialized_origin.prescribes_type_arguments()
+                    || context.expected_type() != Some(raw_parameter_type)
+                {
+                    specialized_origin
                 } else {
                     ArgumentContextOrigin::External
                 };
@@ -12284,7 +12317,7 @@ impl<'db> Binding<'db> {
             return Some(ArgumentTypeContext::standard(
                 original_parameter_type,
                 context,
-                original_parameter_type.prescribes_type_arguments(db, env),
+                ArgumentContextOrigin::of_specialized_parameter(db, env, original_parameter_type),
             ));
         }
 
@@ -12303,7 +12336,7 @@ impl<'db> Binding<'db> {
             return Some(ArgumentTypeContext::standard(
                 raw_parameter_type,
                 TypeContext::new(Some(bound), TypeContextKind::Validity),
-                false,
+                ArgumentContextOrigin::Solved,
             ));
         }
 
@@ -12315,7 +12348,7 @@ impl<'db> Binding<'db> {
             return Some(ArgumentTypeContext::standard(
                 original_parameter_type,
                 TypeContext::default(),
-                original_parameter_type.prescribes_type_arguments(db, env),
+                ArgumentContextOrigin::of_specialized_parameter(db, env, original_parameter_type),
             ));
         }
 
@@ -12484,7 +12517,7 @@ impl<'db> Binding<'db> {
         Some(ArgumentTypeContext::standard(
             raw_parameter_type,
             tcx,
-            raw_parameter_type.prescribes_type_arguments(db, env),
+            ArgumentContextOrigin::of_specialized_parameter(db, env, raw_parameter_type),
         ))
     }
 
@@ -14421,6 +14454,15 @@ impl<'db> BindingError<'db> {
                     if conversions.accepted.borrow_mut().insert(*argument_index) {
                         crate::types::conversions::accept_conversion(context, range, &repair);
                     }
+                    return;
+                }
+
+                // basedpython: what only some of the values get wrong fails where the `type def` whose
+                // body this is in is applied
+                if context.fails_where_applied()
+                    && let Some(expected) = with_open_parameters(db, env, *expected_ty)
+                    && provided_ty.is_assignable_to(db, env, expected)
+                {
                     return;
                 }
 

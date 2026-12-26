@@ -3400,11 +3400,26 @@ impl<'db> InferSpecialization<'db> {
         db: &'db dyn Db,
         ty: Type<'db>,
     ) -> (TypeIdentity<'db>, Box<[TypeVarVariance]>) {
-        let identity = ty.to_type_identity(db);
+        let identity = ty.to_relation_identity(db);
         if matches!(identity, TypeIdentity::Other(_)) {
             return (identity, Box::default());
         }
         let env = ProgramEnvironment::from_program(self.generic_context.program(db));
+        let variances_in = |argument: &Type<'db>| {
+            self.generic_context
+                .variables(db)
+                .map(|typevar| {
+                    argument
+                        .variance_of(db, &env, typevar.identity(db))
+                        .evaluate(db)
+                })
+                .collect::<Vec<_>>()
+        };
+        if let Type::Union(union) = ty {
+            // the other members can hold a variable that they did not hold before
+            let variances = union.elements(db).iter().flat_map(variances_in).collect();
+            return (identity, variances);
+        }
         let specialization = match ty {
             Type::TypeAlias(alias) => alias.specialization(db),
             Type::Recursive(recursive) => recursive.arguments(db),
@@ -3415,13 +3430,7 @@ impl<'db> InferSpecialization<'db> {
         let variances = specialization
             .into_iter()
             .flat_map(|specialization| specialization.types(db))
-            .flat_map(|argument| {
-                self.generic_context.variables(db).map(|typevar| {
-                    argument
-                        .variance_of(db, &env, typevar.identity(db))
-                        .evaluate(db)
-                })
-            })
+            .flat_map(variances_in)
             .collect();
         (identity, variances)
     }
@@ -3436,8 +3445,8 @@ impl<'db> HasIdentity<'db> for InferSpecialization<'db> {
 
     fn may_share_identity(&self, db: &'db dyn Db, other: &Self) -> bool {
         self.polarity == other.polarity
-            && self.formal.may_share_type_identity(db, other.formal)
-            && self.actual.may_share_type_identity(db, other.actual)
+            && self.formal.may_share_relation_identity(db, other.formal)
+            && self.actual.may_share_relation_identity(db, other.actual)
     }
 
     fn to_identity(&self, db: &'db dyn Db) -> Self::Id {

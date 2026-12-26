@@ -423,7 +423,7 @@ impl<'db, 'ast> Unpacker<'db, 'ast> {
         let value_len = value_tuple.len();
 
         // a value of known length has already been checked exactly, by `unpack_tuple`
-        if !value_len.is_variable() {
+        if !value_len.is_variable() || self.context.fails_where_applied() {
             return;
         }
 

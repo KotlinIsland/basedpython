@@ -4,6 +4,7 @@ use ruff_python_ast::helpers::TypeModifier;
 use ruff_python_ast::{self as ast, AnyNodeRef};
 
 use super::TypeInferenceBuilder;
+use super::type_def::members;
 use crate::types::call::{CallArguments, specializations_of_one};
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::cyclic::CycleDetector;
@@ -17,6 +18,9 @@ use crate::types::int_range::{IntInterval, IntervalArithmetic};
 use crate::types::optional_chain::coalesced;
 use crate::types::set_theoretic::{KnownUnion, RecursivelyDefined};
 use crate::types::tuple::{Tuple, TupleSpecBuilder, TupleType, VariableSegment};
+use crate::types::type_fn::{
+    NamedType, TypeOperator, apply_type_operator, is_plain_value, named_type, type_of_type_info,
+};
 use crate::types::typevar::TypeVarConstraints;
 use crate::types::{
     DeferredOperation, DeferredType, DynamicType, InternedConstraintSet, KnownClass,
@@ -632,16 +636,27 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         tcx: TypeContext<'db>,
         state: &mut BinaryInferenceState<'db>,
     ) -> Option<Type<'db>> {
-        let result = self.infer_binary_expression_type_impl(
-            node,
-            left_ty,
-            right_ty,
-            op,
-            &BinaryExpressionVisitor::new(Some(Type::Never)),
-            tcx,
-            state,
-        )?;
         let env = self.program_environment();
+        let operator = match op {
+            ast::Operator::BitOr => Some(TypeOperator::Union),
+            ast::Operator::BitAnd => Some(TypeOperator::Intersection),
+            _ => None,
+        };
+        let result = if let Some(operator) = operator
+            && self.context.is_in_type_def()
+        {
+            self.infer_type_def_operator(node, left_ty, right_ty, op, operator, tcx, state)?
+        } else {
+            self.infer_binary_expression_type_impl(
+                node,
+                left_ty,
+                right_ty,
+                op,
+                &BinaryExpressionVisitor::new(Some(Type::Never)),
+                tcx,
+                state,
+            )?
+        };
         // an operator is a dunder call, so its result forgets a generator's items as a call's
         // does. the folded tuple `*` needs it most: `((g,) * 2)` holds one generator twice
         Some(
@@ -649,6 +664,97 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 .limit_tuple_addition_result(self.db(), env, result)
                 .forget_generator_items(self.db(), env),
         )
+    }
+
+    /// basedpython: infers `op` in the body of a `type def`, where it is an operator on types if an
+    /// operand is a `TypeInfo`, or if python has none for the operands, and they name types.
+    #[expect(clippy::too_many_arguments)]
+    fn infer_type_def_operator(
+        &mut self,
+        node: AnyNodeRef<'_>,
+        left_ty: Type<'db>,
+        right_ty: Type<'db>,
+        op: ast::Operator,
+        operator: TypeOperator,
+        tcx: TypeContext<'db>,
+        state: &mut BinaryInferenceState<'db>,
+    ) -> Option<Type<'db>> {
+        let env = self.program_environment();
+        let db = self.db();
+        let scope = self.type_def_scope();
+        let is_type_info = |ty| type_of_type_info(db, env, ty).is_some();
+        let mut pythons = |left_ty, right_ty| {
+            self.infer_binary_expression_type_impl(
+                node,
+                left_ty,
+                right_ty,
+                op,
+                &BinaryExpressionVisitor::new(Some(Type::Never)),
+                tcx,
+                state,
+            )
+        };
+
+        let left_members = members(db, left_ty);
+        let right_members = members(db, right_ty);
+        if !left_members
+            .iter()
+            .chain(&right_members)
+            .copied()
+            .any(is_type_info)
+            && let Some(result) = pythons(left_ty, right_ty)
+        {
+            return Some(result);
+        }
+        let names_nothing = |ty| {
+            matches!(
+                named_type(db, env, scope, ty),
+                NamedType::Nothing | NamedType::Rejection
+            )
+        };
+        let mut results = UnionBuilder::new(db, env);
+        for left in left_members {
+            for right in &right_members {
+                let right = *right;
+                let of_types = || {
+                    let named = [left, right].map(|operand| named_type(db, env, scope, operand));
+                    apply_type_operator(db, env, operator, &named)
+                };
+                // a `TypeInfo` turns away an operand that names no type, which leaves the operator
+                // to that operand
+                let others_dunder = if is_type_info(left) && names_nothing(right) {
+                    Some((right, op.reflected_dunder(), left))
+                } else if is_type_info(right) && names_nothing(left) {
+                    Some((left, op.dunder(), right))
+                } else {
+                    None
+                };
+                let result = if let Some((receiver, dunder, argument)) = others_dunder {
+                    receiver
+                        .try_call_dunder(
+                            db,
+                            env,
+                            dunder,
+                            CallArguments::positional([argument]),
+                            TypeContext::default(),
+                        )
+                        .ok()?
+                        .return_type(db, env)
+                } else if (is_type_info(left) || is_type_info(right))
+                    && let Some(result) = of_types()
+                {
+                    result
+                } else if let Some(result) = pythons(left, right) {
+                    result
+                } else if is_plain_value(db, left) && is_plain_value(db, right) {
+                    return None;
+                } else {
+                    of_types()?
+                };
+                results = results.add(result);
+            }
+        }
+        Some(results.build())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -985,7 +1091,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 placeholder @ Type::Dynamic(
                     DynamicType::UnspecializedTypeVar
                     | DynamicType::PendingTypeVar
-                    | DynamicType::UnknownLambdaParameter,
+                    | DynamicType::UnknownLambdaParameter
+                    | DynamicType::OpenElement,
                 ),
                 _,
                 _,
@@ -995,7 +1102,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                 placeholder @ Type::Dynamic(
                     DynamicType::UnspecializedTypeVar
                     | DynamicType::PendingTypeVar
-                    | DynamicType::UnknownLambdaParameter,
+                    | DynamicType::UnknownLambdaParameter
+                    | DynamicType::OpenElement,
                 ),
                 _,
             ) => Some(placeholder),

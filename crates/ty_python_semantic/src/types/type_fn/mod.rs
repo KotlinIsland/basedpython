@@ -15,37 +15,49 @@
 //! - [`process`] keeps the python processes that run bodies
 //! - [`program`] makes the python a body runs as
 //! - [`oracle`] answers what a body asks about its arguments, and reads what it returns
+//! - [`reach`] says which types it takes an application to know
+//! - [`named`] says what type a value of a body names, where only the type of the value is known
 //!
 //! An application to arguments that mention a type parameter is kept as a
 //! [`DeferredType`] until they are known, and is taken for
 //! [`unevaluated_type`] until then.
 
+mod named;
 mod oracle;
 mod process;
 mod program;
+mod reach;
 
 use std::cell::RefCell;
 
 use ruff_db::files::File;
 use ruff_python_ast::helpers::TypeModifier;
+use rustc_hash::FxHashSet;
 use ty_module_resolver::{SearchPath, file_to_module};
 use ty_python_core::global_scope;
 
 use crate::Db;
-use crate::place::builtins_symbol;
 use crate::types::deferred::{DeferredOperation, DeferredType};
-use crate::types::function::FunctionType;
+use crate::types::function::{FunctionType, OverloadLiteral};
 use crate::types::generics::{GenericContext, Specialization};
-use crate::types::infer::InferenceFlags;
 use crate::types::inferred_signature::inferred_return_type;
 use crate::types::literal::LiteralValueTypeKind;
 use crate::types::signatures::{Parameter, Signature};
 use crate::types::tuple::{Tuple, TupleSpec, TupleType};
-use crate::types::visitor::any_over_type;
-use crate::types::{BoundTypeVarInstance, KnownClass, ProgramEnvironment, Type, UnionType};
+use crate::types::visitor::{any_over_type, any_over_type_including_alias_arguments};
+use crate::types::{
+    BoundTypeVarInstance, ClassLiteral, ClassType, KnownClass, ProgramEnvironment, Type,
+    TypeAliasType, UnionType,
+};
 
+pub(crate) use named::{
+    NamedType, TypeOperator, apply_type_operator, is_plain_value, named_type, subscripted_type,
+    type_of_type_info, with_open_elements, with_open_parameters,
+};
+use named::{named_types, type_info};
 pub use process::type_function_runs;
 pub use program::{TypeFunctionLowering, set_type_function_lowering};
+pub(crate) use reach::{applies_elsewhere, member_applies, relation_applies, value_applies};
 
 /// The result of applying a `type def`.
 #[derive(Clone, Debug, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
@@ -216,62 +228,207 @@ fn with_arguments<'db>(
 /// What an application is taken for while it cannot be evaluated: its arguments are not known yet,
 /// or evaluating it failed.
 ///
-/// This is the declared return type, or without one, the types the body can be seen to return.
+/// This is the declared return type, or without one, the types the body can be seen to return. It
+/// is not known of a `type def` that is declared to return an application of itself.
 pub(crate) fn unevaluated_type<'db>(
     db: &'db dyn Db,
     function: FunctionType<'db>,
     arguments: &[Type<'db>],
 ) -> Type<'db> {
+    if is_declared_by_itself(db, function) {
+        return Type::unknown();
+    }
     annotated_return_type(db, function, arguments).unwrap_or_else(|| {
-        let env = &ProgramEnvironment::from_definition(function.definition(db));
-        let returned = inferred_return_type(db, function.literal(db).last_definition);
-        let ty = type_of_returned_value(db, env, function, returned);
+        let ty = returned_type(db, function.literal(db).last_definition);
         with_arguments(db, function, arguments, ty.unwrap_or_else(Type::unknown))
     })
 }
 
-/// The type a body stands for when it returns a value of type `returned`, or `None` where the type
-/// of the value does not say.
-fn type_of_returned_value<'db>(
+/// Whether what is written after the `->` of `function` applies `function`, itself or in what is
+/// written after the `->` of another `type def`: `type def Nested[X] -> list[Nested[X]]`.
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| false,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn is_declared_by_itself<'db>(db: &'db dyn Db, function: FunctionType<'db>) -> bool {
+    let env = &ProgramEnvironment::from_definition(function.definition(db));
+    let mut seen = FxHashSet::default();
+    let mut next = vec![function];
+    while let Some(applied) = next.pop() {
+        if !applied.has_explicit_return_annotation(db) {
+            continue;
+        }
+        for signature in &applied.signature(db).overloads {
+            for application in applications(db, env, [signature.return_ty]) {
+                let Some(Type::FunctionLiteral(applied)) = application.operands(db).first() else {
+                    continue;
+                };
+                if applied.definition(db) == function.definition(db) {
+                    return true;
+                }
+                if seen.insert(applied.definition(db)) {
+                    next.push(*applied);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The type that the body of `function` can be seen to return, or `None` where the types of the
+/// values it returns do not say.
+pub(crate) fn returned_type<'db>(
+    db: &'db dyn Db,
+    function: OverloadLiteral<'db>,
+) -> Option<Type<'db>> {
+    let definition = function.definition(db);
+    let env = &ProgramEnvironment::from_definition(definition);
+    let scope = global_scope(db, definition.program_file(db));
+    let returned = inferred_return_type(db, function);
+    let types = named_types(db, env, scope, returned)
+        .into_iter()
+        // a rejection is not a type the application can have
+        .filter(|named| *named != NamedType::Rejection)
+        .map(|named| match named {
+            NamedType::Exactly(ty) => Some(ty),
+            // that it is some type, or one with a part that is not known, does not say which
+            NamedType::Within(ty) => {
+                let is_known =
+                    !ty.is_object() && !any_over_type(db, env, ty, false, |ty| ty.is_dynamic());
+                is_known.then_some(ty)
+            }
+            NamedType::Rejection | NamedType::Nothing | NamedType::Unknown => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if types.is_empty() {
+        return None;
+    }
+    union_in_body(db, env, &types)
+}
+
+/// What `function` is where the body of a `type def` names it: something to give type arguments to.
+///
+/// The body of `function` is not asked what it returns. That body may name this one.
+pub(crate) fn type_function_in_body<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     function: FunctionType<'db>,
-    returned: Type<'db>,
+) -> Type<'db> {
+    let returned = declared_return_type(db, env, function)
+        .map(|declared| with_unknown_arguments(db, function, declared));
+    KnownClass::TypeFunction.to_specialized_instance(db, env, &[returned.unwrap_or_else(Type::any)])
+}
+
+/// The type written after the `->` of `function`, or `None` where there is none or it takes an
+/// application of a `type def` to know it, which only applying `function` may cause.
+pub(crate) fn declared_return_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    function: FunctionType<'db>,
 ) -> Option<Type<'db>> {
-    match returned {
-        Type::Union(union) => {
-            let rejection = builtins_symbol(db, env, "TypeError")
-                .place
-                .ignore_possibly_undefined()
-                .and_then(|class| class.to_instance_approximation(db, env));
-            let elements = union
-                .elements(db)
-                .iter()
-                // a rejection is not a type the application can have
-                .filter(|element| {
-                    rejection.is_none_or(|rejection| !element.is_subtype_of(db, env, rejection))
-                })
-                .map(|element| type_of_returned_value(db, env, function, *element))
-                .collect::<Option<Vec<_>>>()?;
-            Some(UnionType::from_elements(db, env, elements))
-        }
-        Type::LiteralValue(_) => Some(returned),
-        // a type parameter
-        Type::TypeForm(form) => Some(form.type_argument(db)),
-        // a body that never returns says nothing about what it would have
-        Type::Never => None,
-        Type::ClassLiteral(_)
-        | Type::GenericAlias(_)
-        | Type::SpecialForm(_)
-        | Type::KnownInstance(_) => {
-            let scope = global_scope(db, function.definition(db).program_file(db));
-            returned
-                .in_type_expression(db, scope, None, InferenceFlags::empty())
-                .ok()
-        }
-        _ if returned.is_none(db) => Some(returned),
-        _ => None,
+    if !function.has_explicit_return_annotation(db) {
+        return None;
     }
+    let declared = function.signature(db).overloads.first()?.return_ty;
+    (!mentions_application(db, env, declared)).then_some(declared)
+}
+
+/// `ty` as it is in the body of `function`, where no argument is known.
+pub(crate) fn with_unknown_arguments<'db>(
+    db: &'db dyn Db,
+    function: FunctionType<'db>,
+    ty: Type<'db>,
+) -> Type<'db> {
+    generic_context(db, function).map_or(ty, |context| {
+        ty.apply_specialization(db, context.unknown_specialization(db, None))
+    })
+}
+
+/// Whether `ty` is written with an application of a `type def`, itself or in the value of a type
+/// alias. Substituting a type parameter of it, or asking what the alias stands for, runs the body.
+fn mentions_application<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> bool {
+    any_over_type_including_alias_arguments(db, env, ty, |ty| match ty {
+        Type::Deferred(deferred) => matches!(deferred.operation(db), DeferredOperation::TypeFn),
+        Type::TypeAlias(alias) => value_applies(db, alias),
+        _ => false,
+    })
+}
+
+/// The union of `types`, or `None` where making it may take an application: a union leaves out a
+/// member that another one covers.
+fn union_in_body<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    types: &[Type<'db>],
+) -> Option<Type<'db>> {
+    (types.len() < 2 || !types.iter().any(|ty| relation_applies(db, env, *ty)))
+        .then(|| UnionType::from_elements(db, env, types.iter().copied()))
+}
+
+/// What a type parameter of a `type def` is in its body: a `TypeInfo`, or a tuple of them for a
+/// `*Xs`.
+pub(crate) fn type_parameter_in_body<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    parameter: BoundTypeVarInstance<'db>,
+) -> Type<'db> {
+    let typevar = parameter.typevar(db);
+    if parameter.is_typevartuple(db) {
+        let value = type_of_value(db, env, typevar.pack_bound(db, env));
+        return Type::homogeneous_tuple(db, env, type_info(db, env, None, value));
+    }
+    let value = type_of_value(db, env, typevar.upper_bound(db, env));
+    type_info(db, env, Some(Type::TypeVar(parameter)), value)
+}
+
+/// The type of the `literal` of an argument whose bound is `bound`.
+fn type_of_value<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    bound: Option<Type<'db>>,
+) -> Type<'db> {
+    match bound {
+        None => Type::any(),
+        Some(bound) if takes_literals_only(db, bound) => without_restrictions(db, env, bound),
+        Some(bound) => {
+            union_in_body(db, env, &[bound, Type::none(db, env)]).unwrap_or_else(Type::any)
+        }
+    }
+}
+
+/// Gives `arguments` to a generic class, as a subscript in a type expression does.
+fn specialize_class<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: ClassLiteral<'db>,
+    arguments: &TupleSpec<'db>,
+) -> Result<ClassType<'db>, String> {
+    let Some(context) = class.generic_context(db) else {
+        return Err(format!("`{}` takes no type arguments", class.name(db)));
+    };
+    let arguments = fit_arguments(db, env, class.name(db), context, arguments)?;
+    Ok(class.apply_specialization(db, |context| context.specialize(db, arguments.into_vec())))
+}
+
+/// Gives `arguments` to a generic type alias, as a subscript in a type expression does. `None` for
+/// an alias that is not generic.
+fn specialize_alias<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    alias: TypeAliasType<'db>,
+    arguments: &TupleSpec<'db>,
+) -> Option<Result<TypeAliasType<'db>, String>> {
+    let context = alias.generic_context(db)?;
+    Some(
+        fit_arguments(db, env, alias.name(db), context, arguments).map(|arguments| {
+            alias.apply_specialization(db, |context| context.specialize(db, arguments.into_vec()))
+        }),
+    )
 }
 
 /// Whether a signature of the function that `callable` calls mentions an application of a
@@ -307,12 +464,21 @@ fn type_fn_applications<'db>(
     env: &ProgramEnvironment<'db>,
     signature: &Signature<'db>,
 ) -> Vec<DeferredType<'db>> {
-    let found = RefCell::new(Vec::new());
     let types = signature
         .parameters()
         .iter()
         .map(Parameter::annotated_type)
         .chain([signature.return_ty]);
+    applications(db, env, types)
+}
+
+/// The applications of a `type def` that `types` are written with.
+fn applications<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    types: impl IntoIterator<Item = Type<'db>>,
+) -> Vec<DeferredType<'db>> {
+    let found = RefCell::new(Vec::new());
     for ty in types {
         any_over_type(db, env, ty, false, |ty| {
             if let Type::Deferred(deferred) = ty

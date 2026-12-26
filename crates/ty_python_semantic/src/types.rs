@@ -1101,6 +1101,16 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             return true;
         }
 
+        // `type N[T] = list[N[list[T]]] | T` stands for the alias with other arguments each time it
+        // is unfolded, so comparing what the two stand for would not end. One that materializing
+        // changes has a dynamic type in it
+        if matches!(
+            left.to_relation_identity(db),
+            TypeIdentity::GrowingTypeAlias(_) | TypeIdentity::GrowingUnion(_)
+        ) {
+            return false;
+        }
+
         self.materialization_equivalence()
             .visit(db, (left, right), || {
                 // Equivalence is symmetric, but empirically it's faster to check the top
@@ -3159,6 +3169,7 @@ impl<'db> Type<'db> {
                     | DynamicType::Widened(_)
                     | DynamicType::UnknownGeneric(_)
                     | DynamicType::UnknownLambdaParameter
+                    | DynamicType::OpenElement
                     | DynamicType::AmbiguousOverload
             )
         )
@@ -3875,6 +3886,7 @@ impl<'db> Type<'db> {
             | DynamicType::UnspecializedTypeVar
             | DynamicType::PendingTypeVar
             | DynamicType::UnknownLambdaParameter
+            | DynamicType::OpenElement
             | DynamicType::AmbiguousOverload => false,
             DynamicType::Todo(_) => true,
         })
@@ -5071,6 +5083,7 @@ impl<'db> Type<'db> {
                 | DynamicType::UnspecializedTypeVar
                 | DynamicType::PendingTypeVar
                 | DynamicType::UnknownLambdaParameter
+                | DynamicType::OpenElement
                 | DynamicType::Todo(_)
                 | DynamicType::InvalidConcatenateUnknown
                 | DynamicType::AmbiguousOverload => false,
@@ -11704,6 +11717,11 @@ impl<'db> Type<'db> {
                         should be invalid type expressions"
                     ))
                 }
+                // basedpython: a value that stands for a type, given to a function that the body
+                // of a `type def` calls
+                Some(KnownClass::TypeInfo) => {
+                    Ok(type_fn::type_of_type_info(db, env, *self).unwrap_or_else(Type::unknown))
+                }
                 _ => Err(InvalidTypeExpressionError {
                     invalid_expressions: smallvec_inline![InvalidTypeExpression::InvalidType(
                         *self, scope_id
@@ -13209,6 +13227,7 @@ impl<'db> Type<'db> {
                 | TypeMapping::RescopeReturnCallables(_)
                 | TypeMapping::AttachRegexGroups(_)
                 | TypeMapping::ForgetGeneratorItems
+                | TypeMapping::SolveUnspecialized(_)
                 | TypeMapping::Promote(PromotionMode::Off, _)
                 | TypeMapping::Promote(
                     PromotionMode::On,
@@ -13241,8 +13260,14 @@ impl<'db> Type<'db> {
                 ) => self.promote_impl_keeping_literals(db, env),
             },
 
-            Type::Dynamic(_) => match type_mapping {
-                TypeMapping::ApplySpecialization(_)
+            Type::Dynamic(dynamic) => match type_mapping {
+                TypeMapping::SolveUnspecialized(solution)
+                    if dynamic == DynamicType::UnspecializedTypeVar =>
+                {
+                    *solution
+                }
+                TypeMapping::SolveUnspecialized(_)
+                | TypeMapping::ApplySpecialization(_)
                 | TypeMapping::ApplySpecializationWithMaterialization { .. }
                 | TypeMapping::ProjectUseSiteVariance { .. }
                 | TypeMapping::ApplyRecursiveSubstitution(_)
@@ -14012,6 +14037,7 @@ impl<'db> Type<'db> {
                 | DynamicType::Widened(_)
                 | DynamicType::UnknownGeneric(_)
                 | DynamicType::UnknownLambdaParameter
+                | DynamicType::OpenElement
                 | DynamicType::AmbiguousOverload,
             ) => Type::SpecialForm(SpecialFormType::Unknown).definition(db, env),
             Self::Divergent(_) => Type::SpecialForm(SpecialFormType::Divergent).definition(db, env),
@@ -14908,6 +14934,10 @@ pub enum TypeMapping<'a, 'db> {
     /// stubs happen to put it (`Match[str] | None`, `Iterator[Match[str]]`, …).
     AttachRegexGroups(RegexGroups<'db>),
 
+    /// basedpython: replaces each type variable that a call has yet to solve, which
+    /// [`DynamicType::UnspecializedTypeVar`] marks. see `TypeContext::for_empty_value`
+    SolveUnspecialized(Type<'db>),
+
     /// basedpython: drops the items of every fresh generator in the type, leaving
     /// the plain generator instance, for a value that can be reached again after
     /// something may have advanced it. see `Type::forget_generator_items`
@@ -15038,6 +15068,7 @@ impl<'db> TypeMapping<'_, 'db> {
             | TypeMapping::StubToRuntime(_)
             | TypeMapping::RescopeReturnCallables(_)
             | TypeMapping::AttachRegexGroups(_)
+            | TypeMapping::SolveUnspecialized(_)
             | TypeMapping::ForgetGeneratorItems => Some(context),
             TypeMapping::BindSelf(binding) => {
                 if binding.binding_context().is_some() {
@@ -15111,6 +15142,7 @@ impl<'db> TypeMapping<'_, 'db> {
             | TypeMapping::StubToRuntime(_)
             | TypeMapping::RescopeReturnCallables(_)
             | TypeMapping::AttachRegexGroups(_)
+            | TypeMapping::SolveUnspecialized(_)
             | TypeMapping::ForgetGeneratorItems => self.clone(),
         }
     }
@@ -15239,6 +15271,9 @@ pub enum DynamicType<'db> {
     PendingTypeVar,
     /// A provisional marker inferred for a lambda parameter before access to its declared type.
     UnknownLambdaParameter,
+    /// basedpython: that a collection which the body of a `type def` makes of types may hold other
+    /// ones than those it is seen to hold
+    OpenElement,
     /// A special variant that represents that `Unknown` was inferred due to an invalid use of
     /// `Concatenate` in a type expression.
     ///
@@ -15267,6 +15302,8 @@ impl DynamicType<'_> {
             (Self::Widened(left), Self::Widened(right)) => Some(Self::Widened(left.max(right))),
             (widened @ Self::Widened(_), Self::Unknown)
             | (Self::Unknown, widened @ Self::Widened(_)) => Some(widened),
+            // what is not known at all says more than that there may be something else
+            (Self::OpenElement, other) | (other, Self::OpenElement) => Some(other),
             _ => None,
         }
     }
@@ -15288,6 +15325,7 @@ impl std::fmt::Display for DynamicType<'_> {
             | DynamicType::Widened(_)
             | DynamicType::UnknownGeneric(_)
             | DynamicType::UnknownLambdaParameter
+            | DynamicType::OpenElement
             | DynamicType::InvalidConcatenateUnknown
             | DynamicType::AmbiguousOverload => f.write_str("Unknown"),
             DynamicType::UnspecializedTypeVar => f.write_str("UnspecializedTypeVar"),

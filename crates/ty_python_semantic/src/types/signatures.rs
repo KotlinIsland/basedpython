@@ -91,7 +91,16 @@ pub(super) enum ReturnCallableTypeVarScope {
 /// The module that declares the function governs it. The standard library's stubs additionally
 /// need their own setting, because typeshed is written for the reading that moves the type
 /// variable.
-fn lexical_return_callable_typevars<'db>(db: &'db dyn Db, definition: Definition<'db>) -> bool {
+///
+/// Every type parameter of a `type def` stays bound to it, since `[]` gives each one its argument.
+fn lexical_return_callable_typevars<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+    function: &ast::StmtFunctionDef,
+) -> bool {
+    if ast::helpers::is_type_def(function) {
+        return true;
+    }
     let settings = db.analysis_settings(definition.file(db));
     if !settings.lexical_return_callable_typevars {
         return false;
@@ -1900,11 +1909,12 @@ impl<'db> Signature<'db> {
             legacy_generic_context,
         );
 
-        let return_callable_typevar_scope = if lexical_return_callable_typevars(db, definition) {
-            ReturnCallableTypeVarScope::Lexical
-        } else {
-            return_callable_typevar_scope
-        };
+        let return_callable_typevar_scope =
+            if lexical_return_callable_typevars(db, definition, function_node) {
+                ReturnCallableTypeVarScope::Lexical
+            } else {
+                return_callable_typevar_scope
+            };
         let (generic_context, return_ty) = match return_callable_typevar_scope {
             ReturnCallableTypeVarScope::Lexical => (full_generic_context, return_ty),
             ReturnCallableTypeVarScope::Public => {

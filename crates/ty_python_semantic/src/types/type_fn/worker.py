@@ -312,6 +312,9 @@ class TypeInfo:
         kind = self.kind
         if kind == "literal":
             return hash(self.literal)
+        # the types that `type J = int | list[J]` is made of never end
+        if self._get("recursive"):
+            kind = "recursive"
         if kind == "union":
             members = self.union_members
             if all(member.kind == "class" for member in members):

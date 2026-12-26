@@ -1076,6 +1076,8 @@ where
         env: &'a ProgramEnvironment<'db>,
         query: &'a dyn Fn(Type<'db>) -> U,
         recursion_guard: TypeCollector<'db>,
+        /// The aliases whose arguments can keep growing that were read through already.
+        growing_aliases: RefCell<FxHashSet<TypeIdentity<'db>>>,
         found_matching_type: Cell<U>,
         mode: TypeSearchMode,
     }
@@ -1118,6 +1120,16 @@ where
                     return;
                 }
             }
+            // `type N[T] = tuple[T, N[list[T]] | None]` never comes back to the same type. What it
+            // stands for was seen the first time, and only its arguments are new after that
+            if self.mode.should_visit_lazy_type_attributes()
+                && let Type::TypeAlias(alias) = ty
+                && let identity @ TypeIdentity::GrowingTypeAlias(_) = ty.to_type_identity(db)
+                && !self.growing_aliases.borrow_mut().insert(identity)
+            {
+                walk_type_alias_arguments(db, alias, self);
+                return;
+            }
             walk_type_with_recursion_guard(db, ty, self, &self.recursion_guard);
         }
     }
@@ -1126,6 +1138,7 @@ where
         env,
         query: &query,
         recursion_guard: TypeCollector::default(),
+        growing_aliases: RefCell::default(),
         found_matching_type: Cell::default(),
         mode,
     };

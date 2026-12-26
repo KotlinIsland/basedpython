@@ -12,7 +12,7 @@ use crate::{Db, HasNavigationTargets, NavigationTarget};
 use ruff_db::files::FileRange;
 use ruff_db::parsed::parsed_module;
 use ruff_db::source::{line_index, source_text};
-use ruff_python_ast::helpers::is_compound_statement;
+use ruff_python_ast::helpers::{is_compound_statement, is_type_def};
 use ruff_python_ast::name::Name;
 use ruff_python_ast::token::{Tokens, parenthesized_range};
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor, TraversalSignal};
@@ -3803,6 +3803,17 @@ impl<'a> SourceOrderVisitor<'a> for InlayHintVisitor<'a, '_> {
 
                 return;
             }
+            // basedpython: a `type def` takes its parameters from its type parameters, and says
+            // nothing in its header but what it returns
+            Stmt::FunctionDef(function) if is_type_def(function) => {
+                self.add_inferred_return(function);
+
+                let enclosing_class = self.enclosing_class.take();
+                self.visit_body(&function.body);
+                self.enclosing_class = enclosing_class;
+
+                return;
+            }
             // basedpython: a property accessor's whole header is synthesized — the
             // parameter list stands for no source, and the name belongs to the
             // construct's head, which is written once and takes the one hint above
@@ -4187,7 +4198,7 @@ fn call_matches_name(expr: &Expr, name: &str) -> bool {
 /// for no source at all.
 ///
 /// Every real `def` and `lambda` writes its own parameter list, even an empty one,
-/// so a list with no range is always synthesized.
+/// so a list with no range is always synthesized. That of a `type def` is too.
 fn has_synthesized_header(function: &ast::StmtFunctionDef) -> bool {
     function.parameters.range().is_empty()
 }
@@ -14218,6 +14229,191 @@ def make() -> CallSite: ...
 
             main
         }
+    }
+
+    #[test]
+    fn basedpython_types_in_the_body_of_a_type_def() {
+        let mut test = basedpython_inlay_hint_test(
+            "
+            type def F[X]:
+                argument = X
+                members = X.members
+                return argument
+            ",
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            variable_types: true,
+            ..InlayHintSettings::none()
+        }), @"
+
+        type def F[X]:
+            argument[: TypeInfo[X, Any]] = X
+            members[: Mapping[str, TypeInfo[Any, Any]]] = X.members
+            return argument
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/_basedpython_extensions/__init__.pyi:LL:7
+           |
+        LL | class TypeInfo(Generic[T, V]):
+           |       ^^^^^^^^
+        info: Source
+          --> main2.py:LL:16
+           |
+        LL |     argument[: TypeInfo[X, Any]] = X
+           |                ^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> main.by:2:12
+          |
+        2 | type def F[X]:
+          |            ^
+        info: Source
+         --> main2.py:3:25
+          |
+        3 |     argument[: TypeInfo[X, Any]] = X
+          |                         ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/typing.byi:LL:7
+           |
+        LL | class Any:
+           |       ^^^
+        info: Source
+          --> main2.py:LL:28
+           |
+        LL |     argument[: TypeInfo[X, Any]] = X
+           |                            ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/_collections_abc.byi:LL:7
+           |
+        LL | class Mapping[out Key, out Value](Collection[Key]):
+           |       ^^^^^^^
+        info: Source
+          --> main2.py:LL:15
+           |
+        LL |     members[: Mapping[str, TypeInfo[Any, Any]]] = X.members
+           |               ^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:23
+           |
+        LL |     members[: Mapping[str, TypeInfo[Any, Any]]] = X.members
+           |                       ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/_basedpython_extensions/__init__.pyi:LL:7
+           |
+        LL | class TypeInfo(Generic[T, V]):
+           |       ^^^^^^^^
+        info: Source
+          --> main2.py:LL:28
+           |
+        LL |     members[: Mapping[str, TypeInfo[Any, Any]]] = X.members
+           |                            ^^^^^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/typing.byi:LL:7
+           |
+        LL | class Any:
+           |       ^^^
+        info: Source
+          --> main2.py:LL:37
+           |
+        LL |     members[: Mapping[str, TypeInfo[Any, Any]]] = X.members
+           |                                     ^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/typing.byi:LL:7
+           |
+        LL | class Any:
+           |       ^^^
+        info: Source
+          --> main2.py:LL:42
+           |
+        LL |     members[: Mapping[str, TypeInfo[Any, Any]]] = X.members
+           |                                          ^^^
+        ");
+    }
+
+    #[test]
+    fn basedpython_inferred_return_of_a_type_def() {
+        let mut test = basedpython_inlay_hint_test(
+            "
+            type def F[X]:
+                if X <= int:
+                    return list[X]
+                return str
+
+            type def Unknown[X]:
+                return X.args[0]
+            ",
+        );
+
+        assert_snapshot!(test.inlay_hints_with_settings(&InlayHintSettings {
+            inferred_return_types: true,
+            ..InlayHintSettings::none()
+        }), @"
+
+        type def F[X][ -> list[X] | str]:
+            if X <= int:
+                return list[X]
+            return str
+
+        type def Unknown[X]:
+            return X.args[0]
+
+        ---------------------------------------------
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class list[in out Element](MutableSequence[Element]):
+           |       ^^^^
+        info: Source
+          --> main2.py:LL:19
+           |
+        LL | type def F[X][ -> list[X] | str]:
+           |                   ^^^^
+
+        info[inlay-hint-location]: Inlay Hint Target
+         --> main.by:2:12
+          |
+        2 | type def F[X]:
+          |            ^
+        info: Source
+         --> main2.py:2:24
+          |
+        2 | type def F[X][ -> list[X] | str]:
+          |                        ^
+
+        info[inlay-hint-location]: Inlay Hint Target
+          --> stdlib/builtins.byi:LL:7
+           |
+        LL | class str(Sequence[str]):
+           |       ^^^
+        info: Source
+          --> main2.py:LL:29
+           |
+        LL | type def F[X][ -> list[X] | str]:
+           |                             ^^^
+
+        ---------------------------------------------
+        info[inlay-hint-edit]: Inlay hint edits
+        --> main.by:1:1
+          |
+        1 |
+          - type def F[X]:
+        2 + type def F[X] -> list[X] | str:
+        3 |     if X <= int:
+          |
+        ");
     }
 
     #[test]

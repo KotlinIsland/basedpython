@@ -304,6 +304,146 @@ b: (name: str, age: int) = ("b", 1)
 b = a
 ```
 
+## A field can mention a type parameter
+
+```by
+def first[T](x: T) -> (value: T, size: int):
+    raise NotImplementedError
+
+class Box[T]:
+    pair: (value: T, size: int)
+
+def value_of[T](pair: (value: T, size: int)) -> T:
+    return pair.value
+
+def f(text: str, box: Box[bytes]):
+    reveal_type(first(text))  # revealed: (value: str, size: int)
+    reveal_type(first(text).value)  # revealed: str
+    reveal_type(first(text)[0])  # revealed: str
+    reveal_type(box.pair)  # revealed: (value: bytes, size: int)
+    reveal_type(value_of(box.pair))  # revealed: bytes
+
+    found: (value: str, size: int) = first(text)  # ok
+    # error: [invalid-assignment]
+    wrong: (value: bytes, size: int) = first(text)
+```
+
+A literal given for such a parameter says what the type parameter is:
+
+```by
+class Holder[T]:
+    def __init__(self, pair: (value: T, size: int)): ...
+
+def value_of[T](pair: (value: T, size: int)) -> T:
+    return pair.value
+
+def swapped[A, B](pair: (a: A, b: B)) -> (B, A):
+    return (pair.b, pair.a)
+
+def of_list[T](pair: (value: list[T], size: int)) -> T:
+    return pair.value[0]
+
+def maybe[T](pair: (value: T, size: int) | None) -> T | None:
+    return None if pair is None else pair.value
+
+def made[T](make: () -> (value: T)) -> T:
+    return make().value
+
+reveal_type(value_of((value="q", size=1)))  # revealed: "q"
+reveal_type(value_of(("q", 1)))  # revealed: "q"
+reveal_type(swapped((a=1, b="x")))  # revealed: ("x", 1)
+reveal_type(of_list((value=[1], size=2)))  # revealed: int
+reveal_type(maybe((value="q", size=1)))  # revealed: "q" | None
+reveal_type(made(lambda: (value=1)))  # revealed: int
+reveal_type(Holder((value="q", size=1)))  # revealed: final Holder["q"]
+```
+
+## The value of a field is inferred from the type of the field
+
+```toml
+[analysis]
+sound-types = true
+```
+
+```by
+def last[T](pair: (values: list[T]), default: T) -> T:
+    return pair.values[-1] if pair.values else default
+
+def first[T](rows: list[(value: T, size: int)]) -> T | None:
+    return rows[0].value if rows else None
+
+reveal_type(last((values=[]), 1))  # revealed: int
+reveal_type(first([]))  # revealed: None
+
+empty: (values: list[int], size: int) = (values=[], size=0)  # ok
+```
+
+## The literals in a named tuple stay when it is put in a list
+
+```by
+def run(events: list[(kind: "add" | "remove", size: int)]): ...
+
+def f():
+    events = [(kind="add", size=1)]
+    events.append((kind="remove", size=2))
+    run(events)  # ok
+```
+
+## A named tuple can be recursive with other type arguments
+
+```by
+type Nested[T] = (value: T, next: Nested[list[T]] | None)
+type NestedTuple[T] = (T, NestedTuple[list[T]] | None)
+
+def value_of[T](nested: Nested[T]) -> T:
+    return nested.value
+
+def first_of[T](nested: NestedTuple[T]) -> T:
+    return nested[0]
+
+def f(nested: Nested[int], pair: NestedTuple[int]):
+    reveal_type(value_of(nested))  # revealed: int
+    reveal_type(first_of(pair))  # revealed: int
+    # error: [invalid-assignment]
+    wrong: Nested[str] = nested
+```
+
+The union that such an alias stands for can be given to a generic function too:
+
+```by
+type InAList[T] = list[InAList[(value: T)]] | T
+
+def given[T](nested: InAList[T]) -> T:
+    raise NotImplementedError
+
+def g(nested: InAList[int]):
+    reveal_type(given(nested))  # revealed: list[InAList[(value: int)]] | int
+```
+
+## Named tuples that are recursive with other type arguments can be compared and matched
+
+```by
+type Nested[T] = (value: T, next: Nested[list[T]] | None)
+type NestedTuple[T] = (T, NestedTuple[list[T]] | None)
+
+def compared(a: Nested[int], b: Nested[int], c: NestedTuple[int], d: NestedTuple[int]):
+    reveal_type(a == b)  # revealed: bool
+    reveal_type(a != b)  # revealed: bool
+    reveal_type(c == d)  # revealed: bool
+
+def matched(nested: Nested[int], pair: NestedTuple[int]):
+    match nested:
+        case (value, None):
+            reveal_type(value)  # revealed: int
+        case (_, (value, _)):
+            reveal_type(value)  # revealed: list[int]
+    match pair:
+        case (value, None):
+            reveal_type(value)  # revealed: int
+        case (_, (value, _)):
+            reveal_type(value)  # revealed: list[int]
+```
+
 ## A named tuple the program makes is never anonymous
 
 Only an anonymous named tuple form makes an anonymous named tuple. A `NamedTuple` class the program

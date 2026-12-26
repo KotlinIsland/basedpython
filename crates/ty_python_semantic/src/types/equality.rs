@@ -18,7 +18,7 @@ use super::{
     LiteralValueType, LiteralValueTypeKind, MemberLookupPolicy, SubclassOfInner, Truthiness, Type,
     TypeContext, TypeVarBoundOrConstraints, UnionBuilder, UnionType,
     bool::BoolError,
-    cyclic::ActiveRecursionDetector,
+    cyclic::{ActiveRecursionDetector, TypeIdentity},
     enums::{enum_member_literals, enum_metadata},
     infer::RichCompareOperator,
     int_range::IntInterval,
@@ -490,6 +490,36 @@ struct ComparisonKey<'db> {
     operator: ComparisonOperator,
 }
 
+/// Identifies a comparison that may come back with other type arguments: `==` on a
+/// `type N[T] = tuple[T, N[list[T]] | None]` compares `N[list[T]] | None`, then
+/// `N[list[list[T]]] | None`, and so on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GrowingComparisonKey<'db> {
+    left: TypeIdentity<'db>,
+    right: TypeIdentity<'db>,
+    branch: ComparisonBranch,
+    operator: ComparisonOperator,
+}
+
+impl<'db> GrowingComparisonKey<'db> {
+    fn new(db: &'db dyn Db, key: ComparisonKey<'db>) -> Option<Self> {
+        let left = key.left.to_relation_identity(db);
+        let right = key.right.to_relation_identity(db);
+        if matches!(
+            (left, right),
+            (TypeIdentity::Other(_), TypeIdentity::Other(_))
+        ) {
+            return None;
+        }
+        Some(Self {
+            left,
+            right,
+            branch: key.branch,
+            operator: key.operator,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PendingComparison<'db> {
     key: ComparisonKey<'db>,
@@ -505,6 +535,8 @@ struct ComparisonCache<'db> {
     completed: usize,
     /// Changes when an active evaluation encounters a cycle or the cache is cleared.
     generation: usize,
+    /// The active comparisons of types whose arguments can keep growing.
+    growing: Vec<GrowingComparisonKey<'db>>,
 }
 
 impl<'db> ComparisonCache<'db> {
@@ -632,6 +664,37 @@ impl<'db> ComparisonEvaluator<'db> {
     /// on the comparison result. Re-entering an active comparison conservatively returns an
     /// ambiguous result instead of recursing indefinitely.
     fn evaluate(
+        &mut self,
+        left: Type<'db>,
+        right: Type<'db>,
+        branch: ComparisonBranch,
+        operator: ComparisonOperator,
+    ) -> ComparisonResult<'db> {
+        // this has to be asked before the aliases are read through
+        let growing = GrowingComparisonKey::new(
+            self.db,
+            ComparisonKey {
+                left,
+                right,
+                branch,
+                operator,
+            },
+        );
+        let Some(growing) = growing else {
+            return self.evaluate_resolved(left, right, branch, operator);
+        };
+        if self.cache.growing.contains(&growing) {
+            self.cache.generation += 1;
+            return ComparisonResult::Ambiguous;
+        }
+        self.cache.growing.push(growing);
+        let result = self.evaluate_resolved(left, right, branch, operator);
+        self.cache.growing.pop();
+        result
+    }
+
+    /// Evaluate a comparison whose growing types, if any, are registered as active.
+    fn evaluate_resolved(
         &mut self,
         left: Type<'db>,
         right: Type<'db>,

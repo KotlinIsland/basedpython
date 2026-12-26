@@ -1576,6 +1576,18 @@ impl<'db> ClassType<'db> {
             .any(|base| base.class_literal(db) == class_literal)
     }
 
+    /// basedpython: the fields of an anonymous named tuple, and none for any other class. the
+    /// class is not generic, and its fields can mention a type parameter of where it is written
+    pub(super) fn anonymous_fields(self, db: &'db dyn Db) -> &'db [NamedTupleField<'db>] {
+        match self {
+            Self::NonGeneric(ClassLiteral::DynamicNamedTuple(namedtuple)) => namedtuple
+                .anchor(db)
+                .anonymous_spec()
+                .map_or(&[], |spec| spec.fields(db)),
+            Self::NonGeneric(_) | Self::Generic(_) => &[],
+        }
+    }
+
     pub(super) fn apply_type_mapping_impl<'a>(
         self,
         db: &'db dyn Db,
@@ -1590,6 +1602,12 @@ impl<'db> ClassType<'db> {
             Self::NonGeneric(ClassLiteral::DynamicTypedDict(typeddict)) => {
                 Self::NonGeneric(ClassLiteral::DynamicTypedDict(
                     typeddict.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
+                ))
+            }
+            // as the fields of an anonymous named tuple can
+            Self::NonGeneric(ClassLiteral::DynamicNamedTuple(namedtuple)) => {
+                Self::NonGeneric(ClassLiteral::DynamicNamedTuple(
+                    namedtuple.apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
                 ))
             }
             Self::NonGeneric(_) => self,
@@ -1608,7 +1626,13 @@ impl<'db> ClassType<'db> {
         visitor: &FindLegacyTypeVarsVisitor<'db>,
     ) {
         match self {
-            Self::NonGeneric(_) => {}
+            Self::NonGeneric(_) => {
+                for field in self.anonymous_fields(db) {
+                    field
+                        .ty
+                        .find_legacy_typevars_impl(db, env, binding_context, typevars, visitor);
+                }
+            }
             Self::Generic(generic) => {
                 generic.find_legacy_typevars_impl(db, env, binding_context, typevars, visitor);
             }
@@ -2808,9 +2832,14 @@ impl<'db> VarianceInferable<'db> for ClassType<'db> {
     fn build_variance_term(self, context: &VarianceContext<'_, 'db>) -> VarianceTerm<'db> {
         match self {
             Self::NonGeneric(ClassLiteral::Static(class)) => class.build_variance_term(context),
+            Self::NonGeneric(ClassLiteral::DynamicNamedTuple(_)) => VarianceTerm::join(
+                context.db,
+                self.anonymous_fields(context.db)
+                    .iter()
+                    .map(|field| field.ty.build_variance_term(context)),
+            ),
             Self::NonGeneric(
                 ClassLiteral::Dynamic(_)
-                | ClassLiteral::DynamicNamedTuple(_)
                 | ClassLiteral::DynamicTypedDict(_)
                 | ClassLiteral::DynamicEnum(_),
             ) => VarianceTerm::BIVARIANT,

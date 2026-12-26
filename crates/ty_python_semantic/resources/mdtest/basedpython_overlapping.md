@@ -179,6 +179,18 @@ def f(d: dict[int, str]):
     d.get("a")
 ```
 
+that the key's class has an `__eq__` of its own doesn't change it: a `UUID` is no `str`
+
+```py
+from uuid import UUID
+
+def g(names: dict[str, int], id: UUID):
+    # error: [invalid-argument-type]
+    names[id]
+    # error: [unsupported-operator]
+    id in names
+```
+
 A subclass may still override with the bare key type (or its upper bound): an override check reads
 an `Overlapping[Key]` parameter of the base as `Key`
 

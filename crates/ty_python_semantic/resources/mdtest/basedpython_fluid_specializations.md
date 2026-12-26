@@ -1047,6 +1047,59 @@ def lazy() -> None:
     reveal_type(vs)  # revealed: list[int]
 ```
 
+## a value whose type names a type parameter in scope
+
+a collection that is empty where it is made can be filled with values of a type parameter of the
+function or class around it, however deep they go:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from collections.abc import Callable, Iterable
+
+def group[K, V](values: Iterable[V], key: Callable[[V], K]) -> dict[K, list[V]]:
+    groups = {}
+    for value in values:
+        k = key(value)
+        if k not in groups:
+            groups[k] = []
+        groups[k].append(value)
+    return groups  # ok
+
+class Tree:
+    def by_name(self) -> dict[str, dict[str, "Tree"]]:
+        out = {}
+        out["a"] = {}
+        out["a"]["b"] = self
+        return out  # ok
+```
+
+one such value does not say what an attribute holds for everything else that is put in it:
+
+```py
+class Started:
+    active = []
+
+    def start(self):
+        self.active.append(self)
+
+class Other:
+    def start(self):
+        Started.active.append(self)  # ok
+
+class Stack[T]:
+    def __init__(self):
+        self.items = []
+
+    def push(self, item: T):
+        self.items.append(item)
+
+Stack().items.append(1)  # ok
+```
+
 ## typevar-blind observers don't lock
 
 a context whose declared type places no requirements on the class typevars (e.g. `object`, `Sized`)

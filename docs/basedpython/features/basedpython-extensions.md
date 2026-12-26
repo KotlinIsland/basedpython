@@ -57,6 +57,7 @@ whichever of the two made it
 | `CallSite`                                        | [the identity of a call](call-sites.md)         | the class a call's site is an instance of                |
 | `Overlapping[T]`                                  | [a parameter that overlaps `T`](overlapping.md) | a marker that can be subscripted                         |
 | `UnsafeUnion[A, B]`                               | [a union usable as either](unsafe-union.md)     | a marker that can be subscripted                         |
+| `TypeInfo`                                        | [the argument of a type function](type-def.md)  | a class with instances only in the body of a `type def`  |
 | `Yield`                                           | [what a generator suppresses](exceptions.md)    | a class nothing is an instance of                        |
 | `Unknown`                                         | the type of a value the checker could not infer | a marker that can be subscripted                         |
 

@@ -3212,6 +3212,10 @@ bitflags::bitflags! {
         /// call is read as an ordinary call, which creates no fluid candidate
         const REREADING_FLUID_CREATION = 1 << 22;
 
+        /// basedpython: set where a form of the body of a `type def` holds values that name types,
+        /// so `(id: kinds[k])` has a field of the type that is in `kinds`
+        const READING_VALUES_AS_TYPES = 1 << 23;
+
         /// Whether the current method's explicit receiver annotation is incompatible with `Self`.
         const HAS_INCOMPATIBLE_SELF_RECEIVER = 1 << 14;
 

@@ -23,8 +23,8 @@ use std::cell::RefCell;
 use super::variance::{VarianceContext, VarianceInferable, VarianceTerm};
 use super::visitor::any_over_type;
 use super::{Type, UnionType, visitor};
-use crate::types::ProgramEnvironment;
 use crate::types::generics::AliasPolicy;
+use crate::types::{KnownClass, ProgramEnvironment};
 use crate::{Db, FxIndexSet};
 
 #[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
@@ -146,6 +146,9 @@ impl<'db> OverlappingType<'db> {
     /// still be a `Key`. this checks what a call means, not whether one type can stand in for
     /// another, so the type relation leaves it out
     ///
+    /// a `TypeInfo` equals the type it stands for, so where either side holds one, being disjoint
+    /// does not rule out that the two are equal
+    ///
     /// a `Never` key admits anything the body can take: it is not a real key domain but a
     /// materialization artifact, where every such argument must remain admissible
     pub(crate) fn admits_by_overlap(
@@ -155,7 +158,14 @@ impl<'db> OverlappingType<'db> {
         argument: Type<'db>,
     ) -> bool {
         let key = self.type_argument(db);
-        key.is_never() || !key.is_disjoint_from(db, env, argument)
+        key.is_never()
+            || !key.is_disjoint_from(db, env, argument)
+            || [key, argument].into_iter().any(|ty| {
+                any_over_type(db, env, ty, false, |ty| {
+                    ty.as_nominal_instance()
+                        .is_some_and(|instance| instance.has_known_class(db, KnownClass::TypeInfo))
+                })
+            })
     }
 }
 

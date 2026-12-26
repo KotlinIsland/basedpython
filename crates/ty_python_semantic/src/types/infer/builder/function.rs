@@ -363,14 +363,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             |expr| self.try_expression_type(expr),
         );
 
-        // basedpython: `None` is what a `def` returns when it says nothing, so an
-        // explicit `-> None` on a body that already hands back `None` is a word
-        // with nothing behind it
-        self.check_redundant_return_annotation(function);
+        // the `->` of a `type def` is the type its application has, not the type of the value its
+        // body returns
+        let is_type_def = ast::helpers::is_type_def(function);
+        if !is_type_def {
+            // basedpython: `None` is what a `def` returns when it says nothing, so an
+            // explicit `-> None` on a body that already hands back `None` is a word
+            // with nothing behind it
+            self.check_redundant_return_annotation(function);
 
-        // basedpython: a return type on a function that a loop with no way out keeps from ever
-        // returning describes calls that never finish
-        self.check_non_terminating_function(function);
+            // basedpython: a return type on a function that a loop with no way out keeps from
+            // ever returning describes calls that never finish
+            self.check_non_terminating_function(function);
+        }
 
         // basedpython: a `def` written with no body at all declares a signature. where the
         // position asks for an implementation, the missing body is the whole of the problem
@@ -383,6 +388,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // basedpython: a parameter list that repeats `_` in a shape the lowering has no python
         // spelling for is refused when the file is transpiled, and reported here
         self.check_repeated_underscores(function);
+
+        if is_type_def {
+            self.check_type_def_returns(function);
+            return;
+        }
 
         let enclosing_function_for_return_check =
             nearest_enclosing_function(db, self.index, self.scope());
@@ -1201,20 +1211,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 && matches!(n.ctx, ast::ExprContext::Invalid)
                 && n.id.as_str() == ast::helpers::TYPE_FN_MARKER
             {
-                // proof of concept: the body's parameters are types, not the
-                // `TypeInfo` values it actually receives, so checking it as
-                // ordinary code reports nonsense (`X <= int` on a typevar).
-                // until the parameters are typed, the body is unchecked
-                // a `type def` carries its own flag, so consumers can tell it apart
-                // from an ordinary function. it *additionally* borrows
-                // `NO_TYPE_CHECK` because its body genuinely cannot be checked yet:
-                // the parameters are the type arguments of an application rather
-                // than the `TypeInfo` values the body receives, and `->` declares the
-                // resulting type rather than a value-level return. both must be
-                // modelled before this can come off
                 function_decorators |= FunctionDecorators::TYPE_FN;
-                function_decorators |= FunctionDecorators::NO_TYPE_CHECK;
-                self.context.inference_flags |= InferenceFlags::IN_NO_TYPE_CHECK;
                 continue;
             }
 

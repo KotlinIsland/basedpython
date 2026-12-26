@@ -2180,6 +2180,25 @@ reveal_type(first([]))  # revealed: Never
 reveal_type(first([1]))  # revealed: int
 ```
 
+so does one for a parameter whose elements name the type parameter somewhere inside them, and so
+does a class that is called without arguments:
+
+```py
+def first_key[T](rows: list[tuple[T, int]]) -> T:
+    return rows[0][0]
+
+def first_of_any[T](columns: dict[str, list[T]], default: T) -> T:
+    return default
+
+def smallest[T](rows: set[tuple[T, int]]) -> T:
+    return next(iter(rows))[0]
+
+reveal_type(first_key([]))  # revealed: Never
+reveal_type(first_key([("a", 1)]))  # revealed: str
+reveal_type(first_of_any({}, 1))  # revealed: int
+reveal_type(smallest(set()))  # revealed: Never
+```
+
 ## disabled
 
 ```toml

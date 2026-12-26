@@ -133,7 +133,8 @@ contravariant, `*T` bivariant, and plain `T` invariant
 `protocol`, `typed_dict`
 
 `<deco>` joins on `,`: `abstractmethod`, `async`, `classmethod`,
-`deprecated`, `final`, `no_type_check`, `overload`, `override`, `staticmethod`, `type_check_only`
+`deprecated`, `final`, `no_type_check`, `overload`, `override`, `staticmethod`,
+`type_check_only`, `type_fn`
 
 `<quals>` joins on `,`: `classvar`, `final`, `initvar`, `notrequired`,
 `readonly`, `required`

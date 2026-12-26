@@ -394,3 +394,15 @@ class TypeInfo(Generic[T, V]):
     def __rand__(self, other: object) -> TypeInfo: ...
     def __invert__(self) -> TypeInfo: ...
     def __getitem__(self, arguments: object, /) -> TypeInfo: ...
+
+class TypeFunction[Returned]:
+    """a `type def`, as the body of another one sees it
+
+    `Returned` is the type it is declared to return
+    """
+
+    __iter__: ClassVar[None]
+
+    def __getitem__(self, arguments: object, /) -> TypeInfo[Returned]:
+        """what it returns for these type arguments, where a tuple is one argument for each of
+        its elements"""

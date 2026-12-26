@@ -41,7 +41,8 @@ use ty_python_core::definition::Definition;
 use ty_python_core::scope::{FileScopeId, ScopeId};
 use ty_python_core::symbol::ScopedSymbolId;
 use ty_python_core::{
-    ProgramFile, ReadingGuard, chosen_program, global_scope, place_table, semantic_index,
+    ProgramFile, ReadingGuard, SemanticIndex, chosen_program, global_scope, place_table,
+    semantic_index,
 };
 
 /// The lazily resolved program used by a semantic operation.
@@ -213,6 +214,7 @@ pub(crate) struct InferContext<'db, 'ast> {
     in_creation_reading: bool,
     check_file: OnceCell<bool>,
     no_type_check_ancestor: OnceCell<bool>,
+    in_type_def: OnceCell<bool>,
     /// basedpython: how the boolean operations enclosing the node this inference starts from
     /// are taken, `None` for a module or for no one node. another inference reads them
     /// ([`InferContext::range_reachability`])
@@ -254,6 +256,7 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
             in_creation_reading: program.creation(db).is_some(),
             check_file: OnceCell::new(),
             no_type_check_ancestor: OnceCell::new(),
+            in_type_def: OnceCell::new(),
             enclosing: None,
             inference_flags: InferenceFlags::empty(),
             _reading: ReadingGuard::enter(db, program),
@@ -609,6 +612,26 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
             .any(|function_ty| {
                 function_ty.has_known_decorator(self.db(), FunctionDecorators::NO_TYPE_CHECK)
             })
+    }
+
+    /// basedpython: whether what is being inferred is in the body of a `type def`, whose bounds and
+    /// return type are written outside it
+    pub(crate) fn is_in_type_def(&self) -> bool {
+        *self.in_type_def.get_or_init(|| {
+            self.file.source_type(self.db).is_basedpython()
+                && is_in_type_def(
+                    semantic_index(self.db, self.program_file),
+                    self.module,
+                    self.scope.file_scope_id(self.db),
+                )
+        })
+    }
+
+    /// basedpython: whether what is being inferred reports a failure by running, so that a rule
+    /// about what only some values would do has nothing to add: the body of a `type def` runs
+    /// where it is applied, with the values it is given there
+    pub(crate) fn fails_where_applied(&self) -> bool {
+        self.is_in_type_def()
     }
 
     /// Check whether a diagnostic emitted at `range` is in reachable code.
@@ -1144,4 +1167,16 @@ impl<'db, 'ctx> DiagnosticGuardBuilder<'db, 'ctx> {
 
         DiagnosticGuard::new(self.ctx.file, &self.ctx.diagnostics, diag)
     }
+}
+
+/// basedpython: whether what is written in `scope` is in the body of a `type def`
+pub(super) fn is_in_type_def(
+    index: &SemanticIndex<'_>,
+    module: &ParsedModuleRef,
+    scope: FileScopeId,
+) -> bool {
+    index
+        .ancestor_scopes(scope)
+        .filter_map(|(_, scope)| scope.node().as_function())
+        .any(|function| ast::helpers::is_type_def(function.node(module)))
 }

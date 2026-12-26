@@ -36,10 +36,9 @@ with two differences: it is called with `[]` from a type expression, and it is
 called by the type checker rather than by the program
 
 everything else follows the ordinary rules. the body is type-checked like any
-other function body. `X` is a `TypeInfo` inside it. a declared return type is
-checked normally, so a missing `return` is caught by the existing
-`invalid-return-type` diagnostic rather than by a bespoke check. type-parameter
-bounds become preconditions:
+other function body. `X` is a `TypeInfo` inside it. a returned value is checked by
+the type it names, and a missing `return` is caught by the existing
+`invalid-implicit-return` diagnostic. type-parameter bounds become preconditions:
 
 ```by
 type def Widen[X: int]:      # `Widen[str]` is an ordinary invalid-argument error,
@@ -788,6 +787,14 @@ type functions:
     with what it reads from its module. a class, a type alias, a `type def` or a
     module of the project is handed to it as the checker reads it, and for
     anything else the statements that bind it are run ahead of the body
+- **checking the body.** a type parameter is a `TypeInfo` in the body, and one
+    conversion, `type_fn/named.rs`, says which type a value names: the class `int`
+    names `int`. the operators between types, what is in the brackets of a subscript
+    and what the body returns all go through it. a returned value has to name a type,
+    and one that fits the declared return type where any type may stand for a type
+    parameter. checking a body runs no type function: one that another body applies
+    has its declared return type there, and a definition of another file that is written
+    with an application is not known there
 - **recursion.** a type function can apply another or itself. an application that
     comes up again inside itself is an error, and so are more than 100 inside one
     another. the limits count from the outermost application, so that the result
@@ -845,15 +852,6 @@ per-package allowlist and a real CLI flag are still to come.
 
 ### what is not done
 
-- **the body is not type-checked.** two things must be modelled first, and they
-    are the same knot: a type function's parameters are the type arguments of an
-    application rather than the `TypeInfo` values its body receives, and the arrow
-    in `type def F[X] -> int | str` declares the *resulting type* while the body
-    `return int` returns a **class object**. so the annotation cannot be checked as
-    an ordinary value-level return — the body would have to be checked against
-    something like `TypeForm[int | str] | TypeError`. until then the marker also
-    sets `NO_TYPE_CHECK`; the separate `TYPE_FN` flag is what keeps a type def
-    distinguishable from an ordinary `@no_type_check` function
 - **impurity is cached.** evaluation is a Salsa query, so a type function that
     reads the network or a file has its result frozen for the revision. the design's
     per-function cache policies (`cache="never"`/`"session"`) do not exist yet, and

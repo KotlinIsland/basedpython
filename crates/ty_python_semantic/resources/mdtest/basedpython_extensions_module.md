@@ -320,4 +320,7 @@ from ty_extensions import CallSite
 
 # error: [missing-module-member] "Module `ty_extensions` has no member `Yield`"
 from ty_extensions import Yield
+
+# error: [missing-module-member] "Module `ty_extensions` has no member `TypeInfo`"
+from ty_extensions import TypeInfo
 ```

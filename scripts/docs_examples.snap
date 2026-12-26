@@ -1079,8 +1079,8 @@ features/type-def.md example 1
 
 features/type-def.md example 2
  11 error[invalid-type-form]: def parse(line: str) -> Row["row.schema.json"]:
- 16 Revealed type: `Any`: reveal_type(row.name)   # str
- 17 Revealed type: `Any`: reveal_type(row.score)  # float
+ 16 Revealed type: `Unknown`: reveal_type(row.name)   # str
+ 17 Revealed type: `Unknown`: reveal_type(row.score)  # float
 
 features/type-def.md example 3
  15 Revealed type: `str`: reveal_type(a)  # str
@@ -1090,31 +1090,44 @@ features/type-def.md example 4
   6 Revealed type: `"userId"`: reveal_type(n)  # "userId"
 
 features/type-def.md example 5
+ 16 Revealed type: `"name"`: reveal_type(a)  # "name"
+ 17 Revealed type: `"name"`: reveal_type(b)  # "name"
+
+features/type-def.md example 6
+  2 error[unsupported-bool-conversion]: if X:             # error: a type is neither true nor false
+  3 error[missing-attribute]: return X.nope # error: a `TypeInfo` has no `nope`
+  4 error[unsupported-operator]: return X + 1      # error: `+` is not supported
+
+features/type-def.md example 7
+  3 error[invalid-explicit-return]: return {X}  # error: a set is not a type
+  5 error[invalid-explicit-return]: return str  # error: expected `int`, found `str`
+
+features/type-def.md example 8
  11 Revealed type: `1`: reveal_type(a)  # 1
  12 Revealed type: `(str, int | None)`: reveal_type(b)  # (str, int | None)
  13 Revealed type: `(int) -> None`: reveal_type(c)  # (int) -> None
 
-features/type-def.md example 6
+features/type-def.md example 9
   6 error[invalid-type-form]: def f(a: Hashed[list[int]]): ...  # error: a list is not hashable
 
-features/type-def.md example 7
+features/type-def.md example 10
   7 Revealed type: `int`: reveal_type(a)  # int
 
-features/type-def.md example 9
+features/type-def.md example 12
   8 Revealed type: `(bool, str)`: reveal_type(a)  # (bool, str)
   9 Revealed type: `bytes`: reveal_type(b)  # bytes
  11 error[invalid-type-form]: def g(a: Pair[bytes]): ...  # error: `bytes` is not assignable to the bound `int`
 
-features/type-def.md example 10
+features/type-def.md example 13
   5 Revealed type: `5`: reveal_type(a)  # 5
   7 error[invalid-type-form]: def g(a: Next[int]): ...  # error: `int` is not assignable to the bound `literal int`
 
-features/type-def.md example 13
+features/type-def.md example 16
  10 Revealed type: `int | str`: reveal_type(x)  # int | str
  13 Revealed type: `int`: reveal_type(generic(True))  # int
  14 Revealed type: `str`: reveal_type(generic(1.5))   # str
 
-features/type-def.md example 14
+features/type-def.md example 17
   4 warning[unused-return-value]: dedupe([[1], [1]])  # error: a list is not hashable
 
 features/type-is.md example 1

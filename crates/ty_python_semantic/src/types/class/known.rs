@@ -229,6 +229,9 @@ pub enum KnownClass {
     CallSite,
     /// basedpython: `basedpython_extensions.TypeInfo`, a type as the body of a `type def` sees it
     TypeInfo,
+    /// basedpython: `_basedpython_extensions.TypeFunction`, a `type def` as the body of another one
+    /// sees it
+    TypeFunction,
     /// basedpython: `basedpython_extensions.Yield`, the fate of an exception thrown in at a `yield`, in a
     /// `raises` clause
     Yield,
@@ -524,6 +527,7 @@ impl KnownClass {
             | Self::Character
             | Self::CallSite
             | Self::TypeInfo
+            | Self::TypeFunction
             | Self::Yield
             | Self::ByStaticProperty
             | Self::DjangoOneToOneField
@@ -553,7 +557,7 @@ impl KnownClass {
     /// Determine whether instances of this class are always truthy, always falsy,
     /// or have an ambiguous truthiness.
     ///
-    /// Returns `None` for `KnownClass::Tuple`, since the truthiness of a tuple
+    /// Returns `None` for a class whose instances have to be asked: the truthiness of a tuple
     /// depends on its spec.
     pub(crate) const fn bool(self) -> Option<Truthiness> {
         match self {
@@ -697,7 +701,7 @@ impl KnownClass {
             | Self::RuntimeError
             | Self::Character
             | Self::CallSite
-            | Self::TypeInfo
+            | Self::TypeFunction
             | Self::Yield
             | Self::ByStaticProperty
             | Self::DjangoOneToOneField
@@ -719,7 +723,8 @@ impl KnownClass {
             // (see https://docs.python.org/3/library/constants.html#NotImplemented)
             Self::NotImplementedType => Some(Truthiness::Ambiguous),
 
-            Self::Tuple => None,
+            // `__bool__` of a `TypeInfo` is `None`, so testing one is an error
+            Self::Tuple | Self::TypeInfo => None,
         }
     }
 
@@ -787,7 +792,11 @@ impl KnownClass {
             Self::Bytearray => Properties::empty(),
             Self::Bytes => Properties::empty(),
             Self::ChainMap => Properties::empty(),
-            Self::Character | Self::CallSite | Self::TypeInfo | Self::Yield => Properties::empty(),
+            Self::Character
+            | Self::CallSite
+            | Self::TypeInfo
+            | Self::TypeFunction
+            | Self::Yield => Properties::empty(),
             Self::Classmethod => Properties::empty(),
             Self::Complex => Properties::empty(),
             Self::ConstraintSet => Properties::empty(),
@@ -1052,6 +1061,7 @@ impl KnownClass {
             Self::Character => "Character",
             Self::CallSite => "CallSite",
             Self::TypeInfo => "TypeInfo",
+            Self::TypeFunction => "TypeFunction",
             Self::Yield => "Yield",
             Self::ConstraintSet => "ConstraintSet",
             Self::ConstraintSetSolution => "ConstraintSetSolution",
@@ -1535,9 +1545,11 @@ impl KnownClass {
             | Self::OrderedDict => KnownModule::Collections,
             Self::Field | Self::KwOnly => KnownModule::Dataclasses,
             Self::NamedTupleFallback | Self::TypedDictFallback => KnownModule::TypeCheckerInternals,
-            Self::Character | Self::CallSite | Self::TypeInfo | Self::Yield => {
-                KnownModule::BasedpythonExtensionsCore
-            }
+            Self::Character
+            | Self::CallSite
+            | Self::TypeInfo
+            | Self::TypeFunction
+            | Self::Yield => KnownModule::BasedpythonExtensionsCore,
             Self::NamedTupleLike
             | Self::ConstraintSet
             | Self::ConstraintSetSolution
@@ -1703,6 +1715,7 @@ impl KnownClass {
             "Character" => &[Self::Character],
             "CallSite" => &[Self::CallSite],
             "TypeInfo" => &[Self::TypeInfo],
+            "TypeFunction" => &[Self::TypeFunction],
             "Yield" => &[Self::Yield],
             "ConstraintSet" => &[Self::ConstraintSet],
             "ConstraintSetSolution" => &[Self::ConstraintSetSolution],
@@ -1879,6 +1892,7 @@ impl KnownClass {
             | Self::Character
             | Self::CallSite
             | Self::TypeInfo
+            | Self::TypeFunction
             | Self::Yield
             | Self::ByStaticProperty
             | Self::DjangoOneToOneField

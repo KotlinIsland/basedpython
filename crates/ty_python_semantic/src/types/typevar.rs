@@ -1239,6 +1239,7 @@ impl<'db> TypeVarInstance<'db> {
                     | DynamicType::UnspecializedTypeVar
                     | DynamicType::PendingTypeVar
                     | DynamicType::UnknownLambdaParameter
+                    | DynamicType::OpenElement
                     | DynamicType::InvalidConcatenateUnknown
                     | DynamicType::AmbiguousOverload
                     | DynamicType::Widened(_) => Parameters::unknown(),
@@ -2567,6 +2568,7 @@ impl<'db> BoundTypeVarInstance<'db> {
             | TypeMapping::ApplyRecursiveSubstitution(_)
             | TypeMapping::AttachRegexGroups(_)
             | TypeMapping::ForgetGeneratorItems
+            | TypeMapping::SolveUnspecialized(_)
             | TypeMapping::WidenRecursiveInference(_)
             | TypeMapping::WidenGrowingRanges(_) => Type::TypeVar(self),
             TypeMapping::Materialize(materialization_kind) => {

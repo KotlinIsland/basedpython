@@ -2621,6 +2621,9 @@ impl<'src> Parser<'src> {
             );
         }
 
+        // where a `(...)` list would be written, which is where a `->` can be added
+        let parameters_range = TextRange::empty(self.prev_token_end);
+
         // the type parameters *are* the parameters; a `(...)` list would be a
         // second, meaningless signature
         if self.at(TokenKind::Lpar) {
@@ -2657,7 +2660,7 @@ impl<'src> Parser<'src> {
             name,
             type_params: type_params.map(Box::new),
             parameters: Box::new(ast::Parameters {
-                range: TextRange::empty(start),
+                range: parameters_range,
                 node_index: AtomicNodeIndex::NONE,
                 posonlyargs: std::iter::empty().collect(),
                 args: std::iter::empty().collect(),

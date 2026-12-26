@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 
 use crate::place::TypeOrigin;
+use crate::types::anon_named_tuple::expected_anon_named_tuples;
 use crate::types::generics::Specialization;
-use crate::types::{DynamicType, KnownClass, Type, UnionType};
+use crate::types::{DynamicType, KnownClass, Type, TypeMapping, UnionType};
 use crate::{Db, ProgramEnvironment};
 
 /// Where a [`TypeContext`] came from, when it is a call argument's parameter type.
@@ -22,16 +23,42 @@ pub(crate) enum ArgumentContextOrigin {
     /// context then states what the parameter demands rather than what the argument holds, so a
     /// fluid specialization must not read a widening out of it either.
     Prescribed,
+    /// basedpython: as [`Self::Solved`], and the parameter is an anonymous named tuple with a type
+    /// variable in it, `(a: T)`. The type of a field was solved from what a literal has there.
+    SolvedFields,
 }
 
 impl ArgumentContextOrigin {
+    /// the origin of the type of a parameter that is written as `parameter`, once the call has
+    /// specialized it
+    pub(crate) fn of_specialized_parameter<'db>(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        parameter: Type<'db>,
+    ) -> Self {
+        if parameter.prescribes_type_arguments(db, env) {
+            Self::Prescribed
+        } else if expected_anon_named_tuples(db, env, parameter)
+            .iter()
+            .any(|(_, spec)| {
+                spec.fields(db)
+                    .iter()
+                    .any(|field| field.ty.has_typevar(db, env))
+            })
+        {
+            Self::SolvedFields
+        } else {
+            Self::Solved
+        }
+    }
+
     /// whether the context was solved from the argument it types
     const fn is_solved_from_argument(self) -> bool {
         !matches!(self, Self::External)
     }
 
     /// whether the parameter spells the class's type argument out
-    const fn prescribes_type_arguments(self) -> bool {
+    pub(crate) const fn prescribes_type_arguments(self) -> bool {
         matches!(self, Self::Prescribed)
     }
 }
@@ -262,6 +289,34 @@ impl<'db> TypeContext<'db> {
         self.pending
     }
 
+    /// basedpython: this context, for a value that is made of nothing, such as `[]` or `set()`.
+    /// nothing but the context says what it holds, so a part of the context that an enclosing
+    /// generic call has yet to solve is `Never`: `[]` given to a `list[(T, int)]` is a
+    /// `list[(Never, int)]`
+    pub(super) fn for_empty_value(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Self {
+        let solution = if self.is_pending() {
+            Type::Dynamic(DynamicType::PendingTypeVar)
+        } else {
+            Type::Never
+        };
+        let solve = |member: Type<'db>| {
+            // a call takes any value for a whole type variable
+            if member == Type::Dynamic(DynamicType::UnspecializedTypeVar) {
+                return member;
+            }
+            member.apply_type_mapping(
+                db,
+                env,
+                &TypeMapping::SolveUnspecialized(solution),
+                TypeContext::default(),
+            )
+        };
+        self.map(|expected| match expected {
+            Type::Union(union) => union.map(db, env, |member| solve(*member)),
+            _ => solve(expected),
+        })
+    }
+
     pub(super) fn is_inferred(self) -> bool {
         matches!(self.kind, TypeContextKind::Inferred)
     }
@@ -301,6 +356,12 @@ impl<'db> TypeContext<'db> {
     /// Whether this context was solved from the argument expression it types.
     pub(super) const fn inferred_from_argument(self) -> bool {
         self.argument_origin.is_solved_from_argument()
+    }
+
+    /// basedpython: whether this context is the type of a parameter `(a: T)`, whose fields were
+    /// solved from the literal it types
+    pub(super) const fn has_solved_fields(self) -> bool {
+        matches!(self.argument_origin, ArgumentContextOrigin::SolvedFields)
     }
 
     /// Whether the parameter this context came from spells the class's type argument out.

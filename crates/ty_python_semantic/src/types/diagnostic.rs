@@ -8436,6 +8436,22 @@ pub(super) fn report_invalid_explicit_return<'db, 'env: 'db>(
     Some(diag)
 }
 
+/// basedpython: report a `type def` whose body returns `value`, which names no type.
+pub(super) fn report_type_def_returns_no_type(
+    context: &InferContext,
+    range: impl Ranged,
+    value: Type,
+) {
+    let Some(builder) = context.report_lint(&INVALID_EXPLICIT_RETURN, range) else {
+        return;
+    };
+    let mut diagnostic = builder.into_diagnostic("A `type def` returns a type");
+    diagnostic.set_primary_annotation_message(format_args!(
+        "`{}` is not a type",
+        value.display(context.db(), context.program_environment()),
+    ));
+}
+
 pub(super) fn report_unsound_return(
     context: &InferContext,
     object_range: impl Ranged,

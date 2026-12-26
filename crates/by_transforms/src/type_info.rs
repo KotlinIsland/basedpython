@@ -1324,6 +1324,9 @@ impl TypeInfo for LoweringModel<'_> {
     }
 
     fn call_type_expression_arguments<'ast>(&self, call: &'ast ExprCall) -> Vec<&'ast Expr> {
+        if self.subscripts_are_values() {
+            return Vec::new();
+        }
         call.func
             .inferred_type(self)
             .and_then(|callee| CallTypeForm::of(self.db(), callee))
@@ -1746,7 +1749,7 @@ impl TypeInfo for LoweringModel<'_> {
     }
 
     fn is_read_deferred(&self, expr: &Expr) -> bool {
-        SemanticModel::is_read_deferred(self, expr)
+        !self.subscripts_are_values() && SemanticModel::is_read_deferred(self, expr)
     }
 
     fn is_read_as_type_form(&self, expr: &Expr) -> bool {

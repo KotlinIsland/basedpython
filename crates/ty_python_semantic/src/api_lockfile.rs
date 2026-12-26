@@ -30,7 +30,7 @@
 //!   `final`, `named_tuple`, `protocol`, `typed_dict`
 //! `<deco>` are function decorators joined by `,`: `abstractmethod`, `async`,
 //!   `classmethod`, `deprecated`, `final`, `no_type_check`, `overload`,
-//!   `override`, `property`, `staticmethod`, `type_check_only`
+//!   `override`, `property`, `staticmethod`, `type_check_only`, `type_fn`
 //! `<quals>` are variable qualifiers joined by `,`: `classvar`, `final`,
 //!   `initvar`, `notrequired`, `readonly`, `required`
 //!
@@ -747,6 +747,9 @@ fn render_function_decorators<'db>(db: &'db dyn Db, function: FunctionType<'db>)
     }
     if function.has_known_decorator(db, FunctionDecorators::TYPE_CHECK_ONLY) {
         tokens.push("type_check_only");
+    }
+    if function.has_known_decorator(db, FunctionDecorators::TYPE_FN) {
+        tokens.push("type_fn");
     }
     if tokens.is_empty() {
         String::new()
@@ -1597,6 +1600,25 @@ class Outer:
         assert_eq!(format_version("#api-lock:v=1\r\n#python:3.10\n"), Some("1"));
         assert_eq!(format_version("#python:3.10\n#api-lock:v=1\n"), None);
         assert_eq!(format_version(""), None);
+    }
+
+    /// the return type of a `type def` is the type an application of it has, and not the class that
+    /// its body returns
+    #[test]
+    fn a_type_def_is_described_by_the_type_it_gives() -> anyhow::Result<()> {
+        let records = records_in_every_walk_order(&[(
+            "a.by",
+            "class A:\n    type def Listed[X]:\n        return list[X]\n\n    type def Declared[X] -> int:\n        return bool\n",
+        )])?;
+        insta::assert_snapshot!(records, @"
+        #api-lock:v=1
+        #python:default
+        #modules:1
+        a.A.Declared:d{type_fn}<*X>()->builtins.int
+        a.A.Listed:d{type_fn}<X>()->builtins.list[X]
+        a.A:c[]
+        ");
+        Ok(())
     }
 
     #[test]

@@ -570,6 +570,10 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let env = self.program_environment();
         let db = self.db();
 
+        if self.context.is_in_type_def() {
+            return self.infer_type_def_named_tuple_fields(fields_arg);
+        }
+
         // Get the elements from the list or tuple literal.
         let (elements, field_arg_kind) = match fields_arg {
             ast::Expr::List(list) => (&list.elts, SequenceKind::List),

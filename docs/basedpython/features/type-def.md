@@ -56,7 +56,14 @@ the parameters are the type arguments. these operators can be used on types:
 | `X \| None`, `X & Y`, `~X` | the union, the intersection, everything except `X` |
 | `list[X]`                  | a generic class with the argument `X`              |
 
-and these attributes:
+the operators work on any types, so `int & str` and `~int` are types, and `int <= object` is `True`:
+
+- between two values that are not types, the operator is the usual one: `1 | 2` is `3`, and `None <= 3` is an
+    error
+- `(A, B) <= (C, D)` compares two tuples item by item. use `tuple[A, B] <= tuple[C, D]` to compare the types
+- a type is neither true nor false, so `if X:` and `X or int` are errors
+
+and a type parameter has these attributes:
 
 | written                 | is                                                    |
 | ----------------------- | ----------------------------------------------------- |
@@ -93,7 +100,8 @@ def f(a: Label[Person], b: Label[int]):
 ```
 
 `X in {int, str}` with a set or the keys of a dict only works for a class, a union of classes or a literal
-type. `X in (A, B)` with a tuple works for any type
+type. it is an error for any other type, and for a type alias that refers to itself, such as
+`type Json = int | list[Json]`. `X in (A, B)` with a tuple works for any type
 
 a literal type has its value in `X.literal`:
 
@@ -105,6 +113,67 @@ type def Camel[Name]:
 def f(n: Camel["user_id"]):
     reveal_type(n)  # "userId"
 ```
+
+### `TypeInfo`
+
+a type parameter is a `TypeInfo` in the body. a function that the body calls can use it as an annotation:
+
+```by
+from basedpython_extensions import TypeInfo
+
+class Base:
+    name: str = ""
+
+def names(t: TypeInfo) -> list[str]:
+    return [name for name in t.members if not name.startswith("_")]
+
+type def First[X]:
+    return names(X)[0]
+
+type def FirstOfBase[X]:
+    return names(TypeInfo.of(Base))[0]
+
+def f(a: First[Base], b: FirstOfBase[int]):
+    reveal_type(a)  # "name"
+    reveal_type(b)  # "name"
+```
+
+a class that is written in the body, such as `int` or `Base`, is an ordinary class there and does not have the
+attributes of a `TypeInfo`. `TypeInfo.of(Base)` gives its `TypeInfo`
+
+`TypeInfo` is imported from [`basedpython_extensions`](basedpython-extensions.md), which has to be installed
+
+### errors in the body
+
+the body is type checked like any other function, so a mistake is an error where it is written, even if the
+type function is never applied:
+
+```by
+type def Wrong[X]:
+    if X:             # error: a type is neither true nor false
+        return X.nope # error: a `TypeInfo` has no `nope`
+    return X + 1      # error: `+` is not supported
+```
+
+the returned value has to be a type, and has to match the declared return type:
+
+```by
+type def Count[X] -> int:
+    if X <= list:
+        return {X}  # error: a set is not a type
+    if X <= str:
+        return str  # error: expected `int`, found `str`
+    return X        # ok: `X` may be an `int`
+```
+
+some mistakes are only reported where the type function is applied:
+
+- using a class of the module in a way that [the body cannot](#using-names-from-the-module), such as `User()`
+- a value that is not a type inside brackets or a field, as in `list[{1}]` and `(id: [int])`
+- a mistake that only some arguments cause, such as `head, *rest = Xs` when there are no arguments
+- a mistake that only some of the types in a dict cause, such as `kinds[name][X]` for
+    `kinds = {"int": int, "list": list}`
+- a mistake with a class, function or value of another module whose definition applies a type function
 
 ### the returned type
 
@@ -162,8 +231,9 @@ def f(a: Innermost[list[list[int]]]):
 the module itself is not run, only the assignments to the names that the body uses:
 
 - a statement that changes a value without assigning it, such as `KINDS.update(...)`, has no effect
-- a class of the module cannot be instantiated, and only its nested classes, enum members and type functions
-    can be read
+- a class of the module cannot be instantiated or inherited from, and only its nested classes, enum members and
+    type functions can be read
+- an enum member has a `name` and a `value`, but the operators of its enum cannot be used
 - a class or a type function from another module of the project can be used, but not a value
 - every application starts fresh. a global that one application changes is not changed for the next
 
@@ -197,7 +267,7 @@ def f(a: Pair[bool], b: Last[int, str, bytes]):
 def g(a: Pair[bytes]): ...  # error: `bytes` is not assignable to the bound `int`
 ```
 
-the bound `literal int` only accepts a literal type:
+the bound `literal int` only accepts one literal value, so `int` and `1 | 2` are errors:
 
 ```by
 type def Next[X: literal int]:
@@ -279,7 +349,8 @@ for a type parameter of a class or a type alias this is not reported, and the de
 - the body runs in the python of the project's environment, or otherwise in the `python3` on `PATH`
 - an application that takes longer than 10 seconds is stopped, and is an error
 - a type function from a dependency is not run
-- the body is not type checked
+- checking the body does not run it, and does not run another type function that the body applies to get a
+    value, as in `return Other[X]`
 - when the environment variable `BY_NO_TYPE_FUNCTIONS` is set, no type function is run, and each application is
     an error
 

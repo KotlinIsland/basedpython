@@ -1513,16 +1513,16 @@ impl<'db> HasIdentity<'db>
     }
 
     fn may_share_identity(&self, db: &'db dyn Db, other: &Self) -> bool {
-        self.0.may_share_type_identity(db, other.0)
-            && self.1.may_share_type_identity(db, other.1)
+        self.0.may_share_relation_identity(db, other.0)
+            && self.1.may_share_relation_identity(db, other.1)
             && self.2 == other.2
             && self.3.is_lazy() == other.3.is_lazy()
     }
 
     fn to_identity(&self, db: &'db dyn Db) -> Self::Id {
         (
-            self.0.to_type_identity(db),
-            self.1.to_type_identity(db),
+            self.0.to_relation_identity(db),
+            self.1.to_relation_identity(db),
             self.2,
             self.3.is_lazy(),
         )
@@ -2590,6 +2590,9 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         {
             return nominally_satisfied;
         }
+        if let Some(related) = self.when_growing_unions_relate_by_arguments(db, source, target) {
+            return related;
+        }
 
         // TODO: Recursively-specialized structural types can encode context-free languages,
         // whose inclusion and equivalence are undecidable. No complete fallback exists, but
@@ -2599,6 +2602,47 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         // The correct choice here is a logical value that is "neither true nor false", and expressing this requires the introduction of 3-valued logic.
         // Discussion: https://github.com/astral-sh/ty/issues/4050
         self.never()
+    }
+
+    /// Relates two unions that a comparison came back to with other type arguments, `N[list[T]] |
+    /// None` for `type N[T] = tuple[T, N[list[T]] | None]`: each member of `source` is one of
+    /// `target`, or the same alias with arguments that are related. That is enough for the unions
+    /// to be related, but not needed. `None` for any other pair.
+    fn when_growing_unions_relate_by_arguments(
+        &self,
+        db: &'db dyn Db,
+        source: Type<'db>,
+        target: Type<'db>,
+    ) -> Option<ConstraintSet<'db, 'c>> {
+        source.growing_alias_members(db).next()?;
+        target.growing_alias_members(db).next()?;
+        let (Type::Union(source), Type::Union(target)) = (source, target) else {
+            return None;
+        };
+        Some(
+            source
+                .elements(db)
+                .iter()
+                .when_all(db, self.constraints, |member| {
+                    target
+                        .elements(db)
+                        .iter()
+                        .when_any(db, self.constraints, |other| {
+                            if member == other {
+                                return self.always();
+                            }
+                            if let (Type::TypeAlias(member), Type::TypeAlias(other)) =
+                                (member, other)
+                                && member.definition(db) == other.definition(db)
+                                && let Some(member) = member.specialization(db)
+                                && let Some(other) = other.specialization(db)
+                            {
+                                return self.check_specialization_pair(db, member, other);
+                            }
+                            self.never()
+                        })
+                }),
+        )
     }
 
     /// The answer for a pair of signatures whose comparison reproduces itself at an ever

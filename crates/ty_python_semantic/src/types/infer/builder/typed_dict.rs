@@ -345,7 +345,15 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
 
         let name = name.unwrap_or("<unknown>");
 
-        self.validate_fields_arg(fields_arg);
+        // the body of a `type def` works out the fields, which are values there. what it makes is
+        // not a type of the program, so nothing asks what the fields are
+        let definition = if self.context.is_in_type_def() {
+            self.infer_expression(fields_arg, TypeContext::default());
+            None
+        } else {
+            self.validate_fields_arg(fields_arg);
+            definition
+        };
 
         if let Some(definition) = definition {
             self.deferred.insert(definition);
@@ -784,6 +792,9 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let ast::Expr::Dict(dict_expr) = fields_arg else {
             return schema;
         };
+        if self.context.is_in_type_def() {
+            return schema;
+        }
 
         for (i, item) in dict_expr.iter().enumerate() {
             let Some(key) = &item.key else {

@@ -147,6 +147,20 @@ impl<'db> UnionTypeInstance<'db> {
         }
     }
 
+    /// The type each operand denotes, without the union of them, which compares one with another.
+    pub(super) fn operand_types(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+    ) -> Vec<Type<'db>> {
+        match self.kind(db) {
+            RuntimeUnion::Evaluated { ty, .. } => vec![*ty],
+            RuntimeUnion::Pep604(operands) => Self::leaves(db, operands)
+                .filter_map(|operand| operand.denoted(db, env).ok())
+                .collect(),
+        }
+    }
+
     /// Flattens a `|` union for value comparisons, retaining the first occurrence of each exact
     /// operand. Operands with different type variable bindings remain distinct. Evaluated unions
     /// keep their stored representation.

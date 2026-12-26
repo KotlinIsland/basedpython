@@ -217,6 +217,7 @@ impl InstanceDictionary {
             | KnownClass::Character
             | KnownClass::CallSite
             | KnownClass::TypeInfo
+            | KnownClass::TypeFunction
             | KnownClass::Yield => None,
         }
     }

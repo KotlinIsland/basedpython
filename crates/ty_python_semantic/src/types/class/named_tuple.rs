@@ -7,10 +7,11 @@ use crate::{
     Db,
     place::{Place, PlaceAndQualifiers},
     types::{
-        BindingContext, BoundTypeVarInstance, ClassBase, ClassLiteral, ClassType, GenericContext,
-        KnownClass, KnownInstanceType, MemberLookupPolicy, Parameter, Parameters,
-        PropertyInstanceType, SelfTypeVarOrigin, Signature, SubclassOfType, Type, TypeContext,
-        TypeMapping,
+        ApplyTypeMappingVisitor, BindingContext, BoundTypeVarInstance, ClassBase, ClassLiteral,
+        ClassType, GenericContext, KnownClass, KnownInstanceType, MemberLookupPolicy, Parameter,
+        Parameters, PropertyInstanceType, SelfTypeVarOrigin, Signature, SubclassOfType, Type,
+        TypeContext, TypeMapping,
+        anon_named_tuple::anon_named_tuple_of_fields,
         class::{
             DynamicClassHeaderAnchor, DynamicClassScopeOffset, StaticClassLiteral,
             dynamic_class_header_range,
@@ -187,6 +188,41 @@ impl<'db> DynamicNamedTupleLiteral<'db> {
             self.anchor(db)
                 .recursive_type_normalized_impl(db, env, div, nested)?,
         ))
+    }
+
+    /// basedpython: the class with `type_mapping` applied to its fields, where an anonymous form
+    /// makes it. that class is its fields, so `(a: T)` with `int` for `T` is `(a: int)`
+    pub(super) fn apply_type_mapping_impl<'a>(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        type_mapping: &TypeMapping<'a, 'db>,
+        tcx: TypeContext<'db>,
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> Self {
+        let DynamicNamedTupleAnchor::Anonymous { scope, spec } = self.anchor(db) else {
+            return self;
+        };
+        // the literals of `(kind="a", size=1)` are the types of the fields of its class, which
+        // widening an element of a list leaves as it does the fields of any other class
+        if matches!(type_mapping, TypeMapping::Promote(..)) {
+            return self;
+        }
+        let fields = spec.fields(db);
+        let mapped: Box<[_]> = fields
+            .iter()
+            .map(|field| NamedTupleField {
+                ty: field
+                    .ty
+                    .apply_type_mapping_impl(db, env, type_mapping, tcx, visitor),
+                ..field.clone()
+            })
+            .collect();
+        if *mapped == *fields {
+            self
+        } else {
+            anon_named_tuple_of_fields(db, env, scope.program_file(db), mapped)
+        }
     }
 }
 
@@ -457,7 +493,7 @@ impl<'db> DynamicNamedTupleLiteral<'db> {
         }
     }
 
-    fn spec(self, db: &'db dyn Db) -> NamedTupleSpec<'db> {
+    pub(crate) fn spec(self, db: &'db dyn Db) -> NamedTupleSpec<'db> {
         #[salsa::tracked(
             returns(copy),
             cycle_initial=|db, _, _, _| NamedTupleSpec::unknown(db),

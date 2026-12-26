@@ -73,6 +73,7 @@ impl<'db> ClassBase<'db> {
                 DynamicType::Unknown
                 | DynamicType::UnknownGeneric(_)
                 | DynamicType::UnknownLambdaParameter
+                | DynamicType::OpenElement
                 | DynamicType::InvalidConcatenateUnknown
                 | DynamicType::AmbiguousOverload
                 | DynamicType::Widened(_),
