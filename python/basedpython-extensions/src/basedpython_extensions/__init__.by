@@ -10,13 +10,16 @@ basedpython reads each name here as the type it is, and python runs each one as 
 here. the decorators return what they decorate, and `abstract` also marks a method as
 abstract, as `abc.abstractmethod` does. `LiteralRange[start, stop]` is a class that holds the ints of the range,
 `Character` is a `str` subclass, `CallSite` is the class a call's site is an instance of,
+`TypeInfo` is the class of the arguments of a `type def`, which has instances only in its body,
 and the others are markers that can be subscripted
 """
 
 import sys
 import typing
 from abc import abstractmethod
+from collections.abc import Mapping
 from types import CodeType, ModuleType
+from typing import ClassVar
 
 
 # ----------------
@@ -255,9 +258,10 @@ private def interned[C: type](cls: C, registry_name: str) -> C:
     """the class `cls` defines: `cls`, unless a transpiled program made the class first
 
     a transpiled program makes the `Character`s its string accessors return, and the
-    `CallSite`s its calls pass, without importing this module, and an `isinstance` tests
-    a class's identity, so each class lives in a registry in `sys.modules`, and whichever
-    defines it first is the one every other uses
+    `CallSite`s its calls pass, without importing this module, as the checker makes the
+    `TypeInfo`s the body of a `type def` is given. an `isinstance` tests a class's
+    identity, so each class lives in a registry in `sys.modules`, and whichever defines it
+    first is the one every other uses
     """
     registry = sys.modules.setdefault(registry_name, ModuleType(registry_name))
     return vars(registry).setdefault(cls.__name__, cls)
@@ -491,6 +495,154 @@ final class CallSite:
         name = "" if self.name is None else f" {self.name}"
         parent = "" if self.parent is None else f" in {self.parent!r}"
         return f"<CallSite {place}{name}{parent}>"
+
+
+private def only_in_a_body() -> Never:
+    raise TypeError("only the body of a `type def` has a `TypeInfo`")
+
+
+@lambda cls: interned(cls, "_by_type_info_registry")
+class TypeInfo[out T = Any, out V = Any]:
+    """a type, as the body of a `type def` sees it
+
+    each type parameter of a `type def` is one in its body, and the checker answers what the
+    body asks it. a function the body calls takes one as any other value:
+
+        from basedpython_extensions import TypeInfo
+
+        def element(t: TypeInfo) -> TypeInfo:
+            return t.args[0] if t <= list else t
+
+        type def Element[X]:
+            return element(X)
+
+    `<=` is subtyping and `==` is equivalence, while `|`, `&` and `~` make a union, an
+    intersection and the type of everything else. a type is neither true nor false
+
+    `T` is the type it stands for, and `V` is the type of its `literal`. the checker makes
+    each of these to run a body, so a program that runs has none
+    """
+
+    __bool__: ClassVar[None] = None
+    __iter__: ClassVar[None] = None
+
+    def __init__(self):
+        only_in_a_body()
+
+    @staticmethod
+    def of(value: object) -> TypeInfo:
+        """the type `value` names: `int` for the class `int`, and the literal type `1` for `1`"""
+        only_in_a_body()
+
+    @property
+    def kind(self) -> (
+        "callable"
+        | "class"
+        | "class_of"
+        | "dynamic"
+        | "intersection"
+        | "literal"
+        | "never"
+        | "other"
+        | "protocol"
+        | "typed_dict"
+        | "union"
+    ):
+        """what sort of type it is"""
+        only_in_a_body()
+
+    @property
+    def name(self) -> str | Any:
+        """the name of its class, `"list"` for `list[int]`, or `None` where it has none"""
+        only_in_a_body()
+
+    @property
+    def module(self) -> str | Any:
+        """the module its class is defined in, or `None` where it has none"""
+        only_in_a_body()
+
+    @property
+    def qualname(self) -> str | Any:
+        """the name of its class with those of the classes around it, `"Outer.Inner"`, or
+        `None` where it has none"""
+        only_in_a_body()
+
+    @property
+    def literal(self) -> V:
+        """its value when it is a literal type, else `None`"""
+        only_in_a_body()
+
+    @property
+    def args(self) -> tuple[Any, ...]:
+        """its type arguments, as `typing.get_args` gives them"""
+        only_in_a_body()
+
+    @property
+    def mro(self) -> tuple[TypeInfo, ...]:
+        """the classes it inherits from, itself first"""
+        only_in_a_body()
+
+    @property
+    def union_members(self) -> tuple[TypeInfo, ...] | Any:
+        """its members when it is a union, else `None`"""
+        only_in_a_body()
+
+    @property
+    def members(self) -> Mapping[str, TypeInfo]:
+        """the types of the attributes an instance of it has, by name"""
+        only_in_a_body()
+
+    def is_subtype_of(self, other: object) -> bool:
+        """whether every value of this type is one of `other`, which is what `<=` asks"""
+        only_in_a_body()
+
+    def is_assignable_to(self, other: object) -> bool:
+        """whether this type is accepted where an `other` is expected"""
+        only_in_a_body()
+
+    def is_equivalent_to(self, other: object) -> bool:
+        """whether the two are the same type, which is what `==` asks"""
+        only_in_a_body()
+
+    def is_disjoint_from(self, other: object) -> bool:
+        """whether no value is of both types"""
+        only_in_a_body()
+
+    def __le__(self, other: object) -> bool:
+        only_in_a_body()
+
+    def __lt__(self, other: object) -> bool:
+        only_in_a_body()
+
+    def __ge__(self, other: object) -> bool:
+        only_in_a_body()
+
+    def __gt__(self, other: object) -> bool:
+        only_in_a_body()
+
+    override def __eq__(self, other: object) -> bool:  # ty: ignore[override-raise]
+        only_in_a_body()
+
+    override def __hash__(self) -> int:
+        only_in_a_body()
+
+    def __or__(self, other: object) -> TypeInfo:
+        only_in_a_body()
+
+    def __ror__(self, other: object) -> TypeInfo:
+        only_in_a_body()
+
+    def __and__(self, other: object) -> TypeInfo:
+        only_in_a_body()
+
+    def __rand__(self, other: object) -> TypeInfo:
+        only_in_a_body()
+
+    def __invert__(self) -> TypeInfo:
+        only_in_a_body()
+
+    def __getitem__(self, arguments: object, /) -> TypeInfo:
+        only_in_a_body()
 
 
 class Yield[in Suppresses: BaseException = Never, out MaySuppress: BaseException = Suppresses]:

@@ -96,6 +96,8 @@ pub(crate) struct LazyImport<'src> {
     /// whether an import of an extension module is replaced by runtime bindings, see
     /// [`crate::Config::bind_extension_modules`]
     bind_extension_modules: bool,
+    /// see [`crate::Config::is_type_def_body`]
+    is_type_def_body: bool,
     pub(crate) edits: Vec<Fix>,
     /// True when at least one statement was rewritten to call
     /// `_lazy_module`; the preamble must define the module helper
@@ -129,6 +131,7 @@ impl<'src> LazyImport<'src> {
         deferral: Deferral,
         defer_unmarked: bool,
         bind_extension_modules: bool,
+        is_type_def_body: bool,
         eager: &[String],
         eager_names: &[String],
         deferrable: HashSet<TextRange>,
@@ -145,6 +148,7 @@ impl<'src> LazyImport<'src> {
             deferral,
             defer_unmarked,
             bind_extension_modules,
+            is_type_def_body,
             edits: Vec::new(),
             needs_module_helper: false,
             deferrable,
@@ -293,6 +297,10 @@ impl<'src> LazyImport<'src> {
         let lines: Vec<String> = bindings
             .into_iter()
             .map(|(bind, value)| {
+                // whatever runs the body of a `type def` defines the class of its arguments
+                if self.is_type_def_body && value == Some(RuntimeValue::TypeInfo) {
+                    return format!("{bind} = __by_type_info__");
+                }
                 // a name the module does not declare is one the checker reports, and is bound
                 // to the marker meanwhile
                 let value = value.unwrap_or(RuntimeValue::Helper(crate::runtime::TY_EXT_MARKER));
@@ -1876,6 +1884,33 @@ mod tests {
         assert!(
             out.ends_with("other = _lazy_module(\"other\")\nimport json\n"),
             "expected the `lazy` import deferred and the other left as written, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn a_type_def_body_is_given_the_class_of_type_info() {
+        let source = indoc! {"
+            from _basedpython_extensions import TypeInfo, UnsafeUnion
+            def body():
+                from _basedpython_extensions import TypeInfo as Info
+                return Info
+        "};
+        let config = |is_type_def_body| Config {
+            bind_extension_modules: true,
+            is_type_def_body,
+            ..Config::test_default()
+        };
+        let body = transpile(source, &config(true)).unwrap();
+        assert!(
+            body.contains("TypeInfo = __by_type_info__; UnsafeUnion = _TyExtMarker")
+                && body.contains("    Info = __by_type_info__\n"),
+            "{body}"
+        );
+        let module = transpile(source, &config(false)).unwrap();
+        assert!(
+            module.contains("TypeInfo = _TyExtMarker; UnsafeUnion = _TyExtMarker")
+                && !module.contains("__by_type_info__"),
+            "{module}"
         );
     }
 

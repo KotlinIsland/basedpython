@@ -1354,6 +1354,7 @@ fn run_lazy_import_phase(
         deferral,
         config.lazy_imports,
         config.bind_extension_modules,
+        config.is_type_def_body,
         &eager,
         &eager_names,
         deferrable.keys().copied().collect(),

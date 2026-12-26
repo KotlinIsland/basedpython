@@ -626,8 +626,8 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             };
         }
 
-        // basedpython: the `basedpython-extensions` distribution defines `Character`, `CallSite`
-        // and `Yield`, and the checker uses each class on its own too, where nothing is
+        // basedpython: the `basedpython-extensions` distribution defines `Character`, `CallSite`,
+        // `TypeInfo` and `Yield`, and the checker uses each class on its own too, where nothing is
         // installed: a `Character` is the element of a `str`. the name the distribution binds is
         // the class the bundled core declares, so the two are one type and `s.first` is a
         // `basedpython_extensions.Character`. the class the statement defines stays the class its
@@ -635,6 +635,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
         let core_class = match name.id.as_str() {
             "Character" => Some(KnownClass::Character),
             "CallSite" => Some(KnownClass::CallSite),
+            "TypeInfo" => Some(KnownClass::TypeInfo),
             "Yield" => Some(KnownClass::Yield),
             _ => None,
         };

@@ -1725,7 +1725,7 @@ pub(crate) fn run_against_source<'a>(
             .load(sem_db);
     let semantic_model =
         ty_python_semantic::LoweringModel::new(sem_db, sem_db.program_file(sem_file))
-            .with_subscripts_as_values(config.subscripts_are_values);
+            .with_subscripts_as_values(config.is_type_def_body);
 
     // identity line table for the no-change early returns: stripping variance
     // is within-line, so every line still maps to itself

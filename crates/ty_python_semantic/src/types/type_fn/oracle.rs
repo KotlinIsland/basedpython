@@ -8,12 +8,13 @@ use ruff_python_ast::name::Name;
 use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
 use ty_module_resolver::{KnownModule, ModuleName, file_to_module, resolve_module_confident};
-use ty_python_core::ProgramFile;
 use ty_python_core::scope::ScopeId;
+use ty_python_core::{ProgramFile, Truthiness};
 
 use crate::Db;
 use crate::place::{ModuleGlobals, builtins_symbol, imported_symbol, known_module_symbol};
 use crate::types::anon_named_tuple::anon_named_tuple_of_fields;
+use crate::types::call::CallArguments;
 use crate::types::callable::CallableType;
 use crate::types::class::NamedTupleField;
 use crate::types::function::FunctionType;
@@ -27,7 +28,7 @@ use crate::types::type_fn::program::{Named, TypeFnProgram, type_fn_program};
 use crate::types::type_fn::{TypeFnOutcome, bind_type_arguments, execution_is_permitted};
 use crate::types::{
     ClassBase, ClassLiteral, IntersectionType, KnownClass, KnownInstanceType, ProgramEnvironment,
-    SubclassOfType, Type, UnionType,
+    SubclassOfType, Type, TypeContext, UnionType,
 };
 
 /// How many applications may be made inside one another.
@@ -56,6 +57,10 @@ pub(super) struct Conversation<'db, 'a> {
     worker: &'a mut Worker,
     /// Everything python holds a reference to, by the number it knows it as.
     known: Vec<Named<'db>>,
+    /// The types an operator of a body made, read with [`BareClass::EverySpecialization`], by the
+    /// same numbers. `Box | None` takes every `Box` in `X <= (Box | None)`, as `Box` does in
+    /// `X <= Box`, which the type it is does not say.
+    widest: FxHashMap<usize, Type<'db>>,
     running: Vec<Application<'db>>,
     finished: FxHashMap<Application<'db>, TypeFnOutcome<'db>>,
     /// Whether a body was told of a type that is still being worked out. What it returns is then
@@ -76,6 +81,7 @@ impl<'db, 'a> Conversation<'db, 'a> {
             scope,
             worker,
             known: Vec::new(),
+            widest: FxHashMap::default(),
             running: Vec::new(),
             finished: FxHashMap::default(),
             met_divergent: false,
@@ -237,11 +243,31 @@ impl<'db, 'a> Conversation<'db, 'a> {
                     .map_or(Value::Null, |member| self.introduce_type(member))
             }),
             Some("attribute") => self.attribute(question),
+            Some("bases") => self.bases(question),
+            Some("truth") => self
+                .subject(question)
+                .map(|ty| match ty.bool(self.db, self.env) {
+                    Truthiness::AlwaysTrue => Value::Bool(true),
+                    Truthiness::AlwaysFalse => Value::Bool(false),
+                    Truthiness::Ambiguous | Truthiness::Uninhabited => Value::Null,
+                }),
+            Some("value") => self.subject(question).map(|ty| {
+                ty.member(self.db, self.env, "value")
+                    .ignore_possibly_undefined()
+                    .and_then(|value| self.known_value(value))
+                    .unwrap_or(Value::Null)
+            }),
+            Some("accepts") => self.accepts(question).map(Value::from),
+            Some("definer") => self
+                .subject(question)
+                .map(|ty| self.definer(ty, &text(&question["name"])).into()),
+            Some("refusal") => Ok(self
+                .read_type(&question["type"], BareClass::Unspecialized)
+                .err()
+                .into()),
             Some("module_member") => self.module_member(question),
             Some("relation") => self.relation(question).map(Value::from),
-            Some("make") => self
-                .read_type(&question["type"], BareClass::Unspecialized)
-                .map(|ty| self.introduce_type(ty)),
+            Some("make") => self.make(&question["type"]),
             Some("apply") => match self.nested_application(question)? {
                 TypeFnOutcome::Type(ty) => Ok(self.introduce_type(ty)),
                 TypeFnOutcome::TypeError(message) => {
@@ -255,6 +281,92 @@ impl<'db, 'a> Conversation<'db, 'a> {
             Ok(value) => json!({ "op": "answer", "value": value }),
             Err(message) => json!({ "op": "failed", "message": message }),
         })
+    }
+
+    /// Gives a number to a type python wrote, which python then writes it as. A type made out of
+    /// another is written with the number of that one, however many went into it.
+    fn make(&mut self, written: &Value) -> Result<Value, String> {
+        match written["k"].as_str() {
+            Some("type") => return Ok(written["v"].clone()),
+            // the class itself, which can still be given type arguments
+            Some("class")
+                if let Type::ClassLiteral(class) =
+                    self.named_value(&written["v"][0], &written["v"][1])? =>
+            {
+                return Ok(self.introduce(Named::Class(class))["id"].take());
+            }
+            _ => {}
+        }
+        let ty = self.read_type(written, BareClass::Unspecialized)?;
+        let widest = self.read_type(written, BareClass::EverySpecialization)?;
+        let id = self.known.len();
+        let number = self.introduce_type(ty);
+        self.widest.insert(id, widest);
+        Ok(number)
+    }
+
+    /// The value of type `ty` as python writes it, if the type has only one.
+    fn known_value(&mut self, ty: Type<'db>) -> Option<Value> {
+        let db = self.db;
+        if let Some(tuple) = ty.exact_tuple_instance_spec(db) {
+            let elements = tuple
+                .as_fixed_length()?
+                .iter_all_elements()
+                .map(|element| self.known_value(element))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(json!({ "k": "tuple", "v": elements }));
+        }
+        if ty.is_none(db) {
+            return Some(json!({ "k": "none", "v": null }));
+        }
+        let named = match ty {
+            Type::LiteralValue(literal) => match literal.kind() {
+                LiteralValueTypeKind::Enum(_) => Named::Type(ty),
+                kind => return self.literal(kind),
+            },
+            Type::ClassLiteral(class) => Named::Class(class),
+            _ => return None,
+        };
+        Some(json!({ "k": "named", "v": self.introduce(named) }))
+    }
+
+    /// Whether an operator method of a value takes the operands it is given. python's own return
+    /// `NotImplemented` for the ones their annotations leave out.
+    fn accepts(&self, question: &Value) -> Result<bool, String> {
+        let (db, env) = (self.db, self.env);
+        let operands = question["operands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|operand| self.read_type(operand, BareClass::Unspecialized))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self
+            .subject(question)?
+            .try_call_dunder(
+                db,
+                env,
+                &text(&question["name"]),
+                CallArguments::positional(operands),
+                TypeContext::default(),
+            )
+            .is_ok())
+    }
+
+    /// The module and `__qualname__` of the class an attribute of an instance of `ty` is from.
+    fn definer(&self, ty: Type<'db>, name: &str) -> Option<Value> {
+        let db = self.db;
+        ty.nominal_class(db, self.env)?
+            .iter_mro(db)
+            .filter_map(ClassBase::into_class)
+            .find(|class| {
+                !class
+                    .own_class_member(db, self.env, None, name)
+                    .is_undefined()
+            })
+            .map(|class| {
+                let (_, module, qualname) = self.class_names(class.class_literal(db));
+                json!([module, qualname])
+            })
     }
 
     fn nested_application(&mut self, question: &Value) -> Result<TypeFnOutcome<'db>, String> {
@@ -290,7 +402,40 @@ impl<'db, 'a> Conversation<'db, 'a> {
                 let member = self.literal(literal.kind()).unwrap_or_default();
                 json!({ "k": "member", "id": id, "v": member["v"] })
             }
-            Named::Class(_) | Named::Type(_) | Named::Alias(_) => json!({ "k": "type", "id": id }),
+            // a body has the class itself, which is the one its arguments are made of
+            Named::Class(class) if class.is_known(self.db, KnownClass::TypeInfo) => {
+                json!({ "k": "type_info", "id": id })
+            }
+            Named::Class(class) => {
+                let (name, module, qualname) = self.class_names(class);
+                json!({
+                    "k": "class",
+                    "id": id,
+                    "doc": class
+                        .definition(self.db)
+                        .and_then(|definition| definition.docstring(self.db)),
+                    "names": {
+                        "__name__": name,
+                        "__module__": module,
+                        "__qualname__": qualname,
+                    },
+                })
+            }
+            Named::Alias(alias) => {
+                let module = self.module_name(alias.definition(self.db).program_file(self.db));
+                json!({
+                    "k": "type",
+                    "id": id,
+                    "names": { "__name__": alias.name(self.db), "__module__": module },
+                })
+            }
+            Named::Type(ty) => {
+                let name = match ty {
+                    Type::NewTypeInstance(newtype) => Some(newtype.name(self.db).as_str()),
+                    _ => None,
+                };
+                json!({ "k": "type", "id": id, "names": { "__name__": name } })
+            }
             Named::TypeFunction(function) => {
                 json!({ "k": "function", "id": id, "name": function.name(self.db).as_str() })
             }
@@ -327,7 +472,14 @@ impl<'db, 'a> Conversation<'db, 'a> {
 
     fn known_type(&self, id: &Value, bare: BareClass) -> Result<Type<'db>, String> {
         match self.lookup(id) {
-            Some(Named::Type(ty)) => Ok(ty),
+            Some(Named::Type(ty)) => Ok(match bare {
+                BareClass::Unspecialized => ty,
+                BareClass::EverySpecialization => id
+                    .as_u64()
+                    .and_then(|id| usize::try_from(id).ok())
+                    .and_then(|id| self.widest.get(&id).copied())
+                    .unwrap_or(ty),
+            }),
             Some(Named::Class(class)) => self.class_type(class, bare),
             Some(Named::Alias(alias)) => {
                 let ty =
@@ -459,14 +611,8 @@ impl<'db, 'a> Conversation<'db, 'a> {
                 Some("NoneType".to_string()),
             ),
             Some(class) => {
-                let mut path = class.qualified_name(db).components_within_file();
-                path.push(class.name(db).to_string());
-                (
-                    Some(class.name(db).to_string()),
-                    file_to_module(db, class.program_file(db).resolver_file(db))
-                        .map(|module| module.name(db).to_string()),
-                    Some(path.join(".")),
-                )
+                let (name, module, qualname) = self.class_names(class);
+                (Some(name), module, Some(qualname))
             }
             None => match ty {
                 Type::NewTypeInstance(newtype) => (Some(newtype.name(db).to_string()), None, None),
@@ -479,8 +625,49 @@ impl<'db, 'a> Conversation<'db, 'a> {
             "module": module,
             "qualname": qualname,
             "literal": literal,
+            "structural": matches!(ty, Type::ProtocolInstance(_) | Type::TypedDict(_)),
             "display": ty.display(db, env).to_string(),
         })
+    }
+
+    /// The `__name__`, `__module__` and `__qualname__` of `class`.
+    fn class_names(&self, class: ClassLiteral<'db>) -> (String, Option<String>, String) {
+        let db = self.db;
+        let mut path = class.qualified_name(db).components_within_file();
+        path.push(class.name(db).to_string());
+        (
+            class.name(db).to_string(),
+            self.module_name(class.program_file(db)),
+            path.join("."),
+        )
+    }
+
+    fn module_name(&self, file: ProgramFile<'db>) -> Option<String> {
+        file_to_module(self.db, file.resolver_file(self.db))
+            .map(|module| module.name(self.db).to_string())
+    }
+
+    /// The classes a class is written with, which python calls its `__bases__`.
+    fn bases(&mut self, question: &Value) -> Result<Value, String> {
+        let db = self.db;
+        let class = match self.lookup(&question["type"]) {
+            Some(Named::Class(class)) => Some(class),
+            _ => self.class_of(self.subject(question)?),
+        };
+        let Some(class) = class else {
+            return Err("it asked for the bases of something that is not a class".to_string());
+        };
+        Ok(class
+            .explicit_bases(db)
+            .iter()
+            .filter_map(|base| match base {
+                Type::ClassLiteral(base) => Some(*base),
+                Type::GenericAlias(base) => Some(base.origin(db)),
+                _ => None,
+            })
+            .map(|base| self.introduce(Named::Class(base)))
+            .collect::<Vec<_>>()
+            .into())
     }
 
     fn class_of(&self, ty: Type<'db>) -> Option<ClassLiteral<'db>> {
@@ -514,11 +701,8 @@ impl<'db, 'a> Conversation<'db, 'a> {
             }),
             LiteralValueTypeKind::Enum(value) => {
                 let class = value.enum_class(db);
-                let mut path = class.qualified_name(db).components_within_file();
-                path.push(class.name(db).to_string());
-                let module = file_to_module(db, class.program_file(db).resolver_file(db))
-                    .map(|module| module.name(db).to_string());
-                json!({ "k": "enum", "v": [module, path.join("."), value.name(db).as_str()] })
+                let (_, module, qualname) = self.class_names(class);
+                json!({ "k": "enum", "v": [module, qualname, value.name(db).as_str()] })
             }
             LiteralValueTypeKind::LiteralString
             | LiteralValueTypeKind::Template(_)

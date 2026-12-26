@@ -22,7 +22,7 @@ fn lower(source: &str, python_version: PythonVersion) -> Result<String, String> 
         soundness: SoundnessPositions::none(),
         class_variance: false,
         generate_dunder_all: false,
-        subscripts_are_values: true,
+        is_type_def_body: true,
         ..Config::default()
     };
     let source = &with_forms_evaluated(source)?;

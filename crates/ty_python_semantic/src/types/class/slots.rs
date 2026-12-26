@@ -216,6 +216,7 @@ impl InstanceDictionary {
             | KnownClass::SqlModelSqlModel
             | KnownClass::Character
             | KnownClass::CallSite
+            | KnownClass::TypeInfo
             | KnownClass::Yield => None,
         }
     }

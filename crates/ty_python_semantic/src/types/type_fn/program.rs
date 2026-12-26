@@ -118,6 +118,12 @@ pub(super) fn type_fn_program<'db>(
         program.push('\n');
     }
     program.push_str(&definition_of(node, &source));
+    // the names python is given a value for are bound in the module, which the lowering has to
+    // know: it imports `Union` from `typing` for a program that binds nothing of that name. what
+    // is bound after the body moves no line of it
+    for name in read.names.keys() {
+        program.extend([name.as_str(), " = ", name.as_str(), "\n"]);
+    }
 
     let lowered = match LOWERING.get() {
         Some(lower) => lower(&program, version)

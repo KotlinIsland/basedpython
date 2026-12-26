@@ -27,6 +27,7 @@ def score(text: str) -> LiteralRange[0, 101]: ...
 | `CallSite`                                        | the class a call's site is an instance of                |
 | `Overlapping`, `UnsafeUnion`, `Unknown`           | a marker that can be subscripted                         |
 | `Yield`                                           | a class nothing is an instance of                        |
+| `TypeInfo`                                        | a class with instances only in the body of a `type def`  |
 
 the package is written in basedpython, and its wheel carries the typed, documented `.by` source
 beside the python it transpiles to

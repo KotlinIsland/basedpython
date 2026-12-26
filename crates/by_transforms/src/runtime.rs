@@ -168,6 +168,9 @@ pub(crate) enum RuntimeValue {
     Returned(Helper),
     /// a builtin, read as the module that imports it reads the builtin
     Builtin(&'static str),
+    /// the class of the arguments of a `type def`, which only the body of one has values of: what
+    /// runs the body defines it, and it is a marker anywhere else
+    TypeInfo,
 }
 
 impl RuntimeValue {
@@ -175,6 +178,7 @@ impl RuntimeValue {
     pub(crate) const fn helper(self) -> Option<Helper> {
         match self {
             Self::Helper(helper) | Self::Returned(helper) => Some(helper),
+            Self::TypeInfo => Some(TY_EXT_MARKER),
             Self::Builtin(_) => None,
         }
     }
@@ -185,6 +189,7 @@ impl RuntimeValue {
             Self::Helper(helper) => helper.name().to_owned(),
             Self::Returned(helper) => format!("{}()", helper.name()),
             Self::Builtin(name) => builtin(name),
+            Self::TypeInfo => TY_EXT_MARKER.name().to_owned(),
         }
     }
 }
@@ -246,6 +251,7 @@ const BASEDPYTHON_EXTENSIONS_CORE: ExtensionModule = ExtensionModule {
         // a call rather than a name, so an import inside a function can bind it
         ("Character", RuntimeValue::Returned(CHARACTER_CLASS)),
         ("CallSite", RuntimeValue::Returned(CALL_SITE_CLASS)),
+        ("TypeInfo", RuntimeValue::TypeInfo),
         ("Yield", RuntimeValue::Helper(TY_EXT_MARKER)),
     ],
 };

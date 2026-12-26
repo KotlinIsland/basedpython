@@ -27,6 +27,7 @@ mod program;
 use std::cell::RefCell;
 
 use ruff_db::files::File;
+use ruff_python_ast::helpers::TypeModifier;
 use ty_module_resolver::{SearchPath, file_to_module};
 use ty_python_core::global_scope;
 
@@ -37,6 +38,7 @@ use crate::types::function::FunctionType;
 use crate::types::generics::{GenericContext, Specialization};
 use crate::types::infer::InferenceFlags;
 use crate::types::inferred_signature::inferred_return_type;
+use crate::types::literal::LiteralValueTypeKind;
 use crate::types::signatures::{Parameter, Signature};
 use crate::types::tuple::{Tuple, TupleSpec, TupleType};
 use crate::types::visitor::any_over_type;
@@ -94,11 +96,14 @@ pub(crate) fn evaluate_type_fn<'db>(
     {
         return depends_on_itself();
     }
-    if let Some(context) = generic_context(db, function)
-        && let Err(error) =
-            check_bounds(db, env, function.name(db), context, arguments.arguments(db))
-    {
-        return TypeFnOutcome::Failed(error);
+    if let Some(context) = generic_context(db, function) {
+        let name = function.name(db);
+        let arguments = arguments.arguments(db);
+        if let Err(error) = check_bounds(db, env, name, context, arguments)
+            .and_then(|()| check_single_values(db, env, name, context, arguments))
+        {
+            return TypeFnOutcome::Failed(error);
+        }
     }
 
     let mut worker = match process::Worker::acquire(&db.type_function_interpreter()) {
@@ -375,7 +380,11 @@ pub(crate) fn bind_type_arguments<'db>(
 ) -> Result<Box<[Type<'db>]>, String> {
     let name = function.name(db);
     match generic_context(db, function) {
-        Some(context) => fit_arguments(db, env, name, context, given),
+        Some(context) => {
+            let arguments = fit_arguments(db, env, name, context, given)?;
+            check_single_values(db, env, name, context, &arguments)?;
+            Ok(arguments)
+        }
         None => Err(format!("`{name}` takes no type arguments")),
     }
 }
@@ -527,21 +536,8 @@ fn check_bounds<'db>(
 
     let mut position = 0;
     for (parameter, argument) in context.variables(db).zip(arguments) {
-        let (bound, arguments) = if parameter.is_typevartuple(db) {
-            let elements: Vec<Type<'db>> = argument
-                .exact_tuple_instance_spec(db)
-                .map(|elements| elements.fixed_elements().copied().collect())
-                .unwrap_or_default();
-            (
-                bound_of(parameter.typevar(db).pack_bound(db, env)),
-                elements,
-            )
-        } else {
-            (
-                bound_of(parameter.typevar(db).upper_bound(db, env)),
-                vec![*argument],
-            )
-        };
+        let (bound, arguments) = bound_and_arguments(db, env, parameter, *argument);
+        let bound = bound_of(bound);
         if parameter.is_typevartuple(db)
             && let Some(bound) = bound
             && parameter.typevar(db).has_whole_pack_bound(db)
@@ -572,6 +568,84 @@ fn check_bounds<'db>(
         }
     }
     Ok(())
+}
+
+/// The bound of `parameter`, and the arguments it is the bound of: each type in a pack.
+fn bound_and_arguments<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    parameter: BoundTypeVarInstance<'db>,
+    argument: Type<'db>,
+) -> (Option<Type<'db>>, Vec<Type<'db>>) {
+    let typevar = parameter.typevar(db);
+    if !parameter.is_typevartuple(db) {
+        return (typevar.upper_bound(db, env), vec![argument]);
+    }
+    let elements = argument
+        .exact_tuple_instance_spec(db)
+        .map(|elements| elements.fixed_elements().copied().collect())
+        .unwrap_or_default();
+    (typevar.pack_bound(db, env), elements)
+}
+
+/// Checks that an argument is one value where the bound of its type parameter is a `literal` type.
+///
+/// `1 | 2` is assignable to `literal int`, but the body reads the value of the argument, and there
+/// is not one to read.
+fn check_single_values<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    name: &str,
+    context: GenericContext<'db>,
+    arguments: &[Type<'db>],
+) -> Result<(), String> {
+    let mut position = 0;
+    for (parameter, argument) in context.variables(db).zip(arguments) {
+        let (bound, arguments) = bound_and_arguments(db, env, parameter, *argument);
+        let bound = bound.filter(|bound| takes_literals_only(db, *bound));
+        for argument in arguments {
+            position += 1;
+            if let Some(bound) = bound
+                && !DeferredType::is_deferred(db, env, &[argument])
+                && !argument.is_dynamic()
+                && !is_one_value(db, argument)
+            {
+                return Err(format!(
+                    "argument {position} to `{name}` is `{}`, which is not the one value its \
+                     bound `{}` takes",
+                    argument.display(db, env),
+                    bound.display(db, env),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `bound` is `literal int`, or a union of such types.
+fn takes_literals_only<'db>(db: &'db dyn Db, bound: Type<'db>) -> bool {
+    match bound.resolve_type_alias(db) {
+        Type::Union(union) => union
+            .elements(db)
+            .iter()
+            .all(|element| takes_literals_only(db, *element)),
+        Type::Restricted(restricted) => restricted.modifier(db) == TypeModifier::Literal,
+        // `literal str` is `LiteralString`
+        bound => bound == Type::literal_string(),
+    }
+}
+
+/// Whether `argument` is a literal type with a value the body can read.
+fn is_one_value<'db>(db: &'db dyn Db, argument: Type<'db>) -> bool {
+    let Type::LiteralValue(literal) = argument.resolve_type_alias(db) else {
+        return false;
+    };
+    !matches!(
+        literal.kind(),
+        LiteralValueTypeKind::LiteralString
+            | LiteralValueTypeKind::Template(_)
+            | LiteralValueTypeKind::IntRange(_)
+    )
 }
 
 /// `bound` as far as it can be told of an argument that is not known yet: `int` for `literal int`.

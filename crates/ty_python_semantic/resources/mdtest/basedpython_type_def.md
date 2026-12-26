@@ -542,6 +542,58 @@ def g(a: Next[int]): ...
 def h(a: Next["a"]): ...
 ```
 
+it takes one value. a union of literals has none the body could read, and nor has a string of which
+only a part is known.
+
+```by
+from typing import LiteralString
+
+type Number = literal int
+
+type def Same[X: (literal int) | (literal str)]:
+    return X.literal
+
+type def Total[*Xs: Number]:
+    return sum(X.literal for X in Xs)
+
+type def Either[X: literal int | None]:
+    return X.union_members is not None
+
+def k(a: Same[1], b: Same["a"], c: Total[1, 2], d: Either[1 | None]):
+    reveal_type(a)  # revealed: 1
+    reveal_type(b)  # revealed: "a"
+    reveal_type(c)  # revealed: 3
+    reveal_type(d)  # revealed: True
+
+# error: [invalid-type-form] "argument 1 to `Next` is `1 | 2`, which is not the one value its bound `literal int` takes"
+def l(a: Next[1 | 2]): ...
+
+# error: [invalid-type-form] "argument 1 to `Upper` is `LiteralString`, which is not the one value its bound"
+def m(a: Upper[LiteralString]): ...
+
+# error: [invalid-type-form] "argument 1 to `Same` is `1 | "a"`, which is not the one value its bound"
+def n(a: Same[1 | "a"]): ...
+
+# error: [invalid-type-form] "argument 2 to `Total` is `2 | 3`, which is not the one value its bound"
+def o(a: Total[1, 2 | 3]): ...
+```
+
+nor has a type with no value, or an enum with one member, which is not a literal.
+
+```by
+from enum import IntEnum
+from typing import Never
+
+class One(IntEnum):
+    ONLY = 1
+
+# error: [invalid-type-form] "argument 1 to `Next` is `Never`, which is not the one value its bound `literal int` takes"
+def p(a: Next[Never]): ...
+
+# error: [invalid-type-form] "argument 1 to `Next` is `One`, which is not the one value its bound `literal int` takes"
+def q(a: Next[One]): ...
+```
+
 an argument that is a type parameter may turn out to be a literal. whether it is one is checked once
 it is known, and the rest of the bound where it is written.
 
@@ -739,6 +791,464 @@ def f(
     reveal_type(e)  # revealed: True
     reveal_type(f)  # revealed: True
     reveal_type(g)  # revealed: True
+```
+
+## an operator between types
+
+`|`, `&` and `~` make a type, and an ordering is subtyping, whichever of the operands is an argument
+and where none of them is.
+
+```by
+from typing import Sized
+
+type def Both[X]:
+    return (int & Sized, int & str)
+
+type def Not[X]:
+    return ~int
+
+type def Ordered[X]:
+    return (bool <= int, int < object, int < int, object > int, int >= bool, int <= str)
+
+type def Chained[X]:
+    return (bool <= X <= object, bool <= str <= object)
+
+type def Tuples[X]:
+    return (int, str) | None
+
+type def Literals[X]:
+    return int | "a"
+
+type def NotNone[X]:
+    return X & ~None
+
+def f(a: Both[int], b: Not[int], c: Ordered[int], d: Chained[int]):
+    reveal_type(a)  # revealed: (int & Sized, Never)
+    reveal_type(b)  # revealed: not int
+    reveal_type(c)  # revealed: (True, True, False, True, True, False)
+    reveal_type(d)  # revealed: (True, False)
+
+def g(a: Tuples[int], b: Literals[int], c: NotNone[int | None]):
+    reveal_type(a)  # revealed: (int, str) | None
+    reveal_type(b)  # revealed: int | "a"
+    reveal_type(c)  # revealed: int
+```
+
+a class of the project, a generic alias and a special form are types like any other.
+
+```by
+from typing import Any, Literal, Sized
+
+class Base: ...
+class Child(Base): ...
+
+type def Project[X]:
+    return (Base & int, int | Base, Base | None, ~Base)
+
+type def ProjectOrdered[X]:
+    return (Child <= Base, Base <= Child, Child <= object, int <= Base)
+
+type def Aliases[X]:
+    return (list[int] & Sized, dict[str, int] | "a", Literal[1] | str, ~list[int])
+
+type def Forms[X]:
+    return (Literal[1] <= int, list[bool] <= list[int], list[int] <= Sized, int <= Any)
+
+def h(a: Project[int], b: ProjectOrdered[int], c: Aliases[int], d: Forms[int]):
+    reveal_type(a)  # revealed: (Base & int, int | Base, Base | None, not Base)
+    reveal_type(b)  # revealed: (True, False, True, False)
+    reveal_type(c)  # revealed: (list[int], dict[str, int] | "a", 1 | str, not list[int])
+    reveal_type(d)  # revealed: (True, False, True, False)
+```
+
+## an operator between types, anywhere in the body
+
+```by
+from typing import Sized
+
+type def Nested[X]:
+    def both(t):
+        return t & Sized
+
+    either = lambda t: t | None
+    listed = tuple(~t for t in (int, X) if t <= object)
+    match X:
+        case t if int <= t:
+            guarded = "guarded"
+        case _:
+            guarded = "not guarded"
+    return (both(int), either(int), listed, guarded, f"{int <= object}")
+
+def f(a: Nested[int]):
+    reveal_type(a)  # revealed: (int & Sized, int | None, (not int, not int), "guarded", "True")
+```
+
+`|=` and `&=` do what the operator does to a name, an attribute or an item.
+
+```by
+type def Augmented[X]:
+    class Holder:
+        kept = int
+
+    name = int
+    name |= None
+    X &= ~None
+    Holder.kept &= Sized
+    kinds = {"a": int}
+    kinds["a"] |= bytes
+    return (name, X, Holder.kept, kinds["a"])
+
+def g(a: Augmented[int | None]):
+    reveal_type(a)  # revealed: (int | None, int, int & Sized, int | bytes)
+```
+
+each operand is evaluated once and in the order it is written, and a comparison stops where python
+stops it.
+
+```by
+type def Evaluated[X]:
+    seen = []
+
+    def see(name, value):
+        seen.append(name)
+        return value
+
+    kinds = {"k": int}
+    see("a", bool) <= see("b", int) <= see("c", str) <= see("d", object)
+    see("e", kinds)[see("f", "k")] |= see("g", None)
+    return ("".join(seen), kinds["k"])
+
+def h(a: Evaluated[int]):
+    reveal_type(a)  # revealed: ("abcefg", int | None)
+```
+
+a function of the module is ordinary code, whoever calls it, so only the types a body hands it have
+these operators.
+
+```by
+def both(left, right):
+    return left & right
+
+type def Helped[X]:
+    return both(X, Sized)
+
+type def Unhelped[X]:
+    return both(int, str)
+
+def i(a: Helped[int]):
+    reveal_type(a)  # revealed: int & Sized
+
+# error: [invalid-type-form] "TypeError: unsupported operand type(s) for &: 'type' and 'type'"
+def j(a: Unhelped[int]): ...
+```
+
+## an operator python has is python's
+
+```by
+type def Values[X]:
+    return (1 | 2, 6 & 3, ~5, 1 < 2 <= 2, "a" < "b")
+
+type def Collections[X]:
+    merged = {"a": 1} | {"b": 2}
+    kept = {1, 2} & {2, 3}
+    kept |= {4}
+    return (len(merged), sum(kept), {1} < {1, 2}, {1} <= {2})
+
+type def Flags[X]:
+    import re
+
+    return (re.IGNORECASE | re.MULTILINE) == re.compile("", re.I | re.M).flags & ~re.UNICODE
+
+def f(a: Values[int], b: Collections[int], c: Flags[int]):
+    reveal_type(a)  # revealed: (3, 2, -6, True, True)
+    reveal_type(b)  # revealed: (2, 6, True, False)
+    reveal_type(c)  # revealed: True
+```
+
+a class whose metaclass has the operator decides what it does, errors included.
+
+```by
+type def Joined[X]:
+    class Meta(type):
+        def __and__(cls, other):
+            return "joined"
+
+    class Joins(metaclass=Meta): ...
+
+    return Joins & int
+
+type def Refused[X]:
+    class Meta(type):
+        def __and__(cls, other):
+            raise TypeError("not with me")
+
+    class Refuses(metaclass=Meta): ...
+
+    return Refuses & int
+
+def g(a: Joined[int]):
+    reveal_type(a)  # revealed: "joined"
+
+# error: [invalid-type-form] "TypeError: not with me"
+def h(a: Refused[int]): ...
+```
+
+where python has no operator, plain values such as `None` and `3` do not get one from the types they
+name, since a body that compares the two has made a mistake. nor does something that is no type.
+
+```by
+type def Text[X]:
+    return "a" | None
+
+type def Small[X]:
+    return X.literal <= 3
+
+type def Set[X]:
+    return {1} & int
+
+# snapshot: invalid-type-form
+def i(a: Text[int]): ...
+```
+
+```snapshot
+error[invalid-type-form]: `Text` could not be evaluated: Traceback (most recent call last):
+  File "<type def Text>", line 2, in __by_type_fn__
+    return "a" | None
+           ~~~~^~~~~~
+TypeError: unsupported operand type(s) for |: 'str' and 'NoneType'
+  --> src/mdtest_snippet.by:52:10
+   |
+52 | def i(a: Text[int]): ...
+   |          ^^^^^^^^^
+```
+
+```by
+# error: [invalid-type-form] "TypeError: '<=' not supported between instances of 'NoneType' and 'int'"
+def j(a: Small[int]): ...
+
+# error: [invalid-type-form] "TypeError: unsupported operand type(s) for &: 'set' and 'type'"
+def k(a: Set[int]): ...
+```
+
+a class made in the body, a member of an enum made there and a class no stub has are no types the
+checker knows, so python's error is the one the body gets, and can catch.
+
+```by
+type def MadeClass[X]:
+    class A: ...
+
+    try:
+        return A < 3
+    except TypeError:
+        return "caught"
+
+type def MadeMember[X]:
+    import enum
+
+    class C(enum.Enum):
+        A = 1
+        B = 2
+
+    try:
+        return C.A | C.B
+    except TypeError:
+        return "caught"
+
+type def Unstubbed[X]:
+    try:
+        return X < type(iter([]))
+    except TypeError:
+        return "caught"
+
+type def Uncaught[X]:
+    class A: ...
+
+    return ~A
+
+def l(a: MadeClass[int], b: MadeMember[int], c: Unstubbed[int]):
+    reveal_type(a)  # revealed: "caught"
+    reveal_type(b)  # revealed: "caught"
+    reveal_type(c)  # revealed: "caught"
+
+# error: [invalid-type-form] "TypeError: bad operand type for unary ~: 'type'"
+def m(a: Uncaught[int]): ...
+```
+
+an object of the body is asked nothing but what python asks it, and an argument leaves an operator
+to an object that has the reflected one.
+
+```by
+type def Unasked[X]:
+    class Raises:
+        def __getattribute__(self, name):
+            raise RuntimeError(name)
+
+    try:
+        return Raises() < 3
+    except TypeError:
+        return "caught"
+
+type def Reflected[X]:
+    class Reflects:
+        def __gt__(self, other):
+            return "greater"
+
+        def __ror__(self, other):
+            return "or"
+
+    return (X < Reflects(), X | Reflects())
+
+type def List[X]:
+    return X < [1]
+
+def n(a: Unasked[int], b: Reflected[int]):
+    reveal_type(a)  # revealed: "caught"
+    reveal_type(b)  # revealed: ("greater", "or")
+
+# error: [invalid-type-form] "TypeError: '<' not supported between instances of 'TypeInfo' and 'list'"
+def o(a: List[int]): ...
+```
+
+nothing else in the body can tell that its operators work on types: not a namespace a metaclass
+makes, a warning, an annotation or a deep recursion.
+
+```by
+type def Namespace[X]:
+    import collections
+
+    class Meta(type):
+        @classmethod
+        def __prepare__(cls, name, bases):
+            return collections.defaultdict(lambda: 7)
+
+        def __new__(cls, name, bases, namespace):
+            return namespace["a"]
+
+    class A(metaclass=Meta):
+        a = missing | 8
+
+    return A
+
+type def Warned[X]:
+    import linecache
+    import warnings
+
+    class Warns:
+        def __or__(self, other):
+            warnings.warn("careful", stacklevel=2)
+            return self
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        Warns() | 1
+        return linecache.getline(caught[0].filename, caught[0].lineno).strip()
+
+type def Annotated[X]:
+    import sys
+
+    def f(a: int | None): ...
+
+    if sys.version_info < (3, 14):
+        return "int | None"
+    import annotationlib
+
+    return annotationlib.get_annotations(f, format=annotationlib.Format.STRING)["a"]
+
+type def Recursive[X]:
+    class Counts:
+        def __init__(self, left):
+            self.left = left
+
+        def __lt__(self, other):
+            return self.left == 0 or Counts(self.left - 1) < other
+
+    return Counts(3000) < 1
+
+def p(a: Namespace[int], b: Warned[int], c: Annotated[int], d: Recursive[int]):
+    reveal_type(a)  # revealed: 15
+    reveal_type(b)  # revealed: "Warns() | 1"
+    reveal_type(c)  # revealed: "int | None"
+    reveal_type(d)  # revealed: True
+```
+
+## an operator can be used any number of times
+
+```by
+class Box[T]:
+    value: T
+
+type def Accumulated[X]:
+    name = int
+    for i in range(200):
+        name |= (i,)
+    return len(name.union_members)
+
+type def Kept[X]:
+    boxes = Box
+    for i in range(200):
+        boxes = boxes | (i,)
+    return X <= boxes
+
+type def Nested[X]:
+    for i in range(200):
+        X = (X,)
+    return X
+
+def f(a: Accumulated[int], b: Kept[Box[int]]):
+    reveal_type(a)  # revealed: 201
+    reveal_type(b)  # revealed: True
+
+# error: [invalid-type-form] "it makes a type that is nested too deeply for the checker"
+def g(a: Nested[int]): ...
+```
+
+## a type is neither true nor false
+
+```by
+type def If[X]:
+    if X:
+        return int
+    return str
+
+type def Not[X]:
+    return not X
+
+type def And[X]:
+    return X and str
+
+type def Or[X]:
+    return X or str
+
+type def Any[*Xs]:
+    return any(Xs)
+
+type def While[X]:
+    while X:
+        return int
+
+type def Made[X]:
+    return int if ~int else str
+
+# error: [invalid-type-form] "TypeError: `int` is a type, which is neither true nor false. compare it with `==` or `<=`, and combine types with `|`, `&` and `~`"
+def a(x: If[int]): ...
+
+# error: [invalid-type-form] "`int` is a type, which is neither true nor false"
+def b(x: Not[int]): ...
+
+# error: [invalid-type-form] "`int` is a type, which is neither true nor false"
+def c(x: And[int]): ...
+
+# error: [invalid-type-form] "`int` is a type, which is neither true nor false"
+def d(x: Or[int]): ...
+
+# error: [invalid-type-form] "`int` is a type, which is neither true nor false"
+def e(x: Any[int, str]): ...
+
+# error: [invalid-type-form] "`int` is a type, which is neither true nor false"
+def f(x: While[int]): ...
+
+# error: [invalid-type-form] "`not int` is a type, which is neither true nor false"
+def g(x: Made[int]): ...
 ```
 
 ## a class is compared by what it is, not by its name
@@ -961,6 +1471,9 @@ type def Limit[X]:
 type def Missing[X]:
     return Outer.nothing
 
+type def Asked[X]:
+    return Outer.members
+
 def f(a: IsRed[Color.RED], b: IsRed[Color.BLUE], c: Described[Color.BLUE], d: Within[int]):
     reveal_type(a)  # revealed: True
     reveal_type(b)  # revealed: False
@@ -972,6 +1485,414 @@ def g(a: Limit[int]): ...
 
 # error: [invalid-type-form] "`Outer` stands for a type here, and has no `nothing`"
 def h(a: Missing[int]): ...
+
+# error: [invalid-type-form] "`Outer` stands for a type here, and has no `members`. write `TypeInfo.of(Outer).members`"
+def i(a: Asked[int]): ...
+```
+
+an argument is not the class it is a type of: what an instance of it has is in `members`.
+
+```by
+type def Red[X]:
+    return X.RED
+
+# error: [invalid-type-form] "AttributeError: 'TypeInfo' object has no attribute 'RED'"
+def j(a: Red[Color]): ...
+```
+
+## a class of the module is a class in the body
+
+it is not a type to ask questions of, as an argument is, and does what `int` does there.
+
+```by
+from collections.abc import Callable
+from typing import NamedTuple, Optional, get_args, get_origin
+
+class Base:
+    class Inner: ...
+
+class Child(Base): ...
+
+class Number(int): ...
+
+class Box[T]:
+    value: T
+
+type def Names[X]:
+    return (Base.__name__, Base.Inner.__qualname__, bool(Base), isinstance(Base, type))
+
+type def Related[X]:
+    return (
+        issubclass(Child, Base),
+        issubclass(Base, Child),
+        issubclass(Number, int),
+        issubclass(Base, int),
+        issubclass(int, Base),
+    )
+
+type def Applied[X]:
+    return (list[Base], type[Base], Optional[Base], Callable[[Base], Child], Box[Base])
+
+type def Parts[X]:
+    return (get_origin(Box[int]) == Box, get_args(Box[int]) == (int,))
+
+type def Row[X]:
+    class Row(NamedTuple):
+        base: Base
+        child: Child | None
+
+    return Row
+
+def f(a: Names[int], b: Related[int], c: Applied[int], d: Parts[int], e: Row[int]):
+    reveal_type(a)  # revealed: ("Base", "Base.Inner", True, True)
+    reveal_type(b)  # revealed: (True, False, True, False, False)
+    reveal_type(c)  # revealed: (list[Base], type[Base], Base | None, (Base, /) -> Child, Box[Base])
+    reveal_type(d)  # revealed: (True, True)
+    reveal_type(e.child)  # revealed: Child | None
+```
+
+it equals the class it is and the argument that is an instance of it, and can be looked for in a set
+as they can.
+
+```by
+Int = int
+
+type def Equal[X]:
+    return (X == Base, Base == X, X in {int, Base}, {Base: 1}[X], Base == Child)
+
+type def Specialized[X]:
+    return (X == Box[int], X in {Box[int]}, X in {Box[str]}, X in {Box})
+
+type def InUnion[X]:
+    return (X in {int | Base}, X in {Base | int}, X in {Base | str})
+
+type def SameAsInt[X]:
+    return (Int == int, X in {Int}, {int: 1}[Int], len({Int, int}))
+
+def g(a: Equal[Base], b: Specialized[Box[int]], c: InUnion[int | Base], d: SameAsInt[int]):
+    reveal_type(a)  # revealed: (True, True, True, 1, False)
+    reveal_type(b)  # revealed: (True, True, False, False)
+    reveal_type(c)  # revealed: (True, True, False)
+    reveal_type(d)  # revealed: (True, True, 1, 1)
+```
+
+a generic alias with its type arguments is the type it names, and so is a class whose type parameter
+has a default, however either is written.
+
+```by
+class Two[T, U = int]:
+    first: T
+    second: U
+
+type Same[T] = dict[T, T]
+type Named[T] = dict[str, T]
+type Pair[T] = Two[T, T]
+
+type def Alias[X]:
+    return (Named[X], X == int, Named[int] == dict[str, int], Named[int] != dict[str, int])
+
+type def InAliases[X]:
+    return (X in {Same[str]}, X in {Named[str]}, X in {Named[int]}, {Same[str]: "found"}.get(X))
+
+type def Default[X]:
+    return (X in {Two[int]}, X in {Pair[int]}, X in {Two[str]}, len({Two[str], Two[str, int]}))
+
+def j(a: Alias[int], b: InAliases[dict[str, str]], c: Default[Two[int, int]]):
+    reveal_type(a)  # revealed: (dict[str, int], True, True, False)
+    reveal_type(b)  # revealed: (True, True, False, "found")
+    reveal_type(c)  # revealed: (True, True, False, 1)
+```
+
+a protocol or a `TypedDict` equals another with the same members, and is found as that.
+
+```by
+from typing import Protocol, TypedDict
+
+class HasName(Protocol):
+    name: str
+
+class Titled(Protocol):
+    name: str
+
+class HasAge(Protocol):
+    age: int
+
+class Keyed(TypedDict):
+    a: int
+
+class Line(TypedDict):
+    a: int
+
+type def Structural[X, Y]:
+    return (X == Titled, X in {Titled}, X in {HasAge}, Titled in {HasName}, Y == Line, Y in {Line})
+
+def k(a: Structural[HasName, Keyed]):
+    reveal_type(a)  # revealed: (True, True, False, True, True, True)
+```
+
+it has its docstring, and a class in it can be private.
+
+```by
+class Documented:
+    """what it is"""
+
+    class _Hidden: ...
+
+type def Read[X]:
+    return (Documented.__doc__, Base.__doc__, Documented._Hidden)
+
+type def Joined[X]:
+    return Base | {1}
+
+type def Iterated[X]:
+    return tuple(Base)
+
+def l(a: Read[int]):
+    reveal_type(a)  # revealed: ("what it is", None, _Hidden)
+
+# error: [invalid-type-form] "TypeError: unsupported operand type(s) for |: 'type' and 'set'"
+def m(a: Joined[int]): ...
+
+# error: [invalid-type-form] "TypeError: 'type' object is not iterable"
+def n(a: Iterated[int]): ...
+```
+
+the body does not run the module, so there is no class to make an instance or a subclass of.
+
+```by
+type def Instance[X]:
+    return Base()
+
+type def Subclass[X]:
+    class Made(Base): ...
+
+    return X
+
+# error: [invalid-type-form] "`Base` stands for a type here, and cannot be called"
+def h(a: Instance[int]): ...
+
+# error: [invalid-type-form] "`Base` stands for a type here, and cannot be a base"
+def i(a: Subclass[int]): ...
+```
+
+## a class of the module with the name of one in `typing`
+
+```by
+class Callable:
+    b: int = 1
+
+class Union[T]:
+    value: T
+
+type def Named[X]:
+    return (Callable, Union[int], X == Callable)
+
+def f(a: Named[Callable]):
+    reveal_type(a)  # revealed: (Callable, Union[int], True)
+```
+
+## a member of an enum of the module
+
+it has a name, a value, and the truth the member has.
+
+```by
+from enum import Enum, IntEnum, IntFlag
+
+class Color(Enum):
+    RED = 1
+    NONE = None
+
+class Level(IntEnum):
+    LOW = 0
+    HIGH = 1
+
+class Permission(IntFlag):
+    READ = 1
+    WRITE = 2
+
+type def Described[X]:
+    return (Color.RED.name, Color.RED.value, Color.NONE.value)
+
+type def Compared[X]:
+    return (X == Color.RED, X.literal == Color.RED, X in {Color.RED}, isinstance(Color.RED, Color))
+
+type def Truth[X]:
+    return (bool(Color.NONE), bool(Level.LOW), "high" if X.literal else "low")
+
+type def Joined[X]:
+    return (Color.RED | None, ~Color.RED)
+
+def f(a: Described[int], b: Compared[Color.RED], c: Truth[Level.HIGH], d: Joined[int]):
+    reveal_type(a)  # revealed: ("RED", 1, None)
+    reveal_type(b)  # revealed: (True, True, True, True)
+    reveal_type(c)  # revealed: (True, False, "high")
+    reveal_type(d)  # revealed: (Color.RED | None, not Color.RED)
+```
+
+a value that is a tuple or a class is one too.
+
+```by
+class Base: ...
+
+class Mixed(Enum):
+    TUPLE = (1, ("a", None))
+    CLASS = Base
+    BUILTIN = int
+    LIST = [1]
+
+type def Values[X]:
+    return (Mixed.TUPLE.value, Mixed.CLASS.value, Mixed.CLASS.value == Base, Mixed.BUILTIN.value === int)
+
+type def Unknown[X]:
+    return Mixed.LIST.value
+
+def i(a: Values[int]):
+    reveal_type(a)  # revealed: ((1, ("a", None)), Base, True, True)
+
+# error: [invalid-type-form] "the checker only knows that the value of `Mixed.LIST` is a `list[int]`"
+def j(a: Unknown[int]): ...
+```
+
+it is an instance of what the enum inherits from, and is written as python writes it.
+
+```by
+class Word(str, Enum):
+    A = "a"
+
+class Loud(Enum):
+    A = "a"
+
+    def __str__(self) -> str:
+        return "loud"
+
+type def Instances[X]:
+    return (isinstance(Level.LOW, int), isinstance(Word.A, str), isinstance(Color.RED, Enum), isinstance(Color.RED, int))
+
+type def Written[X]:
+    return (str(Color.RED), f"{Color.RED}", str(Word.A))
+
+type def Own[X]:
+    return str(Loud.A)
+
+type def Attribute[X]:
+    return Level.LOW.literal
+
+def k(a: Instances[int], b: Written[int]):
+    reveal_type(a)  # revealed: (True, True, True, False)
+    reveal_type(b)  # revealed: ("Color.RED", "Color.RED", "Word.A")
+
+# error: [invalid-type-form] "`Loud.A` has a `__str__` of its own, which a type def cannot run"
+def l(a: Own[int]): ...
+
+# error: [invalid-type-form] "`Level.LOW` is a member of an enum here, and has no `literal`. write `TypeInfo.of(Level.LOW).literal`"
+def m(a: Attribute[int]): ...
+```
+
+an enum with a single member is that member.
+
+```by
+class One(Enum):
+    ONLY = 1
+
+type def Single[X]:
+    return (X == One.ONLY, X in {One.ONLY}, One in {One.ONLY})
+
+def n(a: Single[One]):
+    reveal_type(a)  # revealed: (True, True, True)
+```
+
+an operator the enum has of its own would run code of the module.
+
+```by
+type def Ordered[X]:
+    return Level.LOW <= 3
+
+type def Both[X]:
+    return Permission.READ | Permission.WRITE
+
+# error: [invalid-type-form] "`Level.LOW` has a `__le__` of its own, which a type def cannot run. use its `value`"
+def g(a: Ordered[int]): ...
+
+# error: [invalid-type-form] "`Permission.READ` has a `__or__` of its own, which a type def cannot run. use its `value`"
+def h(a: Both[int]): ...
+```
+
+one it has not for the operand is the operator between types.
+
+```by
+type def Optional[X]:
+    return (Level.LOW | None, None | Permission.READ, Level.LOW & int, Level.LOW <= int)
+
+def o(a: Optional[int]):
+    reveal_type(a)  # revealed: (Level.LOW | None, None | Permission.READ, Level.LOW, True)
+```
+
+## `TypeInfo.of` asks about any type
+
+an argument is a `TypeInfo`. `TypeInfo.of` gives the one of anything else that names a type.
+
+```by
+from _basedpython_extensions import TypeInfo
+
+class Base:
+    name: str = ""
+
+class Box[T]: ...
+
+type def Asked[X]:
+    return (
+        TypeInfo.of(Base).members["name"],
+        TypeInfo.of(int).name,
+        TypeInfo.of(int | None).union_members,
+        TypeInfo.of(1).literal,
+        TypeInfo.of(X) === X,
+        X <= TypeInfo.of(Box),
+    )
+
+type def NoType[X]:
+    return TypeInfo.of({1})
+
+def f(a: Asked[Box[int]]):
+    reveal_type(a)  # revealed: (str, "int", (int, None), 1, True, True)
+
+# error: [invalid-type-form] "TypeError: {1} is not a type"
+def g(a: NoType[int]): ...
+```
+
+a function of the module can be annotated with it, and can ask whether it was given one.
+
+```by
+from _basedpython_extensions import TypeInfo
+
+def name_of(t: TypeInfo[int] | TypeInfo | type) -> str | None:
+    return t.name if isinstance(t, TypeInfo) else t.__name__
+
+type def Name[X]:
+    return (name_of(X), name_of(int), isinstance(X, TypeInfo), isinstance(Base, TypeInfo))
+
+def h(a: Name[str]):
+    reveal_type(a)  # revealed: ("str", "int", True, False)
+```
+
+## `TypeInfo` can be imported in the body, or for the checker alone
+
+```by
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from _basedpython_extensions import TypeInfo as Info
+
+type def Local[X]:
+    from _basedpython_extensions import TypeInfo
+
+    return isinstance(X, TypeInfo)
+
+type def Checked[X]:
+    return isinstance(X, Info)
+
+def f(a: Local[int], b: Checked[int]):
+    reveal_type(a)  # revealed: True
+    reveal_type(b)  # revealed: True
 ```
 
 ## the body sees the types of another module of the project

@@ -8,7 +8,8 @@ package](https://pypi.org/project/basedpython-extensions/), whose definitions th
 as these
 """
 
-from typing import Final, Generic, Literal, _SpecialForm, final
+from collections.abc import Mapping
+from typing import Any, ClassVar, Final, Generic, Literal, _SpecialForm, final
 
 # `Unknown` is part of the language a user reads and writes, not an internal of the checker.
 # `ty_extensions._internal` declares it, so this re-export is what makes it public rather than a
@@ -284,3 +285,112 @@ class Yield(Generic[Suppresses, MaySuppress]):
 
     it is a type-only marker: nothing is ever an instance of it
     """
+
+# legacy type variables for the default, as those of `Yield` are. a hover and an inlay hint show
+# the names, so they carry no private prefix and no variance suffix either
+T = TypeVar("T", covariant=True, default=Any)  # ruff: ignore[public-type-var-in-stub, type-name-incorrect-variance]
+V = TypeVar("V", covariant=True, default=Any)  # ruff: ignore[public-type-var-in-stub, type-name-incorrect-variance]
+
+class TypeInfo(Generic[T, V]):
+    """a type, as the body of a `type def` sees it
+
+    each type parameter of a `type def` is one in its body, and the checker answers what the
+    body asks it:
+
+    ```by
+    type def Element[X]:
+        if X <= list:
+            return X.args[0]
+        return X
+    ```
+
+    `<=` is subtyping and `==` is equivalence, while `|`, `&` and `~` make a union, an
+    intersection and the type of everything else. a type is neither true nor false
+
+    `T` is the type it stands for, and `V` is the type of its `literal`
+    """
+
+    __bool__: ClassVar[None]
+    __iter__: ClassVar[None]
+
+    @staticmethod
+    def of(value: object) -> TypeInfo:
+        """the type `value` names: `int` for the class `int`, and the literal type `1` for `1`"""
+
+    @property
+    def kind(
+        self,
+    ) -> Literal[
+        "callable",
+        "class",
+        "class_of",
+        "dynamic",
+        "intersection",
+        "literal",
+        "never",
+        "other",
+        "protocol",
+        "typed_dict",
+        "union",
+    ]:
+        """what sort of type it is"""
+
+    # a body knows which of its types are classes and which are unions, so `| Any` spares it a check
+    # for `None`
+    @property
+    def name(self) -> str | Any:
+        """the name of its class, `"list"` for `list[int]`, or `None` where it has none"""
+
+    @property
+    def module(self) -> str | Any:
+        """the module its class is defined in, or `None` where it has none"""
+
+    @property
+    def qualname(self) -> str | Any:
+        """the name of its class with those of the classes around it, `"Outer.Inner"`, or `None`
+        where it has none"""
+
+    @property
+    def literal(self) -> V:
+        """its value when it is a literal type, else `None`"""
+
+    @property
+    def args(self) -> tuple[Unknown, ...]:
+        """its type arguments, as `typing.get_args` gives them"""
+
+    @property
+    def mro(self) -> tuple[TypeInfo, ...]:
+        """the classes it inherits from, itself first"""
+
+    @property
+    def union_members(self) -> tuple[TypeInfo, ...] | Any:
+        """its members when it is a union, else `None`"""
+
+    @property
+    def members(self) -> Mapping[str, TypeInfo]:
+        """the types of the attributes an instance of it has, by name"""
+
+    def is_subtype_of(self, other: object) -> bool:
+        """whether every value of this type is one of `other`, which is what `<=` asks"""
+
+    def is_assignable_to(self, other: object) -> bool:
+        """whether this type is accepted where an `other` is expected"""
+
+    def is_equivalent_to(self, other: object) -> bool:
+        """whether the two are the same type, which is what `==` asks"""
+
+    def is_disjoint_from(self, other: object) -> bool:
+        """whether no value is of both types"""
+
+    def __le__(self, other: object) -> bool: ...
+    def __lt__(self, other: object) -> bool: ...
+    def __ge__(self, other: object) -> bool: ...
+    def __gt__(self, other: object) -> bool: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __or__(self, other: object) -> TypeInfo: ...
+    def __ror__(self, other: object) -> TypeInfo: ...
+    def __and__(self, other: object) -> TypeInfo: ...
+    def __rand__(self, other: object) -> TypeInfo: ...
+    def __invert__(self) -> TypeInfo: ...
+    def __getitem__(self, arguments: object, /) -> TypeInfo: ...

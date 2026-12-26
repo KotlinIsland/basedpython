@@ -120,10 +120,12 @@ pub struct Config {
     /// exports. on by default. a `by repl` session turns it off, since its module is never
     /// imported
     pub generate_dunder_all: bool,
-    /// whether a subscript written as a value is one, even of a class: `list[kinds[name]]` looks
-    /// a type up rather than naming one. off by default. the body of a `type def` turns it on,
-    /// since it runs to compute a type
-    pub subscripts_are_values: bool,
+    /// whether the module is the body of a `type def`, which the checker runs to compute a type.
+    /// off by default. two things follow. a subscript written as a value is one, even of a class:
+    /// `list[kinds[name]]` looks a type up rather than naming one. and the `TypeInfo` of
+    /// `basedpython_extensions` is the class its arguments are made of, which whatever runs it
+    /// defines
+    pub is_type_def_body: bool,
 }
 
 /// What a float or complex literal type becomes in the emitted python.
@@ -172,7 +174,7 @@ impl Default for Config {
             class_variance: true,
             told_in_module: false,
             generate_dunder_all: true,
-            subscripts_are_values: false,
+            is_type_def_body: false,
         }
     }
 }
