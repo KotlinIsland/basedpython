@@ -1,6 +1,6 @@
 # build basedpython's wheels and standalone binary archives on all platforms
 #
-# each job builds the combined `basedpython` wheel (carrying both the `by` and `buff`
+# each job builds the combined `basedpython` wheel (carrying the `by` and `basedpython`
 # binaries) for pypi, then packs that same build's binaries into the `basedpython-<target>`
 # archive (a `.tar.gz`, or a `.zip` on windows, with a `.sha256` sidecar) that cargo-dist
 # lists on the github release, so every target in `dist-workspace.toml` needs a job here.
@@ -76,7 +76,7 @@ jobs:
       - name: "Add swap"
         run: scripts/add_build_swap.sh
       # basedpython: pypi has only the sdist for most architectures, so a release checks that it
-      # installs: pip builds `by` and `buff` from it with the pinned toolchain
+      # installs: pip builds `by` and `basedpython` from it with the pinned toolchain
       - name: "Test sdist"
         uses: astral-sh/github-actions/release-smoke-test@114670ce49a10b432d3fc6282dd9fcc5cfec6643 # 2026.12.14.0
         with:
@@ -88,7 +88,7 @@ jobs:
             rustup default "$(rustup show active-toolchain | cut -d ' ' -f1)"
             pip install /dist/"${PACKAGE_NAME}"-*.tar.gz --force-reinstall
             by --version
-            buff --version
+            basedpython --version
       - name: "Upload sdist"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -281,7 +281,7 @@ jobs:
           # the wheel is built from `crates/basedpython`, which is its own cargo workspace, so
           # its binaries land beside that manifest rather than in the repository's `target`.
           # both ship standalone in the release archive as well as in the wheel
-          for binary in by buff; do
+          for binary in by basedpython; do
             IMPORTS_FILE="$RUNNER_TEMP/$binary-coff-imports.txt"
             "$LLVM_READOBJ" --coff-imports "crates/basedpython/target/${{ matrix.platform.target }}/release/$binary.exe" > "$IMPORTS_FILE"
 
@@ -295,7 +295,7 @@ jobs:
         if: ${{ matrix.platform.target != 'aarch64-pc-windows-msvc' }}
         shell: bash
         run: |
-          # `buff` is a launcher that runs buff inside `by`, which only a built wheel has
+          # `basedpython` is a launcher that runs `by`, which only a built wheel has
           python -m venv "$RUNNER_TEMP/wheel-venv"
           "$RUNNER_TEMP/wheel-venv/Scripts/python" -m pip install --no-index --find-links dist "$PACKAGE_NAME"
           python scripts/test_wheel_launcher.py "$RUNNER_TEMP/wheel-venv/Scripts"

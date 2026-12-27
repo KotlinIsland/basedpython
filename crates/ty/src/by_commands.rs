@@ -14111,11 +14111,12 @@ fn declined_diagnostic(
 
 // ── version ──────────────────────────────────────────────────────────────────
 
+/// print basedpython's version as that of `program`, `by` or `ty`
 #[allow(clippy::print_stdout)]
-pub(crate) fn cmd_version_by(output_format: crate::args::HelpFormat) -> ExitStatus {
+pub(crate) fn cmd_version(program: &str, output_format: crate::args::HelpFormat) -> ExitStatus {
     let version = crate::version::version();
     match output_format {
-        crate::args::HelpFormat::Text => println!("by {version}"),
+        crate::args::HelpFormat::Text => println!("{program} {version}"),
         crate::args::HelpFormat::Json => {
             println!("{}", serde_json::json!({ "version": version.number() }));
         }

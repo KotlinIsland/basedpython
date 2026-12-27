@@ -1,7 +1,7 @@
 # linting
 
-`buff` lints and formats `.by` and `.py` files. it is a version of ruff, so it has every rule of
-ruff and reads the same configuration:
+`by lint` lints `.by` and `.py` files, and `by format` formats them. they are ruff, so they have every
+rule of ruff and read the same configuration:
 
 ```toml
 [tool.ruff.lint]
@@ -56,7 +56,7 @@ else:
     result = a
 ```
 
-after `buff check --fix`:
+after `by lint --fix`:
 
 ```by
 result = a ?? b
@@ -94,11 +94,11 @@ only when `Optional` is imported
 
 ## formatting in an editor
 
-`buff server` formats `.by` files in an editor, either the whole file or a selection
+`by ruff server` formats `.by` files in an editor, either the whole file or a selection
 
 ## rules and options in an editor
 
-`buff server` completes the codes in a `# noqa:` or `# ruff: noqa:` comment, with the
+`by ruff server` completes the codes in a `# noqa:` or `# ruff: noqa:` comment, with the
 documentation of each rule. hovering a code shows its rule:
 
 ```python

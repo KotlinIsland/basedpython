@@ -63,7 +63,7 @@ mod tests {
                 );
                 source.replace_range(edit.range().to_std_range(), edit.content().unwrap_or(""));
             }
-            // when buff accepts the file's imports with the symbol written in, it accepts them
+            // when ruff accepts the file's imports with the symbol written in, it accepts them
             // with the import added too. a new import set apart from the code after it can't
             // be checked when the symbol is the first code after it, as the file the importer
             // sees has none there
@@ -79,7 +79,7 @@ mod tests {
                 assert_eq!(
                     self.unsorted_imports(&source),
                     0,
-                    "buff reports the imports unsorted once one is added:\n{source}"
+                    "ruff reports the imports unsorted once one is added:\n{source}"
                 );
             }
             source
@@ -87,7 +87,7 @@ mod tests {
 
         /// the file with everything `requests` import added at once, as
         /// [`Importer::combined_edits`] adds them, with each request's symbol written on a line
-        /// of its own at the cursor. a file buff accepts the imports of with the symbols written
+        /// of its own at the cursor. a file ruff accepts the imports of with the symbols written
         /// in still has imports it accepts once they are added
         fn add_all(&self, requests: &[ImportRequest<'_>]) -> String {
             let (with_symbols, source) = self.add_all_with(&self.importer(), requests);
@@ -95,7 +95,7 @@ mod tests {
                 assert_eq!(
                     self.unsorted_imports(&source),
                     0,
-                    "buff reports the imports unsorted once they are added:\n{source}"
+                    "ruff reports the imports unsorted once they are added:\n{source}"
                 );
             }
             source
@@ -131,8 +131,8 @@ mod tests {
             (with_symbols, source)
         }
 
-        /// how many `I001` diagnostics buff's isort check reports for `source` as the contents
-        /// of the cursor's file, with the configuration buff reads for it. buff sorts each cell
+        /// how many `I001` diagnostics ruff's isort check reports for `source` as the contents
+        /// of the cursor's file, with the configuration ruff reads for it. ruff sorts each cell
         /// of a notebook on its own, so of a notebook only the cursor's cell is checked, which
         /// is where an import is added
         fn unsorted_imports(&self, source: &str) -> usize {
@@ -185,7 +185,7 @@ mod tests {
         }
     }
 
-    /// a new import goes where buff's isort would sort it: into its section of the block, in
+    /// a new import goes where ruff's isort would sort it: into its section of the block, in
     /// order among the section's imports, rather than at the top of the block
     #[test]
     fn sorted_into_its_section() {
@@ -449,7 +449,7 @@ import sys
         ");
     }
 
-    /// a test whose project configures buff with `ruff_toml`, a `ruff.toml`, and whose file is
+    /// a test whose project configures ruff with `ruff_toml`, a `ruff.toml`, and whose file is
     /// `main`
     fn configured_test(ruff_toml: &str, main: &str) -> CursorTest {
         CursorTest::builder()
@@ -561,7 +561,7 @@ x = 1
         ");
     }
 
-    /// and without an order to follow, as for a file buff has no configuration for
+    /// and without an order to follow, as for a file ruff has no configuration for
     #[test]
     fn members_combined_without_an_order() {
         let test = cursor_test(

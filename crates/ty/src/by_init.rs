@@ -10,7 +10,7 @@
 //!
 //! A new project also gets its environment, by `uv sync`: the `.venv` `by run` and
 //! `by check` find, on the python the project targets, with the project installed
-//! into it. `by` and `buff` are there too, as a development dependency, so everyone
+//! into it. `by` is there too, as a development dependency, so everyone
 //! who works on the project runs the version its lock file pins.
 //!
 //! It also sets up git's merges of the project, for a new project or one that is

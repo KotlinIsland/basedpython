@@ -12,11 +12,13 @@ use std::path::PathBuf;
 use clap::builder::PossibleValue;
 use clap::{Arg, ArgAction, Command, CommandFactory, ValueHint};
 use ruff_db::system::SystemPathBuf;
+use ruff_linter::UnresolvedRuleSelector;
+use ruff_linter::registry::Rule as LintRule;
 use ty_server::{
     Choice, CommandLine, CommandOption, CommandValue, PathHint, Positional, ValueKind,
 };
 
-use crate::args::{Cli, ModuleName, RuleName};
+use crate::args::{Cli, ModuleName, RuleName, TyCli};
 
 /// `by`'s command line, as an editor completes it: every command and argument a user can see in
 /// `--help`, `--help` itself among them
@@ -24,7 +26,25 @@ pub(crate) fn command_line() -> CommandLine {
     let mut cli = Cli::command();
     // the arguments clap adds itself, `--help` and `--version`, exist once it is built
     cli.build();
-    describe(&cli)
+    let mut by = describe(&cli);
+    // `by` passes these two their arguments unparsed, so their commands are their own parsers'
+    for (name, mut tool) in [
+        ("ruff", ruff::args::Args::command()),
+        ("ty", TyCli::command()),
+    ] {
+        tool.build();
+        let tool = describe(&tool);
+        if let Some(command) = by
+            .subcommands
+            .iter_mut()
+            .find(|command| command.name == name)
+        {
+            command.options = tool.options;
+            command.positionals = tool.positionals;
+            command.subcommands = tool.subcommands;
+        }
+    }
+    by
 }
 
 fn describe(command: &Command) -> CommandLine {
@@ -106,6 +126,10 @@ fn kind(argument: &Arg) -> ValueKind {
     }
     if parsed == TypeId::of::<RuleName>() {
         return ValueKind::Rule;
+    }
+    // there are thousands of these, so they are named rather than listed once per option
+    if parsed == TypeId::of::<UnresolvedRuleSelector>() || parsed == TypeId::of::<LintRule>() {
+        return ValueKind::LintRule;
     }
     let choices: Vec<Choice> = argument
         .get_possible_values()
@@ -219,6 +243,22 @@ mod tests {
         }
         let explain = subcommand(subcommand(&by, "explain"), "rule");
         assert_eq!(explain.positionals[0].value.kind, ValueKind::Rule);
+    }
+
+    /// the linter's rules are named as such rather than listed, which would be most of the answer
+    #[test]
+    fn a_rule_selector_is_a_lint_rule() {
+        let by = command_line();
+        let ruff = subcommand(&by, "ruff");
+        for command in [subcommand(&by, "lint"), subcommand(ruff, "check")] {
+            for flag in ["select", "ignore", "extend-select", "fixable", "unfixable"] {
+                assert_eq!(value_kind(long(command, flag)), &ValueKind::LintRule);
+            }
+        }
+        let rule = subcommand(ruff, "rule");
+        assert_eq!(rule.positionals[0].value.kind, ValueKind::LintRule);
+        let size = serde_json::to_string(&by).expect("plain data").len();
+        assert!(size < 200_000, "the description is {size} bytes");
     }
 
     /// a value of a fixed set lists the set, and a flag takes no value

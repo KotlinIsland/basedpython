@@ -3,7 +3,7 @@ use std::process::Command;
 
 use insta_cmd::{assert_cmd_snapshot, get_cargo_bin};
 
-const BIN_NAME: &str = "buff";
+const BIN_NAME: &str = "ruff";
 
 #[test]
 fn lint_select() {

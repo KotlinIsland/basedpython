@@ -3,14 +3,14 @@
 # dependencies = []
 # ///
 
-"""check the `buff` launcher of an installed `basedpython` wheel
+"""check the `basedpython` launcher of an installed `basedpython` wheel
 
-`buff` is a small executable that runs buff inside the `by` beside it, so the wheel's `buff` is
-not the binary `cargo build -p ruff` makes, and nothing else runs it before a release. this
-runs the installed one: its output and exit codes, its wildcards on windows (expanded once,
-by `by`, and over more files than fit on a command line), and that killing it ends `by` too
+`basedpython` is a small executable that runs the `by` beside it. no other test runs it: the
+workspace builds `by` alone. this runs the installed one: its output and exit codes, its wildcards
+on windows (expanded once, by `by`, and over more files than fit on a command line), and that
+killing it ends `by` too
 
-usage: python scripts/test_wheel_launcher.py <directory holding the installed `by` and `buff`>
+usage: python scripts/test_wheel_launcher.py <directory holding the installed `by` and `basedpython`>
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ def main() -> None:
     scripts = sys.argv[1]
     suffix = ".exe" if WINDOWS else ""
     by = str(Path(scripts, f"by{suffix}"))
-    buff = str(Path(scripts, f"buff{suffix}"))
+    launcher = str(Path(scripts, f"basedpython{suffix}"))
 
     with tempfile.TemporaryDirectory() as directory:
         project = Path(directory)
@@ -54,17 +54,17 @@ def main() -> None:
         (project / "good.py").write_text("x = 1\n")
 
         expect(run([by, "--version"], project), 0, "by ")
-        expect(run([buff, "--version"], project), 0, "ruff ")
-        expect(run([buff, "check", "--help"], project), 0, "Usage: buff")
+        expect(run([launcher, "--version"], project), 0, "by ")
+        expect(run([launcher, "lint", "--help"], project), 0, " lint [OPTIONS]")
         expect(
-            run([buff, "check", "--no-cache", "good.py"], project),
+            run([launcher, "lint", "--no-cache", "good.py"], project),
             0,
             "All checks passed!",
         )
-        expect(run([buff, "check", "--no-cache", "bad.py"], project), 1, "F401")
-        expect(run([buff, "--nope"], project), 2, "unexpected argument")
+        expect(run([launcher, "lint", "--no-cache", "bad.py"], project), 1, "F401")
+        expect(run([launcher, "--nope"], project), 2, "unexpected argument")
         stdin = subprocess.run(
-            [buff, "format", "-"],
+            [launcher, "format", "-"],
             input="x=[1,2]\n",
             capture_output=True,
             text=True,
@@ -73,29 +73,29 @@ def main() -> None:
         expect(stdin, 0, "x = [1, 2]")
 
         if WINDOWS:
-            wildcards(buff, project)
+            wildcards(launcher, project)
 
-        killing_the_launcher_ends_by(buff, project)
+        killing_the_launcher_ends_by(launcher, project)
 
 
-def wildcards(buff: str, project: Path) -> None:
-    # windows passes a command line unexpanded, so a string is the line `buff` gets
-    buff = subprocess.list2cmdline([buff])
-    expect(run(f"{buff} check --no-cache --select F401 b*.py", project), 1, "bad.py")
-    expect(run(f'{buff} check --no-cache "b*.py"', project), 1, "b*.py")
+def wildcards(launcher: str, project: Path) -> None:
+    # windows passes a command line unexpanded, so a string is the line `basedpython` gets
+    launcher = subprocess.list2cmdline([launcher])
+    expect(run(f"{launcher} lint --no-cache --select F401 b*.py", project), 1, "bad.py")
+    expect(run(f'{launcher} lint --no-cache "b*.py"', project), 1, "b*.py")
 
     # expanded, these names are about 80,000 characters, more than the 32,767 of a windows
-    # command line, so they reach buff only if they are expanded after the launcher
+    # command line, so they reach `by` only if they are expanded after the launcher
     many = project / "many"
     many.mkdir()
     for i in range(2000):
         (many / f"module_with_a_long_name_{i:04}.py").write_text("x = 1\n")
-    expect(run(f"{buff} check --no-cache *.py", many), 0, "All checks passed!")
+    expect(run(f"{launcher} lint --no-cache *.py", many), 0, "All checks passed!")
 
 
-def killing_the_launcher_ends_by(buff: str, project: Path) -> None:
+def killing_the_launcher_ends_by(launcher: str, project: Path) -> None:
     server = subprocess.Popen(
-        [buff, "server"],
+        [launcher, "server"],
         cwd=project,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -115,7 +115,7 @@ def killing_the_launcher_ends_by(buff: str, project: Path) -> None:
     server.stdin.write(b"Content-Length: %d\r\n\r\n%s" % (len(request), request))
     server.stdin.flush()
     if not server.stdout.readline().startswith(b"Content-Length:"):
-        sys.exit("`buff server` did not answer `initialize`")
+        sys.exit("`basedpython server` did not answer `initialize`")
     server.kill()
     server.wait()
     # `by` holds the other end of the server's stdout until it exits
@@ -123,7 +123,7 @@ def killing_the_launcher_ends_by(buff: str, project: Path) -> None:
     reader.start()
     reader.join(timeout=30)
     if reader.is_alive():
-        sys.exit("`by` kept running after its `buff` launcher was killed")
+        sys.exit("`by` kept running after its `basedpython` launcher was killed")
 
 
 if __name__ == "__main__":

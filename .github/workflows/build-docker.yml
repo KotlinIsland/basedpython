@@ -33,8 +33,8 @@ jobs:
   docker-build:
     name: Build Docker image (ghcr.io/astral-sh/ruff) for ${{ matrix.platform }}
     # basedpython publishes wheels only for now. the Dockerfile builds `--bin ruff`,
-    # which no longer exists (it's `by`/`buff`), so docker is skipped until the
-    # image is reworked to ship both binaries — see ROADMAP. skipping here keeps
+    # which is not what basedpython ships (that is `by`), so docker is skipped until the
+    # image is reworked to ship it — see ROADMAP. skipping here keeps
     # the release green without regenerating release.yml (which still calls this).
     # gated on a repo variable (unset by default) rather than a literal `false`
     # so it can be re-enabled without editing the workflow, and so actionlint

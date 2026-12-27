@@ -1,7 +1,7 @@
 """basedpython — a python-like language that builds into python wheels.
 
-The tools themselves are the `by` and `buff` executables this distribution
-installs. What lives here is the build backend, so that a basedpython project
+The tool itself is the `basedpython` executable this distribution installs,
+which `by` is a shorter name for. What lives here is the build backend, so that a basedpython project
 can name it in `[build-system]`:
 
     [build-system]

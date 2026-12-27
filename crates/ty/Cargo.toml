@@ -23,6 +23,7 @@ path = "src/main.rs"
 doctest = false
 
 [dependencies]
+ruff = { workspace = true }
 ruff_command_line = { workspace = true }
 ruff_db = { workspace = true, features = ["os", "cache", "junit"] }
 ruff_notebook = { workspace = true }
@@ -30,6 +31,7 @@ ruff_python_ast = { workspace = true }
 ruff_source_file = { workspace = true }
 ruff_text_size = { workspace = true }
 ruff_diagnostics = { workspace = true }
+ruff_linter = { workspace = true, features = ["clap"] }
 ruff_python_parser = { workspace = true, features = ["stacker"] }
 ruff_python_stdlib = { workspace = true }
 ruff_python_trivia = { workspace = true }
@@ -66,6 +68,7 @@ salsa = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+strum = { workspace = true }
 tempfile = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true, features = ["release_max_level_debug"] }

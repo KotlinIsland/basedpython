@@ -33,6 +33,8 @@ asend = "asend"  # python's async-generator `asend`, not `ascend`
 
 [default]
 extend-ignore-re = [
+  # a name being typed, in the docs of completion
+  "`\"asdf\"\\.fo`",
     # Line ignore with trailing "spellchecker:disable-line"
     "(?Rm)^.*#\\s*spellchecker:disable-line$",
     "LICENSEs",

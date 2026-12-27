@@ -4,7 +4,7 @@
 
 ## by
 
-an extremely fast Python type checker, with basedpython support
+the basedpython toolchain: a type checker, transpiler, linter and formatter for basedpython and python
 
 <h3 class="cli-reference">Usage</h3>
 
@@ -15,9 +15,13 @@ by <COMMAND>
 <h3 class="cli-reference">Commands</h3>
 
 <dl class="cli-reference"><dt><a href="#by-check"><code>by check</code></a></dt><dd><p>Check a project for type errors</p></dd>
+<dt><a href="#by-lint"><code>by lint</code></a></dt><dd><p>Lint files, and fix what can be fixed with <code>--fix</code></p></dd>
+<dt><a href="#by-format"><code>by format</code></a></dt><dd><p>Format files</p></dd>
 <dt><a href="#by-server"><code>by server</code></a></dt><dd><p>Start the language server</p></dd>
-<dt><a href="#by-version"><code>by version</code></a></dt><dd><p>Display ty's version</p></dd>
-<dt><a href="#by-explain"><code>by explain</code></a></dt><dd><p>Explain rules and other parts of ty</p></dd>
+<dt><a href="#by-ruff"><code>by ruff</code></a></dt><dd><p>Run ruff's own command line, as <code>by ruff check</code> or <code>by ruff format</code></p></dd>
+<dt><a href="#by-ty"><code>by ty</code></a></dt><dd><p>Run ty's own command line, as <code>by ty check</code>, with ty's own defaults</p></dd>
+<dt><a href="#by-version"><code>by version</code></a></dt><dd><p>Display by's version</p></dd>
+<dt><a href="#by-explain"><code>by explain</code></a></dt><dd><p>Explain the rules of <code>by check</code> and <code>by lint</code></p></dd>
 <dt><a href="#by-run"><code>by run</code></a></dt><dd><p>Transpile and run a module with <code>python -m &lt;module&gt;</code></p></dd>
 <dt><a href="#by-repl"><code>by repl</code></a></dt><dd><p>start an interactive session in basedpython</p></dd>
 <dt><a href="#by-init"><code>by init</code></a></dt><dd><p>Start a new project</p></dd>
@@ -135,6 +139,179 @@ over all configuration files.</p>
 </dd><dt id="by-check--watch"><a href="#by-check--watch"><code>--watch</code></a>, <code>-W</code></dt><dd><p>Watch files for changes and recheck files related to the changed files</p>
 </dd></dl>
 
+## by lint
+
+Lint files, and fix what can be fixed with `--fix`
+
+<h3 class="cli-reference">Usage</h3>
+
+```
+by lint [OPTIONS] [FILES]...
+```
+
+<h3 class="cli-reference">Arguments</h3>
+
+<dl class="cli-reference"><dt id="by-lint--files"><a href="#by-lint--files"><code>FILES</code></a></dt><dd><p>List of files or directories to check, or <code>-</code> to read from stdin [default: .]</p>
+</dd></dl>
+
+<h3 class="cli-reference">Options</h3>
+
+<dl class="cli-reference"><dt id="by-lint--add-ignore"><a href="#by-lint--add-ignore"><code>--add-ignore</code></a> <i>reason</i></dt><dd><p>Enable automatic additions of <code>ruff: ignore</code> comments to failing lines. Optionally provide a reason to append after the codes. In preview, add suppression comments with rule names instead</p>
+</dd><dt id="by-lint--add-noqa"><a href="#by-lint--add-noqa"><code>--add-noqa</code></a> <i>reason</i></dt><dd><p>Enable automatic additions of <code>noqa</code> directives to failing lines. Optionally provide a reason to append after the codes</p>
+</dd><dt id="by-lint--cache-dir"><a href="#by-lint--cache-dir"><code>--cache-dir</code></a> <i>cache-dir</i></dt><dd><p>Path to the cache directory</p>
+<p>May also be set with the <code>RUFF_CACHE_DIR</code> environment variable.</p></dd><dt id="by-lint--color"><a href="#by-lint--color"><code>--color</code></a> <i>when</i></dt><dd><p>Control when colored output is used</p>
+<p>Possible values:</p>
+<ul>
+<li><code>auto</code>:  Use color when writing to a terminal, unless overridden by the environment</li>
+<li><code>always</code>:  Always display colors</li>
+<li><code>never</code>:  Never display colors</li>
+</ul></dd><dt id="by-lint--config"><a href="#by-lint--config"><code>--config</code></a> <i>config-option</i></dt><dd><p>Either a path to a TOML configuration file (<code>pyproject.toml</code> or <code>ruff.toml</code>), or a TOML <code>&lt;KEY&gt; = &lt;VALUE&gt;</code> pair (such as you might find in a <code>ruff.toml</code> configuration file) overriding a specific configuration option (e.g., <code>--config &quot;line-length = 100&quot;</code> or <code>--config &quot;format.quote-style = 'single'&quot;</code>). Overrides of individual settings using this option always take precedence over all configuration files, including configuration files that were also specified using <code>--config</code></p>
+</dd><dt id="by-lint--diff"><a href="#by-lint--diff"><code>--diff</code></a></dt><dd><p>Avoid writing any fixed files back; instead, output a diff for each changed file to stdout, and exit 0 if there are no diffs. Implies <code>--fix-only</code></p>
+</dd><dt id="by-lint--exclude"><a href="#by-lint--exclude"><code>--exclude</code></a> <i>file-pattern</i></dt><dd><p>List of paths, used to omit files and/or directories from analysis</p>
+</dd><dt id="by-lint--exit-non-zero-on-fix"><a href="#by-lint--exit-non-zero-on-fix"><code>--exit-non-zero-on-fix</code></a></dt><dd><p>Exit with a non-zero status code if any files were modified via fix, even if no lint violations remain</p>
+</dd><dt id="by-lint--exit-zero"><a href="#by-lint--exit-zero"><code>--exit-zero</code></a>, <code>-e</code></dt><dd><p>Exit with status code &quot;0&quot;, even upon detecting lint violations</p>
+</dd><dt id="by-lint--extend-exclude"><a href="#by-lint--extend-exclude"><code>--extend-exclude</code></a> <i>file-pattern</i></dt><dd><p>Like --exclude, but adds additional files and directories on top of those already excluded</p>
+</dd><dt id="by-lint--extend-fixable"><a href="#by-lint--extend-fixable"><code>--extend-fixable</code></a> <i>rule-code</i></dt><dd><p>Like --fixable, but adds additional rule codes on top of those already specified</p>
+</dd><dt id="by-lint--extend-per-file-ignores"><a href="#by-lint--extend-per-file-ignores"><code>--extend-per-file-ignores</code></a> <i>extend-per-file-ignores</i></dt><dd><p>Like <code>--per-file-ignores</code>, but adds additional ignores on top of those already specified</p>
+</dd><dt id="by-lint--extend-select"><a href="#by-lint--extend-select"><code>--extend-select</code></a> <i>rule-code</i></dt><dd><p>Like --select, but adds additional rule codes on top of those already specified</p>
+</dd><dt id="by-lint--extension"><a href="#by-lint--extension"><code>--extension</code></a> <i>extension</i></dt><dd><p>List of mappings from file extension to language (one of <code>python</code>, <code>ipynb</code>, <code>pyi</code>). For example, to treat <code>.ipy</code> files as IPython notebooks, use <code>--extension ipy:ipynb</code></p>
+</dd><dt id="by-lint--fix"><a href="#by-lint--fix"><code>--fix</code></a></dt><dd><p>Apply fixes to resolve lint violations. Use <code>--no-fix</code> to disable or <code>--unsafe-fixes</code> to include unsafe fixes</p>
+</dd><dt id="by-lint--fix-only"><a href="#by-lint--fix-only"><code>--fix-only</code></a></dt><dd><p>Apply fixes to resolve lint violations, but don't report on, or exit non-zero for, leftover violations. Implies <code>--fix</code>. Use <code>--no-fix-only</code> to disable or <code>--unsafe-fixes</code> to include unsafe fixes</p>
+</dd><dt id="by-lint--fixable"><a href="#by-lint--fixable"><code>--fixable</code></a> <i>rule-code</i></dt><dd><p>List of rule codes to treat as eligible for fix. Only applicable when fix itself is enabled (e.g., via <code>--fix</code>)</p>
+</dd><dt id="by-lint--force-exclude"><a href="#by-lint--force-exclude"><code>--force-exclude</code></a></dt><dd><p>Enforce exclusions, even for paths passed to Ruff directly on the command-line. Use <code>--no-force-exclude</code> to disable</p>
+</dd><dt id="by-lint--help"><a href="#by-lint--help"><code>--help</code></a>, <code>-h</code></dt><dd><p>Print help (see a summary with '-h')</p>
+</dd><dt id="by-lint--ignore"><a href="#by-lint--ignore"><code>--ignore</code></a> <i>rule-code</i></dt><dd><p>Comma-separated list of rule codes to disable</p>
+</dd><dt id="by-lint--ignore-noqa"><a href="#by-lint--ignore-noqa"><code>--ignore-noqa</code></a></dt><dd><p>Ignore any <code># noqa</code> comments</p>
+</dd><dt id="by-lint--isolated"><a href="#by-lint--isolated"><code>--isolated</code></a></dt><dd><p>Ignore all configuration files</p>
+</dd><dt id="by-lint--no-cache"><a href="#by-lint--no-cache"><code>--no-cache</code></a>, <code>-n</code></dt><dd><p>Disable cache reads</p>
+<p>May also be set with the <code>RUFF_NO_CACHE</code> environment variable.</p></dd><dt id="by-lint--output-file"><a href="#by-lint--output-file"><code>--output-file</code></a>, <code>-o</code> <i>output-file</i></dt><dd><p>Specify file to write the linter output to (default: stdout)</p>
+<p>May also be set with the <code>RUFF_OUTPUT_FILE</code> environment variable.</p></dd><dt id="by-lint--output-format"><a href="#by-lint--output-format"><code>--output-format</code></a> <i>output-format</i></dt><dd><p>Output serialization format for violations. The default serialization format is &quot;full&quot;</p>
+<p>May also be set with the <code>RUFF_OUTPUT_FORMAT</code> environment variable.</p><p>Possible values:</p>
+<ul>
+<li><code>concise</code></li>
+<li><code>full</code></li>
+<li><code>json</code></li>
+<li><code>json-lines</code></li>
+<li><code>junit</code></li>
+<li><code>grouped</code></li>
+<li><code>github</code></li>
+<li><code>gitlab</code></li>
+<li><code>pylint</code></li>
+<li><code>rdjson</code></li>
+<li><code>azure</code></li>
+<li><code>sarif</code></li>
+</ul></dd><dt id="by-lint--per-file-ignores"><a href="#by-lint--per-file-ignores"><code>--per-file-ignores</code></a> <i>per-file-ignores</i></dt><dd><p>List of mappings from file pattern to code to exclude</p>
+</dd><dt id="by-lint--preview"><a href="#by-lint--preview"><code>--preview</code></a></dt><dd><p>Enable preview mode; checks will include unstable rules and fixes. Use <code>--no-preview</code> to disable</p>
+</dd><dt id="by-lint--quiet"><a href="#by-lint--quiet"><code>--quiet</code></a>, <code>-q</code></dt><dd><p>Print diagnostics, but nothing else</p>
+</dd><dt id="by-lint--respect-gitignore"><a href="#by-lint--respect-gitignore"><code>--respect-gitignore</code></a></dt><dd><p>Respect file exclusions via <code>.gitignore</code> and other standard ignore files. Use <code>--no-respect-gitignore</code> to disable</p>
+</dd><dt id="by-lint--select"><a href="#by-lint--select"><code>--select</code></a> <i>rule-code</i></dt><dd><p>Comma-separated list of rule codes to enable (or ALL, to enable all rules)</p>
+</dd><dt id="by-lint--show-files"><a href="#by-lint--show-files"><code>--show-files</code></a></dt><dd><p>See the files Ruff will be run against with the current settings</p>
+</dd><dt id="by-lint--show-fixes"><a href="#by-lint--show-fixes"><code>--show-fixes</code></a></dt><dd><p>Show an enumeration of all fixed lint violations. Use <code>--no-show-fixes</code> to disable</p>
+</dd><dt id="by-lint--show-settings"><a href="#by-lint--show-settings"><code>--show-settings</code></a></dt><dd><p>See the settings Ruff will use to lint a given Python file</p>
+</dd><dt id="by-lint--silent"><a href="#by-lint--silent"><code>--silent</code></a>, <code>-s</code></dt><dd><p>Disable all logging (but still exit with status code &quot;1&quot; upon detecting diagnostics)</p>
+</dd><dt id="by-lint--statistics"><a href="#by-lint--statistics"><code>--statistics</code></a></dt><dd><p>Show counts for every rule with at least one violation</p>
+</dd><dt id="by-lint--stdin-filename"><a href="#by-lint--stdin-filename"><code>--stdin-filename</code></a> <i>stdin-filename</i></dt><dd><p>The name of the file when passing it through stdin</p>
+</dd><dt id="by-lint--target-version"><a href="#by-lint--target-version"><code>--target-version</code></a> <i>target-version</i></dt><dd><p>The minimum Python version that should be supported</p>
+<p>Possible values:</p>
+<ul>
+<li><code>py37</code></li>
+<li><code>py38</code></li>
+<li><code>py39</code></li>
+<li><code>py310</code></li>
+<li><code>py311</code></li>
+<li><code>py312</code></li>
+<li><code>py313</code></li>
+<li><code>py314</code></li>
+<li><code>py315</code></li>
+</ul></dd><dt id="by-lint--unfixable"><a href="#by-lint--unfixable"><code>--unfixable</code></a> <i>rule-code</i></dt><dd><p>List of rule codes to treat as ineligible for fix. Only applicable when fix itself is enabled (e.g., via <code>--fix</code>)</p>
+</dd><dt id="by-lint--unsafe-fixes"><a href="#by-lint--unsafe-fixes"><code>--unsafe-fixes</code></a></dt><dd><p>Include fixes that may not retain the original intent of the code. Use <code>--no-unsafe-fixes</code> to disable</p>
+</dd><dt id="by-lint--verbose"><a href="#by-lint--verbose"><code>--verbose</code></a>, <code>-v</code></dt><dd><p>Enable verbose logging</p>
+</dd><dt id="by-lint--watch"><a href="#by-lint--watch"><code>--watch</code></a>, <code>-w</code></dt><dd><p>Run in watch mode by re-running whenever files change</p>
+</dd></dl>
+
+## by format
+
+Format files
+
+<h3 class="cli-reference">Usage</h3>
+
+```
+by format [OPTIONS] [FILES]...
+```
+
+<h3 class="cli-reference">Arguments</h3>
+
+<dl class="cli-reference"><dt id="by-format--files"><a href="#by-format--files"><code>FILES</code></a></dt><dd><p>List of files or directories to format, or <code>-</code> to read from stdin [default: .]</p>
+</dd></dl>
+
+<h3 class="cli-reference">Options</h3>
+
+<dl class="cli-reference"><dt id="by-format--cache-dir"><a href="#by-format--cache-dir"><code>--cache-dir</code></a> <i>cache-dir</i></dt><dd><p>Path to the cache directory</p>
+<p>May also be set with the <code>RUFF_CACHE_DIR</code> environment variable.</p></dd><dt id="by-format--check"><a href="#by-format--check"><code>--check</code></a></dt><dd><p>Avoid writing any formatted files back; instead, exit with a non-zero status code if any files would have been modified, and zero otherwise</p>
+</dd><dt id="by-format--color"><a href="#by-format--color"><code>--color</code></a> <i>when</i></dt><dd><p>Control when colored output is used</p>
+<p>Possible values:</p>
+<ul>
+<li><code>auto</code>:  Use color when writing to a terminal, unless overridden by the environment</li>
+<li><code>always</code>:  Always display colors</li>
+<li><code>never</code>:  Never display colors</li>
+</ul></dd><dt id="by-format--config"><a href="#by-format--config"><code>--config</code></a> <i>config-option</i></dt><dd><p>Either a path to a TOML configuration file (<code>pyproject.toml</code> or <code>ruff.toml</code>), or a TOML <code>&lt;KEY&gt; = &lt;VALUE&gt;</code> pair (such as you might find in a <code>ruff.toml</code> configuration file) overriding a specific configuration option (e.g., <code>--config &quot;line-length = 100&quot;</code> or <code>--config &quot;format.quote-style = 'single'&quot;</code>). Overrides of individual settings using this option always take precedence over all configuration files, including configuration files that were also specified using <code>--config</code></p>
+</dd><dt id="by-format--diff"><a href="#by-format--diff"><code>--diff</code></a></dt><dd><p>Avoid writing any formatted files back; instead, exit with a non-zero status code and the difference between the current file and how the formatted file would look like</p>
+</dd><dt id="by-format--exclude"><a href="#by-format--exclude"><code>--exclude</code></a> <i>file-pattern</i></dt><dd><p>List of paths, used to omit files and/or directories from analysis</p>
+</dd><dt id="by-format--exit-non-zero-on-format"><a href="#by-format--exit-non-zero-on-format"><code>--exit-non-zero-on-format</code></a>, <code>--exit-non-zero-on-fix</code></dt><dd><p>Exit with a non-zero status code if any files were modified via format, even if all files were formatted successfully</p>
+</dd><dt id="by-format--extend-exclude"><a href="#by-format--extend-exclude"><code>--extend-exclude</code></a> <i>file-pattern</i></dt><dd><p>Like --exclude, but adds additional files and directories on top of those already excluded</p>
+</dd><dt id="by-format--extension"><a href="#by-format--extension"><code>--extension</code></a> <i>extension</i></dt><dd><p>List of mappings from file extension to language (one of <code>python</code>, <code>ipynb</code>, <code>pyi</code>). For example, to treat <code>.ipy</code> files as IPython notebooks, use <code>--extension ipy:ipynb</code></p>
+</dd><dt id="by-format--force-exclude"><a href="#by-format--force-exclude"><code>--force-exclude</code></a></dt><dd><p>Enforce exclusions, even for paths passed to Ruff directly on the command-line. Use <code>--no-force-exclude</code> to disable</p>
+</dd><dt id="by-format--help"><a href="#by-format--help"><code>--help</code></a>, <code>-h</code></dt><dd><p>Print help (see a summary with '-h')</p>
+</dd><dt id="by-format--isolated"><a href="#by-format--isolated"><code>--isolated</code></a></dt><dd><p>Ignore all configuration files</p>
+</dd><dt id="by-format--line-length"><a href="#by-format--line-length"><code>--line-length</code></a> <i>line-length</i></dt><dd><p>Set the line-length</p>
+</dd><dt id="by-format--no-cache"><a href="#by-format--no-cache"><code>--no-cache</code></a>, <code>-n</code></dt><dd><p>Disable cache reads</p>
+<p>May also be set with the <code>RUFF_NO_CACHE</code> environment variable.</p></dd><dt id="by-format--output-format"><a href="#by-format--output-format"><code>--output-format</code></a> <i>output-format</i></dt><dd><p>Output serialization format for violations, when used with <code>--check</code>. The default serialization format is &quot;full&quot;</p>
+<p>May also be set with the <code>RUFF_OUTPUT_FORMAT</code> environment variable.</p><p>Possible values:</p>
+<ul>
+<li><code>concise</code></li>
+<li><code>full</code></li>
+<li><code>json</code></li>
+<li><code>json-lines</code></li>
+<li><code>junit</code></li>
+<li><code>grouped</code></li>
+<li><code>github</code></li>
+<li><code>gitlab</code></li>
+<li><code>pylint</code></li>
+<li><code>rdjson</code></li>
+<li><code>azure</code></li>
+<li><code>sarif</code></li>
+</ul></dd><dt id="by-format--preview"><a href="#by-format--preview"><code>--preview</code></a></dt><dd><p>Enable preview mode; enables unstable formatting. Use <code>--no-preview</code> to disable</p>
+</dd><dt id="by-format--quiet"><a href="#by-format--quiet"><code>--quiet</code></a>, <code>-q</code></dt><dd><p>Print diagnostics, but nothing else</p>
+</dd><dt id="by-format--range"><a href="#by-format--range"><code>--range</code></a> <i>range</i></dt><dd><p>When specified, Ruff will try to only format the code in the given range.
+It might be necessary to extend the start backwards or the end forwards, to fully enclose a logical line.
+The <code>&lt;RANGE&gt;</code> uses the format <code>&lt;start_line&gt;:&lt;start_column&gt;-&lt;end_line&gt;:&lt;end_column&gt;</code>.</p>
+<ul>
+<li>The line and column numbers are 1 based.</li>
+<li>The column specifies the nth-unicode codepoint on that line.</li>
+<li>The end offset is exclusive.</li>
+<li>The column numbers are optional. You can write <code>--range=1-2</code> instead of <code>--range=1:1-2:1</code>.</li>
+<li>The end position is optional. You can write <code>--range=2</code> to format the entire document starting from the second line.</li>
+<li>The start position is optional. You can write <code>--range=-3</code> to format the first three lines of the document.</li>
+</ul>
+<p>The option can only be used when formatting a single file. Range formatting of notebooks is unsupported.</p>
+</dd><dt id="by-format--respect-gitignore"><a href="#by-format--respect-gitignore"><code>--respect-gitignore</code></a></dt><dd><p>Respect file exclusions via <code>.gitignore</code> and other standard ignore files. Use <code>--no-respect-gitignore</code> to disable</p>
+</dd><dt id="by-format--silent"><a href="#by-format--silent"><code>--silent</code></a>, <code>-s</code></dt><dd><p>Disable all logging (but still exit with status code &quot;1&quot; upon detecting diagnostics)</p>
+</dd><dt id="by-format--stdin-filename"><a href="#by-format--stdin-filename"><code>--stdin-filename</code></a> <i>stdin-filename</i></dt><dd><p>The name of the file when passing it through stdin</p>
+</dd><dt id="by-format--target-version"><a href="#by-format--target-version"><code>--target-version</code></a> <i>target-version</i></dt><dd><p>The minimum Python version that should be supported</p>
+<p>Possible values:</p>
+<ul>
+<li><code>py37</code></li>
+<li><code>py38</code></li>
+<li><code>py39</code></li>
+<li><code>py310</code></li>
+<li><code>py311</code></li>
+<li><code>py312</code></li>
+<li><code>py313</code></li>
+<li><code>py314</code></li>
+<li><code>py315</code></li>
+</ul></dd><dt id="by-format--verbose"><a href="#by-format--verbose"><code>--verbose</code></a>, <code>-v</code></dt><dd><p>Enable verbose logging</p>
+</dd></dl>
+
 ## by server
 
 Start the language server
@@ -150,9 +327,41 @@ by server
 <dl class="cli-reference"><dt id="by-server--help"><a href="#by-server--help"><code>--help</code></a>, <code>-h</code></dt><dd><p>Print help</p>
 </dd></dl>
 
+## by ruff
+
+Run ruff's own command line, as `by ruff check` or `by ruff format`
+
+<h3 class="cli-reference">Usage</h3>
+
+```
+by ruff [ARGS]...
+```
+
+<h3 class="cli-reference">Arguments</h3>
+
+<dl class="cli-reference"><dt id="by-ruff--args"><a href="#by-ruff--args"><code>ARGS</code></a></dt></dl>
+
+
+
+## by ty
+
+Run ty's own command line, as `by ty check`, with ty's own defaults
+
+<h3 class="cli-reference">Usage</h3>
+
+```
+by ty [ARGS]...
+```
+
+<h3 class="cli-reference">Arguments</h3>
+
+<dl class="cli-reference"><dt id="by-ty--args"><a href="#by-ty--args"><code>ARGS</code></a></dt></dl>
+
+
+
 ## by version
 
-Display ty's version
+Display by's version
 
 <h3 class="cli-reference">Usage</h3>
 
@@ -191,7 +400,7 @@ by generate-shell-completion <SHELL>
 
 ## by explain
 
-Explain rules and other parts of ty
+Explain the rules of `by check` and `by lint`
 
 <h3 class="cli-reference">Usage</h3>
 

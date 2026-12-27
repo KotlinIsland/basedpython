@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
@@ -27,7 +28,7 @@ const STYLES: Styles = Styles::styled()
 #[command(
     author,
     name = "by",
-    about = "an extremely fast Python type checker, with basedpython support"
+    about = "the basedpython toolchain: a type checker, transpiler, linter and formatter for basedpython and python"
 )]
 #[command(long_version = crate::version::version())]
 #[command(styles = STYLES)]
@@ -36,9 +37,23 @@ pub struct Cli {
     pub(crate) command: Command,
 }
 
+/// the command line of `by ty`: the commands ty has, with ty's own defaults
+#[derive(Debug, Parser)]
+#[command(
+    author,
+    name = "ty",
+    about = "An extremely fast Python type checker.",
+    long_version = crate::version::version(),
+    styles = STYLES
+)]
+pub(crate) struct TyCli {
+    #[command(subcommand)]
+    pub(crate) command: TyCommand,
+}
+
 #[expect(clippy::large_enum_variant)]
 #[derive(Debug, clap::Subcommand)]
-pub(crate) enum Command {
+pub(crate) enum TyCommand {
     /// Check a project for type errors.
     Check(CheckCommand),
 
@@ -46,6 +61,77 @@ pub(crate) enum Command {
     Server(ServerCommand),
 
     /// Display ty's version
+    Version {
+        /// The format in which to display the version information
+        #[arg(long, value_enum, default_value = "text")]
+        output_format: HelpFormat,
+    },
+
+    /// Generate shell completion
+    #[clap(hide = true)]
+    GenerateShellCompletion { shell: clap_complete_command::Shell },
+
+    /// Explain rules and other parts of ty
+    Explain {
+        #[command(subcommand)]
+        command: ExplainCommand,
+    },
+}
+
+/// the arguments of a command line `by` contains, which it parses itself
+#[derive(Debug, clap::Args)]
+pub(crate) struct PassedOn {
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    pub(crate) args: Vec<OsString>,
+}
+
+/// `by lint`: `ruff check`. clap names an argument group after its struct, so this one can't share the
+/// name of the struct it flattens
+#[derive(Debug, clap::Args)]
+pub(crate) struct ByLintCommand {
+    #[command(flatten)]
+    pub(crate) lint: ruff::args::CheckCommand,
+    #[command(flatten)]
+    pub(crate) global_options: ruff::args::GlobalConfigArgs,
+}
+
+/// `by format`: `ruff format`
+#[derive(Debug, clap::Args)]
+pub(crate) struct ByFormatCommand {
+    #[command(flatten)]
+    pub(crate) format: ruff::args::FormatCommand,
+    #[command(flatten)]
+    pub(crate) global_options: ruff::args::GlobalConfigArgs,
+}
+
+#[expect(clippy::large_enum_variant)]
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum Command {
+    /// Check a project for type errors.
+    Check(CheckCommand),
+
+    /// Lint files, and fix what can be fixed with `--fix`.
+    Lint(ByLintCommand),
+
+    /// Format files.
+    Format(ByFormatCommand),
+
+    /// Start the language server
+    Server(ServerCommand),
+
+    /// Run ruff's own command line, as `by ruff check` or `by ruff format`.
+    #[command(disable_help_flag = true)]
+    Ruff(PassedOn),
+
+    /// Run ty's own command line, as `by ty check`, with ty's own defaults.
+    #[command(disable_help_flag = true)]
+    Ty(PassedOn),
+
+    /// Display by's version
     Version {
         #[arg(
             long,
@@ -60,7 +146,7 @@ pub(crate) enum Command {
     #[clap(hide = true)]
     GenerateShellCompletion { shell: clap_complete_command::Shell },
 
-    /// Explain rules and other parts of ty
+    /// Explain the rules of `by check` and `by lint`.
     Explain {
         #[command(subcommand)]
         command: ExplainCommand,
@@ -937,6 +1023,12 @@ pub(crate) struct CheckCommand {
 }
 
 impl CheckCommand {
+    /// this check with `preset` where the command line names none, whatever the project configures
+    pub(crate) fn with_default_preset(mut self, preset: TypeCheckingPreset) -> Self {
+        self.type_checking_preset.get_or_insert(preset);
+        self
+    }
+
     pub(crate) fn force_exclude(&self) -> bool {
         resolve_bool_arg(self.force_exclude, self.no_force_exclude).unwrap_or_default()
     }

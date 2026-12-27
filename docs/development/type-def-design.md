@@ -835,7 +835,7 @@ type functions:
     runtime name. naming a `type def` in a value position is rejected in either
     spelling (`F` or `F[int]`), since the erased declaration would raise
     `NameError`
-- **round-trip.** `buff format` preserves `type def` exactly
+- **round-trip.** `by format` preserves `type def` exactly
 
 ### trust
 

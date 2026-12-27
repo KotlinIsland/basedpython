@@ -74,7 +74,7 @@ jobs:
             --project=./python/py-fuzzer \
             --locked \
             fuzz \
-            --test-executable=target/debug/buff \
+            --test-executable=target/debug/ruff \
             --budget-minutes="${FUZZ_JOB_TIMEOUT_MINUTES}" \
             --job-started-at="${FUZZ_JOB_STARTED_AT}" \
             --bin=ruff \

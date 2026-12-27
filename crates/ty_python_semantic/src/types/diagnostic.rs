@@ -4467,7 +4467,7 @@ declare_lint! {
     /// The extension members a module declares are only applicable in the files
     /// that import it, so an import can be used without its name ever being read.
     /// This rule counts that as a use, which a linter working one file at a time
-    /// cannot — so in a `.by` file it takes the place of buff's `F401`, which
+    /// cannot — so in a `.by` file it takes the place of `by lint`'s `F401`, which
     /// leaves `.by` files alone.
     ///
     /// Otherwise the rule is `F401`'s:

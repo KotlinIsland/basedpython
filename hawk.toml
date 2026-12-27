@@ -4,7 +4,7 @@ preserve-uniform-field-visibility = true
 
 [[production]]
 package = "ruff"
-bin = "buff"
+bin = "ruff"
 reason = "shipped Ruff binary"
 
 [[production]]

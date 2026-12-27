@@ -153,7 +153,7 @@ these members are not offered:
 - a `private` one
 - one from a module whose import would replace a name the file uses, or hide a builtin
 
-an added import goes where `buff check --select I --fix` would sort it, with the project's isort
+an added import goes where `by lint --select I --fix` would sort it, with the project's isort
 settings. in a notebook it goes in the cell that uses the name. `ty.completions.autoImport` turns off
 the completions that add an import
 

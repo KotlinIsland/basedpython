@@ -161,7 +161,7 @@ boundary that is cheap relative to the work:
 
 this is a genuine win and not just tidiness. `s.character_count` today lowers to
 `len(_by_graphemes(s))` — a python-level polyfill. compiled, it becomes a call
-into the same segmenter crate `buff` already links, over the string's UTF-8
+into the same segmenter crate `by` already links, over the string's UTF-8
 bytes, with no intermediate list
 
 the rust half ships as a prebuilt `staticlib` inside the `by` wheel, one per

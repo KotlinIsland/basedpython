@@ -15,6 +15,7 @@ mod rule;
 mod rule_selection;
 mod scripts;
 mod server;
+mod tools;
 mod type_checking_preset;
 mod type_functions;
 mod uv_workspace;

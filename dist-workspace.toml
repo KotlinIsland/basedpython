@@ -2,7 +2,7 @@
 # include the (workspace-excluded) basedpython dist crate so cargo-dist derives
 # the release from the `version` in `crates/basedpython/Cargo.toml`
 # rather than the ruff crate's, and plans one `basedpython-<target>` archive per target
-# carrying that crate's two binaries, `by` and `buff`
+# carrying that crate's two binaries, `by` and `basedpython`
 members = ["cargo:.", "cargo:./crates/basedpython"]
 packages = ["basedpython"]
 
@@ -21,7 +21,7 @@ cargo-dist-version = "0.31.0"
 dist = false
 # CI backends to support
 ci = "github"
-# The installers to generate for each app: each installs both `by` and `buff` from the
+# The installers to generate for each app: each installs both `by` and `basedpython` from the
 # `basedpython-<target>` archive that build-binaries.yml packs
 installers = ["shell", "powershell"]
 # The archive format to use for windows builds (defaults .zip)

@@ -1,6 +1,6 @@
 //! The prose a rule is explained with, rendered once for everyone who asks.
 //!
-//! `buff rule F401` and the editor's *Explain Rule* are the same question, so they are the same
+//! `by explain rule F401` and the editor's *Explain Rule* are the same question, so they are the same
 //! answer: one renderer here, in the crate that owns the rules, rather than one in the CLI and a
 //! second wherever else the text was wanted.
 

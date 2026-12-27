@@ -90,6 +90,8 @@ pub enum ValueKind {
     Module,
     /// a rule, by its name: one `by/rules` lists, or `all`
     Rule,
+    /// what selects the linter's rules: a code, a prefix of one, a name or a category
+    LintRule,
     /// a path on the file system
     Path { hint: PathHint },
     /// one of a fixed set of values

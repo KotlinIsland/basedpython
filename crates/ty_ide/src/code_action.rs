@@ -145,7 +145,7 @@ pub fn code_actions(
 }
 
 /// the edits of `diagnostic`'s fix, a diagnostic of `file`, with each import the fix adds placed
-/// where buff's isort configuration sorts it, as the editor's other quick fixes place theirs
+/// where ruff's isort configuration sorts it, as the editor's other quick fixes place theirs
 ///
 /// the type checker builds the fix without reading that configuration, which would make what it
 /// reports about a file depend on files it doesn't track, so it adds an import where a statement

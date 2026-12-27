@@ -13,7 +13,7 @@ use ruff_python_trivia::textwrap::dedent;
 
 use crate::CliTest;
 
-const BIN_NAME: &str = "buff";
+const BIN_NAME: &str = "ruff";
 const STDIN_BASE_OPTIONS: &[&str] = &["check", "--no-cache", "--output-format", "concise"];
 
 impl CliTest {
@@ -6334,7 +6334,7 @@ fn ruff_toml_is_linted() -> Result<()> {
 
 /// which directories are packages is the basedpython project's to say: below its package roots,
 /// `src` by default, a directory holding a basedpython module is a package without an
-/// `__init__.by`. `buff` finds that project as `by` does, whatever configuration of its own it
+/// `__init__.by`. `ruff` finds that project as `by` does, whatever configuration of its own it
 /// reads, so the `INP001` it reports agrees with the packages `by` resolves
 impl CliTest {
     fn implicit_namespace_packages(&self) -> Command {

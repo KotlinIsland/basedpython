@@ -10,10 +10,10 @@ documentation = { workspace = true }
 repository = { workspace = true }
 license = { workspace = true }
 readme = "README.md"
-default-run = "buff"
+default-run = "ruff"
 
 [[bin]]
-name = "buff"
+name = "ruff"
 path = "src/main.rs"
 
 [package.metadata.cargo-shear]

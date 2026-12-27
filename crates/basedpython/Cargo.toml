@@ -1,20 +1,14 @@
-# standalone distribution crate: bundles both `by` (the ty type-checker /
-# transpiler) and `buff` (the ruff linter / formatter) into a single maturin
-# wheel published to pypi as `basedpython`
+# standalone distribution crate: the `basedpython` wheel published to pypi. `by` is the whole
+# tool, and `basedpython` is a small launcher (`src/basedpython.rs`) that runs the `by` beside it.
+# a wheel cannot hold a symlink, which would otherwise give one executable both names
 #
-# the two tools share most of their code, so the `by` executable carries both, and
-# `buff` is a small launcher (`src/buff.rs`) that runs buff inside the `by` beside it. a
-# wheel cannot hold a symlink, which would otherwise give one executable both names
-#
-# it is deliberately **excluded** from the root workspace (see the root
-# `Cargo.toml` `[workspace] exclude`): its `by`/`buff` bin names collide with the
-# same-named bins in `crates/ty` and `crates/ruff`, and cargo only tolerates that
-# under a package-scoped build — which is exactly how maturin builds this crate
+# it is deliberately **excluded** from the root workspace (see the root `Cargo.toml`
+# `[workspace] exclude`): its `by` bin name collides with the one in `crates/ty`, and cargo only
+# tolerates that under a package-scoped build — which is exactly how maturin builds this crate
 # (`cargo build -p basedpython`). a workspace-wide build never sees these bins
 #
-# `src/by.rs` and `src/buff_main.rs` mirror `crates/ty/src/main.rs` and
-# `crates/ruff/src/main.rs` so the published tools behave as the standalone ones do, apart
-# from `by` taking ruff's allocators; keep them in sync if those entrypoints change
+# `src/by.rs` mirrors `crates/ty/src/main.rs`, apart from taking ruff's allocators; keep it in sync
+# if that entrypoint changes
 [package]
 name = "basedpython"
 version = "0.0.10-b1"
@@ -24,7 +18,7 @@ publish = false
 # cargo-dist reads this crate (it drives the release version); it needs these
 # metadata keys, and the crate is its own workspace so it can't inherit them from
 # the root `[workspace.package]`
-description = "the basedpython toolchain — the `by` type-checker / transpiler and `buff` linter / formatter"
+description = "the basedpython toolchain: a type checker, transpiler, linter and formatter for basedpython and python"
 repository = "https://github.com/KotlinIsland/basedpython"
 license = "MIT"
 
@@ -38,20 +32,16 @@ name = "by"
 path = "src/by.rs"
 
 [[bin]]
-name = "buff"
-path = "src/buff.rs"
+name = "basedpython"
+path = "src/basedpython.rs"
 
 [dependencies]
 ty = { path = "../ty" }
-ruff = { path = "../ruff" }
-ruff_command_line = { path = "../ruff_command_line" }
 anyhow = "1.0.80"
-clap = { version = "4.5.3", features = ["derive"] }
 colored = "3.0.0"
 dunce = "1.0.5"
-wild = "2"
 
-# the allocators ruff uses, for both tools, because buff runs inside `by`
+# the allocators ruff uses, because `by lint` and `by format` are ruff
 [target.'cfg(all(not(target_os = "windows"), not(target_os = "openbsd"), not(target_os = "aix"), not(target_os = "android"), any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "powerpc64", target_arch = "riscv64")))'.dependencies]
 tikv-jemallocator = "0.6.0"
 

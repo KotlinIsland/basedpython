@@ -58,7 +58,7 @@ the entry point, so `uv run by run` works immediately. a directory below `src/` 
 module is a package even without an `__init__.by` (see
 [packages without `__init__.by`](features/packages.md))
 
-the project has basedpython as a development dependency, so `uv run by` and `uv run buff` run the
+the project has basedpython as a development dependency, so `uv run by` runs the
 version its `uv.lock` pins
 
 the `.gitignore` covers `build/`, `dist/`, `.venv` and python's bytecode. one that is already in the

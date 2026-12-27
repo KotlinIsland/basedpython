@@ -57,7 +57,7 @@ by run main
 create a new project with `by init`:
 
 ```sh
-uvx --from basedpython by init my-app
+uvx basedpython init my-app
 ```
 
 more info in [getting started](https://kotlinisland.github.io/basedpython/getting-started)

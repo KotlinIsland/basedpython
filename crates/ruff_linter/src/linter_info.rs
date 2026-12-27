@@ -1,4 +1,4 @@
-//! the linters rules come from, listed once for `buff linter --output-format json` and
+//! the linters rules come from, listed once for `by ruff linter --output-format json` and
 //! `buff/linters` alike
 
 use serde::{Deserialize, Serialize};

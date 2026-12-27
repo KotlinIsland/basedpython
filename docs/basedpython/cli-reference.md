@@ -1,8 +1,8 @@
 # `by` CLI reference
 
-basedpython ships two executables. `by` contains the type checker, the transpiler and
-the project commands, and is built on [ty](https://github.com/astral-sh/ty). `buff` is
-the linter and formatter, built on [ruff](https://github.com/astral-sh/ruff)
+`by` is the type checker, the transpiler, the linter and the formatter in one executable. it is
+built on [ty](https://github.com/astral-sh/ty) and [ruff](https://github.com/astral-sh/ruff).
+`basedpython` is the same command under its full name
 
 ```text
 by <command> [args...]
@@ -11,6 +11,8 @@ by <command> [args...]
 | command             | what it does                                                       |
 | ------------------- | ------------------------------------------------------------------ |
 | `check`             | type check the project                                             |
+| `lint`              | [lint](features/linter.md) files, and fix them with `--fix`        |
+| `format`            | [format](features/linter.md#formatting) files                      |
 | `run`               | run a module, a file or the project's entry point                  |
 | `repl`              | start an interactive session in basedpython                        |
 | `init`              | create a project, or set up git's merges of one                    |
@@ -21,10 +23,26 @@ by <command> [args...]
 | `merge-driver`      | merge a file as git's merge driver                                 |
 | `restage`           | recompute edited files of a build tree, for a debugger             |
 | `server`            | start the language server                                          |
-| `explain`           | explain a rule                                                     |
+| `explain`           | explain a rule of `by check` or `by lint`                          |
+| `ruff`              | [ruff's command line](#ruff-and-ty)                                |
+| `ty`                | [ty's command line](#ruff-and-ty)                                  |
 | `version`           | print the version                                                  |
 
 `by <command> --help` lists every option of a command
+
+## ruff and ty
+
+`by ruff` takes the arguments of `ruff`, and `by ty` those of `ty`:
+
+```sh
+by ruff check --select F401
+by ty check
+```
+
+`by ty check` always uses the `ty-compatible` [preset](configuration.md), whatever the project
+configures, so it reports what ty would
+
+a link to `by` named `ruff` or `ty` runs that tool, for a program that looks for one by name
 
 ## source roots
 

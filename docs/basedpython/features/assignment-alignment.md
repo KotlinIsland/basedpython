@@ -74,5 +74,5 @@ assignment-alignment = "disabled"
 ```
 
 the lint rule `E221` (`multiple-spaces-before-operator`) reports the padding, and its fix
-removes it. `buff format` warns when that rule and alignment are both on, so disable one
+removes it. `by format` warns when that rule and alignment are both on, so disable one
 of them

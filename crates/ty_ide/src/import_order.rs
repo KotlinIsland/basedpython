@@ -1,7 +1,7 @@
-//! the isort configuration buff sorts a file's imports with
+//! the isort configuration ruff sorts a file's imports with
 //!
-//! an import added to a file is placed where `buff check --select I001 --fix` would put it, so
-//! adding one never leaves a block buff then reports as unsorted. buff reads its configuration
+//! an import added to a file is placed where `by lint --select I001 --fix` would put it, so
+//! adding one never leaves a block ruff then reports as unsorted. ruff reads its configuration
 //! the way ruff does: from the closest `ruff.toml`, `.ruff.toml` or `pyproject.toml` with a
 //! `[tool.ruff]` table above the file, then from the user's own configuration, and otherwise its
 //! defaults with the `target-version` the closest `requires-python` implies. this resolves it
@@ -15,7 +15,7 @@
 //! `extend`s, or a configuration file created closer to the file is seen by the next import
 //! added
 //!
-//! whether a module is the project's own is decided, as buff decides it, by looking for it in
+//! whether a module is the project's own is decided, as ruff decides it, by looking for it in
 //! the configured `src` directories. that lookup goes through the database's files, which keep
 //! what they found until the server reports a change, so a completion offering hundreds of
 //! imports doesn't look at the file system for each
@@ -54,7 +54,7 @@ use ty_project::Db;
 use ty_python_core::ProgramFile;
 use ty_python_semantic::importer::Importer;
 
-/// an importer for `file` that adds each import where buff's isort configuration sorts it, read
+/// an importer for `file` that adds each import where ruff's isort configuration sorts it, read
 /// the first time an import is placed
 pub(crate) fn importer<'a>(
     db: &'a dyn Db,
@@ -64,7 +64,7 @@ pub(crate) fn importer<'a>(
     Importer::new(db, file, parsed).sorted_by(move || order(db, file))
 }
 
-/// the order buff's isort configuration sorts the imports of `file` in, or `None` for a file
+/// the order ruff's isort configuration sorts the imports of `file` in, or `None` for a file
 /// that is not on disk. a notebook's cells are each sorted in this order on their own
 fn order<'a>(db: &'a dyn Db, file: ProgramFile<'a>) -> Option<ImportOrder<ProjectFiles<'a>>> {
     let path = file.file(db).path(db).as_system_path()?.as_std_path();
@@ -84,16 +84,16 @@ fn order<'a>(db: &'a dyn Db, file: ProgramFile<'a>) -> Option<ImportOrder<Projec
     ))
 }
 
-/// buff's rules about the imports of the module at `path`
+/// ruff's rules about the imports of the module at `path`
 pub(crate) struct ModuleImports<'a> {
     system: &'a dyn System,
     path: &'a Path,
     directory: &'a Path,
-    settings: Arc<BuffSettings>,
+    settings: Arc<RuffSettings>,
 }
 
 impl<'a> ModuleImports<'a> {
-    /// `None` where buff's configuration excludes the module from linting
+    /// `None` where ruff's configuration excludes the module from linting
     pub(crate) fn new(system: &'a dyn System, path: &'a Path, project_root: &Path) -> Option<Self> {
         let directory = path.parent().unwrap_or(path);
         let settings = settings_for(system, directory, project_root);
@@ -121,7 +121,7 @@ impl<'a> ModuleImports<'a> {
         })
     }
 
-    /// `source`, the contents of the module, with its imports sorted as buff's *Organize imports*
+    /// `source`, the contents of the module, with its imports sorted as ruff's *Organize imports*
     /// sorts them, or `None` where that changes nothing: where they are sorted already, and where
     /// `source` does not parse
     pub(crate) fn sorted(&self, source: &str, source_type: PySourceType) -> Option<String> {
@@ -165,7 +165,7 @@ pub(crate) struct IsortConfig<'a> {
 
 impl<'a> IsortConfig<'a> {
     /// the configuration that applies to the file at `path`. `project_root` stands in for the
-    /// directory buff resolves `src` against when no configuration file is found
+    /// directory ruff resolves `src` against when no configuration file is found
     pub(crate) fn for_file(system: &'a dyn System, path: &Path, project_root: &Path) -> Self {
         Self::new(
             system,
@@ -233,13 +233,13 @@ impl<'a> IsortConfig<'a> {
         )
     }
 
-    /// the linter settings buff reads, and the package root of the file they are for
+    /// the linter settings ruff reads, and the package root of the file they are for
     #[cfg(test)]
     pub(crate) fn settings(&self) -> (&LinterSettings, Option<&Path>) {
         (&self.settings, self.package_root.as_deref())
     }
 
-    /// `source`, a run of import statements, as buff's `I001` fix sorts and writes them, or
+    /// `source`, a run of import statements, as ruff's `I001` fix sorts and writes them, or
     /// `None` for source with anything else in it, a comment among them
     pub(crate) fn sort(&self, source: &str, source_type: PySourceType) -> Option<String> {
         sort_import_statements_in(
@@ -404,18 +404,18 @@ impl ConfigurationTransformer for Unchanged {
 /// at
 struct Resolved {
     revisions: Vec<(PathBuf, Option<FileRevision>)>,
-    settings: Arc<BuffSettings>,
+    settings: Arc<RuffSettings>,
 }
 
-/// the settings buff sorts a file's imports with
-struct BuffSettings {
+/// the settings ruff sorts a file's imports with
+struct RuffSettings {
     linter: Arc<LinterSettings>,
-    /// which files buff leaves alone
+    /// which files ruff leaves alone
     file_resolver: FileResolverSettings,
     unsafe_fixes: UnsafeFixes,
 }
 
-impl From<Settings> for BuffSettings {
+impl From<Settings> for RuffSettings {
     fn from(settings: Settings) -> Self {
         Self {
             linter: Arc::new(settings.linter),
@@ -431,9 +431,9 @@ static RESOLVED: LazyLock<Mutex<FxHashMap<ResolvedKey, Resolved>>> = LazyLock::n
 
 type ResolvedKey = (PathBuf, PathBuf, Option<SystemPathBuf>);
 
-/// the settings buff reads for a file in `directory`, from the cache while no file resolving them
+/// the settings ruff reads for a file in `directory`, from the cache while no file resolving them
 /// looked at has changed
-fn settings_for(system: &dyn System, directory: &Path, project_root: &Path) -> Arc<BuffSettings> {
+fn settings_for(system: &dyn System, directory: &Path, project_root: &Path) -> Arc<RuffSettings> {
     let user_config_directory = system.user_config_directory();
     let key = (
         directory.to_path_buf(),
@@ -476,15 +476,15 @@ fn settings_for(system: &dyn System, directory: &Path, project_root: &Path) -> A
     settings
 }
 
-/// the settings buff reads for a file in `directory`, from the configuration files of
+/// the settings ruff reads for a file in `directory`, from the configuration files of
 /// `files`. a configuration file that can't be read or is invalid is passed over for the next,
-/// as buff falls back on the next configuration too
+/// as ruff falls back on the next configuration too
 fn resolve(
     files: &RecordedFiles,
     directory: &Path,
     project_root: &Path,
     user_config_directory: Option<&SystemPath>,
-) -> BuffSettings {
+) -> RuffSettings {
     if let Some(path) = find_settings_toml_in(files, directory).ok().flatten()
         && let Ok(settings) = resolve_root_settings_in(
             files,
@@ -496,7 +496,7 @@ fn resolve(
     {
         return settings.settings.into();
     }
-    // the user's own configuration resolves its paths against the current directory buff runs
+    // the user's own configuration resolves its paths against the current directory ruff runs
     // in, which the project root stands in for, and takes the target version the closest
     // `requires-python` there implies over its own
     if let Some(config_directory) = user_config_directory
@@ -531,7 +531,7 @@ mod tests {
 
     use super::IsortConfig;
 
-    /// the line length buff reads for `/project/main.py` of `system`
+    /// the line length ruff reads for `/project/main.py` of `system`
     fn line_length(system: &TestSystem) -> usize {
         IsortConfig::for_file(system, Path::new("/project/main.py"), Path::new("/project"))
             .settings

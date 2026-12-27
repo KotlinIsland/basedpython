@@ -32,7 +32,7 @@ same ones mypyc takes. the fourth — `is` against a function's own name — is 
 the body captured the definition python built, and the name now holds the
 forwarder published over it. both call the same way and answer the same value, so
 what diverges is only the `is`. `is` on immutable value types is already a python
-anti-pattern; `buff` should grow a lint for it under a compiled configuration
+anti-pattern; `by lint` should grow a lint for it under a compiled configuration
 rather than leaving it to a runtime surprise
 
 the constructor row is the representation invariant doing its job: a `data class`
@@ -527,5 +527,5 @@ not gate the milestone if it has not
     it. should `by compile` warn when it is off, or simply be much less effective
     and say so in `--annotate`?
 
-- **`is` on unboxed values.** documented as unspecified above. should `buff` lint
+- **`is` on unboxed values.** documented as unspecified above. should `by lint` lint
     it, should the compiler refuse it, or should we box to preserve it?

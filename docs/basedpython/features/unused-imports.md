@@ -93,7 +93,7 @@ others. *Optimize Imports* in the intellij plugin uses it. to run it when a file
 ```
 
 it removes the imports that `--fix` does, also when the rule is off. it keeps an import that the `required-imports` option
-of [`buff`](linter.md) asks for
+of [`by lint`](linter.md) asks for
 
 ## suppressing
 
@@ -108,7 +108,7 @@ import side_effects  # ty: ignore[unused-import]
 
 ## `F401`
 
-the `F401` rule of [`buff`](linter.md) does not check `.by` and `.byi` files, because it cannot see which extensions are
+the `F401` rule of [`by lint`](linter.md) does not check `.by` and `.byi` files, because it cannot see which extensions are
 used. in those files:
 
 - `# noqa: F401` has no effect, and `RUF100` reports it when it is enabled

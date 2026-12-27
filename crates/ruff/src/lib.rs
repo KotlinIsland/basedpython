@@ -128,10 +128,6 @@ fn resolve_default_files(files: Vec<PathBuf>, is_stdin: bool) -> Vec<PathBuf> {
 }
 
 pub fn run(args: Args) -> Result<ExitStatus> {
-    // Set color before so all outputs are properly colored
-    let color = TerminalColor::resolve(args.global_options.color);
-    colored::control::set_override(color.should_colorize(&io::stdout()));
-
     {
         ruff_db::set_program_version(crate::version::version().to_string()).unwrap();
         let default_panic_hook = std::panic::take_hook();
@@ -152,6 +148,16 @@ pub fn run(args: Args) -> Result<ExitStatus> {
             default_panic_hook(info);
         }));
     }
+
+    run_in_process(args)
+}
+
+/// Run `args` in a process of another program, which sets its own program version. A panic is
+/// reported as that program reports one, without ruff's request to open an issue.
+pub fn run_in_process(args: Args) -> Result<ExitStatus> {
+    // Set color before so all outputs are properly colored
+    let color = TerminalColor::resolve(args.global_options.color);
+    colored::control::set_override(color.should_colorize(&io::stdout()));
 
     // Don't set up logging for the server command, as it has its own logging setup
     // and setting the global logger can only be done once.

@@ -1,9 +1,9 @@
 //! *Optimize imports*: a module's imports sorted, without the ones nothing uses
 //!
 //! for a `.by` file it takes both tools. whether an import there is used can depend on the
-//! extensions its module declares, which only types tell, so buff's `F401` leaves the file to
-//! `unused-import`, and buff's own *Optimize imports* only sorts it. this removes what
-//! `unused-import` has a fix for and sorts what is left as buff does, with buff's configuration,
+//! extensions its module declares, which only types tell, so ruff's `F401` leaves the file to
+//! `unused-import`, and ruff's own *Optimize imports* only sorts it. this removes what
+//! `unused-import` has a fix for and sorts what is left as ruff does, with ruff's configuration,
 //! as one edit: an editor that asked for the two separately would have the second answered for
 //! text the first had changed
 
@@ -17,7 +17,7 @@ use ty_python_semantic::unused_import_removals;
 use crate::import_order::ModuleImports;
 
 /// the edit that optimizes the imports of `file`, or `None` where there is nothing to change. a
-/// file that is not basedpython has none: buff answers for it alone
+/// file that is not basedpython has none: ruff answers for it alone
 pub fn optimize_imports(db: &dyn Db, file: ProgramFile<'_>) -> Option<Edit> {
     let source_file = file.file(db);
     let source_type = source_file.source_type(db);

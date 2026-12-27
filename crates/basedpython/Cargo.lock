@@ -134,15 +134,11 @@ name = "basedpython"
 version = "0.0.10-b1"
 dependencies = [
  "anyhow",
- "clap",
  "colored",
  "dunce",
  "mimalloc",
- "ruff",
- "ruff_command_line",
  "tikv-jemallocator",
  "ty",
- "wild",
  "windows-sys 0.61.2",
 ]
 
@@ -3632,9 +3628,11 @@ dependencies = [
  "jiff",
  "libc",
  "rayon",
+ "ruff",
  "ruff_command_line",
  "ruff_db",
  "ruff_diagnostics",
+ "ruff_linter",
  "ruff_notebook",
  "ruff_python_ast",
  "ruff_python_parser",
@@ -3649,6 +3647,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "signal-hook",
+ "strum",
  "tempfile",
  "tikv-jemallocator",
  "toml_edit",

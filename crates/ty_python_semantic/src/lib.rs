@@ -12,7 +12,7 @@ use crate::types::check_types_with;
 use crate::types::template::{Written, WrittenType};
 pub use db::{Db, TypeFunctionInterpreter};
 pub(crate) use diagnostic::add_inferred_python_version_hint_to_diagnostic;
-pub use diagnostic::inferred_python_version_source_annotation;
+pub use diagnostic::{did_you_mean, inferred_python_version_source_annotation};
 pub use fixes::{FixAllResult, FixProgress, fix_all_diagnostics, suppress_all_diagnostics};
 pub use place::definitions::DefinitionResolution;
 pub use place::{

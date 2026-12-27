@@ -25,8 +25,7 @@ from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 EXCLUDED_DIRECTORIES = frozenset({"_tests", "_vendor", "test", "tests"})
-# basedpython ships the linter as `buff`, so the `ruff` package's binary is not called `ruff`
-BINARY_STEM = "buff"
+BINARY_STEM = "ruff"
 
 
 @dataclass(frozen=True, slots=True)

@@ -18,7 +18,7 @@
 //! resolved only where the lines are in the same suite or display in all three, and the two
 //! sides' changes provably touch nothing in common:
 //!
-//! - imports that each side added or removed, which are united, and written as buff's isort
+//! - imports that each side added or removed, which are united, and written as ruff's isort
 //!   configuration sorts them;
 //! - functions and classes each side added, methods among them, under names neither side binds
 //!   otherwise, which are kept at the place each was added;
@@ -124,7 +124,7 @@ pub fn resolve_merge_conflicts(
 }
 
 /// [`resolve_merge_conflicts`] for the file at `path` in `db`'s project, whose extension says
-/// how it is parsed, and whose imports are sorted with the isort configuration buff reads for it:
+/// how it is parsed, and whose imports are sorted with the isort configuration ruff reads for it:
 /// a project file's, or with no `path` the project root directory's
 pub fn resolve_file_merge_conflicts(
     db: &dyn Db,
@@ -1688,7 +1688,7 @@ pub enum ReconciledImports {
 ///   needs it, and where the merged file's imports bind one name to two things where no version
 ///   bound it to both: nothing here can say which the code means
 ///
-/// an import is added where buff's isort configuration for the file sorts it, as the editor's
+/// an import is added where ruff's isort configuration for the file sorts it, as the editor's
 /// other quick fixes add theirs, and one is removed as `unused-import`'s fix removes it. no other
 /// line is written again
 pub fn reconcile_merge_imports(
@@ -1747,7 +1747,7 @@ pub fn reconcile_conflicted_merge_imports(
 pub struct MergeReader {
     db: ProjectDatabase,
     file: File,
-    /// the system buff's isort configuration for the file is read from, the file's path, or the
+    /// the system ruff's isort configuration for the file is read from, the file's path, or the
     /// project's root where it has none, and the project's root. `None` for isort's defaults
     isort: Option<(Box<dyn System>, SystemPathBuf, SystemPathBuf)>,
 }
@@ -2216,7 +2216,7 @@ pub fn reconcile_file_merge_imports(
     }
 }
 
-/// sorts a run of import statements as buff's isort configuration for a file sorts them: what
+/// sorts a run of import statements as ruff's isort configuration for a file sorts them: what
 /// [`resolve_merge_conflicts`] writes the imports both sides of a conflict added with
 pub trait ImportWriter {
     /// a run of import statements, sorted, or `None` for anything else
@@ -2235,8 +2235,8 @@ impl ImportWriter for IsortWriter<'_> {
     }
 }
 
-/// writes the imports of the file at `path` as buff's isort configuration for it writes them,
-/// `project_root` standing in for the directory buff resolves `src` against where no
+/// writes the imports of the file at `path` as ruff's isort configuration for it writes them,
+/// `project_root` standing in for the directory ruff resolves `src` against where no
 /// configuration file says: for a tool that has no project database, as a merge driver has not
 pub fn file_import_writer<'a>(
     system: &'a dyn System,

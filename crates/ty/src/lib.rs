@@ -20,8 +20,10 @@ mod rule;
 mod server;
 mod version;
 
+use std::ffi::OsString;
 use std::fmt::Display;
 use std::io::{self, BufWriter, Write};
+use std::path::Path;
 use std::process::{ExitCode, Termination};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -65,7 +67,10 @@ use ty_python_semantic::{
 };
 use ty_static::EnvVars;
 
-use crate::args::{CheckCommand, Command, ExplainCommand};
+use crate::args::{
+    ByFormatCommand, ByLintCommand, CheckCommand, Command, ExplainCommand, PassedOn, TyCli,
+    TyCommand, TypeCheckingPreset,
+};
 use crate::logging::{IndicatifWriter, VerbosityLevel, setup_tracing};
 use crate::printer::Printer;
 pub use args::Cli;
@@ -80,17 +85,22 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    // Enabled ANSI colors on Windows 10.
+    #[cfg(windows)]
+    assert!(colored::control::set_virtual_terminal(true).is_ok());
+
     // before anything else can run long enough for a rebuild to replace the executable, so that
     // a build tree this process writes or reloads into names the binary it is actually running
     by_stage::record::pin_executable();
     by_transforms::install_type_function_lowering();
     setup_rayon();
-    ruff_db::set_program_version(crate::version::version().to_string()).unwrap();
 
     let args = iter.into_iter().map(Into::into);
     let args =
         ruff_command_line::expand_args(args).context("Failed to read CLI arguments from file")?;
-    let args = Cli::parse_from(args);
+    let args = Cli::parse_from(name_as_command(args));
+
+    ruff_db::set_program_version(crate::version::version().to_string()).unwrap();
 
     // type inference recurses with the shape of the program it is checking, so
     // how deep a file it can survive is decided by the stack it runs on. the
@@ -117,31 +127,90 @@ where
     })
 }
 
+/// `args` with the command an executable named `ruff` or `ty` stands for written after its name, so
+/// that a link of that name to `by` runs `by ruff` or `by ty`.
+fn name_as_command(mut args: Vec<OsString>) -> Vec<OsString> {
+    let command = args.first().and_then(|program| {
+        let name = Path::new(program).file_stem()?;
+        ["ruff", "ty"]
+            .into_iter()
+            .find(|command| name.eq_ignore_ascii_case(command))
+    });
+    if let Some(command) = command {
+        args.insert(1, command.into());
+    }
+    args
+}
+
+/// Run `by ty`'s command line, whose checks use ty's own defaults.
+fn run_ty(args: PassedOn) -> anyhow::Result<ExitStatus> {
+    let args = std::iter::once(OsString::from("by ty")).chain(args.args);
+    match TyCli::parse_from(args).command {
+        TyCommand::Check(check_args) => {
+            run_check(check_args.with_default_preset(TypeCheckingPreset::TyCompatible))
+        }
+        TyCommand::Server(server_args) => server::run(&server_args),
+        TyCommand::Version { output_format } => Ok(by_commands::cmd_version("ty", output_format)),
+        TyCommand::GenerateShellCompletion { shell } => {
+            generate_shell_completion(shell, &mut TyCli::command())
+        }
+        TyCommand::Explain {
+            command:
+                ExplainCommand::Rule {
+                    rule,
+                    output_format,
+                },
+        } => {
+            rule::explain(rule.as_deref(), output_format, rule::Tools::TypeChecker)?;
+            Ok(ExitStatus::Success)
+        }
+    }
+}
+
+fn generate_shell_completion(
+    shell: clap_complete_command::Shell,
+    command: &mut clap::Command,
+) -> anyhow::Result<ExitStatus> {
+    // The generator panics on write errors. Handle stdout errors in the CLI instead.
+    let mut completions = Vec::new();
+    shell.generate(command, &mut completions);
+    io::stdout().lock().write_all(&completions)?;
+    Ok(ExitStatus::Success)
+}
+
 fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
     match command {
         Command::Check(check_args) => run_check(check_args),
+        Command::Lint(ByLintCommand {
+            lint,
+            global_options,
+        }) => ruff::run_in_process(ruff::args::Args::check(lint, global_options))
+            .map(ExitStatus::from),
+        Command::Format(ByFormatCommand {
+            format,
+            global_options,
+        }) => ruff::run_in_process(ruff::args::Args::format(format, global_options))
+            .map(ExitStatus::from),
+        Command::Ruff(PassedOn { args }) => {
+            let args = std::iter::once(OsString::from("by ruff")).chain(args);
+            ruff::run_in_process(ruff::args::Args::parse_from(args)).map(ExitStatus::from)
+        }
+        Command::Ty(args) => run_ty(args),
         Command::Server(server_args) => server::run(&server_args),
-        Command::Version { output_format } => Ok(by_commands::cmd_version_by(output_format)),
+        Command::Version { output_format } => Ok(by_commands::cmd_version("by", output_format)),
         Command::GenerateShellCompletion { shell } => {
-            // The generator panics on write errors. Handle stdout errors in the CLI instead.
-            let mut completions = Vec::new();
-            shell.generate(&mut Cli::command(), &mut completions);
-            io::stdout().lock().write_all(&completions)?;
+            generate_shell_completion(shell, &mut Cli::command())
+        }
+        Command::Explain {
+            command:
+                ExplainCommand::Rule {
+                    rule,
+                    output_format,
+                },
+        } => {
+            rule::explain(rule.as_deref(), output_format, rule::Tools::All)?;
             Ok(ExitStatus::Success)
         }
-        Command::Explain { command } => match command {
-            ExplainCommand::Rule {
-                rule,
-                output_format,
-            } => {
-                if let Some(name) = rule {
-                    rule::rule(&name, output_format)?;
-                } else {
-                    rule::rules(output_format)?;
-                }
-                Ok(ExitStatus::Success)
-            }
-        },
         Command::Run {
             module,
             args,
@@ -498,10 +567,6 @@ fn run_generate_api_file(
 }
 
 fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
-    // Enabled ANSI colors on Windows 10.
-    #[cfg(windows)]
-    assert!(colored::control::set_virtual_terminal(true).is_ok());
-
     let color = TerminalColor::resolve(args.color);
     colored::control::set_override(color.should_colorize(&io::stdout()));
 
@@ -709,6 +774,16 @@ pub enum ExitStatus {
 
     /// Checking was interrupted by Ctrl+C.
     Interrupted = 130,
+}
+
+impl From<ruff::ExitStatus> for ExitStatus {
+    fn from(status: ruff::ExitStatus) -> Self {
+        match status {
+            ruff::ExitStatus::Success => Self::Success,
+            ruff::ExitStatus::Failure => Self::Failure,
+            ruff::ExitStatus::Error => Self::Error,
+        }
+    }
 }
 
 impl ExitStatus {

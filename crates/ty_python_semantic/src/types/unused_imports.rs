@@ -6,7 +6,7 @@
 //! and then nothing reads the name `colours` — the import is used because a member access
 //! resolved through an extension it makes applicable. the linter answers per file and has no
 //! types, so the rule lives here, where the file's inference has recorded every extension
-//! and conformance it relied on, and buff's `F401` leaves `.by` files alone
+//! and conformance it relied on, and `by lint`'s `F401` leaves `.by` files alone
 //!
 //! everything else is `F401`'s rule, read in the checker's model of the file:
 //!

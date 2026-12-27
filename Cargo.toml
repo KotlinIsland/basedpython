@@ -1,8 +1,8 @@
 [workspace]
 members = ["crates/*"]
 # the distribution crate is built only by maturin (scoped, `-p basedpython`); it
-# is excluded here because its `by`/`buff` bins collide with the same-named bins
-# in crates/ty and crates/ruff under a workspace-wide build
+# is excluded here because its `by` bin collides with the same-named bin in
+# crates/ty under a workspace-wide build
 exclude = ["crates/basedpython"]
 resolver = "2"
 

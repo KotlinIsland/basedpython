@@ -116,6 +116,24 @@ pub struct Args {
     pub(crate) global_options: GlobalConfigArgs,
 }
 
+impl Args {
+    /// The arguments of `ruff check`, parsed by another command line.
+    pub fn check(command: CheckCommand, global_options: GlobalConfigArgs) -> Self {
+        Self {
+            command: Command::Check(command),
+            global_options,
+        }
+    }
+
+    /// The arguments of `ruff format`, parsed by another command line.
+    pub fn format(command: FormatCommand, global_options: GlobalConfigArgs) -> Self {
+        Self {
+            command: Command::Format(command),
+            global_options,
+        }
+    }
+}
+
 #[expect(clippy::large_enum_variant)]
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {

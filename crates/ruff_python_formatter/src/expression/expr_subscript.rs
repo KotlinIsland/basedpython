@@ -38,7 +38,7 @@ impl FormatNodeRule<ExprSubscript> for FormatExprSubscript {
         } = item;
 
         // basedpython surface form `typeof X` has no `[` `]` in source — emit
-        // it as `typeof <slice>` so `buff format` doesn't corrupt it
+        // it as `typeof <slice>` so `by format` doesn't corrupt it
         if *is_typeof {
             return write!(f, [text("typeof"), space(), slice.format()]);
         }

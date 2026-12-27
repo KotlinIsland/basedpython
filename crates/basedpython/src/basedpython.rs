@@ -1,9 +1,9 @@
-//! the `buff` command: a launcher that runs buff inside the `by` executable beside it
+//! the `basedpython` command: a launcher that runs the `by` executable beside it
 //!
-//! `by` carries buff as well as itself, because the two tools share most of their code. the
-//! launcher finds `by` through its own path, with symlinks resolved, so a `buff` linked from
-//! elsewhere (as `uv tool install` does) still finds the `by` it was installed with. a `buff`
-//! copied away from its `by` cannot run
+//! `basedpython` and `by` are one tool under two names. a wheel cannot hold a symlink, which would
+//! otherwise give one executable both. the launcher finds `by` through its own path, with symlinks
+//! resolved, so a `basedpython` linked from elsewhere (as `uv tool install` does) still finds the
+//! `by` it was installed with. a `basedpython` copied away from its `by` cannot run
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -11,9 +11,7 @@ use std::process::{Command, ExitCode};
 use anyhow::Context;
 use colored::Colorize;
 
-mod launch;
-
-/// The exit code buff gives for an error of its own, `ruff::ExitStatus::Error`.
+/// The exit code `by` gives for an error of its own, `ty::ExitStatus::Error`.
 const ERROR_EXIT_CODE: u8 = 2;
 
 fn main() -> ExitCode {
@@ -22,11 +20,11 @@ fn main() -> ExitCode {
         Err(error) => error,
     };
 
-    // reported as buff reports an error of its own, since to the user it is one
+    // reported as `by` reports an error of its own, since to the user it is one
     #[cfg(windows)]
     colored::control::set_virtual_terminal(true).ok();
     let mut stderr = std::io::stderr().lock();
-    writeln!(stderr, "{}", "buff failed".red().bold()).ok();
+    writeln!(stderr, "{}", "by failed".red().bold()).ok();
     for cause in error.chain() {
         writeln!(stderr, "  {} {cause}", "Cause:".bold()).ok();
     }
@@ -35,7 +33,8 @@ fn main() -> ExitCode {
 
 /// The `by` executable in the directory this launcher is in.
 fn by_executable() -> anyhow::Result<PathBuf> {
-    let launcher = std::env::current_exe().context("Failed to find the `buff` executable")?;
+    let launcher =
+        std::env::current_exe().context("Failed to find the `basedpython` executable")?;
     // a path that cannot be resolved is not a symlink to follow (some windows drives cannot
     // resolve any path), so `by` is looked for beside it as it is
     #[expect(
@@ -49,22 +48,24 @@ fn by_executable() -> anyhow::Result<PathBuf> {
 /// The context of a failure to run `by`.
 fn run_error(by: &std::path::Path) -> String {
     format!(
-        "Failed to run `{}`: `buff` runs inside the `by` installed beside it",
+        "Failed to run `{}`: `basedpython` runs the `by` installed beside it",
         by.display()
     )
 }
 
-/// Replace this process with `by`, so that signals, the exit code and the terminal are buff's
+/// Replace this process with `by`, under the name this one was run as, so that signals, the exit code and the terminal are `by`'s
 /// own. It returns only if `by` could not be run.
 #[cfg(unix)]
 fn launch_by() -> anyhow::Result<std::convert::Infallible> {
     use std::os::unix::process::CommandExt;
 
     let by = by_executable()?;
-    let error = Command::new(&by)
-        .arg(launch::RUN_BUFF)
-        .args(std::env::args_os())
-        .exec();
+    let mut arguments = std::env::args_os();
+    let mut command = Command::new(&by);
+    if let Some(name) = arguments.next() {
+        command.arg0(name);
+    }
+    let error = command.args(arguments).exec();
     Err(error).with_context(|| run_error(&by))
 }
 
@@ -75,14 +76,11 @@ fn launch_by() -> anyhow::Result<std::convert::Infallible> {
     use std::os::windows::process::CommandExt;
 
     let by = by_executable()?;
-    // the command line as `buff` was given it, its own name first. `by` expands its wildcards,
-    // as buff always has, so a wildcard is expanded once and a quoted one is left alone, and
-    // the line `by` gets is this one with only `by`'s path and `--run-buff` added: expanded
-    // here, a wildcard over a large tree would outgrow the longest line windows can pass on
+    // the arguments as `basedpython` was given them, unsplit. `by` expands its wildcards, so one is
+    // expanded once and a quoted one is left alone, and the line `by` gets is as short as this one:
+    // expanded here, a wildcard over a large tree would outgrow the longest line windows can pass on
     let mut command = Command::new(&by);
-    command
-        .arg(launch::RUN_BUFF)
-        .raw_arg(windows::command_line());
+    command.raw_arg(windows::arguments());
 
     windows::ignore_console_events();
     let mut child = command.spawn().with_context(|| run_error(&by))?;
@@ -112,20 +110,38 @@ mod windows {
     };
     use windows_sys::core::BOOL;
 
-    /// This process's command line, as the system holds it, before any splitting or unquoting.
-    pub(crate) fn command_line() -> OsString {
+    /// This process's command line after the program's name, as the system holds it, before any
+    /// splitting or unquoting.
+    pub(crate) fn arguments() -> OsString {
         // SAFETY: `GetCommandLineW` returns the process's command line, a string ended by a
         // nul that lives as long as the process and that nothing here writes to
-        unsafe {
+        let line = unsafe {
             let line = GetCommandLineW();
             let length = (0..).take_while(|&i| *line.add(i) != 0).count();
-            OsString::from_wide(std::slice::from_raw_parts(line, length))
-        }
+            std::slice::from_raw_parts(line, length)
+        };
+        OsString::from_wide(after_program_name(line))
+    }
+
+    /// What follows the program's name in `line`. The name ends at the first space or tab outside
+    /// quotes, and a backslash in it escapes nothing, unlike in the arguments after it.
+    fn after_program_name(line: &[u16]) -> &[u16] {
+        let mut quoted = false;
+        let end = line
+            .iter()
+            .position(|&unit| {
+                if unit == u16::from(b'"') {
+                    quoted = !quoted;
+                }
+                !quoted && (unit == u16::from(b' ') || unit == u16::from(b'\t'))
+            })
+            .unwrap_or(line.len());
+        &line[end..]
     }
 
     /// Keep the launcher running through ctrl-c, ctrl-break and closing the console.
     ///
-    /// The console sends these to `by` as well, which ends on them as buff always has, and
+    /// The console sends these to `by` as well, which ends on them, and
     /// the launcher stays to exit with the code `by` exits with.
     pub(crate) fn ignore_console_events() {
         unsafe extern "system" fn ignore(_event: u32) -> BOOL {
@@ -141,8 +157,8 @@ mod windows {
 
     /// Put `by` in a job that the system ends when the launcher exits.
     ///
-    /// Killing the launcher, as a timeout or an editor stopping `buff server` does, then
-    /// kills `by` with it, as killing the single `buff` process did. The processes `by` starts
+    /// Killing the launcher, as a timeout or an editor stopping `basedpython server` does, then
+    /// kills `by` with it. The processes `by` starts
     /// are left out of the job. If the job cannot be made, `by` runs outside one.
     pub(crate) fn end_with_launcher(child: &Child) {
         // SAFETY: the information passed is a valid `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` of

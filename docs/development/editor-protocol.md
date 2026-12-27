@@ -152,7 +152,7 @@ is the project's isort configuration, which `buff` reads and fixes
 
 an import any of these write — a completion's, an unresolved name's quick fix's, a
 pasted name's, an inlay hint's, or that of a quick fix the type checker offers with a
-diagnostic, such as the `typing` import of `reveal_type` — goes where `buff check --select I --fix` would put
+diagnostic, such as the `typing` import of `reveal_type` — goes where `by lint --select I --fix` would put
 it, so adding one never leaves the block unsorted. it joins its section of the file's first block of
 imports (future, standard library, third party, first party, local, or the
 sections the configuration defines) in the order isort sorts that section, with a
@@ -1459,6 +1459,8 @@ arguments of the program it runs, which `by` does not interpret. a value's
 - `module` — a module of the project by its dotted name: each `module` of the
     `modules` `by/runModules` answers for the project the terminal is in
 - `rule` — a rule by its name, each `name` `by/rules` answers, or `all`
+- `lintRule` — a rule of the linter by its code, a prefix of its code or its name, each `code`
+    and `name` `buff/rules` answers
 - `path`, with a `hint` of `any`, `file`, `directory` or `executable` — a path,
     which the editor completes from the file system
 - `choice` — one of its `choices`, each a `name` and its `help`
@@ -4058,7 +4060,7 @@ against. it is the same text the command writes for that target, byte for byte
 
 ## formatting in an editor
 
-`buff server` formats a `.by` document as it formats python, the whole of it
+`by ruff server` formats a `.by` document as it formats python, the whole of it
 with `textDocument/formatting` and a selection with
 `textDocument/rangeFormatting`, which lays out again only the statements the
 range covers. to a client that registers formatting dynamically it registers
@@ -4126,24 +4128,24 @@ metadata is invalid, and for a sample that does not parse
 
 ## rules and options in an editor
 
-an editor that gives every rule an inspection of its own asks `buff server`
+an editor that gives every rule an inspection of its own asks `by ruff server`
 for the rules before any diagnostic arrives, and one that completes and
 documents `[tool.ruff]` asks for the options. `buff/explainRule` takes a rule's
 `code`, `F401`, or its name, and the others take no parameters:
 
-| request              | answers                                                        |
-| -------------------- | -------------------------------------------------------------- |
-| `buff/rules`         | every rule `buff` reports under                                |
-| `buff/linters`       | the linters the rules come from, as `buff linter` lists them   |
-| `buff/configOptions` | every option and section of the configuration, `buff config`'s |
-| `buff/explainRule`   | one rule's documentation, by its `code`, `F401`, or its name   |
+| request              | answers                                                           |
+| -------------------- | ----------------------------------------------------------------- |
+| `buff/rules`         | every rule `buff` reports under                                   |
+| `buff/linters`       | the linters the rules come from, as `by ruff linter` lists them   |
+| `buff/configOptions` | every option and section of the configuration, `by ruff config`'s |
+| `buff/explainRule`   | one rule's documentation, by its `code`, `F401`, or its name      |
 
 `buff/rules` answers each rule with the `code` a diagnostic carries, its `name`,
 the `prefix` of its `linter` in `buff/linters`, its one-line `summary`, whether a
 `fix` is offered `always`, `sometimes` or `none`, its `status` (`stable`,
 `preview` or `deprecated`), whether the default selection, the one with no
 `select` in any configuration and preview off, reports it as `defaultSelected`,
-and the `documentation` `buff rule` prints for it. the `summary` is the first
+and the `documentation` `by explain rule` prints for it. the `summary` is the first
 of the messages the rule reports, with placeholders such as `{name}` left in:
 
 ```json
@@ -4206,11 +4208,11 @@ used:
 writing the codes of a `# noqa:`, or of a file-level `# ruff: noqa:` on a line
 of its own, completion offers each code that starts with what is written of it,
 right after the `:`, a `,` or the space after a code every code, each with the
-rule's name and the documentation `buff rule` prints for it, in a `.by` file as
+rule's name and the documentation `by explain rule` prints for it, in a `.by` file as
 in a python one. a code is written in capitals, as it is read: a lowercase word
 starts the reason. hovering a code shows what its rule is. nothing completes
 anywhere else, the reason after the codes and a `# ruff: ignore[...]`,
-`# ruff: disable[...]` or `# ruff: enable[...]` included, so `buff server`
+`# ruff: disable[...]` or `# ruff: enable[...]` included, so `by ruff server`
 answers an empty list there, leaving completion to `by server`:
 
 ```python

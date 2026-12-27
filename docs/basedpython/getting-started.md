@@ -4,12 +4,12 @@ install `by`, write a `.by` file, and run it
 
 ## installation
 
-basedpython ships two executables: `by`, the type checker and transpiler, and `buff`, the linter
-and formatter
+basedpython is one command, `by`: the type checker, transpiler, linter and formatter. `basedpython` is
+the same command under its full name
 
 ### with uv
 
-[uv](https://docs.astral.sh/uv/) installs both executables into a project's environment, at the version
+[uv](https://docs.astral.sh/uv/) installs it into a project's environment, at the version
 the project's `uv.lock` pins:
 
 ```sh
@@ -37,7 +37,7 @@ if `by` is not found, `uv tool update-shell` puts uv's tool directory on your `P
 to move to a newer release, run `uv tool upgrade basedpython`
 
 if you don't use uv, each [github release](https://github.com/KotlinIsland/basedpython/releases)
-has an installer that puts `by` and `buff` in `~/.local/bin`:
+has an installer that puts `by` and `basedpython` in `~/.local/bin`:
 
 === "macos and linux"
 
