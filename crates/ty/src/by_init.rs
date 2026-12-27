@@ -298,8 +298,8 @@ def main():
     print(\"hello from basedpython\")
 ";
 
-/// The package index that lists the wheels attached to basedpython's github releases, where
-/// releases are published since they stopped reaching pypi.
+/// The package index that lists the wheels attached to basedpython's github releases. A
+/// pre-release is on this index and not on pypi, so a project made by one needs it to build.
 const PACKAGE_INDEX: &str = "https://kotlinisland.github.io/basedpython/simple/";
 
 fn render_pyproject(

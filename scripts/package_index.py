@@ -29,9 +29,10 @@ directory: one link per wheel and sdist, with the sha256 and upload time github 
 the file, and the `Requires-Python` of its `.metadata`. it refuses to drop a file the
 deployed index lists, or to change its hash, unless told the change is meant
 
-`pypi` checks the same as `check`, then picks out the files a release uploads to pypi: the
-sdist, and the wheels for 64-bit x86 and arm. pypi caps a project's size, and the wheels for other architectures are about half of a
-release, so they are on the index alone
+`pypi` checks the same as `check`, then picks out the files a stable release uploads to
+pypi: the sdist, and the wheels for 64-bit x86 and arm. pypi caps a project's size, and the
+wheels for other architectures are about half of a release, so they are on the index alone. a
+pre-release is on the index alone too
 
 a release is yanked (PEP 592) by a line of its notes that reads `<!-- yanked: <reason> -->`,
 which the rendered notes don't show. its files stay in the index, marked, so a lock file that

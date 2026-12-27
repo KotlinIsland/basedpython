@@ -56,10 +56,9 @@ create-release = true
 pr-run-mode = "plan"
 # Whether CI should trigger releases with dispatches instead of tag pushes
 dispatch-releases = true
-# publish pre-releases (e.g. the semver alpha `0.0.1-a1`) to package managers.
-# without this, cargo-dist's publish jobs skip themselves for any pre-release tag,
-# which is why the 0.0.1-a1 release built successfully but never published
-publish-prereleases = true
+# keep pre-releases (e.g. the semver beta `0.0.10-b1`) off pypi, which caps the project's size.
+# their wheels are on the github release, and so on basedpython's own package index
+publish-prereleases = false
 # Which phase dist should use to create the GitHub release
 github-release = "announce"
 # Whether to enable GitHub Attestations

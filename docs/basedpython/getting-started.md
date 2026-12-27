@@ -7,18 +7,12 @@ install `by`, write a `.by` file, and run it
 basedpython ships two executables: `by`, the type checker and transpiler, and `buff`, the linter
 and formatter
 
-!!! note "pypi can be behind"
-
-    not every release goes to pypi, so the `basedpython` package there can be older than the latest
-    release. basedpython's own package index and github have every new release
-
 ### with uv
 
-[uv](https://docs.astral.sh/uv/) installs both executables from basedpython's package index, which
-lists the wheels of every github release:
+[uv](https://docs.astral.sh/uv/) installs both executables:
 
 ```sh
-uv tool install basedpython --index basedpython=https://kotlinisland.github.io/basedpython/simple/
+uv tool install basedpython
 ```
 
 verify it works:
@@ -29,7 +23,7 @@ by --help
 
 if `by` is not found, `uv tool update-shell` puts uv's tool directory on your `PATH`
 
-to move to a newer release, run `uv tool upgrade basedpython`. uv remembers the index
+to move to a newer release, run `uv tool upgrade basedpython`
 
 ### from github
 
@@ -55,7 +49,38 @@ to move to a newer release, run the installer again
 the `basedpython` package installs the same two executables into a project's environment. it also
 carries the [build backend](packaging.md), which python itself imports
 
-name basedpython's package index in the project's `pyproject.toml`:
+```sh
+uv add --dev basedpython
+```
+
+a directory that has no `pyproject.toml` yet needs `uv init --bare` first. the executables are in the
+project's environment, so run them through `uv run`, or activate the environment
+
+or with pip:
+
+```sh
+pip install basedpython
+```
+
+### pre-releases and other architectures
+
+pypi has the stable releases, with wheels for 64-bit x86 and arm on linux, macos and windows.
+basedpython's own package index has every release from 0.0.9 on, pre-releases too, and also has linux
+wheels for 32-bit arm and x86, ppc64le, s390x and riscv64, and windows wheels for 32-bit x86. on those
+architectures pypi has only the sdist, which needs a rust toolchain to build and does not build on a
+32-bit host
+
+to install the newest release, pre-release or not:
+
+```sh
+uv tool install basedpython --reinstall --prerelease allow --index basedpython=https://kotlinisland.github.io/basedpython/simple/
+```
+
+leave out `--prerelease allow` for stable releases alone. `uv tool upgrade basedpython` remembers the
+index and the option, and `--reinstall` replaces a release that is already installed. to go back to
+pypi, run `uv tool install basedpython --reinstall`
+
+in a project, name the index in `pyproject.toml`:
 
 ```toml
 [[tool.uv.index]]
@@ -67,28 +92,19 @@ explicit = true
 basedpython = { index = "basedpython" }
 ```
 
-and add the package:
-
-```sh
-uv add --dev basedpython
-```
-
 uv takes `basedpython` from that index, and nothing else from it, for the project's dependencies
-and its `build-system.requires` alike. a directory that has no `pyproject.toml` yet needs
-`uv init --bare` first. the executables are in the project's environment, so run them through
-`uv run`, or activate the environment
-
-pip reads no index from `pyproject.toml`, so name it on the command line:
+and its `build-system.requires` alike. it still picks a stable release unless the requirement names a
+pre-release:
 
 ```sh
-pip install --extra-index-url https://kotlinisland.github.io/basedpython/simple/ basedpython
+uv add --dev "basedpython>=0.0.10b1"
 ```
 
-to install from pypi instead, name no index: `uv add --dev basedpython` or
-`pip install basedpython`. pypi has wheels only for 64-bit x86 and arm, on linux, macos and windows.
-for any other architecture (32-bit arm or x86, ppc64le, s390x, riscv64) use the index, which has
-wheels for them from 0.0.9 on. pypi has only the sdist there, which needs a rust toolchain to build
-and does not build on a 32-bit host
+pip reads no index from `pyproject.toml`, so name it on the command line. `--pre` allows pre-releases:
+
+```sh
+pip install --upgrade --pre --extra-index-url https://kotlinisland.github.io/basedpython/simple/ basedpython
+```
 
 the rest of these docs write `by` on its own
 

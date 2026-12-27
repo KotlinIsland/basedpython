@@ -8,7 +8,7 @@ ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https
 uv add --dev "basedpython>=0.0.10b1" --index basedpython=https://kotlinisland.github.io/basedpython/simple/
 ```
 
-a pre-release, on [basedpython's own package index](https://kotlinisland.github.io/basedpython/getting-started/#as-a-python-package)
+a pre-release, on [basedpython's own package index](https://kotlinisland.github.io/basedpython/getting-started/#pre-releases-and-other-architectures)
 and not on pypi. uv and pip pass over it unless a pre-release is asked for, as the version above asks
 
 ### language
@@ -132,11 +132,8 @@ and not on pypi. uv and pip pass over it unless a pre-release is asked for, as t
 ## 0.0.9
 
 ```sh
-uv add --dev "basedpython>=0.0.9" --index basedpython=https://kotlinisland.github.io/basedpython/simple/
+uv add --dev "basedpython>=0.0.9"
 ```
-
-0.0.9 is on [basedpython's own package index](https://kotlinisland.github.io/basedpython/getting-started/#as-a-python-package),
-not pypi: pypi's size limit stopped its upload part way, and that partial 0.0.9 is yanked there
 
 basedpython is now beta
 

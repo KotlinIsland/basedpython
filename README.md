@@ -44,11 +44,11 @@ def main():
 install `by` and `buff` with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uv tool install basedpython --index basedpython=https://kotlinisland.github.io/basedpython/simple/
+uv tool install basedpython
 ```
 
-not every release goes to pypi, so the command names basedpython's own package index, which has every
-new one
+pre-releases, and wheels for more architectures, are on
+[basedpython's own package index](https://kotlinisland.github.io/basedpython/getting-started/#pre-releases-and-other-architectures)
 
 without uv, install the latest release from github:
 

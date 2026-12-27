@@ -353,8 +353,9 @@ jobs:
           artifact-ids: ${{ needs.sign-release-binaries.outputs.github-archives }}
           path: target/distrib/
           merge-multiple: true
-      # basedpython: the wheels and sdist go on the github release, and to pypi while that is on.
-      # `announce` stages them, after the pypi upload, so check them here, before either
+      # basedpython: the wheels and sdist go on the github release, and a stable release's to pypi
+      # too, but for the wheels pypi doesn't get. `announce` stages them, after the pypi
+      # upload, so check them here, before either
       - name: "Download the wheels and sdist"
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
@@ -392,11 +393,9 @@ jobs:
       - plan
       - host
       - release-gate
-    # basedpython: releases go to pypi only while the repository variable `PUBLISH_PYPI` is
-    # `true`. a skipped upload doesn't hold back `announce`, and the wheels reach the github
-    # release either way
+    # basedpython: `publish-prereleases` in `dist-workspace.toml` keeps pre-releases off pypi. a
+    # skipped upload doesn't hold back `announce`, and the wheels reach the github release either way
     if: ${{ always()
-      && vars.PUBLISH_PYPI == 'true'
       && needs.host.result == 'success'
       && needs.release-gate.result == 'success'
       && (!fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases) }}

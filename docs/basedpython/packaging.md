@@ -17,9 +17,10 @@ explicit = true
 basedpython = { index = "basedpython" }
 ```
 
-the backend comes from basedpython's package index (see
-[installing basedpython as a python package](getting-started.md#as-a-python-package)), which
-`uv build` reads for `requires` as well
+stable releases of the backend are on pypi, so `[build-system]` is all a project needs. the other two
+tables take it from basedpython's package index, which also has
+[pre-releases and wheels for more architectures](getting-started.md#pre-releases-and-other-architectures).
+`uv build` reads them for `requires` as well
 
 and build it:
 
@@ -31,7 +32,8 @@ that writes a wheel and a source distribution to `dist/`, ready for `uv publish`
 
 installing the wheel does not need basedpython. installing from the source
 distribution does, to build it. uv finds the backend through the index named in the
-source distribution's `pyproject.toml`. pip has to be given the index, with
+source distribution's `pyproject.toml`. pip takes it from pypi. if the build needs a pre-release,
+or runs on an architecture pypi has no wheel for, give pip the index, with
 `--extra-index-url https://kotlinisland.github.io/basedpython/simple/` or
 `PIP_EXTRA_INDEX_URL`
 
