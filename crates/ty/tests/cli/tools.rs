@@ -111,3 +111,22 @@ fn a_link_named_after_a_tool_runs_it() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// `by ty` reads `[tool.ty]`, which `by` ignores beside `[tool.basedpython]`
+#[test]
+fn ty_reads_its_own_table() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        ("a.py", "4 / 0\n"),
+        (
+            "pyproject.toml",
+            "[tool.basedpython.rules]\ndivision-by-zero = \"warn\"\n\
+             [tool.ty.rules]\ndivision-by-zero = \"error\"\n",
+        ),
+    ])?;
+
+    let (_, text) = output(&mut by(&case, &["check"]))?;
+    assert!(text.contains("warning[division-by-zero]"), "{text}");
+    let (_, text) = output(&mut by(&case, &["ty", "check"]))?;
+    assert!(text.contains("error[division-by-zero]"), "{text}");
+    Ok(())
+}

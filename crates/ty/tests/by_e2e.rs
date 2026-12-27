@@ -2001,7 +2001,7 @@ fn the_lint_and_the_build_agree_on_the_tree() {
         },
         Layout {
             name: "emptied_package",
-            configuration: "[tool.ty.src]\nexclude = [\"m/a.by\"]\n",
+            configuration: "[tool.basedpython.src]\nexclude = [\"m/a.by\"]\n",
             files: &[("m/a.by", "a = 1\n"), ("lib/m.py", "v = 1\n")],
             main: "import m\n\nprint(m.v)\n",
             reported: None,
@@ -2021,8 +2021,8 @@ fn the_lint_and_the_build_agree_on_the_tree() {
                 "pyproject.toml",
                 &*format!(
                     "[project]\nname=\"s\"\nversion=\"0\"\nrequires-python=\">=3.11\"\n\
-                     [tool.ty.environment]\nroot = [\"lib\", \".\"]\n{configuration}\
-                     [tool.ty.rules]\nshadowed-first-party-module = \"error\"\n"
+                     [tool.basedpython.environment]\nroot = [\"lib\", \".\"]\n{configuration}\
+                     [tool.basedpython.rules]\nshadowed-first-party-module = \"error\"\n"
                 ),
             ),
             ("main.by", main),
@@ -5154,7 +5154,7 @@ fn run_and_build_refuse_an_import_of_a_module_the_build_does_not_lay_out() {
     let layouts: [(&str, &str, ProjectFiles<'_>); 2] = [
         (
             "hidden",
-            "[tool.ty.src]\nexclude = [\"hidden.by\"]\n",
+            "[tool.basedpython.src]\nexclude = [\"hidden.by\"]\n",
             &[
                 ("hidden.by", "X: int = 1\n"),
                 ("main.by", "import hidden\n\nprint(hidden.X)\n"),
@@ -5195,7 +5195,7 @@ fn run_and_build_refuse_an_import_of_a_module_the_build_does_not_lay_out() {
         fs::write(
             dir.path().join("pyproject.toml"),
             format!(
-                "{project}{configuration}\n[tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n"
+                "{project}{configuration}\n[tool.basedpython.rules]\nshadowed-first-party-module = \"ignore\"\n"
             ),
         )
         .unwrap();
@@ -5226,7 +5226,7 @@ fn check_reports_what_run_and_build_refuse_of_an_import() {
     let layouts: [(&str, &str, ProjectFiles<'_>, &str, &str); 2] = [
         (
             "mod",
-            "[tool.ty.environment]\nroot = [\".\", \"lib\"]\n",
+            "[tool.basedpython.environment]\nroot = [\".\", \"lib\"]\n",
             &[
                 ("lib/other.py", "v = 1\n"),
                 ("lib/mod.py", "from . import other\n"),
@@ -5270,7 +5270,7 @@ fn check_reports_what_run_and_build_refuse_of_an_import() {
         fs::write(
             dir.path().join("pyproject.toml"),
             format!(
-                "{project}{configuration}\n[tool.ty.rules]\nshadowed-first-party-module = \"ignore\"\n"
+                "{project}{configuration}\n[tool.basedpython.rules]\nshadowed-first-party-module = \"ignore\"\n"
             ),
         )
         .unwrap();
@@ -5446,7 +5446,7 @@ fn run_in_place_imports_no_directory_the_build_leaves_out() {
             (
                 "pyproject.toml",
                 "[project]\nname = \"s\"\nversion = \"0\"\nrequires-python = \">=3.11\"\n\
-                 [tool.ty.environment]\nroot = [\"src/app_root\", \".\"]\n\
+                 [tool.basedpython.environment]\nroot = [\"src/app_root\", \".\"]\n\
                  [tool.basedpython.build]\nexclude = [\"excl\", \"pkg/assets\"]\n",
             ),
             ("excl/ex.py", "X = 1\n"),
@@ -34127,7 +34127,7 @@ fn collection_project(dir: &Path, python: &str, pytest: &str) {
     fs::write(
         dir.join("pyproject.toml"),
         format!(
-            "[tool.ty]\n\n[tool.basedpython.environment]\npython = {executable:?}\n\n\
+            "[tool.basedpython.environment]\npython = {executable:?}\n\n\
              [tool.pytest.ini_options]\n{pytest}"
         ),
     )

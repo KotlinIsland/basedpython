@@ -411,9 +411,8 @@ fn sound_types_implies_return_type_inference_by_precedence() -> anyhow::Result<(
 }
 
 /// what `sound-types = true` implies belongs to the table that writes it, so a table of higher
-/// precedence setting only `sound-types = false` leaves it in place, whichever way the tables are
-/// merged: `[tool.basedpython]` over `[tool.ty]`, one override over the root, and two overrides
-/// over the root
+/// precedence setting only `sound-types = false` leaves it in place, whether one override is
+/// merged over the root or two are
 #[test]
 fn sound_types_implication_belongs_to_its_table() -> anyhow::Result<()> {
     let case = CliTest::with_files([
@@ -423,25 +422,22 @@ fn sound_types_implication_belongs_to_its_table() -> anyhow::Result<()> {
             [tool.basedpython]
             type-checking-preset = "ty-compatible"
 
-            [tool.basedpython.analysis]
-            sound-types = false
-
-            [tool.ty.environment]
+            [tool.basedpython.environment]
             python-version = "3.13"
 
-            [tool.ty.analysis]
+            [tool.basedpython.analysis]
             sound-types = true
 
-            [[tool.ty.overrides]]
+            [[tool.basedpython.overrides]]
             include = ["one/**", "two/**"]
 
-            [tool.ty.overrides.analysis]
+            [tool.basedpython.overrides.analysis]
             sound-types = false
 
-            [[tool.ty.overrides]]
+            [[tool.basedpython.overrides]]
             include = ["two/**"]
 
-            [tool.ty.overrides.analysis]
+            [tool.basedpython.overrides.analysis]
             strict-float = true
             "#,
         ),

@@ -85,7 +85,7 @@ fn configuration_rule_severity() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `[tool.basedpython]` configures the same options as `[tool.ty]`, and wins where both set one
+/// `[tool.basedpython]` configures the same options as `[tool.ty]`, which is ignored beside it
 #[test]
 fn basedpython_configuration_section() -> anyhow::Result<()> {
     let case = CliTest::with_file(
@@ -105,7 +105,7 @@ fn basedpython_configuration_section() -> anyhow::Result<()> {
         r#"
         [tool.ty.rules]
         division-by-zero = "error"
-        unresolved-reference = "error"
+        unresolved-reference = "ignore"
 
         [tool.basedpython.rules]
         division-by-zero = "warn"
@@ -137,6 +137,7 @@ fn basedpython_configuration_section() -> anyhow::Result<()> {
     Found 3 diagnostics
 
     ----- stderr -----
+    WARN Ignoring the `tool.ty` section in `<temp_dir>/pyproject.toml` because `tool.basedpython` takes precedence.
     ");
 
     Ok(())

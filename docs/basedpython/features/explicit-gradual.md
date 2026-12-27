@@ -76,7 +76,7 @@ a python file keeps the meaning python's typing spec gives these forms:
 `list`. a project opts in for its own files:
 
 ```toml
-[tool.ty.analysis]
+[tool.basedpython.analysis]
 explicit-gradual = true
 ```
 

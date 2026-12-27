@@ -53,6 +53,9 @@ pub(crate) enum Ineligible {
 
     /// The caller asked about a database that this path never builds.
     MemoryReport,
+
+    /// The check reads ty's configuration, where the server reads basedpython's.
+    OtherConfiguration,
 }
 
 impl std::fmt::Display for Ineligible {
@@ -63,6 +66,7 @@ impl std::fmt::Display for Ineligible {
             Ineligible::Fixing => "the check rewrites the files it reports on",
             Ineligible::Paths => "the check was given paths rather than the whole project",
             Ineligible::MemoryReport => "a memory report was requested",
+            Ineligible::OtherConfiguration => "the check reads ty's configuration",
         })
     }
 }

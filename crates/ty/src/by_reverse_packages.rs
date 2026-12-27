@@ -107,14 +107,14 @@ impl NamespacePackages {
             .iter()
             .map(|name| self.project_root.join(name))
             .find(|path| path.is_file());
-        let (path, prefix): (PathBuf, &[&str]) = match configuration {
-            Some(path) => (path, &[]),
+        let (path, in_pyproject) = match configuration {
+            Some(path) => (path, false),
             None => {
                 let pyproject = self.project_root.join("pyproject.toml");
                 if pyproject.is_file() {
-                    (pyproject, &["tool", "basedpython"])
+                    (pyproject, true)
                 } else {
-                    (self.project_root.join(CONFIGURATION_FILES[0]), &[])
+                    (self.project_root.join(CONFIGURATION_FILES[0]), false)
                 }
             }
         };
@@ -128,6 +128,20 @@ impl NamespacePackages {
         let mut document: toml_edit::DocumentMut = text
             .parse()
             .with_context(|| format!("could not parse {}", path.display()))?;
+
+        let has_table = |name| {
+            document
+                .get("tool")
+                .is_some_and(|tool| tool.get(name).is_some())
+        };
+        let prefix: &[&str] = if !in_pyproject {
+            &[]
+        } else if has_table("ty") && !has_table("basedpython") {
+            // a `[tool.basedpython]` table beside it would have it ignored
+            &["tool", "ty"]
+        } else {
+            &["tool", "basedpython"]
+        };
 
         // a table on the way may be written inline, `environment = { python = ".venv" }`, as
         // well as with a header of its own

@@ -112,7 +112,7 @@ block scoping is on by default. `analysis.block-scoped-declarations` turns it of
 declaration then binds for the whole enclosing scope, as a plain assignment does:
 
 ```toml
-[tool.ty.analysis]
+[tool.basedpython.analysis]
 block-scoped-declarations = false
 ```
 
@@ -122,7 +122,7 @@ the `implicit-declaration` rule reports a variable that is assigned without bein
 with `let` or `var`. it is off by default:
 
 ```toml
-[tool.ty.rules]
+[tool.basedpython.rules]
 implicit-declaration = "error"
 ```
 

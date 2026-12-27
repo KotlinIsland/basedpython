@@ -116,7 +116,7 @@ to add an alias, or replace a built-in one, put it in the project's
 [configuration](../configuration.md):
 
 ```toml
-[tool.ty.editor.common-aliases]
+[tool.basedpython.editor.common-aliases]
 geo = "shapes.geometry"
 ```
 

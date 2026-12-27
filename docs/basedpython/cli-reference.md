@@ -12,7 +12,7 @@ by <command> [args...]
 | ------------------- | ------------------------------------------------------------------ |
 | `check`             | type check the project                                             |
 | `lint`              | [lint](features/linter.md) files, and fix them with `--fix`        |
-| `format`            | [format](features/linter.md#formatting) files                      |
+| `format`            | [format](features/linter.md) files                                 |
 | `run`               | run a module, a file or the project's entry point                  |
 | `repl`              | start an interactive session in basedpython                        |
 | `init`              | create a project, or set up git's merges of one                    |
@@ -39,8 +39,9 @@ by ruff check --select F401
 by ty check
 ```
 
-`by ty check` always uses the `ty-compatible` [preset](configuration.md), whatever the project
-configures, so it reports what ty would
+each reads its own tool's configuration, `[tool.ruff]` or `[tool.ty]`, and never
+`[tool.basedpython]`. `by ty check` also uses the `ty-compatible`
+[preset](configuration.md#the-preset), so it reports what ty would
 
 a link to `by` named `ruff` or `ty` runs that tool, for a program that looks for one by name
 

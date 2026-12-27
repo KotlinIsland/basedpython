@@ -6,6 +6,7 @@ use thiserror::Error;
 use ruff_ranged_value::ValueSource;
 
 use super::options::{Options, TyTomlError};
+use super::pyproject::ConfigurationNames;
 
 /// The names of the standalone configuration files, in decreasing precedence.
 ///
@@ -44,8 +45,11 @@ impl ConfigurationFile {
     ///
     /// Returns `None` if the file does not exist or if the concept of user-level configurations
     /// doesn't exist on `system`.
-    pub(crate) fn user(system: &dyn System) -> Result<Option<Self>, ConfigurationFileError> {
-        for path in user_configuration_candidates(system) {
+    pub(crate) fn user(
+        system: &dyn System,
+        names: ConfigurationNames,
+    ) -> Result<Option<Self>, ConfigurationFileError> {
+        for path in user_configuration_files(system, names) {
             tracing::debug!("Searching for a user-level configuration at `{path}`");
 
             let Ok(config_str) = system.read_to_string(&path) else {
@@ -96,10 +100,16 @@ pub enum ConfigurationFileError {
 /// user's configuration directory is: each in the directory named after it, `ty/ty.toml` and
 /// `basedpython/basedpython.toml` among them, none without such a directory
 pub fn user_configuration_candidates(system: &dyn System) -> Vec<SystemPathBuf> {
+    user_configuration_files(system, ConfigurationNames::default())
+}
+
+/// [`user_configuration_candidates`], for the configuration `names` says is read
+fn user_configuration_files(system: &dyn System, names: ConfigurationNames) -> Vec<SystemPathBuf> {
     let Some(configuration_directory) = system.user_config_directory() else {
         return Vec::new();
     };
-    CONFIG_FILE_NAMES
+    names
+        .files()
         .iter()
         .map(|name| {
             let directory = SystemPath::new(name).file_stem().unwrap_or(name);

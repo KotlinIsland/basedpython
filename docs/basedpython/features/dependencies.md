@@ -48,17 +48,17 @@ reported
 to ship other modules, list them:
 
 ```toml
-[tool.ty.analysis]
+[tool.basedpython.analysis]
 shipped-modules = ["my_lib", "my_lib_plugins"]
 ```
 
 to choose the groups that some files may import from, use an override:
 
 ```toml
-[[tool.ty.overrides]]
+[[tool.basedpython.overrides]]
 include = ["src/my_lib/_dev_only/**"]
 
-[tool.ty.overrides.analysis]
+[tool.basedpython.overrides.analysis]
 dependency-groups = ["*"]
 ```
 

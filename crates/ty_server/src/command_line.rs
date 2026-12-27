@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use ty_project::metadata::pyproject::ConfigurationNames;
 
 /// the `by` that started the server: the command line it describes, and the executable it is
 #[derive(Debug, Default, Clone)]
@@ -21,6 +22,8 @@ pub struct ByProgram {
     /// the user cache directory the server keeps answers in for a later server, `None` to keep
     /// none, as a test's server keeps none. see `by_stage::answer_store`
     pub answer_directory: Option<PathBuf>,
+    /// whose configuration the server reads. where it is ty's, a project's defaults are ty's too
+    pub configuration: ConfigurationNames,
 }
 
 /// a command: `by` itself, or one of its subcommands at any depth

@@ -95,17 +95,24 @@ lists the command line equivalents
 
 ## ty's names are read too
 
-basedpython is built on [ty](https://github.com/astral-sh/ty), and ty's own names
-hold exactly the same options: a `ty.toml` is read like a `basedpython.toml`, and
-a `[tool.ty]` section like `[tool.basedpython]`. an existing ty project needs no
-migration
+basedpython is built on [ty](https://github.com/astral-sh/ty), and a project
+configured for ty is checked with that configuration: a `ty.toml` is read like a
+`basedpython.toml`, and a `[tool.ty]` section like `[tool.basedpython]`
 
-where both appear, basedpython's name wins:
+where both appear, basedpython's name wins and ty's is ignored as a whole, with a
+warning. the two are never mixed:
 
-- a `basedpython.toml` replaces a `ty.toml` in the same directory as a whole. a
-    warning names the ignored file
-- within one `pyproject.toml`, `[tool.basedpython]` beats `[tool.ty]` option by
-    option, so the two sections can be mixed
+```toml
+[tool.ty.rules]
+division-by-zero = "ignore"  # not read
+
+[tool.basedpython.rules]
+unresolved-import = "warn"
+```
+
+so a project that adds `[tool.basedpython]` moves everything it had in `[tool.ty]`
+there. [`by ty`](cli-reference.md#ruff-and-ty) is the other way around: it reads
+ty's names and never basedpython's
 
 ## precedence
 
@@ -113,7 +120,8 @@ for a given project, highest precedence first:
 
 1. command line options, such as `--python-version`, `--error` and `--config KEY=VALUE`
 1. the file given to `--config-file`, which replaces the project's own configuration
-1. the project's `basedpython.toml`, else its `ty.toml`, else its `pyproject.toml` sections
+1. the project's `basedpython.toml`, else its `ty.toml`, else the `[tool.basedpython]` section of
+    its `pyproject.toml`, else the `[tool.ty]` section
 1. the [user-level configuration](#user-level-configuration)
 
 where a configuration file replaces the `pyproject.toml` sections, the `[project]`

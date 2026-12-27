@@ -21,7 +21,9 @@ use crate::metadata::options::{
     EnvironmentOptions, OptionDiagnostic, OptionsContext, ProgramSettingsDiagnostic,
     ProjectManager, ToProgramSettingsError, ToSettingsError,
 };
-use crate::metadata::pyproject::{Project, PyProject, PyProjectError, ResolveRequiresPythonError};
+use crate::metadata::pyproject::{
+    ConfigurationNames, Project, PyProject, PyProjectError, ResolveRequiresPythonError,
+};
 use crate::metadata::settings::Settings;
 use crate::metadata::value::RelativePathBuf;
 use crate::uv::{self, UvWorkspace};
@@ -63,6 +65,10 @@ pub struct ProjectMetadata {
     options: Options,
 
     configuration_source: ConfigurationSource,
+
+    /// Whose configuration the project was discovered by.
+    #[cfg_attr(test, serde(skip))]
+    configuration_names: ConfigurationNames,
 
     /// The Python environment derived from uv workspace metadata.
     ///
@@ -110,6 +116,7 @@ impl ProjectMetadata {
             root,
             options: Options::default(),
             configuration_source: ConfigurationSource::Default,
+            configuration_names: ConfigurationNames::default(),
             uv_workspace_options: None,
             override_options: None,
             user_configuration: None,
@@ -144,6 +151,7 @@ impl ProjectMetadata {
             root: root.to_path_buf(),
             options,
             configuration_source: ConfigurationSource::ConfigFile(path),
+            configuration_names: ConfigurationNames::default(),
             uv_workspace_options: None,
             override_options: None,
             user_configuration: None,
@@ -169,7 +177,7 @@ impl ProjectMetadata {
             ConfigurationSource::Pyproject
         };
         let mut metadata = Self::from_options(
-            pyproject.options().unwrap_or_default(),
+            pyproject.options().cloned().unwrap_or_default(),
             root,
             pyproject.project.as_ref(),
             &FallibleStrategy,
@@ -205,6 +213,7 @@ impl ProjectMetadata {
             root,
             options,
             configuration_source: ConfigurationSource::Default,
+            configuration_names: ConfigurationNames::default(),
             uv_workspace_options: None,
             override_options: None,
             user_configuration: None,
@@ -226,7 +235,19 @@ impl ProjectMetadata {
     ///    `tool.basedpython` or `tool.ty` section.
     /// 1. The closest `pyproject.toml`.
     /// 1. Fallback to use `path` as the root and use the default settings.
+    ///
+    /// A file with a `tool.basedpython` section has its `tool.ty` section ignored as a whole.
     pub fn discover(path: &SystemPath, system: &dyn System) -> Result<Self, ProjectMetadataError> {
+        Self::discover_named(path, system, ConfigurationNames::default())
+    }
+
+    /// Discovers the closest project at `path` as [`Self::discover`] does, reading only the
+    /// configuration `names` says.
+    pub fn discover_named(
+        path: &SystemPath,
+        system: &dyn System,
+        names: ConfigurationNames,
+    ) -> Result<Self, ProjectMetadataError> {
         tracing::debug!("Searching for a project in '{path}'");
 
         if !system.is_directory(path) {
@@ -235,7 +256,7 @@ impl ProjectMetadata {
 
         let mut closest_project = None;
         for project_root in path.ancestors() {
-            let Some(metadata) = Self::discover_in(project_root, system)? else {
+            let Some(metadata) = Self::discover_in(project_root, system, names)? else {
                 continue;
             };
 
@@ -263,6 +284,7 @@ impl ProjectMetadata {
                 "The ancestor directories contain no `pyproject.toml`. Falling back to a virtual project."
             );
             Self::new(path.file_name().unwrap_or("root"), path.to_path_buf())
+                .with_configuration_names(names)
         };
         Ok(metadata)
     }
@@ -284,11 +306,13 @@ impl ProjectMetadata {
             && uv_metadata.workspace_root() != self.root()
         {
             let workspace_root = uv_metadata.workspace_root();
-            let metadata = Self::discover_in(workspace_root, system)?.unwrap_or_else(|| {
+            let names = self.configuration_names;
+            let metadata = Self::discover_in(workspace_root, system, names)?.unwrap_or_else(|| {
                 Self::new(
                     workspace_root.file_name().unwrap_or("root"),
                     workspace_root.to_path_buf(),
                 )
+                .with_configuration_names(names)
             });
             tracing::debug!("Using uv workspace at '{}'", metadata.root());
             *self = metadata.with_applied_options_from(self);
@@ -312,6 +336,7 @@ impl ProjectMetadata {
     fn discover_in(
         project_root: &SystemPath,
         system: &dyn System,
+        names: ConfigurationNames,
     ) -> Result<Option<ProjectMetadata>, ProjectMetadataError> {
         let pyproject_path = project_root.join("pyproject.toml");
 
@@ -319,6 +344,7 @@ impl ProjectMetadata {
             match PyProject::from_toml_str(
                 &pyproject_str,
                 ValueSource::File(Arc::new(pyproject_path.clone())),
+                names,
             ) {
                 Ok(pyproject) => Some(pyproject),
                 Err(error) => {
@@ -333,7 +359,7 @@ impl ProjectMetadata {
         };
 
         // A configuration file takes precedence over a `pyproject.toml`.
-        let config_file = CONFIG_FILE_NAMES.iter().find_map(|name| {
+        let config_file = names.files().iter().find_map(|name| {
             let path = project_root.join(name);
             let content = system.read_to_string(&path).ok()?;
             Some((path, content))
@@ -354,7 +380,8 @@ impl ProjectMetadata {
             };
 
             // TODO: Consider using diagnostics for the two warnings below
-            for ignored in CONFIG_FILE_NAMES
+            for ignored in names
+                .files()
                 .iter()
                 .map(|name| project_root.join(name))
                 .filter(|path| *path != config_path && system.path_exists(path))
@@ -362,13 +389,9 @@ impl ProjectMetadata {
                 tracing::warn!("Ignoring `{ignored}` because `{config_path}` takes precedence.");
             }
 
-            if let Some(sections) = pyproject
-                .as_ref()
-                .filter(|pyproject| pyproject.has_options())
-                .map(PyProject::section_names)
-            {
+            if let Some(table) = pyproject.as_ref().and_then(PyProject::options_table_name) {
                 tracing::warn!(
-                    "Ignoring the {sections} in `{pyproject_path}` because `{config_path}` takes precedence."
+                    "Ignoring the `{table}` section in `{pyproject_path}` because `{config_path}` takes precedence."
                 );
             }
 
@@ -391,12 +414,20 @@ impl ProjectMetadata {
                 configuration_file: Some(config_path),
             };
             metadata.build_backend = pyproject.as_ref().and_then(build_backend_of);
-            return Ok(Some(metadata));
+            return Ok(Some(metadata.with_configuration_names(names)));
         }
 
         let Some(pyproject) = pyproject else {
             return Ok(None);
         };
+
+        if let Some(table) = pyproject.options_table_name() {
+            for ignored in pyproject.ignored_tables() {
+                tracing::warn!(
+                    "Ignoring the `{ignored}` section in `{pyproject_path}` because `{table}` takes precedence."
+                );
+            }
+        }
 
         let metadata = ProjectMetadata::from_pyproject(&pyproject, project_root.to_path_buf())
             .map_err(
@@ -406,7 +437,19 @@ impl ProjectMetadata {
                 },
             )?;
 
-        Ok(Some(metadata))
+        Ok(Some(metadata.with_configuration_names(names)))
+    }
+
+    /// this project, configured by what `names` says
+    #[must_use]
+    pub fn with_configuration_names(mut self, names: ConfigurationNames) -> Self {
+        self.configuration_names = names;
+        self
+    }
+
+    /// whose configuration the project was discovered by
+    pub fn configuration_names(&self) -> ConfigurationNames {
+        self.configuration_names
     }
 
     /// the build backend the project's `pyproject.toml` names, `None` where it names none
@@ -424,7 +467,7 @@ impl ProjectMetadata {
         let mut metadata = if let Some(config_file) = self.config_file_override() {
             Self::from_config_file(config_file.to_path_buf(), self.root(), system)?
         } else {
-            Self::discover(path, system)?
+            Self::discover_named(path, system, self.configuration_names)?
         };
 
         metadata.apply_uv_workspace(system, workspace)?;
@@ -440,6 +483,7 @@ impl ProjectMetadata {
     }
 
     fn with_applied_options_from(mut self, previous: &Self) -> Self {
+        self.configuration_names = previous.configuration_names;
         self.override_options.clone_from(&previous.override_options);
         self.fallback_options.clone_from(&previous.fallback_options);
         self.source_roots.clone_from(&previous.source_roots);
@@ -702,7 +746,7 @@ impl ProjectMetadata {
     ) -> Result<(), ConfigurationFileError> {
         self.user_configuration = None;
 
-        if let Some(user) = ConfigurationFile::user(system)? {
+        if let Some(user) = ConfigurationFile::user(system, self.configuration_names)? {
             tracing::debug!(
                 "Applying user-level configuration loaded from `{path}`.",
                 path = user.path()
@@ -895,6 +939,7 @@ mod tests {
     use ty_python_semantic::{PythonVersionSource, UserPackages};
 
     use crate::db::{ProjectDatabase, testing::TestDb};
+    use crate::metadata::pyproject::ConfigurationNames;
     use crate::metadata::{
         Options, python_version::SupportedPythonVersion, uv::UvMetadata, value::RelativePathBuf,
     };
@@ -1029,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn basedpython_section_takes_precedence_over_ty_section() -> anyhow::Result<()> {
+    fn basedpython_section_replaces_ty_section() -> anyhow::Result<()> {
         let system = TestSystem::default();
         let root = SystemPathBuf::from("/app");
 
@@ -1056,16 +1101,13 @@ mod tests {
         let project =
             ProjectMetadata::discover(&root, &system).context("Failed to discover project")?;
 
-        // `src` comes from `tool.basedpython`, `environment` from the unopposed `tool.ty`
+        // `environment` is the default, as nothing of `tool.ty` is read
         with_escaped_paths(|| {
             assert_ron_snapshot!(&project, @r#"
             ProjectMetadata(
               name: ProjectName("backend"),
               root: "/app",
               options: Options(
-                environment: Some(EnvironmentOptions(
-                  r#python-version: Some(r#3.10),
-                )),
                 src: Some(SrcOptions(
                   r#respect-ignore-files: Some(false),
                 )),
@@ -1077,6 +1119,35 @@ mod tests {
             "#);
         });
 
+        Ok(())
+    }
+
+    /// `tool.ty` is not looked at beside `tool.basedpython`, so a mistake in it is no error, and
+    /// a command that reads ty's configuration doesn't look at `tool.basedpython`
+    #[test]
+    fn only_one_section_is_read() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let root = SystemPathBuf::from("/app");
+        let files = system.memory_file_system();
+        files.write_file_all(
+            root.join("pyproject.toml"),
+            "[tool.basedpython]\n[tool.ty]\nno-such-option = 1\n",
+        )?;
+        ProjectMetadata::discover(&root, &system)?;
+        assert!(
+            ProjectMetadata::discover_named(&root, &system, ConfigurationNames::Ty).is_err(),
+            "the section that is read is checked"
+        );
+
+        files.write_file_all(
+            root.join("pyproject.toml"),
+            "[tool.basedpython]\nno-such-option = 1\n[tool.ty.src]\nrespect-ignore-files = false\n",
+        )?;
+        files.write_file_all(root.join("basedpython.toml"), "no-such-option = 1\n")?;
+        let project = ProjectMetadata::discover_named(&root, &system, ConfigurationNames::Ty)?;
+        let src = project.options().src.as_ref().context("`src` is read")?;
+        assert_eq!(src.respect_ignore_files, Some(false));
+        assert!(ProjectMetadata::discover(&root, &system).is_err());
         Ok(())
     }
 

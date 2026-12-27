@@ -218,7 +218,8 @@ struct Pyproject {
     name: Option<String>,
     /// whether it has a `[tool.basedpython]` or `[tool.ty]` table
     configures_basedpython: bool,
-    /// both tables' `environment` options, a list in both joined
+    /// the `environment` options of its `[tool.basedpython]` table, or else of its `[tool.ty]`
+    /// table
     environment: Environment,
 }
 
@@ -237,8 +238,8 @@ impl Pyproject {
 
         #[derive(Deserialize)]
         struct Tools {
-            basedpython: Option<Options>,
-            ty: Option<Options>,
+            basedpython: Option<toml::Value>,
+            ty: Option<toml::Value>,
         }
 
         let file: File = toml::from_str(contents).map_err(|_| ())?;
@@ -247,17 +248,15 @@ impl Pyproject {
             .and_then(|project| project.name)
             .map(|name| normalize_package_name(&name).ok_or(()))
             .transpose()?;
-        let (basedpython, ty) = file
-            .tool
-            .map_or((None, None), |tool| (tool.basedpython, tool.ty));
-        let configures_basedpython = basedpython.is_some() || ty.is_some();
-        let environment = Environment::join(
-            basedpython
-                .and_then(|options| options.environment)
-                .unwrap_or_default(),
-            ty.and_then(|options| options.environment)
-                .unwrap_or_default(),
-        );
+        // `[tool.ty]` is not looked at beside `[tool.basedpython]`, so a mistake in it is no error
+        let options = file.tool.and_then(|tool| tool.basedpython.or(tool.ty));
+        let configures_basedpython = options.is_some();
+        let environment = options
+            .map(Options::deserialize)
+            .transpose()
+            .map_err(|_| ())?
+            .and_then(|options| options.environment)
+            .unwrap_or_default();
         Ok(Self {
             name,
             configures_basedpython,
@@ -303,26 +302,6 @@ struct Environment {
     root: Option<Vec<String>>,
     package_roots: Option<Vec<String>>,
     namespace_packages: Option<Vec<String>>,
-}
-
-impl Environment {
-    /// the options of a `[tool.basedpython]` and a `[tool.ty]` table, a list set in both joined
-    fn join(basedpython: Self, ty: Self) -> Self {
-        fn join(basedpython: Option<Vec<String>>, ty: Option<Vec<String>>) -> Option<Vec<String>> {
-            match (basedpython, ty) {
-                (Some(mut basedpython), Some(ty)) => {
-                    basedpython.extend(ty);
-                    Some(basedpython)
-                }
-                (basedpython, ty) => basedpython.or(ty),
-            }
-        }
-        Self {
-            root: join(basedpython.root, ty.root),
-            package_roots: join(basedpython.package_roots, ty.package_roots),
-            namespace_packages: join(basedpython.namespace_packages, ty.namespace_packages),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -437,17 +416,17 @@ mod tests {
     }
 
     #[test]
-    fn lists_in_both_pyproject_tables_are_joined() -> Result<()> {
+    fn ty_s_table_is_ignored_beside_basedpython_s() -> Result<()> {
         let root = tree(&[(
             "pyproject.toml",
             "[tool.basedpython.environment]\npackage-roots = [\".\"]\nroot = [\".\"]\n\
              [tool.ty.environment]\npackage-roots = [\"lib\"]\nroot = [\"lib\"]\n\
-             namespace-packages = [\"lib/ns\"]\n",
+             namespace-packages = 1\n",
         )])?;
         let project = project_of(&root, "").expect("a project");
-        assert_eq!(project.package_roots, paths(&root, &["", "lib"]));
-        assert_eq!(project.module_roots, paths(&root, &["", "lib"]));
-        assert_eq!(project.namespace_packages, paths(&root, &["lib/ns"]));
+        assert_eq!(project.package_roots, paths(&root, &[""]));
+        assert_eq!(project.module_roots, paths(&root, &[""]));
+        assert_eq!(project.namespace_packages, paths(&root, &[]));
         Ok(())
     }
 

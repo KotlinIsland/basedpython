@@ -22,9 +22,11 @@ use ruff_db::Db;
 use ruff_db::files::{File, system_path_to_file, vendored_path_to_file};
 use ruff_db::system::{System, SystemPath, SystemPathBuf, SystemVirtualPath};
 use ruff_python_ast::PySourceType;
+use ruff_ranged_value::RangedValue;
 use salsa::Database as _;
 use ty_combine::Combine;
 use ty_project::metadata::Options;
+use ty_project::metadata::pyproject::ConfigurationNames;
 use ty_project::watch::{ChangeEvent, DeletedKind, ProjectWatcher};
 use ty_project::{
     ChangeResult, Db as _, ProjectDatabase, ProjectMetadata, ProjectReloadResult,
@@ -33,7 +35,7 @@ use ty_project::{
 
 use index::DocumentError;
 use ty_python_core::program::UseDefaultStrategy;
-use ty_python_semantic::SysPrefixPathOrigin;
+use ty_python_semantic::{SysPrefixPathOrigin, TypeCheckingPreset};
 
 pub(crate) use self::options::InitializationOptions;
 pub use self::options::{
@@ -1393,6 +1395,7 @@ impl Session {
         );
 
         let configuration_file = workspace.settings.configuration_file();
+        let names = self.by.configuration;
 
         let metadata = if let Some(configuration_file) = configuration_file {
             ProjectMetadata::from_config_file(
@@ -1401,7 +1404,7 @@ impl Session {
                 &system,
             )
         } else {
-            ProjectMetadata::discover(workspace_directory, &system)
+            ProjectMetadata::discover_named(workspace_directory, &system, names)
         };
 
         let (mut metadata, discovery_result) =
@@ -1417,6 +1420,8 @@ impl Session {
                     (metadata, Err(err))
                 }
             };
+
+        metadata = metadata.with_configuration_names(names);
 
         if let Some(fallback_options) = workspace.settings.fallback_options() {
             metadata.set_fallback_options(fallback_options.clone());
@@ -1435,7 +1440,13 @@ impl Session {
             .unwrap_or_default();
         let overrides = Options::from_uv_mode(uv_override)
             .combine(editor_options)
-            .combine(Options::from_uv_mode(legacy_uv));
+            .combine(Options::from_uv_mode(legacy_uv))
+            .combine(Options {
+                // as `by ty check` does
+                type_checking_preset: (names == ConfigurationNames::Ty)
+                    .then(|| RangedValue::cli(TypeCheckingPreset::TyCompatible)),
+                ..Options::default()
+            });
         if overrides != Options::default() {
             metadata.set_override_options(overrides);
         }

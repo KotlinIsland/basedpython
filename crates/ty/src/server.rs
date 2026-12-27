@@ -8,6 +8,7 @@ use anyhow::Result;
 use ruff_command_line::TerminalColor;
 use ruff_db::system::{OsSystem, System as _, SystemPathBuf};
 use ty_project::ProjectMetadata;
+use ty_project::metadata::pyproject::ConfigurationNames;
 use ty_site_packages::PythonEnvironment;
 
 use crate::args::ServerCommand;
@@ -19,7 +20,7 @@ use crate::{ExitStatus, current_directory};
 #[cfg(unix)]
 const EXECUTE_BITS: u32 = 0o111;
 
-pub(crate) fn run(args: &ServerCommand) -> Result<ExitStatus> {
+pub(crate) fn run(args: &ServerCommand, configuration: ConfigurationNames) -> Result<ExitStatus> {
     if args.find_executable {
         return find_executable();
     }
@@ -28,6 +29,7 @@ pub(crate) fn run(args: &ServerCommand) -> Result<ExitStatus> {
         // the `by` this process is, which the server runs `by run` with
         executable: std::env::current_exe().ok(),
         answer_directory: answer_directory(),
+        configuration,
     })?;
     Ok(ExitStatus::Success)
 }

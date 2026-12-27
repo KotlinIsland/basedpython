@@ -13,7 +13,7 @@ use ty_python_semantic::dependency::DependencyMetadata;
 use ty_python_semantic::{PythonVersionWithSource, UserPackages};
 
 use crate::metadata::options::{AnalysisOptionsContext, Options, OptionsContext, SettingsDefaults};
-use crate::metadata::pyproject::{OptionsTable, Tool};
+use crate::metadata::pyproject::{Tool, deserialize_with_options};
 use crate::metadata::value::RelativePathBuf;
 use crate::uv::{DependencyMetadataError, UvMetadata, add_uv_setting_info, script_environment};
 use crate::{Db, ProjectMetadata};
@@ -243,8 +243,8 @@ pub(crate) fn use_uv_for_script(db: &dyn Db, file: File) -> bool {
         .unwrap_or(false)
 }
 
-/// Returns the script's inline `[tool.basedpython]` and `[tool.ty]` options unless
-/// `--config-file` takes precedence.
+/// Returns the script's inline `[tool.basedpython]` options, or else its `[tool.ty]` options,
+/// unless `--config-file` takes precedence.
 ///
 /// Callers can read these unmerged options before indexing the project.
 /// User configuration, LSP, CLI etc. have not been applied.
@@ -271,7 +271,9 @@ fn script_metadata(db: &dyn Db, file: File) -> Option<Box<Result<ScriptMetadata,
             ValueSource::ScriptMetadata(file),
             tag.source_map().clone(),
         );
-        toml::from_str::<ScriptMetadata>(tag.metadata())
+        let names = db.project().metadata(db).configuration_names();
+        deserialize_with_options::<ScriptMetadata>(tag.metadata(), names)
+            .map(|(metadata, _)| metadata)
     };
 
     let mut metadata = match result {
@@ -286,13 +288,8 @@ fn script_metadata(db: &dyn Db, file: File) -> Option<Box<Result<ScriptMetadata,
         }
     };
 
-    if let Some(tool) = metadata.tool.as_mut() {
-        for table in OptionsTable::PRECEDENCE {
-            if let Some(options) = tool.table_mut(table) {
-                options.order_rule_selectors(db.lint_registry());
-            }
-        }
-        metadata.options = OptionsTable::combine(|table| tool.table_mut(table).take());
+    if let Some(options) = metadata.tool.as_mut().and_then(Tool::options_mut) {
+        options.order_rule_selectors(db.lint_registry());
     }
 
     Some(Box::new(Ok(metadata)))
@@ -381,18 +378,13 @@ struct ScriptMetadata {
     #[get_size(ignore)]
     requires_python: Option<RangedValue<VersionSpecifiers>>,
     tool: Option<Tool>,
-
-    /// `[tool.basedpython]` and `[tool.ty]` folded into one, `[tool.basedpython]` winning where
-    /// both set an option. `script_metadata` moves the tables here once their rule selectors are
-    /// ordered
-    #[serde(skip)]
-    options: Option<Options>,
 }
 
 impl ScriptMetadata {
-    /// Returns the script's `[tool.basedpython]` and `[tool.ty]` options (if any).
+    /// Returns the options of the script's `[tool.basedpython]` table, or else of its `[tool.ty]`
+    /// table (if any).
     fn options(&self) -> Option<&Options> {
-        self.options.as_ref()
+        self.tool.as_ref()?.options().map(|(_, options)| options)
     }
 
     /// Applies the `requires-python` constraint to `options`.

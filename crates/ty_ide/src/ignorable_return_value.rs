@@ -168,26 +168,14 @@ fn list(db: &dyn Db, name: &str) -> Option<QuickFix> {
 /// already.
 ///
 /// `pyproject` says `source` is a `pyproject.toml`, where the setting is in the
-/// `[tool.basedpython]` or `[tool.ty]` section: the one that lists something already, then the
-/// one that is there, and `[tool.basedpython]` when neither is.
+/// `[tool.basedpython]` section, or in the `[tool.ty]` one where that is the only one there.
 fn add_entry(source: &str, pyproject: bool, name: &str) -> Option<String> {
     let mut document: DocumentMut = source.parse().ok()?;
     let options = if pyproject {
         let tool = section(document.as_table_mut(), "tool")?;
-        let listed = |section: &str| {
-            tool.get(section)
-                .and_then(|options| options.get("analysis"))
-                .and_then(|analysis| analysis.get(SETTING))
-                .is_some()
-        };
         let written = ["basedpython", "ty"]
             .into_iter()
-            .find(|section| listed(section))
-            .or_else(|| {
-                ["basedpython", "ty"]
-                    .into_iter()
-                    .find(|section| tool.contains_key(section))
-            })
+            .find(|section| tool.contains_key(section))
             .unwrap_or("basedpython");
         section(tool, written)?
     } else {
@@ -692,6 +680,18 @@ mod tests {
             Some(
                 "[tool.ty.rules]\nx = \"warn\"\n\n[tool.ty.analysis]\nignorable-return-value = [\"requests.post\"]\n"
             )
+        );
+    }
+
+    /// a list in `[tool.ty]` is ignored beside `[tool.basedpython]`, so the name is not added to it
+    #[test]
+    fn the_section_that_is_read_is_written_to() {
+        let ignored = "[tool.ty.analysis]\nignorable-return-value = [\"a.b\"]\n\n[tool.basedpython.analysis]\n";
+        assert_eq!(
+            add_entry(ignored, true, "requests.post"),
+            Some(format!(
+                "{ignored}ignorable-return-value = [\"requests.post\"]\n"
+            ))
         );
     }
 

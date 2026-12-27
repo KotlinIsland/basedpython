@@ -1,3 +1,4 @@
+use crate::metadata::configuration_file::CONFIG_FILE_NAMES;
 use crate::metadata::options::Options;
 use crate::metadata::python_version::SupportedPythonVersion;
 use pep440_rs::{Version, VersionSpecifiers, release_specifiers_to_ranges};
@@ -5,6 +6,7 @@ use pep508_rs::{Requirement, VerbatimUrl};
 use ruff_python_ast::PythonVersion;
 use ruff_ranged_value::{RangedValue, ValueSource, ValueSourceGuard};
 use rustc_hash::FxHashSet;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, Bound};
 use std::fmt;
@@ -12,7 +14,6 @@ use std::ops::Deref;
 use std::str::FromStr;
 use strum::IntoEnumIterator;
 use thiserror::Error;
-use ty_combine::Combine;
 use ty_module_resolver::DistributionName;
 use ty_python_semantic::dependencies::{DependencyGroup, DependencyManifest, GroupName};
 
@@ -34,6 +35,9 @@ pub struct PyProject {
     /// set when the file being read is a script's inline metadata block, which
     /// this type doubles as — see `metadata::script::script_metadata`.
     pub dependencies: Option<Vec<String>>,
+    /// The tables of options that are not read because another takes precedence.
+    #[serde(skip)]
+    pub ignored_tables: Vec<OptionsTable>,
 }
 
 /// a table of a `pyproject.toml` the options are read from
@@ -44,9 +48,8 @@ pub enum OptionsTable {
 }
 
 impl OptionsTable {
-    /// every table, in precedence order. an option both set is the first's, and so is a key both
-    /// set in a table of options such as `rules`, but a list both set is joined, the later
-    /// table's entries before the earlier's
+    /// every table, in precedence order: the first one a file has is read, and the others are
+    /// ignored as a whole
     pub const PRECEDENCE: [Self; 2] = [Self::Basedpython, Self::Ty];
 
     /// its dotted name, `tool.basedpython`
@@ -57,30 +60,103 @@ impl OptionsTable {
         }
     }
 
-    /// the options of every table `options_in` gives, combined in precedence order
-    pub(crate) fn combine(options_in: impl FnMut(Self) -> Option<Options>) -> Option<Options> {
-        Self::PRECEDENCE
-            .into_iter()
-            .filter_map(options_in)
-            .reduce(Combine::combine)
+    /// its name below `tool`
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Basedpython => "basedpython",
+            Self::Ty => "ty",
+        }
     }
 }
 
-impl PyProject {
-    /// The options configured in `[tool.basedpython]` and `[tool.ty]`, combined as
-    /// [`OptionsTable::PRECEDENCE`] says.
-    pub(crate) fn options(&self) -> Option<Options> {
-        let tool = self.tool.as_ref()?;
-        OptionsTable::combine(|table| tool.table(table).cloned())
+/// whose configuration is read: which tables of a `pyproject.toml`, and which files
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, get_size2::GetSize)]
+#[cfg_attr(test, derive(Serialize))]
+pub enum ConfigurationNames {
+    /// basedpython's, or ty's where a project has none of basedpython's
+    #[default]
+    Basedpython,
+    /// ty's alone, for a command that behaves as ty
+    Ty,
+}
+
+impl ConfigurationNames {
+    /// the tables read, in precedence order
+    pub(crate) const fn tables(self) -> &'static [OptionsTable] {
+        match self {
+            Self::Basedpython => &OptionsTable::PRECEDENCE,
+            Self::Ty => &[OptionsTable::Ty],
+        }
     }
 
-    /// Whether the file configures ty at all, through either of its sections.
+    /// the names of the configuration files read, in precedence order
+    pub(crate) fn files(self) -> &'static [&'static str] {
+        match self {
+            Self::Basedpython => &CONFIG_FILE_NAMES,
+            Self::Ty => &["ty.toml"],
+        }
+    }
+}
+
+/// `content` read as a `T`, a document with a `tool` table, without the tables of options that
+/// `names` does not read. they are not looked at, so a mistake in one is no error
+///
+/// answers the tables left out because another takes precedence too
+pub(crate) fn deserialize_with_options<T: DeserializeOwned>(
+    content: &str,
+    names: ConfigurationNames,
+) -> Result<(T, Vec<OptionsTable>), toml::de::Error> {
+    let mut root = toml::de::DeTable::parse(content)?;
+    let mut ignored = Vec::new();
+    if let Some(tool) = root.get_mut().get_mut("tool")
+        && let toml::de::DeValue::Table(tool) = tool.get_mut()
+    {
+        let read = names
+            .tables()
+            .iter()
+            .copied()
+            .find(|table| tool.contains_key(table.key()));
+        for table in OptionsTable::PRECEDENCE {
+            if Some(table) != read
+                && tool.remove(table.key()).is_some()
+                && names.tables().contains(&table)
+            {
+                ignored.push(table);
+            }
+        }
+    }
+    let value = T::deserialize(toml::de::Deserializer::from(root)).map_err(|mut error| {
+        // the deserializer has no access to the text its errors quote
+        error.set_input(Some(content));
+        error
+    })?;
+    Ok((value, ignored))
+}
+
+impl PyProject {
+    /// The table of options that is read, and its options. `None` if the file has none.
+    fn options_table(&self) -> Option<(OptionsTable, &Options)> {
+        self.tool.as_ref()?.options()
+    }
+
+    /// The options configured in the table that is read.
+    pub(crate) fn options(&self) -> Option<&Options> {
+        self.options_table().map(|(_, options)| options)
+    }
+
+    /// Whether the file configures basedpython or ty at all.
     pub(crate) fn has_options(&self) -> bool {
-        self.tool.as_ref().is_some_and(|tool| {
-            OptionsTable::PRECEDENCE
-                .into_iter()
-                .any(|table| tool.table(table).is_some())
-        })
+        self.options_table().is_some()
+    }
+
+    /// The name of the table of options that is read, if there is one.
+    pub(crate) fn options_table_name(&self) -> Option<&'static str> {
+        self.options_table().map(|(table, _)| table.name())
+    }
+
+    /// The names of the tables of options that are not read because another is.
+    pub(crate) fn ignored_tables(&self) -> impl Iterator<Item = &'static str> {
+        self.ignored_tables.iter().map(|table| table.name())
     }
 
     /// What this file declares the project depends on, or `None` if it declares
@@ -170,24 +246,6 @@ impl PyProject {
 
         Some(DependencyManifest::new(project_name, groups))
     }
-
-    /// The names of the configured sections, for diagnostics. Empty if there are none.
-    pub(crate) fn section_names(&self) -> String {
-        let Some(tool) = self.tool.as_ref() else {
-            return String::new();
-        };
-
-        let names: Vec<String> = OptionsTable::PRECEDENCE
-            .into_iter()
-            .filter(|&table| tool.table(table).is_some())
-            .map(|table| format!("`{}`", table.name()))
-            .collect();
-        match names.as_slice() {
-            [] => String::new(),
-            [name] => format!("{name} section"),
-            names => format!("{} sections", names.join(" and ")),
-        }
-    }
 }
 
 /// The distributions a list of PEP 508 requirement strings names.
@@ -258,9 +316,10 @@ impl PyProject {
     pub(crate) fn from_toml_str(
         content: &str,
         source: ValueSource,
+        names: ConfigurationNames,
     ) -> Result<Self, PyProjectError> {
         let _guard = ValueSourceGuard::new(source, true);
-        Self::deserialize_toml(content)
+        Self::deserialize_toml(content, names)
     }
 
     /// Parses without retaining source spans, for a caller that only reads values.
@@ -269,17 +328,14 @@ impl PyProject {
         source: ValueSource,
     ) -> Result<Self, PyProjectError> {
         let _guard = ValueSourceGuard::new(source, false);
-        Self::deserialize_toml(content)
+        Self::deserialize_toml(content, ConfigurationNames::default())
     }
 
-    fn deserialize_toml(content: &str) -> Result<Self, PyProjectError> {
-        let mut pyproject: Self = toml::from_str(content).map_err(PyProjectError::TomlSyntax)?;
-        if let Some(tool) = &mut pyproject.tool {
-            for table in OptionsTable::PRECEDENCE {
-                if let Some(options) = tool.table_mut(table) {
-                    options.order_rule_selectors(ty_python_semantic::default_lint_registry());
-                }
-            }
+    fn deserialize_toml(content: &str, names: ConfigurationNames) -> Result<Self, PyProjectError> {
+        let (mut pyproject, ignored_tables): (Self, _) = deserialize_with_options(content, names)?;
+        pyproject.ignored_tables = ignored_tables;
+        if let Some(options) = pyproject.tool.as_mut().and_then(Tool::options_mut) {
+            options.order_rule_selectors(ty_python_semantic::default_lint_registry());
         }
         Ok(pyproject)
     }
@@ -443,18 +499,16 @@ pub struct Tool {
 }
 
 impl Tool {
-    fn table(&self, table: OptionsTable) -> Option<&Options> {
-        match table {
-            OptionsTable::Basedpython => self.basedpython.as_ref(),
-            OptionsTable::Ty => self.ty.as_ref(),
-        }
+    /// the table of options that is read, the only one [`deserialize_with_options`] leaves
+    pub(crate) fn options(&self) -> Option<(OptionsTable, &Options)> {
+        let basedpython = self.basedpython.as_ref();
+        basedpython
+            .map(|options| (OptionsTable::Basedpython, options))
+            .or_else(|| Some((OptionsTable::Ty, self.ty.as_ref()?)))
     }
 
-    pub(crate) fn table_mut(&mut self, table: OptionsTable) -> &mut Option<Options> {
-        match table {
-            OptionsTable::Basedpython => &mut self.basedpython,
-            OptionsTable::Ty => &mut self.ty,
-        }
+    pub(crate) fn options_mut(&mut self) -> Option<&mut Options> {
+        self.basedpython.as_mut().or(self.ty.as_mut())
     }
 }
 
@@ -801,6 +855,7 @@ mod options_tables_tests {
         PyProject::from_toml_str_without_spans(source, ValueSource::Cli)
             .expect("should parse")
             .options()
+            .cloned()
     }
 
     fn python_version(source: &str) -> Option<PythonVersion> {
@@ -822,44 +877,18 @@ mod options_tables_tests {
     }
 
     #[test]
-    fn the_first_table_wins_where_both_set_an_option() {
+    fn the_second_table_is_ignored_beside_the_first() {
         let [first, second] = OptionsTable::PRECEDENCE.map(OptionsTable::name);
-        let source = format!(
-            "[{second}.environment]\npython-version = \"3.10\"\n\
-             [{first}.environment]\npython-version = \"3.12\"\n"
+        let ignored = format!(
+            "[{second}.rules]\nunresolved-reference = \"ignore\"\n\
+             [{second}.environment]\npython-version = \"3.10\"\nextra-paths = [\"second\"]\n"
         );
-        assert_eq!(python_version(&source), Some(PythonVersion::PY312));
-    }
-
-    #[test]
-    fn the_first_table_wins_where_both_set_a_rule() {
-        let [first, second] = OptionsTable::PRECEDENCE.map(OptionsTable::name);
-        let both = options(&format!(
-            "[{second}.rules]\nunresolved-reference = \"ignore\"\ndivision-by-zero = \"warn\"\n\
-             [{first}.rules]\nunresolved-reference = \"error\"\n"
-        ));
-        let expected = options(&format!(
-            "[{first}.rules]\nunresolved-reference = \"error\"\ndivision-by-zero = \"warn\"\n"
-        ));
+        let read = format!("[{first}.environment]\nextra-paths = [\"first\"]\n");
+        assert_eq!(options(&format!("{ignored}{read}")), options(&read));
         assert_eq!(
-            both.and_then(|options| options.rules),
-            expected.and_then(|options| options.rules)
-        );
-    }
-
-    #[test]
-    fn lists_both_tables_set_are_joined_the_later_tables_entries_first() {
-        let [first, second] = OptionsTable::PRECEDENCE.map(OptionsTable::name);
-        let both = options(&format!(
-            "[{first}.environment]\nextra-paths = [\"first\"]\n\
-             [{second}.environment]\nextra-paths = [\"second\"]\n"
-        ));
-        let expected = options(&format!(
-            "[{first}.environment]\nextra-paths = [\"second\", \"first\"]\n"
-        ));
-        assert_eq!(
-            both.and_then(|options| options.environment?.extra_paths),
-            expected.and_then(|options| options.environment?.extra_paths)
+            options(&format!("{ignored}[{first}]\n")),
+            Some(Options::default()),
+            "an empty table is one too"
         );
     }
 }

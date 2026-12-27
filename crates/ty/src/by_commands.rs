@@ -14720,6 +14720,32 @@ mod tests {
         Ok(())
     }
 
+    /// a project configured by `[tool.ty]` alone keeps being: a `[tool.basedpython]` table beside
+    /// it would have it ignored
+    #[test]
+    fn reversing_declares_packages_in_the_table_that_is_read() -> anyhow::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let pyproject = dir.path().join("pyproject.toml");
+        std::fs::write(
+            &pyproject,
+            "[project]\nname = \"p\"\nversion = \"0.1.0\"\n\n\
+             [tool.ty.rules]\ndivision-by-zero = \"warn\"\n",
+        )?;
+        std::fs::create_dir_all(dir.path().join("src/plugins"))?;
+        std::fs::write(dir.path().join("src/plugins/m.py"), "x = 1\n")?;
+
+        let status = reverse_dir(dir.path(), ExistingFiles::Keep, &Config::default())?;
+
+        assert!(matches!(status, ExitStatus::Success));
+        let configuration: toml::Table = std::fs::read_to_string(&pyproject)?.parse()?;
+        assert_eq!(
+            configuration["tool"]["ty"]["environment"]["namespace-packages"],
+            toml::Value::Array(vec!["src/plugins".into()]),
+        );
+        assert!(configuration["tool"].get("basedpython").is_none());
+        Ok(())
+    }
+
     /// a directory python cannot import by name holds no package to declare, nor does one outside
     /// a package root, a namespace package already declared is not declared twice, and a table
     /// written inline is written into
@@ -14730,8 +14756,8 @@ mod tests {
         std::fs::write(
             &pyproject,
             "[project]\nname = \"p\"\nversion = \"0.1.0\"\n\n\
-             [tool.ty.environment]\nnamespace-packages = [\"src/plugins\"]\n\n\
-             [tool.basedpython]\nenvironment = { python-version = \"3.13\" }\n",
+             [tool.basedpython]\n\
+             environment = { python-version = \"3.13\", namespace-packages = [\"src/plugins\"] }\n",
         )?;
         for path in [
             "src/my-scripts/helpers/h.py",
@@ -14750,7 +14776,11 @@ mod tests {
         let configuration: toml::Table = std::fs::read_to_string(&pyproject)?.parse()?;
         assert_eq!(
             configuration["tool"]["basedpython"]["environment"]["namespace-packages"],
-            toml::Value::Array(vec!["src/other".into(), "src/plugins/a".into()]),
+            toml::Value::Array(vec![
+                "src/plugins".into(),
+                "src/other".into(),
+                "src/plugins/a".into()
+            ]),
         );
         assert_eq!(
             configuration["tool"]["basedpython"]["environment"]["python-version"],

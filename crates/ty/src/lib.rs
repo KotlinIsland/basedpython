@@ -51,6 +51,7 @@ use ty_project::api_lock::{api_lock_target, read_api_lock};
 use ty_project::baseline::retain_visible_diagnostics;
 use ty_project::metadata::options::EnvironmentOptions;
 use ty_project::metadata::options::ProjectManager;
+use ty_project::metadata::pyproject::ConfigurationNames;
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::metadata::settings::TerminalSettings;
 use ty_project::metadata::value::RelativePathBuf;
@@ -146,10 +147,11 @@ fn name_as_command(mut args: Vec<OsString>) -> Vec<OsString> {
 fn run_ty(args: PassedOn) -> anyhow::Result<ExitStatus> {
     let args = std::iter::once(OsString::from("by ty")).chain(args.args);
     match TyCli::parse_from(args).command {
-        TyCommand::Check(check_args) => {
-            run_check(check_args.with_default_preset(TypeCheckingPreset::TyCompatible))
-        }
-        TyCommand::Server(server_args) => server::run(&server_args),
+        TyCommand::Check(check_args) => run_check(
+            check_args.with_default_preset(TypeCheckingPreset::TyCompatible),
+            ConfigurationNames::Ty,
+        ),
+        TyCommand::Server(server_args) => server::run(&server_args, ConfigurationNames::Ty),
         TyCommand::Version { output_format } => Ok(by_commands::cmd_version("ty", output_format)),
         TyCommand::GenerateShellCompletion { shell } => {
             generate_shell_completion(shell, &mut TyCli::command())
@@ -180,7 +182,7 @@ fn generate_shell_completion(
 
 fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
     match command {
-        Command::Check(check_args) => run_check(check_args),
+        Command::Check(check_args) => run_check(check_args, ConfigurationNames::default()),
         Command::Lint(ByLintCommand {
             lint,
             global_options,
@@ -196,7 +198,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
             ruff::run_in_process(ruff::args::Args::parse_from(args)).map(ExitStatus::from)
         }
         Command::Ty(args) => run_ty(args),
-        Command::Server(server_args) => server::run(&server_args),
+        Command::Server(server_args) => server::run(&server_args, ConfigurationNames::default()),
         Command::Version { output_format } => Ok(by_commands::cmd_version("by", output_format)),
         Command::GenerateShellCompletion { shell } => {
             generate_shell_completion(shell, &mut Cli::command())
@@ -566,7 +568,7 @@ fn run_generate_api_file(
     Ok(ExitStatus::Success)
 }
 
-fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
+fn run_check(args: CheckCommand, names: ConfigurationNames) -> anyhow::Result<ExitStatus> {
     let color = TerminalColor::resolve(args.color);
     colored::control::set_override(color.should_colorize(&io::stdout()));
 
@@ -638,8 +640,9 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
         Some(config_file) => {
             ProjectMetadata::from_config_file(config_file.clone(), &project_path, &system)?
         }
-        None => ProjectMetadata::discover(&project_path, &system)?,
-    };
+        None => ProjectMetadata::discover_named(&project_path, &system, names)?,
+    }
+    .with_configuration_names(names);
 
     let no_server = args.no_server;
     project_metadata.set_source_roots(&args.source_roots.roots, &cwd);
@@ -685,7 +688,9 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
     // the answer this command exists to produce may already exist, in a server that has been
     // holding this project open. asked here rather than earlier because what decides whether
     // the server may answer is what *this* database resolved — see `by_project_server`
-    let ineligible = if no_server {
+    let ineligible = if names != ConfigurationNames::default() {
+        Some(by_project_server::Ineligible::OtherConfiguration)
+    } else if no_server {
         Some(by_project_server::Ineligible::Disabled)
     } else if watch {
         Some(by_project_server::Ineligible::Watch)

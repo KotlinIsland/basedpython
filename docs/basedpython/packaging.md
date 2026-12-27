@@ -371,7 +371,7 @@ if the crate is at the root of the project, its `src/` holds rust, so tell `by` 
 packages are:
 
 ```toml
-[tool.ty.environment]
+[tool.basedpython.environment]
 root = ["."]
 ```
 
