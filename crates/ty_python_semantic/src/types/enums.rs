@@ -263,6 +263,31 @@ pub(crate) struct EnumMetadata<'db> {
 
 impl get_size2::GetSize for EnumMetadata<'_> {}
 
+impl EnumMetadata<'_> {
+    /// basedpython: whether the members listed are different members when the program runs.
+    ///
+    /// Python makes an alias of a member whose value equals that of an earlier one, and the values
+    /// compared here are types: `True` and `1` are equal, and so may be any two objects. Integers
+    /// and text written out are equal only where they are the same.
+    pub(crate) fn members_are_distinct(&self) -> bool {
+        self.aliases_are_known
+            && self.uncertain_members.is_empty()
+            && !self
+                .value_construction
+                .member_value_may_be_transformed(true)
+            && self.members.values().all(|value| {
+                matches!(
+                    value.as_literal_value_kind(),
+                    Some(
+                        LiteralValueTypeKind::Int(_)
+                            | LiteralValueTypeKind::String(_)
+                            | LiteralValueTypeKind::Bytes(_)
+                    )
+                )
+            })
+    }
+}
+
 /// Find the class attribute that takes precedence over the enum's generated name or value.
 pub(super) fn enum_attribute_override<'db>(
     db: &'db dyn Db,

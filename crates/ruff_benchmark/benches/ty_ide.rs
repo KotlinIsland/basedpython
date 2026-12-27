@@ -7,6 +7,7 @@ use divan::Bencher;
 use ruff_db::files::{File, system_path_to_file};
 use ruff_db::system::{DbWithWritableSystem as _, OsSystem, SystemPath, SystemPathBuf, TestSystem};
 use ruff_ranged_value::RangedValue;
+use ruff_source_file::OneIndexed;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use ty_ide::{Completion, CompletionCapabilities, CompletionSettings};
 use ty_project::metadata::options::{EnvironmentOptions, Options};
@@ -611,6 +612,87 @@ mod extension_members {
                 case
             })
             .bench_local_refs(|case| black_box(case.completions()).len());
+    }
+}
+
+mod data_flow {
+    //! Benchmarks what a debugger is told at a stop in a function that assigns each of three names
+    //! from all three, over and over.
+    //!
+    //! The names read below the stop go back through every assignment to them, so asking about each
+    //! name anew in each of those takes time exponential in the number of assignments.
+
+    use super::*;
+
+    /// The number of times the three names are assigned.
+    const ROUNDS: usize = 20;
+
+    struct Case {
+        db: ProjectDatabase,
+        file: File,
+        line: OneIndexed,
+        // Keep files alive through the database's lifetime, then remove this input completely.
+        _directory: tempfile::TempDir,
+    }
+
+    impl Case {
+        /// `is_ahead` puts the assignments below the stop rather than above it.
+        fn new(is_ahead: bool) -> Self {
+            let directory = tempfile::tempdir().expect("Create fixture directory");
+            let project_root = SystemPathBuf::from_path_buf(
+                directory
+                    .path()
+                    .canonicalize()
+                    .expect("Canonicalize fixture"),
+            )
+            .expect("UTF-8 fixture path");
+            let assignments =
+                "    a = a - b - c + c\n    b = b - c - a + a\n    c = c - a - b + b\n"
+                    .repeat(ROUNDS);
+            let (above, below) = if is_ahead {
+                ("", assignments.as_str())
+            } else {
+                (assignments.as_str(), "")
+            };
+            let before = format!("def f(a: int, b: int, c: int):\n{above}");
+            let line = OneIndexed::from_zero_indexed(before.lines().count());
+            let source =
+                format!("{before}    ready = 1\n{below}    c.bit_length()\n    raise ValueError\n");
+            std::fs::write(project_root.join("main.py"), source).expect("Write fixture file");
+
+            let system = TestSystem::new(OsSystem::new(&project_root));
+            system.clear_env_vars();
+            let metadata = ProjectMetadata::new("data-flow-benchmark", project_root.clone());
+            let db =
+                ProjectDatabase::fallible(metadata, system).expect("Create benchmark database");
+            let file =
+                system_path_to_file(&db, project_root.join("main.py")).expect("Find stopped file");
+            Self {
+                db,
+                file,
+                line,
+                _directory: directory,
+            }
+        }
+
+        fn findings(&self) -> usize {
+            ty_ide::data_flow_at(
+                &self.db,
+                self.db.program_file(self.file),
+                self.line,
+                Vec::new(),
+            )
+            .len()
+        }
+    }
+
+    #[divan::bench(name = "data_flow", args = [false, true], sample_size = 1, sample_count = 10)]
+    fn rebound_names(bencher: Bencher, is_ahead: bool) {
+        // the `raise`
+        assert_eq!(Case::new(is_ahead).findings(), 1);
+        bencher
+            .with_inputs(|| Case::new(is_ahead))
+            .bench_local_refs(|case| black_box(case.findings()));
     }
 }
 

@@ -56,7 +56,7 @@ use ruff_python_ast::{self as ast, Expr, PySourceType, Stmt};
 use ruff_text_size::{Ranged, TextRange};
 use ty_python_core::definition::Definition;
 use ty_python_core::scope::{NodeWithScopeKind, ScopeId};
-use ty_python_core::{EvaluationMode, ProgramFile, semantic_index};
+use ty_python_core::{EvaluationMode, ProgramFile, Truthiness, semantic_index};
 
 use crate::Db;
 use crate::place::builtins_symbol;
@@ -663,11 +663,116 @@ fn constructs_without_raising<'db>(
     env: &ProgramEnvironment<'db>,
     class: Type<'db>,
 ) -> bool {
-    if class.try_call(db, env, &CallArguments::none()).is_err() {
-        return false;
-    }
-    // `type.__call__` is left out of this lookup: it only runs `__new__` and `__init__`
-    let metaclass_call = class
+    class.try_call(db, env, &CallArguments::none()).is_ok()
+        && constructors_raise_nothing(db, env, class)
+}
+
+/// What making an instance of `class` and raising it raises, where that is exactly an instance of
+/// `class`.
+///
+/// Whether the call binds is asked only of one without arguments, which is what `raise C` makes.
+pub(crate) fn constructed_exception<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Type<'db>,
+    arguments: Option<&ast::Arguments>,
+) -> Option<Type<'db>> {
+    let has_arguments = arguments.is_some_and(|arguments| !arguments.is_empty());
+    let constructs = metaclass_call(db, env, class).is_none()
+        && (has_arguments || class.try_call(db, env, &CallArguments::none()).is_ok())
+        && new_and_init_raise_nothing(db, env, class);
+    // `OSError(2, "gone")` is a `FileNotFoundError`
+    let picks_a_subclass = has_arguments
+        && class
+            .as_class_literal()
+            .is_none_or(|class| class.name(db) == "OSError");
+    (constructs
+        && !picks_a_subclass
+        && !(has_arguments && inspects_its_arguments(db, env, class))
+        && constructor_is_builtin(db, env, class, "__new__"))
+    .then(|| exact_instance(db, env, class))
+    .flatten()
+}
+
+/// Whether `class` is one of the exceptions whose own constructor looks into what it is given,
+/// and so raises something else for a value its signature allows: `ExceptionGroup("", [])` is a
+/// `ValueError`.
+fn inspects_its_arguments<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Type<'db>,
+) -> bool {
+    [
+        "BaseExceptionGroup",
+        "SyntaxError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+        "UnicodeTranslateError",
+    ]
+    .into_iter()
+    .any(|name| {
+        builtins_symbol(db, env, name)
+            .place
+            .ignore_possibly_undefined()
+            .and_then(|base| base.to_instance_approximation(db, env))
+            .is_some_and(|base| {
+                class
+                    .to_instance_approximation(db, env)
+                    .is_none_or(|instance| instance.is_subtype_of(db, env, base))
+            })
+    })
+}
+
+/// Whether making an instance of the exception `class` from `arguments` runs nothing written in
+/// the source, and cannot fail.
+///
+/// That the arguments are ones the constructor takes is left to the checker, which cannot tell
+/// what names a `**` holds.
+pub(crate) fn constructs_certainly<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Type<'db>,
+    arguments: Option<&ast::Arguments>,
+) -> bool {
+    arguments.is_none_or(|arguments| {
+        arguments
+            .keywords
+            .iter()
+            .all(|keyword| keyword.arg.is_some())
+            && (arguments.is_empty() || !inspects_its_arguments(db, env, class))
+    }) && metaclass_call(db, env, class).is_none()
+        && ["__new__", "__init__"]
+            .into_iter()
+            .all(|name| constructor_is_builtin(db, env, class, name))
+}
+
+/// Whether the constructor `name` that `class` has is one of a stub file, and so hands back an
+/// instance of the class it is called on.
+fn constructor_is_builtin<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Type<'db>,
+    name: &str,
+) -> bool {
+    class
+        .member_lookup_with_policy(db, env, name, MemberLookupPolicy::default())
+        .place
+        .ignore_possibly_undefined()
+        .and_then(|constructor| match constructor {
+            Type::FunctionLiteral(function) => Some(function),
+            Type::BoundMethod(method) => method.function(db),
+            _ => None,
+        })
+        .is_some_and(|constructor| constructor.file(db).is_stub(db))
+}
+
+/// The `__call__` of the metaclass of `class`, where it is not that of `type`.
+fn metaclass_call<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Type<'db>,
+) -> Option<Type<'db>> {
+    class
         .member_lookup_with_policy(
             db,
             env,
@@ -676,15 +781,32 @@ fn constructs_without_raising<'db>(
                 | MemberLookupPolicy::META_CLASS_NO_TYPE_FALLBACK,
         )
         .place
-        .ignore_possibly_undefined();
-    metaclass_call.is_none_or(|call| raises_nothing(db, env, call))
-        && ["__new__", "__init__"].into_iter().all(|name| {
-            class
-                .member_lookup_with_policy(db, env, name, MemberLookupPolicy::default())
-                .place
-                .ignore_possibly_undefined()
-                .is_some_and(|constructor| raises_nothing(db, env, constructor))
-        })
+        .ignore_possibly_undefined()
+}
+
+/// Whether what runs when `class` is called raises nothing, whatever it is called with.
+fn constructors_raise_nothing<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Type<'db>,
+) -> bool {
+    // `type.__call__` is left out of this lookup: it only runs `__new__` and `__init__`
+    metaclass_call(db, env, class).is_none_or(|call| raises_nothing(db, env, call))
+        && new_and_init_raise_nothing(db, env, class)
+}
+
+fn new_and_init_raise_nothing<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Type<'db>,
+) -> bool {
+    ["__new__", "__init__"].into_iter().all(|name| {
+        class
+            .member_lookup_with_policy(db, env, name, MemberLookupPolicy::default())
+            .place
+            .ignore_possibly_undefined()
+            .is_some_and(|constructor| raises_nothing(db, env, constructor))
+    })
 }
 
 /// Whether a call to `callable`, a function or a method bound to its receiver, raises nothing.
@@ -1216,6 +1338,81 @@ fn call_raised_exceptions<'db>(
     )
 }
 
+/// What a call to `callee`, which never returns, is certain to raise, where that is known.
+///
+/// The set of a function is what is known of it, not all it can do: a callee without a `raises`
+/// clause whose body is not visible adds nothing to it, and a call may run forever rather than
+/// raise anything. So a set inferred from a body is an answer only where that body
+/// ends in one of its members, which `ends_in_its_set` answers
+/// of an overload and whether its clause is written, and a callee that says nothing has none.
+pub(crate) fn call_exceptions<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Type<'db>,
+    solution: Option<CallSolution<'db>>,
+    ends_in_its_set: impl Fn(OverloadLiteral<'db>, bool) -> bool,
+) -> Option<Type<'db>> {
+    if matches!(solution, Some(CallSolution::Unbound)) {
+        return None;
+    }
+    let raised = match callee {
+        Type::Callable(callable) => {
+            let raised = callable
+                .signatures(db)
+                .overloads
+                .iter()
+                .map(|signature| signature.raises.resolve(db, env))
+                .collect::<Option<Vec<_>>>()?;
+            UnionType::from_elements(db, env, raised)
+        }
+        Type::FunctionLiteral(_) | Type::BoundMethod(_) => {
+            let function = match callee {
+                Type::BoundMethod(method) => method.function(db)?,
+                Type::FunctionLiteral(function) => function,
+                _ => return None,
+            };
+            let is_known = |overload: OverloadLiteral<'db>| {
+                let is_declared = declared_exceptions(db, overload).is_some();
+                let file = overload.file(db);
+                if file.is_stub(db) {
+                    is_declared
+                } else {
+                    (is_declared || tracks_exceptions(db, file))
+                        && ends_in_its_set(overload, is_declared)
+                }
+            };
+            let (overloads, implementation) = function.overloads_and_implementation(db);
+            let all_known = match implementation {
+                Some(implementation) => is_known(implementation),
+                None => overloads
+                    .iter()
+                    .all(|overload| declared_exceptions(db, *overload).is_some()),
+            };
+            if !all_known {
+                return None;
+            }
+            function_type_raised_exceptions(db, env, function)
+        }
+        _ => return None,
+    };
+
+    let raised = without_fates(db, env, raised);
+    let raised = solution.map_or(raised, |solution| solution.substitute(db, env, raised));
+    let raised = widen_type_parameters(
+        db,
+        env,
+        raised,
+        |_| true,
+        |bound_typevar| bound_typevar.typevar(db).declared_ceiling(db, env),
+    );
+    let raised = as_written(db, env, raised);
+    let is_named = !raised.is_never()
+        && union_elements(db, raised)
+            .iter()
+            .all(|element| !element.is_dynamic());
+    is_named.then_some(raised)
+}
+
 /// `ty` with every type parameter in it widened to its declared ceiling.
 ///
 /// A ceiling is everything a parameter may be, which is the safe reading of what
@@ -1544,11 +1741,30 @@ enum Handling {
 
 /// What an `except` clause catches.
 #[derive(Clone, Copy)]
-struct HandlerCatches<'db> {
+pub(crate) struct HandlerCatches<'db> {
     /// what it catches whenever it is raised
     definite: Type<'db>,
     /// what it may catch
     possible: Type<'db>,
+}
+
+impl<'db> HandlerCatches<'db> {
+    /// Whether the clause catches an exception of type `raised` that reaches it.
+    pub(crate) fn catches(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        raised: Type<'db>,
+    ) -> Truthiness {
+        // a subtype and not only assignable, as a class nothing is known about may be any
+        if raised.is_subtype_of(db, env, self.definite) {
+            Truthiness::AlwaysTrue
+        } else if raised.is_disjoint_from(db, env, self.possible) {
+            Truthiness::AlwaysFalse
+        } else {
+            Truthiness::Ambiguous
+        }
+    }
 }
 
 /// One `except` clause around a `yield`, read for what it does with an exception
@@ -1606,7 +1822,14 @@ where
             .map(|handler| {
                 let ast::ExceptHandler::ExceptHandler(handler) = handler;
                 ThrowHandler {
-                    catches: self.handler_catches(handler.type_.as_deref()),
+                    catches: handler_catches(
+                        self.db,
+                        &self.env,
+                        handler
+                            .type_
+                            .as_deref()
+                            .map(|class| (self.expression_type)(class)),
+                    ),
                     reraises: reraises(&handler.body),
                     body: &handler.body,
                     may_resume: OnceCell::new(),
@@ -1808,65 +2031,6 @@ where
         false
     }
 
-    /// What an `except` clause catches. A bare `except:` catches everything.
-    fn handler_catches(&self, type_: Option<&Expr>) -> HandlerCatches<'db> {
-        match type_ {
-            Some(type_) => self.class_catches((self.expression_type)(type_)),
-            None => {
-                let everything = KnownClass::BaseException.to_instance(self.db, &self.env);
-                HandlerCatches {
-                    definite: everything,
-                    possible: everything,
-                }
-            }
-        }
-    }
-
-    /// What an `except` clause naming a value of type `ty` catches.
-    ///
-    /// A class written out is caught whenever it is raised. A value typed
-    /// `type[OSError]` may hold any subclass, so it may catch an `OSError` but is
-    /// certain to catch nothing, and anything else may be anything at all.
-    fn class_catches(&self, ty: Type<'db>) -> HandlerCatches<'db> {
-        let db = self.db;
-        let env = &self.env;
-        let members: Vec<HandlerCatches<'db>> = if ty.is_dynamic() {
-            return HandlerCatches {
-                definite: ty,
-                possible: ty,
-            };
-        } else if let Type::Union(union) = ty {
-            union
-                .elements(db)
-                .iter()
-                .map(|member| self.class_catches(*member))
-                .collect()
-        } else if let Some(tuple) = ty.tuple_instance_spec(db, env) {
-            tuple
-                .iter_element_types(db)
-                .map(|member| self.class_catches(member))
-                .collect()
-        } else {
-            let everything = KnownClass::BaseException.to_instance(db, env);
-            if !ty.is_assignable_to(db, env, KnownClass::BaseException.to_subclass_of(db, env)) {
-                return HandlerCatches {
-                    definite: Type::Never,
-                    possible: everything,
-                };
-            }
-            let possible = ty.to_instance_approximation(db, env).unwrap_or(everything);
-            let written = ty.is_class_literal() || matches!(ty, Type::GenericAlias(_));
-            return HandlerCatches {
-                definite: if written { possible } else { Type::Never },
-                possible,
-            };
-        };
-        HandlerCatches {
-            definite: UnionType::from_elements(db, env, members.iter().map(|m| m.definite)),
-            possible: UnionType::from_elements(db, env, members.iter().map(|m| m.possible)),
-        }
-    }
-
     fn record_raise(&mut self, raise: &'a ast::StmtRaise) {
         let range = raise.range();
         let Some(exception) = raise.exc.as_deref() else {
@@ -2021,6 +2185,72 @@ where
         }
 
         walk_expr(self, expr);
+    }
+}
+
+/// What an `except` clause naming a value of type `class` catches, or a bare `except:`, which
+/// catches everything.
+pub(crate) fn handler_catches<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: Option<Type<'db>>,
+) -> HandlerCatches<'db> {
+    match class {
+        Some(class) => class_catches(db, env, class),
+        None => {
+            let everything = KnownClass::BaseException.to_instance(db, env);
+            HandlerCatches {
+                definite: everything,
+                possible: everything,
+            }
+        }
+    }
+}
+
+/// What an `except` clause naming a value of type `ty` catches.
+///
+/// A class written out is caught whenever it is raised. A value typed
+/// `type[OSError]` may hold any subclass, so it may catch an `OSError` but is
+/// certain to catch nothing, and anything else may be anything at all.
+fn class_catches<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+) -> HandlerCatches<'db> {
+    let members: Vec<HandlerCatches<'db>> = if ty.is_dynamic() {
+        return HandlerCatches {
+            definite: ty,
+            possible: ty,
+        };
+    } else if let Type::Union(union) = ty {
+        union
+            .elements(db)
+            .iter()
+            .map(|member| class_catches(db, env, *member))
+            .collect()
+    } else if let Some(tuple) = ty.tuple_instance_spec(db, env) {
+        tuple
+            .iter_element_types(db)
+            .map(|member| class_catches(db, env, member))
+            .collect()
+    } else {
+        let everything = KnownClass::BaseException.to_instance(db, env);
+        if !ty.is_assignable_to(db, env, KnownClass::BaseException.to_subclass_of(db, env)) {
+            return HandlerCatches {
+                definite: Type::Never,
+                possible: everything,
+            };
+        }
+        let possible = ty.to_instance_approximation(db, env).unwrap_or(everything);
+        let written = ty.is_class_literal() || matches!(ty, Type::GenericAlias(_));
+        return HandlerCatches {
+            definite: if written { possible } else { Type::Never },
+            possible,
+        };
+    };
+    HandlerCatches {
+        definite: UnionType::from_elements(db, env, members.iter().map(|m| m.definite)),
+        possible: UnionType::from_elements(db, env, members.iter().map(|m| m.possible)),
     }
 }
 

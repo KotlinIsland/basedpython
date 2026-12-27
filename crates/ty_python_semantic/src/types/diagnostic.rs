@@ -13,7 +13,7 @@ use super::{
 use crate::dependency::is_direct_dependency;
 use crate::diagnostic::{did_you_mean, format_enumeration};
 use crate::importer::{ImportAction, ImportRequest, MembersInScope};
-use crate::lint::{Level, LintMetadata, LintRegistryBuilder, LintStatus, TyCompat};
+use crate::lint::{Level, LintId, LintMetadata, LintRegistryBuilder, LintStatus, TyCompat};
 use crate::place::{DefinedPlace, ModuleGlobals, Place, imported_symbol, place_from_bindings};
 use crate::suppression::FileSuppressionId;
 use crate::types::UntestableOperand;
@@ -6161,6 +6161,39 @@ declare_lint! {
     }
 }
 
+/// basedpython: whether what `lint` is reported on may raise when it runs
+///
+/// an error is taken to say so unless it is known not to, so that a new one makes
+/// [`super::ide_support::data_flow()`] say less than it could, never more. a warning about something
+/// that raises has to be named here
+pub(super) fn may_fail_at_runtime(lint: LintId) -> bool {
+    const NOT_FAILING: &[&LintMetadata] = &[
+        // about types the program never looks at
+        &ASSERT_TYPE_UNSPELLABLE_SUBTYPE,
+        &INVALID_PARAMETER_DEFAULT,
+        &MISSING_TYPED_DICT_KEY,
+        &TYPE_ASSERTION_FAILURE,
+        // a `raise` in any of these does raise, and what they object to is where it goes
+        &INVALID_RAISE,
+        &OVERRIDE_RAISE,
+        &UNDECLARED_RAISE,
+        &UNHANDLED_EXCEPTION,
+    ];
+    const FAILING_WARNINGS: &[&LintMetadata] = &[
+        &NON_OVERLAPPING_CAST,
+        &POSSIBLY_MISSING_IMPLICIT_CALL,
+        &POSSIBLY_MISSING_SUBMODULE,
+        &UNDEFINED_REVEAL,
+        &UNRESOLVED_REFERENCE,
+    ];
+    let is_in = |rules: &[&'static LintMetadata]| rules.iter().any(|rule| LintId::of(rule) == lint);
+    if lint.default_level() == Level::Error {
+        !is_in(NOT_FAILING)
+    } else {
+        is_in(FAILING_WARNINGS)
+    }
+}
+
 /// A collection of type check diagnostics.
 #[derive(Default, Eq, PartialEq, get_size2::GetSize)]
 pub struct TypeCheckDiagnostics {
@@ -6204,6 +6237,10 @@ struct InferenceUses {
     /// as `x` in `a: 1 or (lambda: x)()`, which are reported once the file says whether the
     /// operation was read as a type ([`TypeCheckDiagnostics::decide_reachability`])
     undecided: Vec<UndecidedDiagnostic>,
+    /// the operations inference found to fail in a program a debugger is stopped in, whether or
+    /// not a comment or a setting hides the report of it, which says nothing of what the program
+    /// does ([`may_fail_at_runtime`])
+    failing_operations: Vec<TextRange>,
 }
 
 /// basedpython: a diagnostic whose code's reachability is decided once the file is inferred
@@ -6885,6 +6922,8 @@ impl TypeCheckDiagnostics {
                 .extend_from_slice(&other_uses.written_types);
             uses.type_read_bool_ops
                 .extend(&other_uses.type_read_bool_ops);
+            uses.failing_operations
+                .extend_from_slice(&other_uses.failing_operations);
         }
     }
 
@@ -6907,6 +6946,19 @@ impl TypeCheckDiagnostics {
         self.uses
             .iter()
             .flat_map(|uses| uses.type_read_bool_ops.iter().copied())
+    }
+
+    /// basedpython: records an operation found to fail, see [`may_fail_at_runtime`]
+    pub(super) fn record_failing_operation(&mut self, operation: TextRange) {
+        self.uses_mut().failing_operations.push(operation);
+    }
+
+    /// basedpython: each operation found to fail, empty but in a program a debugger is
+    /// stopped in
+    pub(crate) fn failing_operations(&self) -> &[TextRange] {
+        self.uses
+            .as_ref()
+            .map_or(&[], |uses| &uses.failing_operations)
     }
 
     /// Extend with selected diagnostics while retaining all used suppressions and everything the
@@ -6998,6 +7050,7 @@ impl TypeCheckDiagnostics {
             uses.written_types.shrink_to_fit();
             uses.type_read_bool_ops.shrink_to_fit();
             uses.undecided.shrink_to_fit();
+            uses.failing_operations.shrink_to_fit();
         }
         self.diagnostics.shrink_to_fit();
     }

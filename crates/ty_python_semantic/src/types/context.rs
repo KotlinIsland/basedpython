@@ -25,7 +25,7 @@ use crate::importer::Importer;
 use crate::lint::LintSource;
 use crate::reachability::{EnclosingReading, ReadsAsType, is_range_reachable_reading};
 use crate::types::class::StaticClassLiteral;
-use crate::types::diagnostic::INVALID_TYPE_FORM;
+use crate::types::diagnostic::{INVALID_TYPE_FORM, may_fail_at_runtime};
 use crate::types::function::FunctionDecorators;
 use crate::types::infer::InferenceFlags;
 use crate::types::runtime_reads::{RuntimeReadCheck, RuntimeReadSite};
@@ -456,6 +456,28 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
         self.has_invalid_type_form.set(true);
     }
 
+    /// basedpython: whether an operation `lint` finds to fail is recorded, which it is where a
+    /// debugger is stopped: in this file, or in one that may call a function of this one
+    fn records_failures_of(&self, lint: LintId) -> bool {
+        self.program_file
+            .program(self.db)
+            .assumptions(self.db)
+            .is_some()
+            && self.diagnostic_mode == DiagnosticMode::Normal
+            && !self.in_creation_reading
+            && may_fail_at_runtime(lint)
+    }
+
+    /// basedpython: records the operation at `range` as one `lint` found to fail. whether the
+    /// report of it is hidden is no matter to the program
+    fn record_failing_operation(&self, lint: LintId, range: TextRange) {
+        if self.records_failures_of(lint) && self.is_range_reachable(range) {
+            self.diagnostics
+                .borrow_mut()
+                .record_failing_operation(range);
+        }
+    }
+
     /// Prevents diagnostic construction for this inference context.
     pub(super) fn suppress_diagnostics(&mut self) {
         debug_assert_ne!(self.diagnostic_mode, DiagnosticMode::Suppressed);
@@ -475,8 +497,11 @@ impl<'db, 'ast> InferContext<'db, 'ast> {
         self.diagnostic_mode == DiagnosticMode::TypeExpressionExplanation
     }
 
+    /// Whether anything comes of finding what `lint` is about.
     pub(super) fn is_lint_enabled(&self, lint: &'static LintMetadata) -> bool {
-        LintDiagnosticGuardBuilder::severity_and_source(self, LintId::of(lint)).is_some()
+        let lint = LintId::of(lint);
+        self.records_failures_of(lint)
+            || LintDiagnosticGuardBuilder::severity_and_source(self, lint).is_some()
     }
 
     /// Optionally return a builder for a lint diagnostic guard.
@@ -1045,6 +1070,7 @@ impl<'db, 'ctx> LintDiagnosticGuardBuilder<'db, 'ctx> {
         range: TextRange,
         reachability: Reachability,
     ) -> Option<LintDiagnosticGuardBuilder<'db, 'ctx>> {
+        ctx.record_failing_operation(lint_id, range);
         let (severity, source) = Self::severity_and_source(ctx, lint_id)?;
 
         let mut undecided = false;

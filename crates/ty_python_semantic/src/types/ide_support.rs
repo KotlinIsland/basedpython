@@ -92,6 +92,7 @@ pub use django_fields::{
     django_field_string_completions_at,
 };
 
+mod ahead;
 mod data_flow;
 mod django_setting_paths;
 mod django_structure;
@@ -110,6 +111,7 @@ use crate::types::definition_resolution::{
 };
 pub use crate::types::definition_resolution::{ImportAliasResolution, ResolvedDefinition};
 pub use crate::types::overrides::is_constructor_like_method;
+pub use ahead::{Ending, EndingKind};
 pub use data_flow::{ConditionVerdict, DataFlow, ValueVerdict, data_flow};
 pub use django_setting_paths::{
     DjangoSettingPathAt, DjangoSettingPathCompletions, django_setting_path_at,

@@ -17,6 +17,7 @@
 
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_db::source::{line_index, source_text};
+use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor};
 use ruff_python_ast::{self as ast, name::Name};
 use ruff_source_file::OneIndexed;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -288,6 +289,75 @@ pub fn stop_offset(db: &dyn Db, file: ruff_db::files::File, line: OneIndexed) ->
     start + TextSize::try_from(indent).unwrap_or_default()
 }
 
+/// the names that a comprehension written on `line`, or across it, binds
+///
+/// a list, set or dict comprehension runs in the frame of the function around it since python
+/// 3.12. a debugger stopped in one reads its variable out of that frame, under a name that may be
+/// one of the function's too:
+///
+/// ```py
+/// def f(x):
+///     y = [
+///         g(x)            # ← stopped here, and `x` is 2
+///         for x in (2, 3)
+///     ]
+///     if x == 2: ...      # this `x` is what `f` was called with
+/// ```
+///
+/// the line does not say whether the comprehension is running, so what was read under such a name
+/// is about either
+pub fn names_bound_by_comprehensions_on(
+    db: &dyn Db,
+    file: ProgramFile<'_>,
+    line: OneIndexed,
+) -> Vec<Name> {
+    struct Bound {
+        line: TextRange,
+        names: Vec<Name>,
+    }
+    impl<'a> SourceOrderVisitor<'a> for Bound {
+        fn visit_expr(&mut self, expr: &'a ast::Expr) {
+            let generators: &[ast::Comprehension] = match expr {
+                ast::Expr::ListComp(node) => &node.generators,
+                ast::Expr::SetComp(node) => &node.generators,
+                ast::Expr::DictComp(node) => &node.generators,
+                ast::Expr::Generator(node) => &node.generators,
+                _ => return source_order::walk_expr(self, expr),
+            };
+            // the two share a character, and do not only touch
+            if expr.range().start() < self.line.end() && self.line.start() < expr.range().end() {
+                for generator in generators {
+                    let mut targets = Targets(&mut self.names);
+                    targets.visit_expr(&generator.target);
+                }
+            }
+            source_order::walk_expr(self, expr);
+        }
+    }
+
+    struct Targets<'b>(&'b mut Vec<Name>);
+    impl<'a> SourceOrderVisitor<'a> for Targets<'_> {
+        fn visit_expr(&mut self, expr: &'a ast::Expr) {
+            if let ast::Expr::Name(name) = expr
+                && name.ctx.is_store()
+            {
+                self.0.push(name.id.clone());
+            }
+            source_order::walk_expr(self, expr);
+        }
+    }
+
+    let source_file = file.file(db);
+    let source = source_text(db, source_file);
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let mut bound = Bound {
+        line: line_index(db, source_file).line_range(line, &source),
+        names: Vec::new(),
+    };
+    bound.visit_body(parsed.suite());
+    bound.names
+}
+
 /// the innermost scope the stop line falls inside
 ///
 /// walked over the syntax rather than asked of the scope tree because the question is "which frame
@@ -340,7 +410,7 @@ pub(crate) fn stopped_scope<'db>(
 }
 
 /// whether the stop falls between the first and last statement of a body
-fn body_contains(body: &[ast::Stmt], stop: TextSize) -> bool {
+pub(crate) fn body_contains(body: &[ast::Stmt], stop: TextSize) -> bool {
     let (Some(first), Some(last)) = (body.first(), body.last()) else {
         return false;
     };

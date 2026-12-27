@@ -145,7 +145,8 @@ impl WireObservation {
 pub(crate) struct DataFlowFinding {
     /// where in the document
     range: lsp_types::Range,
-    /// what kind of finding: `condition`, `unreachable` or `value`
+    /// what kind of finding: `condition`, `unreachable`, `value`, `raises` or
+    /// `neverReturns`
     kind: String,
     /// which way a condition goes. absent for anything else
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,6 +221,8 @@ impl BackgroundDocumentRequestHandler for DataFlowRequestHandler {
                     FindingKind::Condition { taken } => ("condition", Some(taken), None),
                     FindingKind::Unreachable => ("unreachable", None, None),
                     FindingKind::Value { value, .. } => ("value", None, Some(value)),
+                    FindingKind::Raises { .. } => ("raises", None, None),
+                    FindingKind::NeverReturns => ("neverReturns", None, None),
                 };
                 Some(DataFlowFinding {
                     range: location.range,

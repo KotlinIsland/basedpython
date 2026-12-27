@@ -127,7 +127,7 @@ pub const ANALYSIS_ENVIRONMENT_VARIABLES: [&str; 3] = [
 
 pub mod api_lockfile;
 mod assumed;
-pub use assumed::stop_offset;
+pub use assumed::{names_bound_by_comprehensions_on, stop_offset};
 mod db;
 pub mod declaration;
 pub mod dependencies;

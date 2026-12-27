@@ -15,6 +15,18 @@
 //! drawing those — an `if False:` is greyed out whether or not anything is being debugged — and
 //! reporting them again would either double-draw them or, worse, attribute an ordinary static
 //! finding to the debugger. what this returns is the difference the runtime state made
+//!
+//! ## where a program ends is not something the source says
+//!
+//! an [`Ending`] — a `raise` the program will reach, a call it will not come back from — is
+//! returned even when no observation was needed to find it, as for a `raise` at the end of the
+//! function the program is stopped in. the rule above does not leave it out, because the source
+//! never settled it: a source says that a function raises *if* it is called and gets that far. that
+//! this call did get here is what the stop says, and nothing else draws it. the difference
+//! between the two readings would also be the wrong thing to show. stopped on `if b:`, the `raise`
+//! under it is certain because `b` was seen to be true. one step later the program stands in front of
+//! that `raise`, no observation is needed any more, and a finding that went by the difference would
+//! disappear just as it is about to come true
 
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor};
 use ruff_python_ast::{self as ast};
@@ -25,6 +37,7 @@ use crate::Db;
 use crate::semantic_model::{HasType, SemanticModel};
 use crate::types::context::ProgramEnvironment;
 
+use super::ahead::{Ending, endings_ahead};
 use super::unreachable_code::{UnreachableRange, unreachable_ranges};
 
 /// what one condition will do when the program reaches it
@@ -55,6 +68,8 @@ pub struct DataFlow {
     pub unreachable: Box<[UnreachableRange]>,
     /// the reads below the stop line that will find exactly one value
     pub values: Box<[ValueVerdict]>,
+    /// the `raise`s and the calls that never return the program will certainly reach
+    pub endings: Box<[Ending]>,
 }
 
 /// what a seeded reading of `file` decides that the unseeded reading of `unseeded` does not
@@ -82,7 +97,8 @@ pub fn data_flow<'db>(
         .collect();
 
     let already_dead = unreachable_ranges(db, unseeded);
-    let unreachable = unreachable_ranges(db, seeded)
+    let dead = unreachable_ranges(db, seeded);
+    let unreachable = dead
         .iter()
         .filter(|range| range.range.start() >= below)
         .filter(|range| !already_dead.iter().any(|dead| dead.range == range.range))
@@ -110,10 +126,22 @@ pub fn data_flow<'db>(
         .cloned()
         .collect();
 
+    let endings = endings_ahead(db, seeded, unseeded, below)
+        .into_iter()
+        // both are read off the same types, so one that is also dead means that the types
+        // contradict each other, and then neither is worth claiming as certain
+        .filter(|ending| {
+            !dead
+                .iter()
+                .any(|dead| dead.range.contains_range(ending.range))
+        })
+        .collect();
+
     DataFlow {
         conditions,
         unreachable,
         values,
+        endings,
     }
 }
 

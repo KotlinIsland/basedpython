@@ -172,3 +172,90 @@ fn the_value_a_name_will_hold_crosses_the_wire_with_its_own_kind() -> Result<()>
 
     Ok(())
 }
+
+/// a branch that raises, and a call in an expression that does not come back
+const ENDINGS: &str = "\
+import sys
+
+def check(broken: bool):
+    if broken:
+        raise ValueError
+
+def leave(done: bool):
+    assert not done
+    return 1
+
+def quit(done: bool):
+    return sys.exit() if done else 1
+";
+
+#[test]
+fn where_the_program_will_end_crosses_the_wire_with_kinds_of_its_own() -> Result<()> {
+    let workspace_root = SystemPath::new("src");
+    let foo = SystemPath::new("src/foo.by");
+
+    let mut server = TestServerBuilder::new()?
+        .with_initialization_options(&ClientOptions::default())
+        .with_workspace(workspace_root, None)?
+        .with_file(foo, ENDINGS)?
+        .build()
+        .wait_until_workspaces_are_initialized();
+
+    server.open_text_document(foo, ENDINGS, 1);
+
+    for (line, name, expected) in [
+        (
+            4,
+            "broken",
+            serde_json::json!({
+                "range": {
+                    "start": { "line": 4, "character": 8 },
+                    "end": { "line": 4, "character": 24 },
+                },
+                "kind": "raises",
+                "label": "will raise",
+            }),
+        ),
+        (
+            8,
+            "done",
+            serde_json::json!({
+                "range": {
+                    "start": { "line": 7, "character": 4 },
+                    "end": { "line": 7, "character": 19 },
+                },
+                "kind": "raises",
+                "label": "will raise AssertionError",
+            }),
+        ),
+        (
+            12,
+            "done",
+            serde_json::json!({
+                "range": {
+                    "start": { "line": 11, "character": 11 },
+                    "end": { "line": 11, "character": 21 },
+                },
+                "kind": "neverReturns",
+                "label": "never returns",
+            }),
+        ),
+    ] {
+        let findings = server
+            .send_request_await::<DataFlowAt>(serde_json::json!({
+                "textDocument": { "uri": server.file_uri(foo) },
+                "line": line,
+                "observations": [
+                    { "name": name, "observed": "isBool", "value": true },
+                ],
+            }))
+            .expect("the server answers a file it is checking");
+        // whole objects, so that a `taken` or a `value` that crept in would show
+        assert!(
+            findings.contains(&expected),
+            "stopped on line {line}, the server answered {findings:?}"
+        );
+    }
+
+    Ok(())
+}

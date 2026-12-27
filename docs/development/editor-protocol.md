@@ -3733,7 +3733,13 @@ the editor asks with a custom request, `by/dataFlowAt`:
 ```
 
 `line` is one-based and is the line the program is stopped on. that line is
-answered along with everything below it, because nothing on it has run yet.
+answered along with everything below it, on the footing that nothing on it has run
+yet. that is for the client to see to. do not ask at a stop on an exception, since
+the line did not finish and what follows it will not run. a caller's frame is
+stopped partway through its line, so what the line has already changed can make an
+answer about that line wrong. a comprehension on the line runs in the same frame, and
+its variable is read there under a name the function may use too, so what was observed
+of a name such a comprehension binds, or of an attribute of one, is not used.
 a name may be a dotted path — `self.limit` — spelled as the source spells it
 
 | `observed`     | carries                        | means                    |
@@ -3741,16 +3747,123 @@ a name may be a dotted path — `self.limit` — spelled as the source spells it
 | `isNone`       |                                | the value is `None`      |
 | `isBool`       | `value`                        | exactly this `bool`      |
 | `isInt`        | `text`, decimal                | exactly this integer     |
+| `isFloat`      | `text`, as `repr` writes it    | exactly this float       |
 | `isStr`        | `text`                         | exactly this string      |
 | `isBytes`      | `bytes`, an array of numbers   | exactly these bytes      |
 | `isExactly`    | `module`, `qualname`           | `type(value)` is this    |
 | `isEnumMember` | `module`, `qualname`, `member` | this member of this enum |
 
-the answer is a list of findings, each with a `range`, a `kind` of `condition`
-or `unreachable`, a `taken` for a condition, and a `label` to draw
+the answer is a list of findings in source order, each with a `range`, a `kind`
+and a `label` to draw:
+
+| `kind`         | `range`                                | also    | `label`                               |
+| -------------- | -------------------------------------- | ------- | ------------------------------------- |
+| `condition`    | the condition                          | `taken` | `= true` or `= false`                 |
+| `unreachable`  | the code that will not run             |         | `will not run`                        |
+| `value`        | a read of a name or an attribute       | `value` | `discount = 0.0`                      |
+| `raises`       | the `raise`, the `assert`, or the call |         | `will raise`, `will raise ValueError` |
+| `neverReturns` | the call, or the `await` of one        |         | `never returns`                       |
+
+`raises` and `neverReturns` say where the program will end up if it is let run:
+
+```by
+def check(broken: bool):
+    # stopped here, with `broken` holding `True`
+    if broken:              # = true
+        raise ValueError    # will raise
+    return 1                # will not run
+```
+
+a `raise` names its exception itself, so its label does not. an `assert` whose
+test is false will raise `AssertionError`, unless the program runs without its
+asserts, as under `python -O`, which the server is not told. a call names what it raises where
+its exceptions are known, which takes a `raises` clause on a function or a body
+that ends in a `raise` on every way through. any other call that never returns, such as
+`sys.exit()`, is `neverReturns`, and so is the `await` of one, `await stop()`,
+with or without a known exception. calling `stop()` without awaiting it returns
+
+these two are answered only for code the program is certain to reach from the
+stop line. a call is taken to return, and an operation, there or in what is called, to succeed, but nothing
+is said past a condition that is not decided and may leave another way, inside
+a loop that may not run, after a `while` that may not end, after a `yield`, past
+an operation the checker finds an error in, whether or not a comment or a setting
+hides it, or past anything that can raise in a `try` with `except` clauses or a
+`with` that may swallow it, up to the end of that statement. what follows a `try`
+is said on the footing that an exception leaving it altogether is as unexpected as
+one of an operation outside. a `raise` that a
+`try` catches is still reported, and so is what its handler goes on to raise
+when the exception's class says which handler that is
+
+a condition is decided here only by what the running program is known to hold:
+what is written in it, what was observed, and what was assigned since from
+those. an attribute, or a name another function rebinds, counts until something
+may have run that changes it, such as a call or the read of another attribute.
+so `self.connect()` followed by `assert self.connection is not None`
+is not reported, and neither is a branch on `sys.version_info` or
+`TYPE_CHECKING`. two members of an enum are told apart only where each value is
+an integer, a string or a `bytes` that is written there, or `auto()`, as `B = True`
+is another name for `A = 1`
+
+the type of what a call is made on, of the arguments that choose an overload and
+of a manager is believed for one of three reasons:
+
+- the place is declared to be of that type, by an annotation or as a method of a class
+- it is a local that no other function assigns, and what it holds was built on the way
+    from the stop, or by a call that says what it makes, such as
+    `parser = ArgumentParser()`
+- it was observed, and nothing has run since that may have changed it
+
+so after `self.handler = Quits()` in an `__init__`, `self.handler.stop()` is not
+reported, since a subclass or anything else with the object may have put another
+handler there. it is where `handler` is declared to be a `Quits`
+
+anything that is not known to be harmless is taken to run code, which may raise and
+may change what was observed:
+
+- an operation, unless it is on plain values that are known
+- the read of an attribute, a method too, since a subclass may make a property of it. a
+    member of an enum, what was observed, and a function or class of a module of
+    python's own are read without
+- the first read of a name that a lazy import gives, as every import of basedpython
+    does that is not `eager`. the server does not tell the first read from later ones
+- a conversion basedpython writes, such as the call of `UserId.__from__` in
+    `let id: UserId = text`. nobody wrote that call, so it is not taken to
+    return either, and nothing is said past it
+
+a lookup can fail as well: a name of an outer scope has a value for certain only
+where a statement that always runs gives it one before the function is made, and
+nothing deletes it
+
+reading a property, or anything else with a `__get__`, runs code, whatever it
+gives back and whether or not it was observed
+
+some of what a program can do is not looked for, and a finding is wrong where it does:
+
+- a name or a method that is called is taken to be its definition, so a test that patches
+    `fail` with something that returns is not seen
+- a subclass is taken to keep to what its base declares: a method to what it returns,
+    `Never` too, as the `__exit__` of a manager that does not swallow, and an attribute to
+    its type
+- a call to a function that is not declared or known never to return is taken to return
+
+a debugger names the line it stopped on, and not which code object. so nothing is
+said of where the program will end up from a line that holds the body of a
+`lambda`, a generator expression or a `def` written on one line, since the program
+may be in that instead
+
+a function whose return type is not written is known by its body, which is read
+by the same rules as the code around the stop, and only where
+that body is certain to be the one called: a function or an imported one with a
+single definition and no decorator. a method or a callback is answered only when
+it is declared to return `Never`, and one with a decorator that may replace it is not
+answered at all, outside of a stub
+
+unlike the others they do not depend on an observation. a `raise` straight below
+the stop line is reported with none, because it is the stop that says the
+program got there
 
 an empty answer is the ordinary case. only readings the server can express as a
-type produce anything, and only where nothing can have changed the name in
+type decide anything, and only where nothing can have changed the name in
 between:
 
 - a binding at or below the stop line is the program's own assignment, and wins

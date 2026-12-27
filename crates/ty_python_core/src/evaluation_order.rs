@@ -151,7 +151,7 @@ fn statement_evaluation_units<'a>(statement: impl Into<StmtRef<'a>>) -> Vec<Eval
 ///
 /// what `expression` itself then does — the call, the operation, the store — happens after all of
 /// them
-fn for_each_certain_child<'a>(expression: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+pub fn for_each_certain_child<'a>(expression: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
     match expression {
         // only the first operand: the others are evaluated only when it does not short-circuit
         Expr::BoolOp(node) => {
