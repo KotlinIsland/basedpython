@@ -47,7 +47,8 @@ install `by` and `buff` with [uv](https://docs.astral.sh/uv/):
 uv tool install basedpython --index basedpython=https://kotlinisland.github.io/basedpython/simple/
 ```
 
-new releases are not reaching pypi for now, so the command names basedpython's own package index
+not every release goes to pypi, so the command names basedpython's own package index, which has every
+new one
 
 without uv, install the latest release from github:
 

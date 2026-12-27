@@ -7,10 +7,10 @@ install `by`, write a `.by` file, and run it
 basedpython ships two executables: `by`, the type checker and transpiler, and `buff`, the linter
 and formatter
 
-!!! warning "pypi is behind"
+!!! note "pypi can be behind"
 
-    new releases are not reaching pypi for now, so the `basedpython` package there is older than
-    the latest release. install from basedpython's own package index, or from github, to get it
+    not every release goes to pypi, so the `basedpython` package there can be older than the latest
+    release. basedpython's own package index and github have every new release
 
 ### with uv
 
@@ -84,10 +84,11 @@ pip reads no index from `pyproject.toml`, so name it on the command line:
 pip install --extra-index-url https://kotlinisland.github.io/basedpython/simple/ basedpython
 ```
 
-the older release on pypi still installs with `uv add --dev basedpython` and no index. from
-0.0.10 on, pypi has wheels only for 64-bit x86 and arm, on linux, macos and windows. for any other
-architecture (32-bit arm or x86, ppc64le, s390x, riscv64) use the index: pypi has only the sdist
-there, which needs a rust toolchain to build and does not build on a 32-bit host
+to install from pypi instead, name no index: `uv add --dev basedpython` or
+`pip install basedpython`. pypi has wheels only for 64-bit x86 and arm, on linux, macos and windows.
+for any other architecture (32-bit arm or x86, ppc64le, s390x, riscv64) use the index, which has
+wheels for them from 0.0.9 on. pypi has only the sdist there, which needs a rust toolchain to build
+and does not build on a 32-bit host
 
 the rest of these docs write `by` on its own
 
