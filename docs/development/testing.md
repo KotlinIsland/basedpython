@@ -12,6 +12,7 @@ those of compiled modules, which run on 3.14. the packages the tests import are 
 
 ```sh
 BY_HAWK_DIR=~/hawk uv run scripts/landing.py
+BY_HAWK_DIR=~/hawk uv run scripts/landing.py --no-rebase
 uv run scripts/landing.py --clean
 ```
 
@@ -27,6 +28,20 @@ one run at a time goes through its slow checks while the others wait, in the ord
 a run that is waiting prints the checkout and the process of each run ahead of it. one that ends or
 is killed gives up its place, and one that is suspended keeps it. a separate clone has a queue of its
 own
+
+`main` only takes a branch it can be fast-forwarded to, and moves each time a run ahead lands. so a
+run whose turn it is first rebases its branch onto the local `main`, if `main` has commits the branch
+lacks. it then runs every check on the result, the quick ones too, without giving up its turn. a
+rebase that conflicts is undone, and the run gives up its turn and fails. the script never moves
+`main` and never pushes
+
+`main` can still move while the checks run. the script says so when it ends, and running it again
+rebases and checks the branch again. the next run in the queue starts seconds after one ends, and
+only sees what `main` has by then, so land a branch as soon as its run has passed
+
+`--no-rebase` checks the branch as it is. a detached HEAD needs it, and so does a branch with a merge
+commit that `main` does not have, because a rebase would take the merge apart. the script refuses
+both without it, before anything waits
 
 a test that fails in the suite is run again by itself:
 

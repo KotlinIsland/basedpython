@@ -68,6 +68,7 @@ from landing import (
     judge_tests,
     known_failures,
     land,
+    rebase,
     with_packages,
 )
 
@@ -423,6 +424,497 @@ def test_a_checkout_that_changes_while_it_waits_is_refused(
     assert second.ends() != 0
     assert "the checkout changed" in second.said()
     assert first.process.poll() is None
+
+
+# ── on top of main ──────────────────────────────────────────────────────────────────
+
+SCRIPT = f"""
+import os, signal, sys
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from pathlib import Path
+import landing
+landing.LOOK_AGAIN = 0.05
+landing.GRACE = float(os.environ.get("GRACE", landing.GRACE))
+landing.ROOT = Path(__file__).resolve().parent.parent
+signal.signal(signal.SIGINT, signal.default_int_handler)
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+def check(name, heavy):
+    wait = Path(os.environ["RUNS"], f"hold-{{landing.ROOT.name}}-{{name}}")
+    code = f'''
+import os, signal, time
+from pathlib import Path
+def wind_down(*_):
+    time.sleep(0.5)
+    Path({{str(wait)!r}} + ".ended").touch()
+    os._exit(1)
+signal.signal(signal.SIGTERM, wind_down)
+with open(os.environ["RUNS"] + "/runs", "a") as runs:
+    print({{landing.ROOT.name!r}}, {{name!r}}, *sorted(os.listdir("crates")), file=runs)
+Path({{str(wait)!r}} + ".pid").write_text(str(os.getpid()))
+end = time.monotonic() + {PATIENCE}
+while Path({{str(wait)!r}}).exists() and time.monotonic() < end: time.sleep(0.01)
+'''
+    return landing.Check(name, [sys.executable, "-c", code], heavy)
+landing.checks = lambda state, scratch: [check("light", False), check("heavy", True)]
+sys.exit(landing.main())
+"""
+
+
+class Project:
+    """A repository with a `main`, and runs of the script in worktrees of it.
+
+    each check writes down the worktree it ran in and the files it found there"""
+
+    def __init__(self, at: Path):
+        self.at = at
+        self.main = at / "main"
+        self.runs = at / "runs"
+        self.started: list[Beside] = []
+        (self.main / "crates").mkdir(parents=True)
+        (self.main / "scripts").mkdir()
+        _ = git(self.main, "init", "-q", "-b", "main")
+        for name, value in (
+            ("user.name", "t"),
+            ("user.email", "t@example.com"),
+            ("commit.gpgsign", "false"),
+        ):
+            _ = git(self.main, "config", name, value)
+        self.commit(self.main, "scripts/landing.py", SCRIPT)
+
+    def worktree(self, name: str) -> Path:
+        """A worktree on a branch of its own, which adds a file."""
+        root = self.at / name
+        _ = git(self.main, "worktree", "add", "-q", "-b", name, str(root), "main")
+        self.commit(root, f"crates/{name}", name)
+        return root
+
+    def commit(self, root: Path, path: str, text: str):
+        (root / path).parent.mkdir(exist_ok=True)
+        _ = (root / path).write_text(text)
+        _ = git(root, "add", ".")
+        _ = git(root, "commit", "-q", "-m", path)
+
+    def hold(self, name: str, check: str = "heavy") -> Path:
+        """Have a check run until the file this returns is deleted."""
+        path = self.at / f"hold-{name}-{check}"
+        path.touch()
+        return path
+
+    def start(self, root: Path, *arguments: str) -> Beside:
+        log = self.at / f"{len(self.started)}.log"
+        with log.open("wb") as out:
+            process = subprocess.Popen(
+                [sys.executable, str(root / "scripts/landing.py"), *arguments],
+                env=os.environ | {"RUNS": str(self.at)},
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                # so that a test can send to all of its process group, as a terminal does
+                start_new_session=True,
+            )
+        self.started.append(Beside(process, log))
+        return self.started[-1]
+
+    def waiting(self, root: Path) -> tuple[Beside, Path]:
+        """A run in `root` that waits for its turn, and the file whose deletion ends the run ahead."""
+        hold = self.hold("ahead")
+        _ = self.start(self.worktree("ahead"))
+        self.ran("ahead heavy")
+        run = self.start(root)
+        run.says("(1 ahead)")
+        return run, hold
+
+    def ran(self, line: str):
+        """Wait for a check whose line starts like this."""
+        until(
+            lambda: self.runs.exists() and f"\n{line}" in "\n" + self.runs.read_text(),
+            f"{line!r} ran",
+        )
+
+    def ran_in(self, name: str) -> list[str]:
+        """What each check that ran in a worktree found there."""
+        lines = self.runs.read_text().splitlines() if self.runs.exists() else []
+        return [
+            line.removeprefix(f"{name} ")
+            for line in lines
+            if line.startswith(f"{name} ")
+        ]
+
+    def queue(self) -> list[str]:
+        return [path.name for path in (self.main / ".git/by-landing/queue").iterdir()]
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Iterator[Project]:
+    project = Project(tmp_path)
+    yield project
+    for run in project.started:
+        run.process.terminate()
+    for run in project.started:
+        try:
+            _ = run.process.wait(10)
+        except subprocess.TimeoutExpired:
+            run.process.kill()
+            _ = run.process.wait()
+
+
+def standing(root: Path) -> tuple[str, str, str]:
+    """The branch, the commit and the changes of a checkout."""
+    return (
+        git(root, "symbolic-ref", "HEAD"),
+        git(root, "rev-parse", "HEAD"),
+        git(root, "status", "--porcelain"),
+    )
+
+
+def test_a_branch_is_checked_on_top_of_the_main_of_its_turn(project: Project):
+    b = project.worktree("b")
+    before = git(b, "rev-parse", "HEAD^{tree}")
+    run, hold = project.waiting(b)
+    # a run that joined later stays behind through all of the turn
+    later = project.start(project.worktree("later"))
+    later.says("(2 ahead)")
+    _ = git(project.main, "update-ref", "refs/heads/main", "ahead")
+    main = git(b, "rev-parse", "main")
+    hold.unlink()
+    assert run.ends() == 0
+    assert later.ends() == 0
+    assert project.ran_in("b") == ["light b", "light ahead b", "heavy ahead b"]
+    turns = [line for line in project.runs.read_text().splitlines() if "heavy" in line]
+    assert turns == ["ahead heavy ahead", "b heavy ahead b", "later heavy ahead later"]
+    assert "rebased b" in run.said()
+    assert git(b, "symbolic-ref", "--short", "HEAD") == "b"
+    assert git(b, "rev-parse", "HEAD~") == main
+    # nothing lands by itself
+    assert git(b, "rev-parse", "main") == main
+    # the pass is one of the tree it ran on
+    state = project.main / ".git/by-landing"
+    after = git(b, "rev-parse", "HEAD^{tree}")
+    assert (state / after / "heavy.json").is_file()
+    assert not (state / before / "heavy.json").exists()
+
+
+def test_a_branch_is_left_alone_where_main_did_not_move(project: Project):
+    b = project.worktree("b")
+    before = standing(b)
+    run, hold = project.waiting(b)
+    hold.unlink()
+    assert run.ends() == 0
+    assert standing(b) == before
+    assert project.ran_in("b") == ["light b", "heavy b"]
+    assert "rebased" not in run.said()
+    assert "cannot be fast-forwarded" not in run.said()
+
+
+def test_a_rebase_that_conflicts_leaves_the_branch_as_it_was(project: Project):
+    b = project.worktree("b")
+    project.commit(b, "crates/both", "b")
+    before = standing(b)
+    run, hold = project.waiting(b)
+    project.commit(project.main, "crates/both", "main")
+    hold.unlink()
+    assert run.ends() == 2
+    assert "refused: `b` cannot be rebased onto `main`" in run.said()
+    assert "crates/both" in run.said()
+    assert standing(b) == before
+    assert project.ran_in("b") == ["light b both"]
+    assert project.queue() == ["lock"]
+
+
+def test_changes_made_while_waiting_outlive_a_move_of_main(project: Project):
+    b = project.worktree("b")
+    run, hold = project.waiting(b)
+    _ = (b / "crates/b").write_text("changed")
+    before = standing(b)
+    _ = git(project.main, "update-ref", "refs/heads/main", "ahead")
+    hold.unlink()
+    assert run.ends() == 2
+    assert "the checkout changed" in run.said()
+    assert standing(b) == before
+    assert (b / "crates/b").read_text() == "changed"
+
+
+def test_a_checkout_that_cannot_be_rebased_is_refused_before_it_waits(project: Project):
+    detached = project.worktree("detached")
+    _ = git(detached, "checkout", "-q", "--detach")
+    merged = project.worktree("merged")
+    _ = git(merged, "merge", "-q", "--no-ff", "-m", "merge", "detached")
+    for root, why in ((detached, "not on a branch"), (merged, "1 merge commit")):
+        before = git(root, "rev-parse", "HEAD")
+        run = project.start(root)
+        assert run.ends() == 2
+        assert why in run.said()
+        assert "--no-rebase" in run.said()
+        assert project.ran_in(root.name) == []
+        # it can be checked as it is
+        assert project.start(root, "--no-rebase").ends() == 0
+        assert git(root, "rev-parse", "HEAD") == before
+
+
+def test_a_run_told_not_to_rebase_checks_the_branch_as_it_is(project: Project):
+    b = project.worktree("b")
+    before = standing(b)
+    project.commit(project.main, "crates/main", "main")
+    run = project.start(b, "--no-rebase")
+    assert run.ends() == 0
+    assert standing(b) == before
+    assert project.ran_in("b") == ["light b", "heavy b"]
+    assert "cannot be fast-forwarded" in run.said()
+
+
+def test_a_move_of_main_during_the_turn_is_reported_and_the_next_run_rebases(
+    project: Project,
+):
+    b = project.worktree("b")
+    hold = project.hold("b")
+    run = project.start(b)
+    project.ran("b heavy b")
+    project.commit(project.main, "crates/main", "main")
+    hold.unlink()
+    assert run.ends() == 0
+    assert "`main` cannot be fast-forwarded to it: it lacks 1 commit" in run.said()
+    # the tree has passed, and is still not the one that would land
+    assert project.start(b).ends() == 0
+    checked = ["light b", "heavy b", "light b main", "heavy b main"]
+    assert project.ran_in("b") == checked
+    again = project.start(b)
+    assert again.ends() == 0
+    assert "skipped heavy" in again.said()
+    assert project.ran_in("b") == checked
+
+
+def test_a_rebased_tree_has_to_pass_the_checks_of_its_own_script(project: Project):
+    b = project.worktree("b")
+    run, hold = project.waiting(b)
+    more = 'check("heavy", True), check("new", True)]'
+    script = SCRIPT.replace('check("heavy", True)]', more)
+    assert script != SCRIPT
+    project.commit(project.main, "scripts/landing.py", script)
+    hold.unlink()
+    assert run.ends() == 0
+    assert project.ran_in("b") == ["light b", "light b", "heavy b", "new b"]
+
+
+@pytest.mark.parametrize("told", [signal.SIGTERM, signal.SIGINT])
+def test_a_check_after_a_rebase_is_ended_with_the_run(
+    project: Project, told: signal.Signals
+):
+    b = project.worktree("b")
+    _ = project.hold("b")
+    project.commit(project.main, "crates/main", "main")
+    run = project.start(b)
+    project.ran("b heavy b main")
+    pid = project.at / "hold-b-heavy.pid"
+    until(lambda: pid.exists() and pid.read_text() != "", "the check started")
+    run.process.send_signal(told)
+    assert run.ends() != 0
+    # it had the time to end by itself
+    assert (project.at / "hold-b-heavy.ended").exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+
+
+def test_a_run_that_is_killed_after_a_rebase_gives_up_its_turn(project: Project):
+    b = project.worktree("b")
+    hold = project.hold("b")
+    project.commit(project.main, "crates/main", "main")
+    run = project.start(b)
+    project.ran("b heavy b main")
+    later = project.start(project.worktree("later"))
+    later.says(f"(1 ahead)\n          {b}, process {run.process.pid}")
+    os.killpg(run.process.pid, signal.SIGKILL)
+    assert later.ends() == 0
+    hold.unlink()
+    # nothing of it runs on
+    assert "passed every check" not in run.said()
+    assert project.queue() == ["lock"]
+
+
+def slow_rebase(project: Project) -> tuple[Path, Path]:
+    """A worktree whose rebase goes on until the file this returns is deleted."""
+    b = project.worktree("b")
+    project.commit(b, "crates/both", "b")
+    project.commit(project.main, "crates/both", "main")
+    # git merges the file with this, in the middle of the rebase
+    hold, rebasing = project.hold("b", "rebase"), project.at / "rebasing"
+    merge = f"touch {rebasing}; while [ -e {hold} ]; do sleep 0.05; done; cp %B %A"
+    _ = git(b, "config", "merge.slow.driver", merge)
+    _ = (project.main / ".git/info/attributes").write_text("crates/both merge=slow\n")
+    return b, hold
+
+
+@pytest.mark.parametrize("told", [signal.SIGTERM, signal.SIGINT])
+def test_a_run_told_to_end_during_a_rebase_finishes_it_first(
+    project: Project, told: signal.Signals
+):
+    b, hold = slow_rebase(project)
+    run = project.start(b)
+    until((project.at / "rebasing").exists, "the rebase started")
+    # to everything the run started, as a terminal does
+    os.killpg(run.process.pid, told)
+    # long enough for a git that was told as well to act on it
+    time.sleep(0.5)
+    hold.unlink()
+    assert run.ends() not in (0, 2)
+    branch, _, changes = standing(b)
+    assert (branch, changes) == ("refs/heads/b", "")
+    assert git(b, "log", "--format=%s", "main..") == "crates/both\ncrates/b"
+    assert project.ran_in("b") == ["light b both"]
+    assert project.queue() == ["lock"]
+
+
+def test_a_rebase_that_hangs_is_undone_when_the_run_is_told_to_end(
+    project: Project, monkeypatch: pytest.MonkeyPatch
+):
+    b, hold = slow_rebase(project)
+    before = standing(b)
+    monkeypatch.setenv("GRACE", "0.2")
+    run = project.start(b)
+    until((project.at / "rebasing").exists, "the rebase started")
+    run.process.terminate()
+    assert run.ends() not in (0, 2)
+    hold.unlink()
+    # git makes files for the merge that it leaves behind when it is ended
+    assert (
+        "`b` is where it was, and git left this behind:\n?? .merge_file" in run.said()
+    )
+    assert standing(b)[:2] == before[:2]
+    assert project.queue() == ["lock"]
+
+
+def test_a_run_whose_tree_has_passed_still_waits_to_be_rebased(project: Project):
+    b = project.worktree("b")
+    assert project.start(b).ends() == 0
+    project.commit(project.main, "crates/main", "main")
+    run, hold = project.waiting(b)
+    # it looks several times whether it is still worth waiting
+    time.sleep(0.5)
+    assert run.process.poll() is None
+    hold.unlink()
+    assert run.ends() == 0
+    assert "skipped light" in run.said()
+    assert project.ran_in("b")[2:] == ["light b main", "heavy b main"]
+
+
+def test_a_rebase_moves_one_branch_and_keeps_its_commits(project: Project):
+    for name in ("rebase.updateRefs", "rebase.autoSquash", "rebase.autoStash"):
+        _ = git(project.main, "config", name, "true")
+    b = project.worktree("b")
+    below = git(b, "rev-parse", "HEAD")
+    _ = git(b, "branch", "below")
+    _ = (b / "crates/b").write_text("fixed")
+    _ = git(b, "commit", "-q", "-a", "--fixup", "HEAD")
+    project.commit(project.main, "crates/main", "main")
+    assert project.start(b).ends() == 0
+    assert git(b, "rev-parse", "below") == below
+    assert git(b, "log", "--format=%s", "main..") == "fixup! crates/b\ncrates/b"
+
+
+@pytest.mark.parametrize(
+    ("mine", "mains"),
+    [
+        ("notes", "notes"),
+        ("notes", "notes/a"),
+        ("notes/a", "notes"),
+        ("notes", "NOTES"),
+    ],
+)
+def test_an_ignored_file_is_not_overwritten_by_one_of_main(
+    project: Project, mine: str, mains: str
+):
+    project.commit(project.main, ".gitignore", "notes\n")
+    b = project.worktree("b")
+    before = standing(b)
+    ignores_case = git(b, "config", "--default", "false", "core.ignorecase") == "true"
+    if mains == "NOTES" and not ignores_case:
+        pytest.skip("the disk tells the two names apart")
+    for root, path in ((b, mine), (project.main, mains)):
+        (root / path).parent.mkdir(exist_ok=True)
+        _ = (root / path).write_text(root.name)
+    _ = git(project.main, "add", "--force", mains)
+    _ = git(project.main, "commit", "-q", "-m", "notes")
+    run = project.start(b)
+    assert run.ends() == 2
+    assert f"files that are here and ignored:\n  {mine}\n" in run.said()
+    assert (b / mine).read_text() == "b"
+    assert standing(b) == before
+
+
+@pytest.mark.parametrize("tracked_by", ["main", "the branch alone"])
+def test_an_ignored_file_the_branch_stopped_tracking_is_kept(
+    project: Project, tracked_by: str
+):
+    if tracked_by == "main":
+        project.commit(project.main, "notes", "main")
+    b = project.worktree("b")
+    if tracked_by != "main":
+        project.commit(b, "notes", "b")
+    _ = git(b, "rm", "-q", "--cached", "notes")
+    project.commit(b, ".gitignore", "notes\n")
+    _ = (b / "notes").write_text("mine")
+    before = standing(b)
+    project.commit(project.main, "crates/main", "main")
+    run = project.start(b)
+    assert run.ends() == 2
+    assert (b / "notes").read_text() == "mine"
+    assert standing(b) == before
+
+
+def test_a_tracked_file_that_main_renames_is_no_ignored_one(project: Project):
+    project.commit(project.main, "crates/Name", "name")
+    project.commit(project.main, "crates/directory/file", "file")
+    b = project.worktree("b")
+    # the disk of a mac takes the first two for one name
+    _ = git(project.main, "mv", "crates/Name", "crates/name")
+    _ = git(project.main, "rm", "-q", "-r", "crates/directory")
+    project.commit(project.main, "crates/directory", "a file now")
+    run = project.start(b)
+    assert run.ends() == 0
+    assert project.ran_in("b")[1:] == [
+        "light b directory name",
+        "heavy b directory name",
+    ]
+
+
+def test_a_signal_as_a_rebase_starts_does_not_abandon_it(
+    project: Project, monkeypatch: pytest.MonkeyPatch
+):
+    b = project.worktree("b")
+    project.commit(project.main, "crates/main", "main")
+    rebases: list[subprocess.Popen[Any]] = []
+
+    class Interrupted(subprocess.Popen[Any]):
+        def __init__(self, *args: Any, **kwargs: Any):
+            super().__init__(*args, **kwargs)
+            if "--no-update-refs" in args[0]:
+                rebases.append(self)
+                signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(subprocess, "Popen", Interrupted)
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            rebase(b)
+        # it was waited for, which is what sets this
+        assert [process.returncode for process in rebases] == [0]
+        assert git(b, "log", "--format=%s", "main..") == "crates/b"
+        assert standing(b)[0] == "refs/heads/b"
+    finally:
+        _ = signal.signal(signal.SIGINT, before)
+
+
+def test_a_rebase_somebody_else_left_unfinished_is_refused(project: Project):
+    b = project.worktree("b")
+    project.commit(b, "crates/both", "b")
+    project.commit(project.main, "crates/both", "main")
+    with pytest.raises(subprocess.CalledProcessError):
+        _ = git(b, "rebase", "main")
+    _ = git(b, "checkout", "-q", "-f", "b")
+    before = standing(b)
+    run = project.start(b)
+    assert run.ends() == 2
+    assert "a rebase is in progress" in run.said()
+    assert standing(b) == before
+    _ = git(b, "rebase", "--abort")
 
 
 def nextest_log(*failed: Test, passed: tuple[Test, ...] = ()) -> str:

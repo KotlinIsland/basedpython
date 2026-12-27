@@ -2,6 +2,7 @@
 """Run every check a change has to pass before it lands, and remember which ones did.
 
     BY_HAWK_DIR=<directory holding cargo-hawk> uv run scripts/landing.py
+    uv run scripts/landing.py --no-rebase
     uv run scripts/landing.py --clean
 
 a pass is recorded against the git tree it ran on, in the repository's git directory, so a
@@ -11,6 +12,16 @@ change to the tree starts over. the tree has to be clean, and each check has to 
 the light checks run together, then the heavy ones one after another. runs in other worktrees
 of the repository take turns: one goes through all its heavy checks while the others wait, in
 the order they got that far. a run that ends, however it ends, gives up its place
+
+`main` takes a branch by fast-forward alone, and moves each time a run ahead lands. so a run
+whose turn it is first rebases its branch onto `main`, where `main` has commits the branch
+lacks, and then runs every check on the result, the light ones included, in that same turn. a
+rebase that conflicts is undone, and the run gives up its turn and fails. the script moves no
+branch but its own: `main` stays where it is, and nothing is pushed
+
+`main` can still move while a run has its turn. the run says so when it ends, and the next one
+rebases again. `--no-rebase` checks the branch as it is, and is what a detached HEAD or a
+branch with a merge commit of its own needs
 
 a test that fails is run again alone and falls in one of three groups: known to fail here,
 listed with a reason in `known_test_failures.toml`; passes alone; or fails alone, the only
@@ -43,14 +54,15 @@ from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import BinaryIO
+from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO, TextIO
 
 ROOT = Path(__file__).resolve().parent.parent
 KNOWN_FAILURES = ROOT / "scripts/known_test_failures.toml"
 CI = ROOT / ".github/workflows/ci.yaml"
 
 TREE = "HEAD^{tree}"
+MAIN = "refs/heads/main"
 
 # what a build of this workspace leaves behind, each named in full
 BUILD_OUTPUT = ("debug", "hawk", "doc", "tmp", "aarch64-apple-darwin")
@@ -79,6 +91,10 @@ GRACE = 30.0
 
 class Refused(Exception):
     """The run cannot start, or cannot go on, for a reason that is not a failed check."""
+
+
+class Rebased(Exception):
+    """The branch was rebased, and the run has kept its turn to check the result."""
 
 
 @dataclass(frozen=True)
@@ -114,7 +130,9 @@ def pending_snapshots(root: Path) -> list[str]:
 
 def disturbed(root: Path, tree: str) -> list[str]:
     """What stops the checkout from being exactly `tree`, if anything does."""
-    problems = git(root, "status", "--porcelain").splitlines()
+    # a run that waits asks this over and over, and a lock it took could fail a git beside it
+    status = ("--no-optional-locks", "status", "--porcelain")
+    problems = git(root, *status).splitlines()
     problems += [f"pending snapshot {path}" for path in pending_snapshots(root)]
     if git(root, "rev-parse", TREE) != tree:
         problems.append("HEAD moved to another tree")
@@ -165,7 +183,7 @@ def execute(
         raise
 
 
-def end(process: subprocess.Popen[bytes]):
+def end(process: subprocess.Popen[Any]):
     """Ask before killing, as nextest ends the tests it is running only when asked."""
     process.terminate()
     try:
@@ -232,6 +250,9 @@ def since(started: float) -> str:
 # next run starts beside whatever that check still has running. a check is not given the lock
 # to hold for itself, because a process it left behind would then block the queue for good
 #
+# a run that has rebased its branch becomes the script of the rebased tree, in the same process
+# and holding the same lock. its ticket is left for the next run to delete
+#
 # the directory of the queue has to stay while any run is using it: runs that no longer share
 # it no longer take turns
 
@@ -266,11 +287,27 @@ def ahead_of(queue: Path, number: int) -> list[str]:
     return ahead
 
 
+@dataclass
+class Turn:
+    """The turn of a run, which ends with the block that holds it unless it is kept."""
+
+    ticket: TextIO
+    kept: bool = False
+
+    def keep(self):
+        """Hold the turn until the process ends, whatever program that runs by then."""
+        # the lock lasts for as long as one copy of the descriptor is open
+        os.set_inheritable(os.dup(self.ticket.fileno()), True)
+        self.kept = True
+
+
 @contextmanager
-def turn(queue: Path, root: Path, worth_waiting: Callable[[], bool]) -> Generator[None]:
+def turn(
+    queue: Path, root: Path, worth_waiting: Callable[[], bool]
+) -> Generator[Turn | None]:
     """Wait for the runs that joined the queue earlier, then hold the turn.
 
-    a run that is no longer worth waiting for goes on without a turn"""
+    a run that is no longer worth waiting for goes on without a turn, and is given none"""
     queue.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     with changing(queue):
@@ -280,6 +317,7 @@ def turn(queue: Path, root: Path, worth_waiting: Callable[[], bool]) -> Generato
         fcntl.flock(ticket, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _ = ticket.write(f"{root}, process {os.getpid()}")
         ticket.flush()
+    held = Turn(ticket)
     with ticket:
         try:
             said: list[str] = []
@@ -289,18 +327,163 @@ def turn(queue: Path, root: Path, worth_waiting: Callable[[], bool]) -> Generato
                     said = ahead
                 time.sleep(LOOK_AGAIN)
                 if not worth_waiting():
-                    break
-            else:
-                if said:
-                    report("started", "heavy checks", f"waited {since(started)}", [])
-            yield
+                    yield None
+                    return
+            if said:
+                report("started", "heavy checks", f"waited {since(started)}", [])
+            yield held
         finally:
-            with changing(queue):
-                path.unlink(missing_ok=True)
+            if not held.kept:
+                with changing(queue):
+                    path.unlink(missing_ok=True)
 
 
-def land(root: Path, state: Path, checks: Sequence[Check]) -> list[str]:
-    """Run the checks, and return the names of those the tree has not passed."""
+# ── on top of main ──────────────────────────────────────────────────────────────────
+
+
+def lacking(root: Path) -> int:
+    """How many commits of `main` the checkout lacks. with any, `main` cannot be
+    fast-forwarded to it."""
+    if not git(root, "for-each-ref", MAIN):
+        return 0
+    return int(git(root, "rev-list", "--count", f"HEAD..{MAIN}"))
+
+
+def commits(count: int, kind: str = "commit") -> str:
+    return f"{count} {kind}" + ("" if count == 1 else "s")
+
+
+def branch_to_rebase(root: Path) -> str:
+    """The branch that is checked out, refusing a checkout that no rebase would keep whole."""
+    for state in ("rebase-merge", "rebase-apply"):
+        if (root / git(root, "rev-parse", "--git-path", state)).exists():
+            raise Refused("a rebase is in progress in the checkout: finish or abort it")
+    branch = git(root, "branch", "--show-current")
+    as_it_is = "`--no-rebase` checks it as it is"
+    if not branch:
+        raise Refused(f"the checkout is not on a branch to rebase. {as_it_is}")
+    if git(root, "for-each-ref", MAIN):
+        # a rebase replays what was merged commit by commit, and drops how it was resolved
+        merges = int(git(root, "rev-list", "--count", "--merges", f"{MAIN}..HEAD"))
+        if merges:
+            merged = commits(merges, "merge commit")
+            raise Refused(f"`{branch}` has {merged}, so is not rebased. {as_it_is}")
+    return branch
+
+
+def overwritten(root: Path) -> list[str]:
+    """The ignored files here that a rebase would replace or delete, which git does unasked."""
+
+    def paths(*arguments: str) -> set[str]:
+        return {path.strip("\n") for path in git(root, *arguments).split("\0")} - {""}
+
+    # on a disk that takes two names that differ in case for one
+    ignores_case = (
+        git(root, "config", "--default", "false", "core.ignorecase") == "true"
+    )
+
+    def same(path: str) -> str:
+        return path.casefold() if ignores_case else path
+
+    names = ("--name-only", "--no-renames", "-z")
+    written = paths("diff", *names, "--diff-filter=A", "HEAD", MAIN)
+    # each commit is written in turn, also where a later one takes a file away again
+    written |= paths("log", *names, "--format=", f"{MAIN}..HEAD")
+    written = {same(path) for path in written}
+    others = ("ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+
+    def above(path: str) -> set[str]:
+        return {str(parent) for parent in PurePosixPath(path).parents}
+
+    # a directory takes the place of a file too, and a file that of a directory
+    directories = {parent for path in written for parent in above(path)}
+    return sorted(
+        path
+        for path in paths(*others)
+        if same(path) in written | directories or above(same(path)) & written
+    )
+
+
+def rebase(root: Path):
+    """Put the branch on top of `main`, or leave it as it was."""
+    branch, before = branch_to_rebase(root), git(root, "rev-parse", "HEAD")
+    lacked = commits(lacking(root))
+    if lost := overwritten(root):
+        why = "a rebase would overwrite or delete files that are here and ignored:"
+        raise Refused("\n  ".join([why, *lost]))
+
+    def start(*arguments: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            ["git", "-c", "advice.mergeConflict=false", "rebase", *arguments],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            text=True,
+            # where ctrl-c in the terminal does not reach it
+            start_new_session=True,
+        )
+
+    def finish(process: subprocess.Popen[str]):
+        """Give git the time to finish, as one that is ended leaves files behind."""
+        with suppress(subprocess.TimeoutExpired):
+            _ = process.wait(GRACE)
+        if process.returncode is None:
+            end(process)
+
+    def undo() -> str:
+        """Go back to where the branch was, and say whether that worked."""
+        finish(start("--abort"))
+        now = git(root, "branch", "--show-current"), git(root, "rev-parse", "HEAD")
+        if now != (branch, before):
+            return f"undoing that failed, and `{branch}` was at {before}"
+        if left := git(root, "status", "--porcelain"):
+            return f"`{branch}` is where it was, and git left this behind:\n{left}"
+        return f"`{branch}` is as it was"
+
+    with tempfile.TemporaryFile("w+", errors="replace") as out:
+        process: subprocess.Popen[str] | None = None
+        try:
+            # a signal between the start of git and the assignment would lose track of it
+            with signals_held():
+                process = start("--quiet", "--no-update-refs", MAIN)
+            code = process.wait()
+        except BaseException:
+            if process is not None:
+                with signals_held():
+                    finish(process)
+                    if process.returncode != 0:
+                        print(f"the rebase was ended: {undo()}", flush=True)
+            raise
+        if code != 0:
+            with signals_held():
+                undone = undo()
+            _ = out.seek(0)
+            said = out.read().strip()
+            raise Refused(
+                f"`{branch}` cannot be rebased onto `main`:\n{said}\n{undone}"
+            )
+    short = [git(root, "rev-parse", "--short", at) for at in (before, "HEAD")]
+    moved = " is now ".join(short)
+    report("rebased", branch, f"it lacked {lacked} of `main`", [moved])
+
+
+def land(
+    root: Path,
+    state: Path,
+    checks: Sequence[Check],
+    *,
+    rebases: bool = False,
+    in_turn: bool = False,
+) -> list[str]:
+    """Run the checks, and return the names of those the tree has not passed.
+
+    where it `rebases`, a branch that lacks commits of `main` is rebased once it has its turn,
+    and `Rebased` raised: the checks of the new tree are for its own script to define. a run
+    that is `in_turn` has the turn already"""
+    if rebases:
+        # said now, rather than after hours in the queue
+        _ = branch_to_rebase(root)
     tree = git(root, "rev-parse", TREE)
     if problems := disturbed(root, tree):
         raise Refused("\n  ".join(["the checkout is not clean:", *problems]))
@@ -320,6 +503,9 @@ def land(root: Path, state: Path, checks: Sequence[Check]) -> list[str]:
     def left() -> bool:
         return any(not record_of(state, check).is_file() for check in heavy)
 
+    def behind() -> bool:
+        return rebases and lacking(root) > 0
+
     def refuse_changes():
         # whatever ran next would be recorded against a tree it did not run on
         if disturbed(root, tree):
@@ -328,9 +514,15 @@ def land(root: Path, state: Path, checks: Sequence[Check]) -> list[str]:
     def worth_waiting() -> bool:
         refuse_changes()
         # a run ahead can be of the same tree, and pass what this one waits to run
-        return left()
+        return left() or behind()
 
-    with turn(queue, root, worth_waiting) if left() else nullcontext():
+    waits = not in_turn and (left() or behind())
+    with turn(queue, root, worth_waiting) if waits else nullcontext() as held:
+        if held is not None and behind():
+            refuse_changes()
+            rebase(root)
+            held.keep()
+            raise Rebased
         for check in heavy:
             refuse_changes()
             if perform(root, tree, state, check):
@@ -689,6 +881,13 @@ def main() -> int:
     _ = parser.add_argument(
         "--clean", action="store_true", help="delete this checkout's build output"
     )
+    _ = parser.add_argument(
+        "--no-rebase",
+        action="store_true",
+        help="check the branch as it is, where `main` has moved too",
+    )
+    # for a run that has rebased its branch to give itself, and nobody else
+    _ = parser.add_argument("--in-turn", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         if args.clean:
@@ -703,18 +902,29 @@ def main() -> int:
             scratch = Path(temporary).resolve()
             (scratch / ".metadata_never_index").touch()
             state = Path(common) / "by-landing"
-            failed = land(ROOT, state, checks(state, scratch))
+            failed = land(
+                ROOT,
+                state,
+                checks(state, scratch),
+                rebases=not args.no_rebase and not args.in_turn,
+                in_turn=args.in_turn,
+            )
     except Refused as why:
         print(f"refused: {why}", file=sys.stderr)
         return 2
+    except Rebased:
+        script = str(ROOT / "scripts/landing.py")
+        os.execv(sys.executable, [sys.executable, script, "--in-turn"])
     commit = git(ROOT, "rev-parse", "--short", "HEAD")
     if failed:
         print(f"\n{commit} is not verified, over {', '.join(failed)}")
-        return 1
-    print(
-        f"\n{commit} passed every check: `mark-verified.sh` is justified once it is reviewed"
-    )
-    return 0
+    else:
+        print(
+            f"\n{commit} passed every check: `mark-verified.sh` is justified once it is reviewed"
+        )
+    if lacks := lacking(ROOT):
+        print(f"`main` cannot be fast-forwarded to it: it lacks {commits(lacks)}")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
