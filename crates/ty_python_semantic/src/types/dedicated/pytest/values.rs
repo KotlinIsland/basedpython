@@ -1157,8 +1157,8 @@ fn conftest_may_hand_on<'db>(
 /// the fixture it overrides, as `asks_for_name` says, where that one is `fixture` or may hand it on
 /// in turn, or is not known
 ///
-/// each fixture it overrides is found in a scope further out than its own, so the chain ends where
-/// the lookup runs out of scopes; a fixture met again ends it too
+/// each fixture it overrides is registered before it, so the chain ends where the lookup runs out of
+/// registrations; a fixture met again, as one registered twice is, ends it too
 fn may_hand_on<'db>(
     db: &'db dyn Db,
     node: &CollectionNode<'db>,

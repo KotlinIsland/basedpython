@@ -865,11 +865,13 @@ fn home_fixture_lookup<'db>(
     let classes = &*node.classes;
     // an override asks for the fixture it overrides, the next one outward from the scope that
     // gives it under its name
-    let (start, excluded) = if is_own_name {
+    let (start, mut overrider) = if is_own_name {
         match registered_position(db, classes, &modules, name, definition) {
-            Some(position) => (position, Some(definition)),
+            Some(position) => (position, Some(Overrider::Nearest(definition))),
             // a fixture of a module that is no scope overrides one of the plugins
-            None if modules.is_empty() && classes.is_empty() => (0, Some(definition)),
+            None if modules.is_empty() && classes.is_empty() => {
+                (0, Some(Overrider::Nearest(definition)))
+            }
             // it is not found under its name at home
             None => return FixtureLookup::Undetermined(Unread::Unsettled),
         }
@@ -882,7 +884,7 @@ fn home_fixture_lookup<'db>(
         return FixtureLookup::Undetermined(unread);
     }
     for class in classes.iter().skip(start) {
-        match fixtures::class_fixtures(db, *class, name, excluded) {
+        match fixtures::class_fixtures(db, *class, name, overrider) {
             fixtures::ScopeFixtures::Found(fixtures) => {
                 let lookup = FixtureLookup::found_in_class(db, fixtures, *class);
                 return home_order(db, &node, definition, name, is_own_name, lookup);
@@ -892,10 +894,11 @@ fn home_fixture_lookup<'db>(
             }
             fixtures::ScopeFixtures::Missing => {}
         }
+        overrider = overrider.map(Overrider::passed);
     }
     let skip = start.saturating_sub(classes.len());
     // a module that is no scope of pytest's searches no module, and the session's plugins alone
-    let lookup = lookup_in_modules(db, file, &modules[skip..], excluded, name, true);
+    let lookup = lookup_in_modules(db, file, &modules[skip..], overrider, name, true);
     home_order(db, &node, definition, name, is_own_name, lookup)
 }
 
@@ -1095,9 +1098,9 @@ fn lookup_at_node<'db>(
     // the name it is found under asks for the fixture found under it before itself: the scope
     // that gives the requester may give another one too, which the lookup finds once it leaves the
     // requester out
-    let (start, excluded) = if is_own_name {
+    let (start, overrider) = if is_own_name {
         match registered_position(db, classes, &modules, name, definition) {
-            Some(position) => (position, Some(definition)),
+            Some(position) => (position, Some(Overrider::Nearest(definition))),
             None => return NodeLookup::Unregistered,
         }
     } else {
@@ -1110,7 +1113,7 @@ fn lookup_at_node<'db>(
         classes,
         &modules,
         start,
-        excluded,
+        overrider,
         name,
         Some(requester),
     ))
@@ -1119,17 +1122,7 @@ fn lookup_at_node<'db>(
 /// what the fixture `fixture`, found by `name` for the tests collected under `node`, finds when it
 /// asks for the name itself: the fixture it overrides. a fixture none of the node's classes or
 /// modules gives is a plugin's, behind which only other plugins' are found: none where no other
-/// plugin provides one, and `None` otherwise, as their order among the plugins is not read. `None`
-/// too for a fixture another of the name shadows in the scope that holds both, as pytest registers
-/// both, and which of the scope's fixtures is behind which is not read:
-///
-/// ```py
-/// @pytest.fixture(name="db")
-/// def first(): ...
-///
-/// @pytest.fixture(name="db")
-/// def second(db): ...  # given `first`, which overrides a `db` further out
-/// ```
+/// plugin provides one, and `None` otherwise, as their order among the plugins is not read
 fn overridden_fixture<'db>(
     db: &'db dyn Db,
     node: &nodes::CollectionNode<'db>,
@@ -1140,11 +1133,6 @@ fn overridden_fixture<'db>(
         .chain(searched_conftests(db, node.module).iter().copied())
         .collect();
     let Some(position) = registered_position(db, &node.classes, &modules, name, fixture) else {
-        if node.fixture_scopes(db).any(|scope| {
-            fixtures::exposed_fixtures(db, scope).any(|exposed| exposed == (name, fixture))
-        }) {
-            return None;
-        }
         return matches!(
             fixtures::plugin_fixtures(db, node.module, name, Some(fixture)),
             fixtures::PluginFixtures::Missing
@@ -1158,7 +1146,7 @@ fn overridden_fixture<'db>(
         &node.classes,
         &modules,
         position,
-        Some(fixture),
+        Some(Overrider::Nearest(fixture)),
         name,
         None,
     ))
@@ -1184,7 +1172,7 @@ fn overridden_in_module<'db>(
         &[],
         &modules,
         position,
-        Some(fixture),
+        Some(Overrider::Nearest(fixture)),
         name,
         None,
     ))
@@ -1201,7 +1189,7 @@ struct ReplayedLookup<'db> {
 }
 
 /// look up `name` for the tests collected under `node`, as pytest finds it for an item, from the
-/// scope at `start`, with `excluded`, the fixture asking, left out (see [`lookup_in_scopes`])
+/// scope at `start`, with `overrider`, the fixture asking for the one it overrides, left out (see [`lookup_in_scopes`])
 ///
 /// a scope that may hold a fixture of the name only through a binding whose value has a dynamic
 /// type, as one `json.loads` gives, or `pytest.importorskip` of a module that doesn't resolve, is a
@@ -1222,15 +1210,14 @@ struct ReplayedLookup<'db> {
 fn replayed_lookup<'db>(
     db: &'db dyn Db,
     node: &nodes::CollectionNode<'db>,
-    start: usize,
-    excluded: Option<Definition<'db>>,
+    mut start: usize,
+    mut overrider: Option<Overrider<'db>>,
     name: &Name,
 ) -> ReplayedLookup<'db> {
     let env = ProgramEnvironment::from_file(node.module);
     let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((node.module, true))
         .chain(searched_conftests(db, node.module).iter().copied())
         .collect();
-    let mut start = start;
     let mut dynamic = None;
     loop {
         let lookup = lookup_in_scopes(
@@ -1240,7 +1227,7 @@ fn replayed_lookup<'db>(
             &node.classes,
             &modules,
             start,
-            excluded,
+            overrider,
             name,
             None,
         );
@@ -1251,6 +1238,7 @@ fn replayed_lookup<'db>(
         {
             dynamic.get_or_insert(binding);
             start = position + 1;
+            overrider = overrider.map(Overrider::passed);
             continue;
         }
         return ReplayedLookup { lookup, dynamic };
@@ -1261,23 +1249,37 @@ fn replayed_lookup<'db>(
 /// asks for the name itself in the replay of an item (see [`replayed_lookup`]): the fixture it
 /// overrides. a fixture none of the node's scopes gives is a plugin's, behind which are the
 /// fixtures of the plugins registered before it (see [`fixtures::plugin_fixtures_behind`])
+///
+/// `is_asking_again` says that `fixture` was found before on the way to this request, so a further
+/// registration of it asks. the outermost is taken for it, which every one after that is behind
 fn replayed_override<'db>(
     db: &'db dyn Db,
     node: &nodes::CollectionNode<'db>,
     fixture: Definition<'db>,
     name: &Name,
+    is_asking_again: bool,
 ) -> ReplayedLookup<'db> {
     let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((node.module, true))
         .chain(searched_conftests(db, node.module).iter().copied())
         .collect();
-    let Some(position) = registered_position(db, &node.classes, &modules, name, fixture) else {
+    let mut positions = registered_positions(db, &node.classes, &modules, name, fixture);
+    let asking = if is_asking_again {
+        positions
+            .last()
+            .map(|position| (position, Overrider::Outermost(fixture)))
+    } else {
+        positions
+            .next()
+            .map(|position| (position, Overrider::Nearest(fixture)))
+    };
+    let Some((position, overrider)) = asking else {
         let behind = fixtures::plugin_fixtures_behind(db, node.module, name, fixture);
         return ReplayedLookup {
             lookup: plugin_lookup(db, node.module, behind),
             dynamic: None,
         };
     };
-    replayed_lookup(db, node, position, Some(fixture), name)
+    replayed_lookup(db, node, position, Some(overrider), name)
 }
 
 /// the position of `scope` among `classes` then `modules`, as [`lookup_in_scopes`] counts them
@@ -1315,8 +1317,8 @@ fn dynamic_fixture_binding<'db>(
     if source.dynamic { source.binding } else { None }
 }
 
-/// the position, among the classes then the modules a lookup searches, of the last scope that
-/// gives `fixture` under `name`
+/// the position, among the classes then the modules a lookup searches, of the nearest scope that
+/// registers `fixture` under `name`
 fn registered_position<'db>(
     db: &'db dyn Db,
     classes: &[Definition<'db>],
@@ -1324,17 +1326,33 @@ fn registered_position<'db>(
     name: &Name,
     fixture: Definition<'db>,
 ) -> Option<usize> {
-    classes
+    registered_positions(db, classes, modules, name, fixture).next()
+}
+
+/// the positions, among the classes then the modules a lookup searches, of the scopes that register
+/// `fixture` under `name`, nearest first
+fn registered_positions<'db>(
+    db: &'db dyn Db,
+    classes: &[Definition<'db>],
+    modules: &[(ProgramFile<'db>, bool)],
+    name: &Name,
+    fixture: Definition<'db>,
+) -> impl Iterator<Item = usize> {
+    let class_scopes = classes
         .iter()
-        .map(|class| fixtures::class_registers(db, *class, name, fixture))
-        .chain(
-            modules
-                .iter()
-                .map(|(module, _)| fixtures::module_registers(db, *module, name, fixture)),
-        )
-        .collect::<Vec<_>>()
-        .iter()
-        .rposition(|registered| *registered)
+        .map(|class| original_class_type(db, *class).map(fixtures::FixtureSearchScope::Class));
+    let module_scopes = modules.iter().map(|(module, _)| {
+        Some(fixtures::FixtureSearchScope::Scope(global_scope(
+            db, *module,
+        )))
+    });
+    class_scopes
+        .chain(module_scopes)
+        .enumerate()
+        .filter(move |(_, scope)| {
+            scope.is_some_and(|scope| fixtures::registers(db, scope, name, fixture))
+        })
+        .map(|(position, _)| position)
 }
 
 /// look up `name` from where `function` is declared, the node its tests would be collected under
@@ -1360,7 +1378,7 @@ fn lookup_from_declaration<'db>(
         &classes,
         &modules,
         0,
-        is_fixture.then_some(definition),
+        is_fixture.then_some(Overrider::Nearest(definition)),
         name,
         Some(&Requester::Function(function)),
     );
@@ -1381,7 +1399,7 @@ fn lookup_from_declaration<'db>(
 /// files that apply to it (nearest first), then the plugins registered for the session (see
 /// `plugins`). the first hit wins. `modules` holds the module and the conftests, each with whether
 /// every session that may run the test loads it, and the search starts from the scope at `start`.
-/// `excluded`, the fixture asking, never fulfils its own request
+/// `overrider`, the fixture asking for the one it overrides, never fulfils its own request
 ///
 /// an argument that something other than a fixture may pass for `requester`, such as a hook's
 /// direct parametrization, shadows every fixture of its name: pytest gives such a name a fixture
@@ -1395,7 +1413,7 @@ fn lookup_in_scopes<'db>(
     classes: &[Definition<'db>],
     modules: &[(ProgramFile<'db>, bool)],
     start: usize,
-    excluded: Option<Definition<'db>>,
+    mut overrider: Option<Overrider<'db>>,
     name: &Name,
     requester: Option<&Requester<'_, 'db>>,
 ) -> FixtureLookup<'db> {
@@ -1406,11 +1424,11 @@ fn lookup_in_scopes<'db>(
         return FixtureLookup::Undetermined(unread);
     }
 
-    if start == 0 && excluded.is_none() {
+    if start == 0 && overrider.is_none() {
         return lookup_in_classes_then_modules(db, module, classes, name);
     }
     for class in classes.iter().skip(start) {
-        match fixtures::class_fixtures(db, *class, name, excluded) {
+        match fixtures::class_fixtures(db, *class, name, overrider) {
             fixtures::ScopeFixtures::Found(fixtures) => {
                 return FixtureLookup::found_in_class(db, fixtures, *class);
             }
@@ -1419,9 +1437,10 @@ fn lookup_in_scopes<'db>(
             }
             fixtures::ScopeFixtures::Missing => {}
         }
+        overrider = overrider.map(Overrider::passed);
     }
     let skip = start.saturating_sub(classes.len());
-    lookup_in_module_chain(db, module, &modules[skip..], excluded, name)
+    lookup_in_module_chain(db, module, &modules[skip..], overrider, name)
 }
 
 /// look up `name` for a test collected from `module` under `classes`, from the first scope, with
@@ -1475,7 +1494,7 @@ fn lookup_in_module_chain<'db>(
     db: &'db dyn Db,
     module: ProgramFile<'db>,
     modules: &[(ProgramFile<'db>, bool)],
-    excluded: Option<Definition<'db>>,
+    overrider: Option<Overrider<'db>>,
     name: &Name,
 ) -> FixtureLookup<'db> {
     // which session a module of fixtures that is neither a test module nor a `conftest.py` is
@@ -1484,7 +1503,7 @@ fn lookup_in_module_chain<'db>(
         db,
         module,
         modules,
-        excluded,
+        overrider,
         name,
         is_test_file(db, module),
     )
@@ -1496,7 +1515,7 @@ fn lookup_in_modules<'db>(
     db: &'db dyn Db,
     module: ProgramFile<'db>,
     modules: &[(ProgramFile<'db>, bool)],
-    excluded: Option<Definition<'db>>,
+    mut overrider: Option<Overrider<'db>>,
     name: &Name,
     reads_plugins: bool,
 ) -> FixtureLookup<'db> {
@@ -1505,7 +1524,7 @@ fn lookup_in_modules<'db>(
     for (scope, loaded_by_every_session) in modules.iter().copied() {
         // an override asks for the fixture it overrides, which `module_fixtures` never answers
         // with the requester itself
-        match fixtures::module_fixtures(db, scope, name, excluded) {
+        match fixtures::module_fixtures(db, scope, name, overrider) {
             fixtures::ScopeFixtures::Found(fixtures) => {
                 if let Some(unread) = may_be_bound_otherwise {
                     return FixtureLookup::Undetermined(unread);
@@ -1520,6 +1539,7 @@ fn lookup_in_modules<'db>(
             }
             fixtures::ScopeFixtures::Missing => {}
         }
+        overrider = overrider.map(Overrider::passed);
     }
 
     if name == "request" {
@@ -1536,7 +1556,7 @@ fn lookup_in_modules<'db>(
     plugin_lookup(
         db,
         module,
-        fixtures::plugin_fixtures(db, module, name, excluded),
+        fixtures::plugin_fixtures(db, module, name, overrider.map(Overrider::fixture)),
     )
 }
 
@@ -4066,6 +4086,7 @@ pub use config::{
     NearestPytestConfiguration, PYTEST_CONFIG_FILE_NAMES, nearest_pytest_configuration,
 };
 pub(in crate::types) use fixture_values::{getfixturevalue_type, is_getfixturevalue};
+use fixtures::Overrider;
 pub use fixtures::{
     FixtureBinding, FixtureExposure, FixtureNameSource, fixture_bindings_for_parameter,
     fixture_exposures_for_definition, pytest_global_plugin_files, pytest_registered_plugin_files,

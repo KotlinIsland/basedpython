@@ -7800,7 +7800,9 @@ class TestTwoNames:
     def test_flow(self, flow: str) -> None: ...
 ```
 
-Two fixtures of one module may have one name, where the later one is given the earlier:
+Two fixtures of one module may have one name, where the later one is given the earlier. A request
+for `helper` then sets up both before it asks for `flow`, so asking for the `flow` of the class
+leads to a third `helper`, which there is none of:
 
 `test_same_name.py`:
 
@@ -7808,8 +7810,7 @@ Two fixtures of one module may have one name, where the later one is given the e
 import pytest
 
 @pytest.fixture(name="helper")
-# error: [inconsistent-fixture-type] "Fixture `first` is set up for `test_flow` collected under `test_same_name.py::TestSameName`, where `flow` provides `str`, but its body was typed with `bytes`"
-def first(flow: bytes) -> int:
+def first(flow: bytes) -> int:  # ok
     return 1
 
 @pytest.fixture(name="helper")
@@ -7822,6 +7823,257 @@ class TestSameName:
         return ""
 
     def test_flow(self, flow: str) -> None: ...
+```
+
+Where `conftest.py` has one of the name too, that is the third:
+
+`test_same_name_overriding.py`:
+
+```py
+import pytest
+
+@pytest.fixture(name="outer")
+# error: [inconsistent-fixture-type] "Fixture `first` is set up for `test_flow` collected under `test_same_name_overriding.py::TestSameName`, where `flow` provides `str`, but its body was typed with `bytes`"
+def first(flow: bytes) -> int:
+    return 1
+
+@pytest.fixture(name="outer")
+def second(outer) -> int:
+    return 1
+
+class TestSameName:
+    @pytest.fixture
+    def flow(self, outer) -> str:
+        return ""
+
+    def test_flow(self, flow: str) -> None: ...
+```
+
+## Two fixtures one attribute may hold each override the one further out
+
+A name bound in both branches of an `if` holds one fixture or the other when pytest reads the
+module. Neither overrides the other, so each is given the fixture of `conftest.py`:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value() -> bytes:
+    return b""
+```
+
+`test_branches.py`:
+
+```py
+import pytest
+
+def flag() -> bool:
+    return True
+
+if flag():
+    @pytest.fixture
+    def value(value) -> int:
+        reveal_type(value)  # revealed: bytes
+        return 1
+
+else:
+    @pytest.fixture
+    def value(value) -> str:
+        reveal_type(value)  # revealed: bytes
+        return ""
+
+def test_value(value) -> None:
+    reveal_type(value)  # revealed: int | str
+```
+
+The same holds in a class:
+
+`test_class_branches.py`:
+
+```py
+import pytest
+
+def flag() -> bool:
+    return True
+
+class TestBranches:
+    if flag():
+        @pytest.fixture
+        def value(self, value) -> int:
+            reveal_type(value)  # revealed: bytes
+            return 1
+
+    else:
+        @pytest.fixture
+        def value(self) -> str:
+            return ""
+
+    def test_value(self, value) -> None:
+        reveal_type(value)  # revealed: int | str
+```
+
+## A fixture that asks for its own name is given the one registered before it
+
+pytest registers a fixture for each attribute of a module that holds one, in the sorted order of the
+attributes, after those of `conftest.py`. The last is given the one before it, and the first is
+given the fixture of `conftest.py`:
+
+```toml
+[environment]
+python = "/.venv"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.pyi`:
+
+```pyi
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value() -> bytes:
+    return b""
+```
+
+`test_attributes.py`:
+
+```py
+import pytest
+
+@pytest.fixture(name="value")
+def value_2(value) -> str:
+    reveal_type(value)  # revealed: int
+    return ""
+
+@pytest.fixture(name="value")
+def value_1(value) -> int:
+    reveal_type(value)  # revealed: bytes
+    return 1
+
+def test_value(value) -> None:
+    reveal_type(value)  # revealed: str
+```
+
+A fixture that two attributes hold is registered for both. Here `wrapped` is registered as
+`connection`, then `value` is, then `wrapped` again, which is the one a test is given:
+
+`test_two_attributes.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def value() -> int:
+    return 1
+
+@pytest.fixture(name="value")
+def wrapped(value) -> str:
+    reveal_type(value)  # revealed: int
+    return ""
+
+connection = wrapped
+
+def test_value(value) -> None:
+    reveal_type(value)  # revealed: str
+```
+
+A module that imports a fixture of its `conftest.py` registers it after every fixture of the
+`conftest.py`, even one that shadows it there:
+
+`imported/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture(name="value")
+def value_1(value: str) -> int:  # ok
+    return 1
+
+@pytest.fixture(name="value")
+def value_2() -> str:
+    return ""
+```
+
+`imported/test_imported.py`:
+
+```py
+from imported.conftest import value_1
+
+def test_value(value) -> None:
+    reveal_type(value)  # revealed: int
 ```
 
 ## A test that asks for `request` may use any fixture it sees

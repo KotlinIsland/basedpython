@@ -65,7 +65,9 @@ use ty_python_core::definition::{Definition, DefinitionKind};
 
 use super::abstractness::{Abstractness, definition_abstractness};
 use super::arguments::{fixture_argument_names, is_patched};
-use super::chains::{asked_names, may_ask_for, may_ask_for_name, may_finish_for};
+use super::chains::{
+    asked_names, is_registered_once, may_ask_for, may_ask_for_name, may_finish_for,
+};
 use super::closure::{
     ANYIO_BACKEND, added_fixture_names, fixture_requests, is_async, serving_scopes,
     usefixtures_names,
@@ -408,38 +410,29 @@ fn levels_reaching_query<'db>(
     request: LevelRequest<'db>,
 ) -> Box<[SiteValue<'db>]> {
     let (node, fixture, name) = (request.node(db), request.fixture(db), request.name(db));
-    let mut values = Vec::new();
     let mut levels = Levels::new(db, node, name);
     let mut index = 0;
     // the first level is always reachable, unless the fixture is one of the name
     let mut reachable = true;
     // whether the level may be being set up when `fixture` asks
     let mut set_up = true;
-    // the fixtures of the levels before, which are being set up when `fixture` is given this one.
-    // which of several that are equally viable is being set up is not known, so none of them is held
-    let mut outer: Vec<Definition<'db>> = Vec::new();
+    // the levels that are reachable, but for whether they can be set up, which is asked of them only
+    // once `fixture` is known not to be of the name
+    let mut reached: Vec<usize> = Vec::new();
     loop {
-        let level = levels.at(index).clone();
+        let level = levels.at(index);
         let FixtureLookup::Found(found) = &level.lookup else {
             if reachable {
-                values.extend(site_value(&level));
+                reached.push(index);
             }
             break;
         };
         if found.iter().any(|(level, _)| *level == fixture) {
             // it asks for the one it overrides, and only that
-            values.clear();
-            values.extend(site_value(levels.at(index + 1)));
-            break;
+            return site_value(levels.at(index + 1)).into_iter().collect();
         }
-        let fixtures: Vec<Definition<'db>> = found.iter().map(|(level, _)| *level).collect();
-        if reachable
-            && (level.dynamic.is_some() || may_finish_for(db, node, &fixtures, fixture, &outer))
-        {
-            values.extend(site_value(&level));
-        }
-        if let [only] = *fixtures {
-            outer.push(only);
+        if reachable {
+            reached.push(index);
         }
         reachable = set_up
             && found
@@ -453,6 +446,36 @@ fn levels_reaching_query<'db>(
             break;
         }
         index += 1;
+    }
+
+    let mut values = Vec::new();
+    // the fixtures of the levels before, which are being set up when `fixture` is given this one.
+    // which of several that are equally viable is being set up is not known, so none of them is held,
+    // and one registered more than once may be set up again
+    let mut outer: Vec<Definition<'db>> = Vec::new();
+    let mut held = 0;
+    for index in reached {
+        for level in &levels.found[held..index] {
+            if let FixtureLookup::Found(found) = &level.lookup
+                && let [(only, _)] = &**found
+                && is_registered_once(db, node, *only)
+            {
+                outer.push(*only);
+            }
+        }
+        held = index;
+        let level = levels.at(index);
+        let may_be_given = match &level.lookup {
+            FixtureLookup::Found(found) if level.dynamic.is_none() => {
+                let fixtures: Vec<Definition<'db>> =
+                    found.iter().map(|(level, _)| *level).collect();
+                may_finish_for(db, node, &fixtures, fixture, &outer)
+            }
+            _ => true,
+        };
+        if may_be_given {
+            values.extend(site_value(level));
+        }
     }
     values.into_boxed_slice()
 }
@@ -517,8 +540,14 @@ impl<'a, 'db> Levels<'a, 'db> {
                     let mut further: FxIndexMap<Definition<'db>, _> = FxIndexMap::default();
                     let mut undetermined = None;
                     let mut dynamic = None;
+                    let before = &self.found[..self.found.len() - 1];
                     for (fixture, _) in found {
-                        let overridden = replayed_override(db, self.node, *fixture, self.name);
+                        let is_asking_again = before.iter().any(|level| {
+                            matches!(&level.lookup, FixtureLookup::Found(found)
+                                if found.iter().any(|(found, _)| found == fixture))
+                        });
+                        let overridden =
+                            replayed_override(db, self.node, *fixture, self.name, is_asking_again);
                         dynamic = dynamic.or(overridden.dynamic);
                         match overridden.lookup {
                             FixtureLookup::Found(overridden) => {

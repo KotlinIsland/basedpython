@@ -52,6 +52,7 @@ use ty_python_core::scope::{FileScopeId, NodeWithScopeRef};
 use ty_python_core::{ProgramFile, SemanticIndex, place_table, semantic_index};
 
 use super::arguments::fixture_argument_names;
+use super::fixtures::Overrider;
 use super::literal_requests::{FunctionCollector, fixture_strings, unread_fixture_requests};
 use super::nodes::nodes_seeing;
 use super::plugins::session_plugins;
@@ -251,9 +252,9 @@ fn conflict_at<'db>(
     let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((module, true))
         .chain(searched_conftests(db, module).iter().copied())
         .collect();
-    let lookup = |start: usize, excluded: Option<Definition<'db>>, name: &Name| {
+    let lookup = |start: usize, overrider: Option<Overrider<'db>>, name: &Name| {
         lookup_in_scopes(
-            db, &env, module, classes, &modules, start, excluded, name, None,
+            db, &env, module, classes, &modules, start, overrider, name, None,
         )
     };
 
@@ -274,7 +275,7 @@ fn conflict_at<'db>(
         None if !is_test_file(db, fixture.program_file(db)) => classes.len() + modules.len(),
         None => return Some(FixtureRenameConflict::Undetermined(None)),
     };
-    match lookup(position, Some(fixture), old) {
+    match lookup(position, Some(Overrider::Nearest(fixture)), old) {
         FixtureLookup::Found(found) => {
             return Some(match found.first() {
                 Some((other, _)) => FixtureRenameConflict::Overrides(*other),

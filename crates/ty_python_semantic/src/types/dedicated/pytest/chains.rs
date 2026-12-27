@@ -340,7 +340,8 @@ pub(super) fn recursive_request<'db>(
 /// a request that is not read may be given a fixture that finishes, and so may every request where
 /// `asking` is not known to be used by a test of `node`. pytest gives a request the next of the
 /// fixtures registered under its name, so a function it registers more than once, as a module that
-/// imports a fixture of its `conftest.py` has it do, may be set up again while it is being set up
+/// imports a fixture of its `conftest.py` has it do, may be set up again while it is being set up.
+/// `outer` leaves such functions out (see [`is_registered_once`])
 pub(super) fn may_finish_for<'db>(
     db: &'db dyn Db,
     node: &CollectionNode<'db>,
@@ -356,15 +357,16 @@ pub(super) fn may_finish_for<'db>(
     };
     request_graph(db, RequestNode::new(db, node.clone(), direct.clone())).may_finish_while(
         fixtures,
-        std::iter::once(asking)
-            .chain(outer.iter().copied())
-            .filter(|fixture| is_registered_once(db, node, *fixture)),
+        is_registered_once(db, node, asking)
+            .then_some(asking)
+            .into_iter()
+            .chain(outer.iter().copied()),
     )
 }
 
 /// whether pytest registers `fixture` once for the tests of `node`, by one name of one of the
 /// node's classes, its module, its conftests and its plugins
-fn is_registered_once<'db>(
+pub(super) fn is_registered_once<'db>(
     db: &'db dyn Db,
     node: &CollectionNode<'db>,
     fixture: Definition<'db>,
@@ -696,19 +698,6 @@ impl<'a, 'db> GraphBuilder<'a, 'db> {
             return ReadAnswer::Unread;
         }
         match self.further_out(fixture, name) {
-            // each of two fixtures that one scope may hold under the name is found behind the
-            // other, which leaves what is behind both unread
-            Some(FixtureLookup::Found(found))
-                if found.iter().any(|(behind, _)| {
-                    matches!(
-                        self.further_out(*behind, name),
-                        Some(FixtureLookup::Found(found))
-                            if found.iter().any(|(found, _)| *found == fixture)
-                    )
-                }) =>
-            {
-                ReadAnswer::Unread
-            }
             Some(FixtureLookup::Found(found)) => {
                 ReadAnswer::Fixtures(found.iter().map(|(fixture, _)| *fixture).collect())
             }
@@ -761,10 +750,6 @@ impl<'a, 'db> GraphBuilder<'a, 'db> {
         let mut levels: Vec<Definition<'db>> = Vec::new();
         let mut level: Vec<Definition<'db>> = nearest.iter().map(|(fixture, _)| *fixture).collect();
         while !level.is_empty() {
-            // a fixture found again is one of two that one scope may hold, each behind the other
-            if level.iter().any(|fixture| levels.contains(fixture)) {
-                return None;
-            }
             levels.extend(level.iter().copied());
             let mut further: FxIndexSet<Definition<'db>> = FxIndexSet::default();
             for fixture in level {

@@ -43,8 +43,6 @@
 //!   available by that definition, including those reached through imports. Each exposure records the
 //!   fixture's public name, canonical declaration, and local and source bindings.
 
-use std::cmp::Ordering;
-
 use itertools::Either;
 use ruff_db::files::FileRange;
 use ruff_db::parsed::{ParsedModuleRef, parsed_module};
@@ -394,7 +392,7 @@ pub(super) fn class_fixtures<'db>(
     db: &'db dyn Db,
     class: Definition<'db>,
     name: &Name,
-    requester: Option<Definition<'db>>,
+    overrider: Option<Overrider<'db>>,
 ) -> ScopeFixtures<'db> {
     let Some(class) = original_class_type(db, class) else {
         return ScopeFixtures::Undetermined;
@@ -412,7 +410,7 @@ pub(super) fn class_fixtures<'db>(
     {
         return ScopeFixtures::Undetermined;
     }
-    let fixtures = fixtures_in_search_scope(db, name, requester, search_scope);
+    let fixtures = fixtures_in_search_scope(db, name, overrider, search_scope);
     if !fixtures.is_empty() {
         ScopeFixtures::Found(fixtures)
     } else if may_provide_any_fixture(db, search_scope) {
@@ -464,35 +462,18 @@ pub(super) fn inherited_specialization<'db>(
         .and_then(|(_, specialization)| specialization)
 }
 
-/// returns whether a test collected under the class `class` finds `fixture` among the fixtures of
-/// that class named `name`, so that a request of `fixture` for `name` asks for the one it overrides
-pub(super) fn class_registers<'db>(
+/// returns whether an attribute of `search_scope` holds `fixture` under `name`, so that a request of
+/// `fixture` for `name` asks for the one it overrides: the fixture a lookup of `name` finds there, or
+/// one behind it (see [`select_fixtures`])
+pub(super) fn registers<'db>(
     db: &'db dyn Db,
-    class: Definition<'db>,
+    search_scope: FixtureSearchScope<'db>,
     name: &Name,
     fixture: Definition<'db>,
 ) -> bool {
-    original_class_type(db, class).is_some_and(|class| {
-        fixtures_in_search_scope(db, name, None, FixtureSearchScope::Class(class))
-            .contains_key(&fixture)
-    })
-}
-
-/// returns whether the module `file` provides `fixture` under `name`, so that a request of
-/// `fixture` for `name` asks for the one it overrides
-pub(super) fn module_registers<'db>(
-    db: &'db dyn Db,
-    file: ProgramFile<'db>,
-    name: &Name,
-    fixture: Definition<'db>,
-) -> bool {
-    fixtures_in_search_scope(
-        db,
-        name,
-        None,
-        FixtureSearchScope::Scope(global_scope(db, file)),
-    )
-    .contains_key(&fixture)
+    exposures_in_search_scope(db, name, search_scope)
+        .iter()
+        .any(|(_, exposure)| exposure.fixture == fixture)
 }
 
 /// resolves `name` among the fixtures a module, a test module or a `conftest.py`, provides: those
@@ -507,12 +488,12 @@ pub(super) fn module_registers<'db>(
 /// from helpers import *  # every public fixture of `helpers`, by its name there
 /// ```
 ///
-/// `requester` is the function asking for the fixture, which never fulfils its own request
+/// `overrider` is the fixture asking for the one it overrides, which never fulfils its own request
 pub(super) fn module_fixtures<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     name: &Name,
-    requester: Option<Definition<'db>>,
+    overrider: Option<Overrider<'db>>,
 ) -> ScopeFixtures<'db> {
     // as among the plugins, a binding that may hold a fixture of this very name shadows the ones
     // found, and one that may hold a fixture of any name only stands for one that is not found
@@ -522,7 +503,7 @@ pub(super) fn module_fixtures<'db>(
     if binds_unread_fixture(db, name, search_scope) || unbound_fixtures(db, file).may_rebind(name) {
         return ScopeFixtures::Undetermined;
     }
-    let fixtures = fixtures_in_search_scope(db, name, requester, search_scope);
+    let fixtures = fixtures_in_search_scope(db, name, overrider, search_scope);
     if !fixtures.is_empty() {
         ScopeFixtures::Found(fixtures)
     } else if may_provide_any_fixture(db, search_scope) {
@@ -3210,7 +3191,8 @@ fn fixtures_in_plugin_group<'db>(
     let mut fixtures = FoundFixtures::default();
     for plugin in group {
         let search_scope = plugin.search_scope(db);
-        for (fixture, exposures) in fixtures_in_search_scope(db, name, requester, search_scope) {
+        let overrider = requester.map(Overrider::Nearest);
+        for (fixture, exposures) in fixtures_in_search_scope(db, name, overrider, search_scope) {
             let merged = fixtures.entry(fixture).or_default();
             for exposure in exposures {
                 if !merged.contains(&exposure) {
@@ -3829,27 +3811,78 @@ fn class_attribute_exists_at_runtime<'db>(
         .any(|definition| may_exist_at_runtime(db, *definition))
 }
 
+/// a fixture that asks for its own name, for which pytest gives it the registration of the name
+/// before its own, with which of its registrations asks. pytest registers a fixture once for every
+/// attribute that holds it, so it may have several: here `wrapped` is registered as `connection`,
+/// then again after `db`, which is what it is given
+///
+/// ```py
+/// @pytest.fixture
+/// def db() -> int: ...
+///
+/// @pytest.fixture(name="db")
+/// def wrapped(db): ...  # an `int`
+///
+/// connection = wrapped
+/// ```
+///
+/// its own registrations are never the answer: the one before it may be itself again, which then
+/// asks in turn
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Overrider<'db> {
+    /// its nearest registration, the last in the scope the lookup starts from
+    Nearest(Definition<'db>),
+    /// its outermost registration, the first in the scope the lookup starts from
+    Outermost(Definition<'db>),
+    /// a registration in a scope nearer than the one searched
+    Passed(Definition<'db>),
+}
+
+impl<'db> Overrider<'db> {
+    pub(super) fn fixture(self) -> Definition<'db> {
+        match self {
+            Self::Nearest(fixture) | Self::Outermost(fixture) | Self::Passed(fixture) => fixture,
+        }
+    }
+
+    /// the fixture as the scopes past the one the lookup starts from are searched for it
+    pub(super) fn passed(self) -> Self {
+        Self::Passed(self.fixture())
+    }
+}
+
 /// Finds the fixtures exposed as `name` in `search_scope`, with the exposures through which each
-/// is found. `requester` is the function asking for the fixture, which never fulfils its own
+/// is found. `overrider` is the fixture asking for the one it overrides, which never fulfils its own
 /// request.
 fn fixtures_in_search_scope<'db>(
     db: &'db dyn Db,
     name: &Name,
-    requester: Option<Definition<'db>>,
+    overrider: Option<Overrider<'db>>,
     search_scope: FixtureSearchScope<'db>,
 ) -> FoundFixtures<'db> {
+    select_fixtures(
+        &exposures_in_search_scope(db, name, search_scope),
+        overrider,
+    )
+}
+
+/// the exposures of fixtures as `name` in `search_scope`, each with the attribute that holds it. an
+/// attribute of an earlier scope of a class's hierarchy shadows the one of its name in a later
+fn exposures_in_search_scope<'db>(
+    db: &'db dyn Db,
+    name: &Name,
+    search_scope: FixtureSearchScope<'db>,
+) -> Vec<(&'db Name, &'db FixtureExposure<'db>)> {
     match search_scope {
         FixtureSearchScope::Scope(scope) if scope.node(db).scope_kind().is_module() => {
-            select_fixtures(
+            visible_exposures(
                 name,
-                requester,
                 std::iter::once(module_fixture_candidates(db, scope, name.clone())),
                 |_| true,
             )
         }
-        _ => select_fixtures(
+        _ => visible_exposures(
             name,
-            requester,
             search_scope
                 .scopes(db)
                 .map(|scope| fixture_name_candidates(db, scope)),
@@ -3858,61 +3891,87 @@ fn fixtures_in_search_scope<'db>(
     }
 }
 
-/// selects the fixtures exposed as `name` among the candidates of each scope searched, an earlier
-/// scope's name shadowing a later one's, as [`fixtures_in_search_scope`] describes
-fn select_fixtures<'a, 'db: 'a>(
+/// the exposures as `name` among the candidates of each scope searched, an earlier scope's
+/// attribute shadowing a later one's (see [`exposures_in_search_scope`])
+fn visible_exposures<'a, 'db: 'a>(
     name: &Name,
-    requester: Option<Definition<'db>>,
     scopes: impl Iterator<Item = &'a [FixtureNameCandidate<'db>]>,
     may_exist_at_runtime: impl Fn(&FixtureExposure<'db>) -> bool,
-) -> FoundFixtures<'db> {
+) -> Vec<(&'a Name, &'a FixtureExposure<'db>)> {
     let mut seen_names = FxHashSet::default();
-    let mut winning_name: Option<&Name> = None;
-    let mut fixtures = FoundFixtures::default();
-
-    for candidates in scopes {
-        for name_candidate in candidates {
-            let symbol_name = &name_candidate.name;
-            // A name supplied by an earlier scope shadows the same name here.
-            if !seen_names.insert(symbol_name) {
-                continue;
-            }
-
-            for exposure in &name_candidate.exposures {
+    let mut visible = Vec::new();
+    for candidate in scopes.flatten() {
+        // A name supplied by an earlier scope shadows the same name here.
+        if !seen_names.insert(&candidate.name) {
+            continue;
+        }
+        visible.extend(
+            candidate
+                .exposures
+                .iter()
                 // Request must match public name of the fixture
-                if *name != exposure.name
-                    // A fixture definition cannot fulfill a request for itself
-                    || requester == Some(exposure.fixture)
-                    || !may_exist_at_runtime(exposure)
-                {
-                    continue;
-                }
+                .filter(|exposure| *name == exposure.name && may_exist_at_runtime(exposure))
+                .map(|exposure| (&candidate.name, exposure)),
+        );
+    }
+    visible
+}
 
-                // Semantic-index traversal is unordered. Pytest registers fixture attributes in
-                // sorted `dir()` order and selects the last registration, so retain bindings for
-                // the lexicographically last matching attribute. Thus, if `first_fixture` and
-                // `second_fixture` both expose `resource`, `second_fixture` wins.
-                //
-                // `dir()` ordering: https://docs.python.org/3/library/functions.html#dir
-                // Fixture discovery: https://github.com/pytest-dev/pytest/blob/9.0.1/src/_pytest/fixtures.py#L1852-L1880
-                // Registration order: https://github.com/pytest-dev/pytest/blob/9.0.1/src/_pytest/fixtures.py#L1788-L1797
-                // Fixture selection: https://github.com/pytest-dev/pytest/blob/9.0.1/src/_pytest/fixtures.py#L583-L599
-                match winning_name.map(|winner| winner.cmp(symbol_name)) {
-                    Some(Ordering::Greater) => continue,
-                    Some(Ordering::Less) | None => {
-                        winning_name = Some(symbol_name);
-                        fixtures.clear();
-                    }
-                    Some(Ordering::Equal) => {}
-                }
-                let exposures = fixtures.entry(exposure.fixture).or_default();
-                if !exposures.contains(exposure) {
-                    exposures.push(exposure.clone());
-                }
-            }
+/// selects the fixtures a request of a name finds among `exposures`, those of the name in one search
+/// scope, each with the attribute that holds it
+///
+/// pytest registers fixture attributes in sorted `dir()` order and selects the last registration, so
+/// this selects the bindings of the lexicographically last attribute. Thus, if `first_fixture` and
+/// `second_fixture` both expose `resource`, `second_fixture` wins. a request that `overrider`, one of
+/// the scope's fixtures of the name, makes finds the registration before its own (see
+/// [`Overrider`]): what `first_fixture` holds where `second_fixture` asks, and nothing where
+/// `first_fixture` does. so two fixtures one attribute may hold never find each other:
+///
+/// ```py
+/// if sys.platform == "win32":
+///     @pytest.fixture
+///     def resource(resource): ...
+/// else:
+///     @pytest.fixture
+///     def resource(resource): ...
+/// ```
+///
+/// - `dir()` ordering: <https://docs.python.org/3/library/functions.html#dir>
+/// - Fixture discovery: <https://github.com/pytest-dev/pytest/blob/9.0.1/src/_pytest/fixtures.py#L1852-L1880>
+/// - Registration order: <https://github.com/pytest-dev/pytest/blob/9.0.1/src/_pytest/fixtures.py#L1788-L1797>
+/// - Fixture selection: <https://github.com/pytest-dev/pytest/blob/9.0.1/src/_pytest/fixtures.py#L583-L599>
+fn select_fixtures<'db>(
+    exposures: &[(&Name, &FixtureExposure<'db>)],
+    overrider: Option<Overrider<'db>>,
+) -> FoundFixtures<'db> {
+    let holding: FxHashSet<&Name> = exposures
+        .iter()
+        .filter(|(_, exposure)| {
+            overrider.is_some_and(|overrider| overrider.fixture() == exposure.fixture)
+        })
+        .map(|(attribute, _)| *attribute)
+        .collect();
+    let asking = match overrider {
+        Some(Overrider::Nearest(_)) => holding.iter().max(),
+        Some(Overrider::Outermost(_)) => holding.iter().min(),
+        Some(Overrider::Passed(_)) | None => None,
+    };
+    let selected = exposures
+        .iter()
+        .map(|(attribute, _)| *attribute)
+        .filter(|attribute| !holding.contains(attribute))
+        .filter(|attribute| asking.is_none_or(|asking| attribute < asking))
+        .max();
+    let mut fixtures = FoundFixtures::default();
+    for (attribute, exposure) in exposures {
+        if Some(*attribute) != selected {
+            continue;
+        }
+        let found = fixtures.entry(exposure.fixture).or_default();
+        if !found.contains(exposure) {
+            found.push((*exposure).clone());
         }
     }
-
     fixtures
 }
 
