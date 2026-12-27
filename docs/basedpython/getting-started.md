@@ -9,78 +9,63 @@ and formatter
 
 ### with uv
 
-[uv](https://docs.astral.sh/uv/) installs both executables:
+[uv](https://docs.astral.sh/uv/) installs both executables into a project's environment, at the version
+the project's `uv.lock` pins:
 
 ```sh
-uv tool install basedpython
+uv add --dev basedpython
 ```
 
-verify it works:
+an existing project without a `pyproject.toml` needs `uv init --bare` first
+
+verify it works (with the environment activated first):
 
 ```sh
 by --help
+```
+
+### globally
+
+to install globally, you can use `uv tool`:
+
+```sh
+uv tool install basedpython
 ```
 
 if `by` is not found, `uv tool update-shell` puts uv's tool directory on your `PATH`
 
 to move to a newer release, run `uv tool upgrade basedpython`
 
-### from github
-
 if you don't use uv, each [github release](https://github.com/KotlinIsland/basedpython/releases)
-has an installer that puts `by` and `buff` in `~/.local/bin`
+has an installer that puts `by` and `buff` in `~/.local/bin`:
 
-on macos and linux:
+=== "macos and linux"
 
-```sh
-curl -LsSf https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.sh | sh
-```
+    ```sh
+    curl -LsSf https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.sh | sh
+    ```
 
-on windows:
+=== "windows"
 
-```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.ps1 | iex"
-```
+    ```powershell
+    powershell -ExecutionPolicy ByPass -c "irm https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.ps1 | iex"
+    ```
 
 to move to a newer release, run the installer again
-
-### as a python package
-
-the `basedpython` package installs the same two executables into a project's environment. it also
-carries the [build backend](packaging.md), which python itself imports
-
-```sh
-uv add --dev basedpython
-```
-
-a directory that has no `pyproject.toml` yet needs `uv init --bare` first. the executables are in the
-project's environment, so run them through `uv run`, or activate the environment
-
-or with pip:
-
-```sh
-pip install basedpython
-```
 
 ### pre-releases and other architectures
 
 pypi has the stable releases, with wheels for 64-bit x86 and arm on linux, macos and windows.
-basedpython's own package index has every release from 0.0.9 on, pre-releases too, and also has linux
-wheels for 32-bit arm and x86, ppc64le, s390x and riscv64, and windows wheels for 32-bit x86. on those
-architectures pypi has only the sdist, which needs a rust toolchain to build and does not build on a
-32-bit host
+basedpython's own package index has pre-releases, and also has linux
+wheels for 32-bit arm and x86, ppc64le, s390x and riscv64, and windows wheels for 32-bit x86
 
-to install the newest release, pre-release or not:
+to install the latest (pre)release:
 
 ```sh
-uv tool install basedpython --reinstall --prerelease allow --index basedpython=https://kotlinisland.github.io/basedpython/simple/
+uv add --dev basedpython --prerelease allow --upgrade-package basedpython --index basedpython=https://kotlinisland.github.io/basedpython/simple/
 ```
 
-leave out `--prerelease allow` for stable releases alone. `uv tool upgrade basedpython` remembers the
-index and the option, and `--reinstall` replaces a release that is already installed. to go back to
-pypi, run `uv tool install basedpython --reinstall`
-
-in a project, name the index in `pyproject.toml`:
+uv will record the index, you can add it manually in `pyproject.toml`:
 
 ```toml
 [[tool.uv.index]]
@@ -92,21 +77,19 @@ explicit = true
 basedpython = { index = "basedpython" }
 ```
 
-uv takes `basedpython` from that index, and nothing else from it, for the project's dependencies
-and its `build-system.requires` alike. it still picks a stable release unless the requirement names a
-pre-release:
+with `explicit = true`, uv only resolved `basedpython` from that index
+
+as a tool:
 
 ```sh
-uv add --dev "basedpython>=0.0.10b1"
+uv tool install basedpython --reinstall --prerelease allow --index basedpython=https://kotlinisland.github.io/basedpython/simple/
 ```
 
-pip reads no index from `pyproject.toml`, so name it on the command line. `--pre` allows pre-releases:
+with pip:
 
 ```sh
 pip install --upgrade --pre --extra-index-url https://kotlinisland.github.io/basedpython/simple/ basedpython
 ```
-
-the rest of these docs write `by` on its own
 
 ## your first file
 

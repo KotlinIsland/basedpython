@@ -41,25 +41,10 @@ def main():
 
 ## installation
 
-install `by` and `buff` with [uv](https://docs.astral.sh/uv/):
+add `basedpython` to a project with [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uv tool install basedpython
-```
-
-pre-releases, and wheels for more architectures, are on
-[basedpython's own package index](https://kotlinisland.github.io/basedpython/getting-started/#pre-releases-and-other-architectures)
-
-without uv, install the latest release from github:
-
-```sh
-# macos and linux
-curl -LsSf https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.sh | sh
-```
-
-```powershell
-# windows
-powershell -ExecutionPolicy ByPass -c "irm https://github.com/KotlinIsland/basedpython/releases/latest/download/basedpython-installer.ps1 | iex"
+uv add --dev basedpython
 ```
 
 then write a `.by` file and run it:
@@ -69,7 +54,13 @@ echo 'print("hello")' > main.by
 by run main
 ```
 
-to add basedpython to a project, with the build backend, see [installation](https://kotlinisland.github.io/basedpython/getting-started/#as-a-python-package)
+create a new project with `by init`:
+
+```sh
+uvx --from basedpython by init my-app
+```
+
+more info in [getting started](https://kotlinisland.github.io/basedpython/getting-started)
 
 ## documentation
 
