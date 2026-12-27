@@ -4,6 +4,7 @@ use self::schedule::spawn_main_loop;
 use crate::PositionEncoding;
 use crate::capabilities::{ResolvedClientCapabilities, server_capabilities};
 use crate::command_line::ByProgram;
+use crate::lint::Linter;
 use crate::session::{ClientName, InitializationOptions, Session, warn_about_unknown_options};
 use anyhow::Context;
 use lsp_server::{Connection, ErrorCode, Message, Response};
@@ -15,6 +16,7 @@ use ruff_db::system::{System, SystemPath, SystemPathBuf};
 use std::num::NonZeroUsize;
 use std::panic::{PanicHookInfo, RefUnwindSafe};
 use std::sync::Arc;
+use ty_project::metadata::pyproject::ConfigurationNames;
 
 mod api;
 mod lazy_work_done_progress;
@@ -114,8 +116,14 @@ impl Server {
         tracing::debug!("Resolved client capabilities: {resolved_client_capabilities}");
 
         let position_encoding = Self::find_best_position_encoding(&client_capabilities);
-        let server_capabilities =
-            server_capabilities(position_encoding, resolved_client_capabilities);
+        // `by ty server` checks types and does nothing else, as ty's does
+        let linter = (by.configuration == ConfigurationNames::Basedpython)
+            .then(|| Linter::new(&client_capabilities, position_encoding));
+        let server_capabilities = server_capabilities(
+            position_encoding,
+            resolved_client_capabilities,
+            linter.is_some(),
+        );
 
         let version = ruff_db::program_version().unwrap_or("Unknown");
         tracing::info!("Version: {version}");
@@ -155,6 +163,7 @@ impl Server {
 
         let session = Session::new(
             resolved_client_capabilities,
+            linter,
             position_encoding,
             workspace_urls,
             initialization_options,

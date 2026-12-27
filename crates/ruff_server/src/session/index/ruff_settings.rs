@@ -26,7 +26,7 @@ use crate::session::settings::{EditorSettings, ResolvedConfiguration};
 
 #[derive(Debug)]
 pub(crate) struct RuffSettings {
-    project: Project,
+    project: Arc<Project>,
     /// Reuse the overrides that successfully resolved this project for its scripts.
     transformer: Arc<EditorConfigurationTransformer>,
 }
@@ -34,8 +34,18 @@ pub(crate) struct RuffSettings {
 impl RuffSettings {
     fn new(project: Project, transformer: Arc<EditorConfigurationTransformer>) -> Self {
         Self {
-            project,
+            project: Arc::new(project),
             transformer,
+        }
+    }
+
+    /// The settings of a project resolved elsewhere, with nothing of an editor's own.
+    pub(crate) fn of_project(project: Arc<Project>) -> Self {
+        let transformer =
+            EditorConfigurationTransformer::new(&EditorSettings::default(), Path::new("/"));
+        Self {
+            project,
+            transformer: Arc::new(transformer),
         }
     }
 
@@ -58,7 +68,7 @@ impl RuffSettings {
         )
     }
 
-    /// the path to this configuration file, which `buff/formatSettings` answers as the file a
+    /// the path to this configuration file, which `by/formatSettings` answers as the file a
     /// document's settings were read from. the default fallback configuration does not have a
     /// file path
     pub(crate) fn path(&self) -> Option<&Path> {

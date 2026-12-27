@@ -37,7 +37,7 @@ impl super::BackgroundDocumentRequestHandler for FormatRange {
 }
 
 /// Formats the specified [`Range`] in the [`DocumentSnapshot`].
-fn format_document_range(
+pub(crate) fn format_document_range(
     snapshot: &DocumentSnapshot,
     range: Range,
 ) -> Result<super::FormatResponse> {

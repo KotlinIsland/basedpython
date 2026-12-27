@@ -293,6 +293,12 @@ pub struct WorkspaceOptions {
     /// Options to configure completions.
     pub completions: Option<CompletionOptions>,
 
+    /// how the server lints, as `by lint` does
+    pub lint: Option<ToolOptions>,
+
+    /// how the server formats, as `by format` does
+    pub format: Option<ToolOptions>,
+
     /// Information about the currently active Python environment in the VS Code Python extension.
     ///
     /// This is relevant only for VS Code and is populated by the ty VS Code extension.
@@ -303,6 +309,20 @@ pub struct WorkspaceOptions {
     /// [`ty_project::ProjectMetadata::set_source_roots`]. a relative path is relative to the
     /// workspace folder
     pub source_roots: Option<Vec<SystemPathBuf>>,
+}
+
+/// the options of the linter or of the formatter
+#[derive(Clone, Combine, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOptions {
+    /// whether the server does it at all. it does where this is not set
+    pub enable: Option<bool>,
+}
+
+impl ToolOptions {
+    fn is_enabled(options: Option<&Self>) -> bool {
+        options.and_then(|options| options.enable).unwrap_or(true)
+    }
 }
 
 impl WorkspaceOptions {
@@ -397,6 +417,8 @@ impl WorkspaceOptions {
 
         WorkspaceSettings {
             disable_language_services: self.disable_language_services.unwrap_or_default(),
+            lint: ToolOptions::is_enabled(self.lint.as_ref()),
+            format: ToolOptions::is_enabled(self.format.as_ref()),
             inlay_hints: self
                 .inlay_hints
                 .map_or_default(InlayHintOptions::into_settings),

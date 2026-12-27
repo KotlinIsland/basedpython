@@ -148,7 +148,7 @@ completes `walktree`; `"module"` writes `import inspect` and completes
 file does it, whichever is set — a name from a module imported with `import` is
 written through it, and one from a module with a `from ... import` is added to that
 statement. how imports are sorted, grouped and split is not an editor setting: it
-is the project's isort configuration, which `buff` reads and fixes
+is the project's isort configuration, which `by lint` reads and fixes
 
 an import any of these write — a completion's, an unresolved name's quick fix's, a
 pasted name's, an inlay hint's, or that of a quick fix the type checker offers with a
@@ -173,15 +173,13 @@ import attr
 
 `math` is imported between `json` and `sys`, `Path` below the `collections`
 import, `defaultdict` as `from collections import OrderedDict, defaultdict`, and
-`attrs` below `attr`. the configuration is `buff`'s own, resolved as `buff`
-resolves it — the closest `ruff.toml`, `.ruff.toml` or `pyproject.toml` with a
-`[tool.ruff]` table, then the user's, then the defaults — so
+`attrs` below `attr`. the configuration is the one `by lint` uses for the file, so
 `force-sort-within-sections`, `from-first`, `known-first-party`, `section-order`,
 `no-lines-before`, `lines-between-types`, `force-single-line` and the rest apply
-as they do to `buff`. the import has to run before the name it binds is used, so a
+as they do there. the import has to run before the name it binds is used, so a
 file whose imports all come after that point, or that has none, still gets it at
 the top, below a docstring and any `from __future__` import, followed by the blank
-lines isort writes after a block. `buff` sorts each cell
+lines isort writes after a block. `by lint` sorts each cell
 of a notebook on its own, so in a notebook the block an import joins, and the top it
 otherwise goes at, are those of the cell the name is used in
 
@@ -1115,10 +1113,14 @@ markdown `by explain rule` prints for it:
 ]
 ```
 
-a removed rule is left out. `by/explainRule`, with a rule's `name`, answers the
-same `documentation` for one rule, and the linter's rules, `F401` among them,
-are `buff`'s, under [`buff/rules`](#rules-and-options-in-an-editor).
-rules have no categories
+a removed rule is left out. rules have no categories. the linter's rules, `F401`
+among them, are listed by [`by/lintRules`](#the-linters-rules)
+
+`by/explainRule` answers the `documentation` of one rule of either. its `name` is
+the name of a rule, or the code of one of the linter's. `unused-import` is a rule of
+both: the name is the type checker's, and `F401` the linter's. the answer has the
+rule's `name`, its `code` where it has one, its `summary` and its `documentation`,
+and is `null` when nothing has that name
 
 ## options
 
@@ -1460,7 +1462,7 @@ arguments of the program it runs, which `by` does not interpret. a value's
     `modules` `by/runModules` answers for the project the terminal is in
 - `rule` — a rule by its name, each `name` `by/rules` answers, or `all`
 - `lintRule` — a rule of the linter by its code, a prefix of its code or its name, each `code`
-    and `name` `buff/rules` answers
+    and `name` `by/lintRules` answers
 - `path`, with a `hint` of `any`, `file`, `directory` or `executable` — a path,
     which the editor completes from the file system
 - `choice` — one of its `choices`, each a `name` and its `help`
@@ -1487,8 +1489,7 @@ documentation, the markdown `by explain rule` prints for it. a
 being another checker's, so there each rule is offered as `ty:` and its name,
 and none is where `respect-type-ignore-comments` is off.
 hovering a rule the comment names shows that documentation. nothing else in a
-comment completes, and the codes of a `# noqa:` are
-[`buff`'s](#rules-and-options-in-an-editor):
+comment completes but [the codes of a `# noqa:`](#the-linters-rules):
 
 ```python
 x = y  # ty: ignore[unresolved-ref‸
@@ -3157,7 +3158,7 @@ each project, and none of a project no server has kept or given one for in 30 da
 an editor's merge and diff tools compare versions of a file no document holds, so
 these requests take texts, and an optional `uri` naming the file they are versions
 of: its extension says how they are parsed (python without one), and the isort
-configuration buff reads for it sorts imports (the first project's root's
+configuration `by lint` reads for it sorts imports (the first project's root's
 without one).
 
 `by/resolveMergeConflicts` takes the merge's three versions, `base`, `ours` and
@@ -3170,7 +3171,7 @@ display in all three versions, and the two sides' changes provably touch nothing
 in common:
 
 - import statements: every import either side added, without those either side
-    removed, written as buff's isort configuration sorts and writes them. refused
+    removed, written as the isort configuration sorts and writes them. refused
     when both sides changed what one name is bound to differently, when the result
     binds one name to two things (`from a import x` and `from b import x`), when a
     side imports a name the other side binds elsewhere other than by an import of
@@ -3221,7 +3222,7 @@ versions' imports say where each name comes from, and the type checker says what
     `unused-import` decides it, is removed: a mention in a docstring or a comment
     is not a read, and in a python file an annotation in quotes is. imports no
     side removed stay, re-exports and imports for their side effects among them
-- an added import goes where buff's isort configuration for the file sorts it, as
+- an added import goes where the isort configuration for the file sorts it, as
     the editor's other quick fixes add theirs, in the file's line ending; a removed
     one goes as `unused-import`'s fix removes it. no other line is written again,
     so imports a file keeps out of isort's order stay as they are
@@ -4058,27 +4059,62 @@ python a library supports is checked and regenerated for that python; with no
 `api.lock`, or `#python:default`, it is the version the project is checked
 against. it is the same text the command writes for that target, byte for byte
 
+## linting
+
+`by server` reports what `by lint` does beside what `by check` does, in the same
+answers: a document's diagnostics, the workspace's, and those it publishes. a
+diagnostic of the linter has the `source` `by lint` and the rule's code as its
+`code`, and one of the type checker has the `source` `ty`. it lints the files it
+reports the type checker's diagnostics of, so with `diagnosticMode` at
+`openFilesOnly` a file that is not open is not linted
+
+a client turns linting off with the option `lint.enable`, and formatting with
+`format.enable`, both `true` where they are not set:
+
+```json
+{ "lint": { "enable": false }, "format": { "enable": false } }
+```
+
+each diagnostic of the linter has a quick fix that writes a `# noqa` for it, and
+one that fixes it where its rule can. the actions on a whole document are found by
+their kind:
+
+| kind                                 | what it does                                                                                |
+| ------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `source.fixAll.by`                   | makes the safe fixes, the type checker's and then the linter's                              |
+| `source.organizeImports.by`          | sorts the imports                                                                           |
+| `source.optimizeImports.by`          | removes unused imports, and sorts what is left                                              |
+| `source.formatAndOrganizeImports.by` | sorts the imports and formats. offered where a client asks for the kind by name             |
+| `source.formatAndOptimizeImports.by` | removes unused imports, sorts and formats. offered where a client asks for the kind by name |
+| `notebook.source.fixAll.by`          | `source.fixAll.by`, for every cell of a notebook, with the linter's fixes alone             |
+| `notebook.source.organizeImports.by` | `source.organizeImports.by`, for every cell of a notebook                                   |
+
+a client that resolves an action's `edit` is given it when the action is chosen
+
+a fix that touches or overlaps another is left for the next time the action is chosen
+
+`by ty server` neither lints nor formats: it checks types, as ty's server does. it still
+answers the requests about the linter's rules and options. `by ruff server`
+is ruff's language server. it reads ruff's configuration, names itself `ruff`, and
+its kinds end in `.ruff`
+
 ## formatting in an editor
 
-`by ruff server` formats a `.by` document as it formats python, the whole of it
-with `textDocument/formatting` and a selection with
-`textDocument/rangeFormatting`, which lays out again only the statements the
-range covers. to a client that registers formatting dynamically it registers
-both for the `basedpython` language as well as `python`, so a client that names
-`.by` documents `basedpython` is offered them. the server reports its name as
-`buff` in the `serverInfo` of its `initialize` answer, and `buff` is the source of
-its diagnostics
+`by server` formats a document as `by format` does, the whole of it with
+`textDocument/formatting` and a selection with `textDocument/rangeFormatting`,
+which lays out again only the statements the range covers. the project's
+configuration says how, and the `options` of the request, the editor's own tab
+size among them, are not read. a document `by format` leaves out is not formatted
 
 an editor that shows the project's code style, or draws its right margin
-where `buff` wraps, asks `buff/formatSettings` for a document it has opened:
+where `by format` wraps, asks `by/formatSettings` for a document:
 
 ```json
 { "textDocument": { "uri": "file:///src/main.by" } }
 ```
 
-and is answered with the settings `buff` formats that document with, resolved
-from the configuration that governs it and whatever the editor's own settings
-override in it, spelled as the configuration spells them:
+and is answered with the settings that document is formatted with, the overrides
+for it included, spelled as the configuration spells them:
 
 ```json
 {
@@ -4094,12 +4130,11 @@ override in it, spelled as the configuration spells them:
 `indentStyle` is `space` or `tab`, `quoteStyle` is `double`, `single` or
 `preserve`, and `lineEnding` is `auto`, `lf`, `cr-lf` or `native`.
 `configurationFile` is the project's configuration file the settings were read
-from, and `null` when none configures the document; a configuration file the
-editor's own settings name is merged over it without being named here. the
-answer is `null` for a document the editor has not opened
+from, and `null` when none configures the document. the answer is `null` for a
+document that is not formatted
 
-to preview that style, an editor asks `buff/formatSample` to format a sample of
-its own as `buff` would format a document it has opened:
+to preview that style, an editor asks `by/formatSample` to format a sample of
+its own as a document would be:
 
 ```json
 {
@@ -4110,38 +4145,36 @@ its own as `buff` would format a document it has opened:
 
 and is answered with the sample formatted, parsed as that document is, so as
 basedpython for a `.by` document, and laid out with the settings
-`buff/formatSettings` answers for it. with `line-length = 30`, `indent-width = 2`
+`by/formatSettings` answers for it. with `line-length = 30`, `indent-width = 2`
 and `quote-style = "single"`:
 
 ```json
 "def f(a):\n  return call(\n    'first', 'second'\n  )\n"
 ```
 
-the sample stands in for the document's text, which is left as it is, though
-settings in the document's own script metadata still apply to it. a sample for
+the sample stands in for the document's text, which is left as it is. a sample for
 a notebook cell keeps the trailing newline it had or lacked, as formatting the
 cell does, and a sample for a markdown document is markdown, whose python code
 blocks are formatted. line endings are the ones `line-ending` names, and with
-`auto` the sample's own. the answer is `null` for a document the editor has not
-opened, that the configuration excludes from formatting or whose script
-metadata is invalid, and for a sample that does not parse
+`auto` the sample's own. the answer is `null` for a document that is not formatted
+and for a sample that does not parse
 
-## rules and options in an editor
+## the linter's rules
 
-an editor that gives every rule an inspection of its own asks `by ruff server`
-for the rules before any diagnostic arrives, and one that completes and
-documents `[tool.ruff]` asks for the options. `buff/explainRule` takes a rule's
-`code`, `F401`, or its name, and the others take no parameters:
+an editor that gives every rule an inspection of its own asks for the linter's
+rules before any diagnostic arrives. it completes and documents
+`[tool.basedpython]` from [`by/optionsSchema`](#options), which has the options of
+the linter and the formatter too, and asks for ruff's own options where a project
+is configured by `[tool.ruff]`. none of these takes parameters:
 
-| request              | answers                                                           |
-| -------------------- | ----------------------------------------------------------------- |
-| `buff/rules`         | every rule `buff` reports under                                   |
-| `buff/linters`       | the linters the rules come from, as `by ruff linter` lists them   |
-| `buff/configOptions` | every option and section of the configuration, `by ruff config`'s |
-| `buff/explainRule`   | one rule's documentation, by its `code`, `F401`, or its name      |
+| request          | answers                                                          |
+| ---------------- | ---------------------------------------------------------------- |
+| `by/lintRules`   | every rule `by lint` reports under                               |
+| `by/linters`     | the linters the rules come from, as `by ruff linter` lists them  |
+| `by/ruffOptions` | every option and section of `[tool.ruff]`, as `by ruff config`'s |
 
-`buff/rules` answers each rule with the `code` a diagnostic carries, its `name`,
-the `prefix` of its `linter` in `buff/linters`, its one-line `summary`, whether a
+`by/lintRules` answers each rule with the `code` a diagnostic carries, its `name`,
+the `prefix` of its `linter` in `by/linters`, its one-line `summary`, whether a
 `fix` is offered `always`, `sometimes` or `none`, its `status` (`stable`,
 `preview` or `deprecated`), whether the default selection, the one with no
 `select` in any configuration and preview off, reports it as `defaultSelected`,
@@ -4168,7 +4201,7 @@ a removed rule is left out. a rule that has only a name, as the preview rule
 its name, as every diagnostic does with preview's human-readable names on and
 `output-prefer-rule-codes` off.
 pycodestyle's codes start with `E` or `W` and pylint's with `PLC`, `PLE`, `PLR`
-or `PLW`, so `buff/linters` gives those two their `categories`, and pycodestyle's
+or `PLW`, so `by/linters` gives those two their `categories`, and pycodestyle's
 own `prefix` is empty:
 
 ```json
@@ -4183,7 +4216,7 @@ own `prefix` is empty:
 ]
 ```
 
-`buff/configOptions` answers a list, each section right before what it holds,
+`by/ruffOptions` answers a list, each section right before what it holds,
 each entry by its `name` dotted from the top of `[tool.ruff]`, or of a
 `ruff.toml`, and of `kind` `section` or `field`. a section has its `doc`, and a
 field its `doc`, `default`, `valueType` and the `example` TOML written in the
@@ -4211,9 +4244,8 @@ right after the `:`, a `,` or the space after a code every code, each with the
 rule's name and the documentation `by explain rule` prints for it, in a `.by` file as
 in a python one. a code is written in capitals, as it is read: a lowercase word
 starts the reason. hovering a code shows what its rule is. nothing completes
-anywhere else, the reason after the codes and a `# ruff: ignore[...]`,
-`# ruff: disable[...]` or `# ruff: enable[...]` included, so `by ruff server`
-answers an empty list there, leaving completion to `by server`:
+in the reason after the codes, nor in a `# ruff: ignore[...]`,
+`# ruff: disable[...]` or `# ruff: enable[...]`:
 
 ```python
 import os  # noqa: F40‸
@@ -4221,7 +4253,7 @@ import os  # noqa: F40‸
 
 offers `F401` to `F407`
 
-in a `# ty: ignore[...]` comment, `by server` completes the type checker's rules (see
+in a `# ty: ignore[...]` comment, the type checker's rules complete (see
 [quick fixes](../basedpython/features/editor.md#quick-fixes))
 
 ## `by repl` in an editor

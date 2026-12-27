@@ -3,8 +3,8 @@
 the basedpython plugin adds support for `.by` files to PyCharm and IntelliJ IDEA: checking, completion,
 navigation, refactoring, running, testing and debugging
 
-to install it, search for `basedpython` in *Settings | Plugins | Marketplace*. the plugin includes `by`,
-`buff` and `bpd`, so nothing else has to be installed
+to install it, search for `basedpython` in *Settings | Plugins | Marketplace*. the plugin includes `by`
+and `bpd`, so nothing else has to be installed
 
 ## requirements
 
@@ -20,7 +20,7 @@ operating system and CPU. to install without the marketplace, download the zip f
 
 ## which `by` is used
 
-the plugin uses the first `by` and `buff` it finds in:
+the plugin uses the first `by` it finds in:
 
 1. the path set in *Settings | Languages & Frameworks | basedpython*
 1. a `.venv` in the project directory or one above it
@@ -46,7 +46,7 @@ that, use *Treat .py and .pyi as basedpython* in the settings. `by` checks them 
 
 - everything in [editor support](editor.md): diagnostics, completion, inlay hints, navigation, rename and
     refactorings
-- formatting, import sorting and lint fixes with [`buff`](linter.md), also on save
+- formatting, import sorting and [lint](linter.md) fixes, also on save
 - each kind of inlay hint can be shown always, never, or only while a key is held (`Ctrl+Alt` by default)
 - [language injection](language-injection.md)
 - docstrings shown as formatted text, with *Render documentation comments*
@@ -84,7 +84,7 @@ breakpoints, stepping, variables and evaluation work in `.by` files. see
 
 ## settings
 
-*Settings | Languages & Frameworks | basedpython* has the paths of `by` and `buff`, extra arguments, the
+*Settings | Languages & Frameworks | basedpython* has the path of `by`, extra arguments, the
 features to turn on or off, inlay hints, tests and the debugger
 
 | setting                       | where                                                          |

@@ -547,9 +547,9 @@ fn applied(actions: &[lsp_types::CodeActionResponse], title: &str, content: &str
     lines.join("\n")
 }
 
-/// an import a quick fix adds goes where buff's isort configuration sorts it: here, with
+/// an import a quick fix adds goes where the isort configuration sorts it: here, with
 /// `force-sort-within-sections`, among the standard library's imports by module whatever their
-/// kind, and after the project's other import of its own package, which buff finds is
+/// kind, and after the project's other import of its own package, which `by lint` finds is
 /// first-party because the package is in the project
 #[test]
 fn an_import_is_added_where_the_project_s_isort_configuration_sorts_it() -> Result<()> {
@@ -651,7 +651,7 @@ requires-python = \">=3.11\"
     ))
 }
 
-/// the import of a quick fix the type checker builds with a diagnostic goes where buff's isort
+/// the import of a quick fix the type checker builds with a diagnostic goes where the isort
 /// configuration sorts it, as the import of the editor's other quick fixes does
 #[test]
 fn a_diagnostic_fix_adds_its_import_statement_where_isort_sorts_it() -> Result<()> {
@@ -877,7 +877,7 @@ def describe(colour: Colour) -> str:
 }
 
 /// what stays: an import whose report is suppressed, one that tests whether its module is
-/// installed, and the order of imports buff is told not to sort
+/// installed, and the order of imports `by lint` is told not to sort
 #[test]
 fn optimize_imports_keeps_what_a_comment_or_a_probe_keeps() -> Result<()> {
     insta::assert_snapshot!(optimized(&[], "\
@@ -910,7 +910,7 @@ sys
     Ok(())
 }
 
-/// the rule being off is about what is reported, and buff's configuration about how it sorts
+/// the rule being off is about what is reported, and the linter's configuration about how it sorts
 #[test]
 fn optimize_imports_reads_the_project_s_configuration() -> Result<()> {
     let pyproject = "\
@@ -962,7 +962,7 @@ sys, json
     Ok(())
 }
 
-/// asked for by name alone: a python file's are buff's to optimize, a request for everything is
+/// asked for by name alone: a python file's are the linter's to optimize, a request for everything is
 /// the menu of a place in the file, and there is no action where there is nothing to do
 #[test]
 fn optimize_imports_is_offered_only_where_it_applies() -> Result<()> {

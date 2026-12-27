@@ -70,7 +70,7 @@ fn is_document_excluded(
     if let Some(inclusion) = match_any_inclusion(path, resolver_settings) {
         tracing::debug!("Included path via `{}`: {}", inclusion, path.display());
         false
-    } else if let Some(LanguageId::Python) = language_id {
+    } else if let Some(LanguageId::Python | LanguageId::BasedPython) = language_id {
         tracing::debug!("Included path via Python language ID: {}", path.display());
         false
     } else if let Some(LanguageId::Markdown) = language_id

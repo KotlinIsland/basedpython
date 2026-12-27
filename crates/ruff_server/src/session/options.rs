@@ -364,7 +364,7 @@ impl AllOptions {
                         Falling back to default client settings..."
                     );
                     client.show_error_message(
-                        "buff received invalid client settings - \
+                        "ruff received invalid client settings - \
                         falling back to default client settings.",
                     );
                 })

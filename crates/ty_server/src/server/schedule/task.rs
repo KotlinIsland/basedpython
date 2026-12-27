@@ -15,7 +15,6 @@ type BackgroundFnBuilder = Box<dyn FnOnce(&Session) -> BackgroundFn>;
 pub(in crate::server) enum BackgroundSchedule {
     /// The task should be run on the background thread designated
     /// for formatting actions. This is a high priority thread.
-    #[expect(dead_code)]
     Fmt,
     /// The task should be run on the general high-priority background
     /// thread. Reserved for actions caused by the user typing (e.g.syntax highlighting).

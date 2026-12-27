@@ -24,6 +24,7 @@ use types::WorkspaceFoldersServerCapabilities;
 pub use self::connection::ConnectionInitializer;
 pub(crate) use self::connection::ConnectionSender;
 use self::schedule::spawn_main_loop;
+use crate::ToolNames;
 pub(crate) use crate::server::main_loop::MainLoopSender;
 pub(crate) use crate::server::main_loop::{Event, MainLoopReceiver};
 use crate::session::{AllOptions, Client, Session};
@@ -31,7 +32,7 @@ use crate::workspace::Workspaces;
 use crate::{PositionEncoding, WorkspaceTrust};
 pub(crate) use api::Error;
 
-mod api;
+pub(crate) mod api;
 mod connection;
 mod main_loop;
 mod schedule;
@@ -194,7 +195,7 @@ impl Server {
                 CodeActionOptions {
                     code_action_kinds: Some(
                         SupportedCodeAction::all()
-                            .map(SupportedCodeAction::to_kind)
+                            .map(|action| action.to_kind(&crate::RUFF))
                             .collect(),
                     ),
                     work_done_progress_options: WorkDoneProgressOptions {
@@ -217,7 +218,7 @@ impl Server {
             document_range_formatting_provider,
             diagnostic_provider: Some(
                 DiagnosticOptions {
-                    identifier: Some(crate::DIAGNOSTIC_NAME.into()),
+                    identifier: Some(crate::RUFF.diagnostic.into()),
                     // multi-file analysis could change this
                     inter_file_dependencies: false,
                     workspace_diagnostics: false,
@@ -305,27 +306,30 @@ pub(crate) enum SupportedCodeAction {
 
 impl SupportedCodeAction {
     /// Returns the LSP code action kind that map to this code action.
-    fn to_kind(self) -> CodeActionKind {
+    pub(crate) fn to_kind(self, names: &ToolNames) -> CodeActionKind {
         match self {
             Self::QuickFix => CodeActionKind::QuickFix,
-            Self::SourceFixAll => crate::SOURCE_FIX_ALL_RUFF,
-            Self::SourceOrganizeImports => crate::SOURCE_ORGANIZE_IMPORTS_RUFF,
-            Self::SourceOptimizeImports => crate::SOURCE_OPTIMIZE_IMPORTS_RUFF,
-            Self::SourceFormatAndOrganizeImports => crate::SOURCE_FORMAT_AND_ORGANIZE_IMPORTS_RUFF,
-            Self::SourceFormatAndOptimizeImports => crate::SOURCE_FORMAT_AND_OPTIMIZE_IMPORTS_RUFF,
-            Self::NotebookSourceFixAll => crate::NOTEBOOK_SOURCE_FIX_ALL_RUFF,
-            Self::NotebookSourceOrganizeImports => crate::NOTEBOOK_SOURCE_ORGANIZE_IMPORTS_RUFF,
+            Self::SourceFixAll => names.fix_all.clone(),
+            Self::SourceOrganizeImports => names.organize_imports.clone(),
+            Self::SourceOptimizeImports => names.optimize_imports.clone(),
+            Self::SourceFormatAndOrganizeImports => names.format_and_organize_imports.clone(),
+            Self::SourceFormatAndOptimizeImports => names.format_and_optimize_imports.clone(),
+            Self::NotebookSourceFixAll => names.notebook_fix_all.clone(),
+            Self::NotebookSourceOrganizeImports => names.notebook_organize_imports.clone(),
         }
     }
 
-    fn from_kind(kind: CodeActionKind) -> impl Iterator<Item = Self> {
+    fn from_kind(kind: CodeActionKind, names: &ToolNames) -> impl Iterator<Item = Self> {
         Self::all().filter(move |supported_kind| {
-            supported_kind.to_kind().as_str().starts_with(kind.as_str())
+            supported_kind
+                .to_kind(names)
+                .as_str()
+                .starts_with(kind.as_str())
         })
     }
 
     /// Returns all code actions kinds that the server currently supports.
-    fn all() -> impl Iterator<Item = Self> {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
         [
             Self::QuickFix,
             Self::SourceFixAll,

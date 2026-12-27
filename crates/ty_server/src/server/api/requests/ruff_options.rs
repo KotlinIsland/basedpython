@@ -1,29 +1,33 @@
-//! `buff/configOptions` — every option `buff`'s configuration has, for an editor to complete and
-//! document them
+//! `by/ruffOptions` — every option ruff's configuration has, for an editor to complete and
+//! document them in a project that is configured as ruff is. `by/optionsSchema` has the options
+//! of `[tool.basedpython]`
 //!
-//! the options are read from the same metadata `buff config` prints, so they are the options of
-//! the `buff` this server is part of, never a copy that falls behind it. each is named as `buff
-//! config` names it, dotted from the top of `[tool.ruff]` in a `pyproject.toml`, or of a
+//! the options are read from the same metadata `by ruff config` prints, so they are the options of
+//! the `by` this server is part of, never a copy that falls behind it. each is named as `by
+//! ruff config` names it, dotted from the top of `[tool.ruff]` in a `pyproject.toml`, or of a
 //! `ruff.toml`
 
 use lsp_types::{LspRequestMethod, MessageDirection, Request};
 use ruff_options_metadata::{OptionEntry, OptionsMetadata};
 use ruff_workspace::options::Options;
 
-use crate::server::api::traits::{BackgroundRequestHandler, RequestHandler};
-use crate::session::{Client, Session};
+use crate::server::api::traits::{
+    BackgroundRequestHandler, RequestHandler, RetriableRequestHandler,
+};
+use crate::session::SessionSnapshot;
+use crate::session::client::Client;
 
-pub(crate) enum ConfigOptionsRequest {}
+pub(crate) enum RuffOptionsRequest {}
 
-impl Request for ConfigOptionsRequest {
-    type Params = Option<ConfigOptionsParams>;
+impl Request for RuffOptionsRequest {
+    type Params = Option<RuffOptionsParams>;
     type Result = Vec<ConfigOption>;
-    const METHOD: LspRequestMethod<'static> = LspRequestMethod::Custom("buff/configOptions");
+    const METHOD: LspRequestMethod<'static> = LspRequestMethod::Custom("by/ruffOptions");
     const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
 }
 
 /// nothing, an empty object or no `params` at all: the options are the server's, whatever the
-/// project. a field this server does not know is ignored, so a client written for a later `buff`
+/// project. a field this server does not know is ignored, so a client written for a later `by`
 /// that sends one is still answered
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,9 +35,9 @@ impl Request for ConfigOptionsRequest {
     clippy::empty_structs_with_brackets,
     reason = "the brackets make it the empty object a client sends, which a unit struct is not"
 )]
-pub(crate) struct ConfigOptionsParams {}
+pub(crate) struct RuffOptionsParams {}
 
-/// an option, or a section of options, as `buff config` names and documents it
+/// an option, or a section of options, as `by ruff config` names and documents it
 #[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConfigOption {
@@ -43,11 +47,11 @@ pub(crate) struct ConfigOption {
     kind: ConfigOptionKind,
     /// what it does, in markdown. empty for a section without documentation of its own
     doc: String,
-    /// an option's default, as `buff config` gives it: TOML, `88`, or prose where the default is
+    /// an option's default, as `by ruff config` gives it: TOML, `88`, or prose where the default is
     /// computed
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default: Option<String>,
-    /// an option's type, as `buff config` spells it: `list[RuleSelector]`
+    /// an option's type, as `by ruff config` spells it: `list[RuleSelector]`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value_type: Option<String>,
     /// TOML setting the option, written in the table of the section holding it, or in its
@@ -83,22 +87,17 @@ pub(crate) struct Deprecation {
     message: Option<String>,
 }
 
-pub(crate) struct ConfigOptionsHandler;
+pub(crate) struct RuffOptionsHandler;
 
-impl RequestHandler for ConfigOptionsHandler {
-    type RequestType = ConfigOptionsRequest;
+impl RequestHandler for RuffOptionsHandler {
+    type RequestType = RuffOptionsRequest;
 }
 
-impl BackgroundRequestHandler for ConfigOptionsHandler {
-    // the options are compiled in; there is no session state to snapshot
-    type Snapshot = ();
-
-    fn snapshot(_session: &Session, _params: &Option<ConfigOptionsParams>) {}
-
-    fn run_with_snapshot(
-        (): (),
+impl BackgroundRequestHandler for RuffOptionsHandler {
+    fn run(
+        _snapshot: &SessionSnapshot,
         _client: &Client,
-        _params: Option<ConfigOptionsParams>,
+        _params: Option<RuffOptionsParams>,
     ) -> crate::server::Result<Vec<ConfigOption>> {
         Ok(config_options())
     }
@@ -138,26 +137,27 @@ fn config_options() -> Vec<ConfigOption> {
         .collect()
 }
 
+impl RetriableRequestHandler for RuffOptionsHandler {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// the wire form, exactly as a client sends it: no parameters at all, an empty object, or one
-    /// with a field a later `buff` may know
+    /// with a field a later `by` may know
     #[test]
     fn the_params_a_client_sends_parse() {
-        let empty: Option<ConfigOptionsParams> =
-            serde_json::from_str("{}").expect("an empty object");
+        let empty: Option<RuffOptionsParams> = serde_json::from_str("{}").expect("an empty object");
         assert!(empty.is_some());
-        let later: Option<ConfigOptionsParams> =
-            serde_json::from_str(r#"{"later":true}"#).expect("a field a later buff may know");
+        let later: Option<RuffOptionsParams> =
+            serde_json::from_str(r#"{"later":true}"#).expect("a field a later by may know");
         assert!(later.is_some());
-        let absent: Option<ConfigOptionsParams> =
+        let absent: Option<RuffOptionsParams> =
             serde_json::from_value(serde_json::Value::Null).expect("no params");
         assert!(absent.is_none());
     }
 
-    /// each entry is what `buff config <name>` looks up by its name, and an option the same option
+    /// each entry is what `by ruff config <name>` looks up by its name, and an option the same option
     #[test]
     fn each_name_finds_what_it_lists() {
         let metadata = Options::metadata();

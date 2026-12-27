@@ -19,13 +19,17 @@ by_transforms = { workspace = true }
 by_version = { workspace = true }
 ruff_db = { workspace = true, features = ["os"] }
 ruff_diagnostics = { workspace = true }
+ruff_linter = { workspace = true }
 ruff_macros = { workspace = true }
 ruff_notebook = { workspace = true }
+ruff_options_metadata = { workspace = true }
 ruff_python_ast = { workspace = true }
 ruff_python_parser = { workspace = true }
+ruff_server = { workspace = true }
 ruff_source_file = { workspace = true }
 ruff_ranged_value = { workspace = true }
 ruff_text_size = { workspace = true }
+ruff_workspace = { workspace = true }
 ty_python_core = { workspace = true }
 
 ty_combine = { workspace = true }

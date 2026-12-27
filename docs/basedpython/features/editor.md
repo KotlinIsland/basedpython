@@ -1,8 +1,8 @@
 # editor support
 
 `by server` is a language server. it gives an editor completions, inlay hints, hover,
-navigation, refactorings, rename, quick fixes and diagnostics for `.by` files, and for python files
-too
+navigation, refactorings, rename, quick fixes, formatting and diagnostics for `.by` files, and for
+python files too
 
 typing `.print` after an expression offers a completion that rewrites it:
 
@@ -345,6 +345,28 @@ from .util import thing
 - **mark a return value** as safe to ignore, on an
     [`unused-return-value`](unused-return-value.md) warning
 
+## linting and formatting
+
+what [`by lint`](linter.md) finds is reported beside what `by check` finds, with a quick fix where the
+rule has one, and *Disable for this line*, which writes a `# noqa` comment. the editor's own commands
+format the file or the selection, as `by format` does
+
+the [configuration](../configuration.md#linting-and-formatting) of the project decides which rules are on
+and how code is formatted. to turn either off in the editor, set `ty.lint.enable` or `ty.format.enable`
+to `false`. the commands that sort imports and remove unused ones still work with one of them off
+
+an option in `ty.configuration` is used instead of the project's own, whether the project is configured
+for basedpython or for ruff. a rule in its `lint.extend-select` is on in the editor, and one in its
+`lint.ignore` is off. its `overrides` only apply to a project configured for basedpython
+
+these can run when a file is saved, in an editor that has such a setting:
+
+| code action                 | what it does                                     |
+| --------------------------- | ------------------------------------------------ |
+| `source.fixAll.by`          | makes the safe fixes of `by check` and `by lint` |
+| `source.organizeImports.by` | sorts the imports                                |
+| `source.optimizeImports.by` | removes unused imports and sorts the rest        |
+
 ## diagnostics
 
 `ty.diagnosticMode` chooses which files are checked:
@@ -508,7 +530,9 @@ who works on the project, set `environment.root` in the [configuration](../confi
 | `ty.sourceRoots`                             | none              | extra directories to [import from](#source-roots)                 |
 | `ty.configuration`                           | none              | project options that override the configuration file              |
 | `ty.configurationFile`                       | none              | the configuration file to use                                     |
-| `ty.disableLanguageServices`                 | `false`           | turn off everything but diagnostics                               |
+| `ty.lint.enable`                             | `true`            | report what [`by lint`](#linting-and-formatting) finds            |
+| `ty.format.enable`                           | `true`            | format as [`by format`](#linting-and-formatting) does             |
+| `ty.disableLanguageServices`                 | `false`           | turn off everything but diagnostics and formatting                |
 
 `logLevel`, `logFile` and `untrustedWorkspace` are read when the server starts, so an editor passes them
 as initialization options

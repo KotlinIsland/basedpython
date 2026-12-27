@@ -10,33 +10,56 @@ pub use server::{ConnectionInitializer, Server};
 use session::{ClientOptions, Session};
 
 pub use edit::{PositionEncoding, TextDocument};
+pub use open_document::{DocumentClient, DocumentText, FormatSettings, OpenDocument};
 
 mod edit;
 mod fix;
 mod format;
 mod lint;
 mod logging;
+mod open_document;
 mod resolve;
 mod server;
 mod session;
 mod workspace;
 
-const SERVER_NAME: &str = "buff";
-pub(crate) const DIAGNOSTIC_NAME: &str = "buff";
+const SERVER_NAME: &str = "ruff";
 
-const SOURCE_FIX_ALL_RUFF: CodeActionKind = CodeActionKind::new("source.fixAll.ruff");
-const SOURCE_ORGANIZE_IMPORTS_RUFF: CodeActionKind =
-    CodeActionKind::new("source.organizeImports.ruff");
-const SOURCE_OPTIMIZE_IMPORTS_RUFF: CodeActionKind =
-    CodeActionKind::new("source.optimizeImports.ruff");
-const SOURCE_FORMAT_AND_ORGANIZE_IMPORTS_RUFF: CodeActionKind =
-    CodeActionKind::new("source.formatAndOrganizeImports.ruff");
-const SOURCE_FORMAT_AND_OPTIMIZE_IMPORTS_RUFF: CodeActionKind =
-    CodeActionKind::new("source.formatAndOptimizeImports.ruff");
-const NOTEBOOK_SOURCE_FIX_ALL_RUFF: CodeActionKind =
-    CodeActionKind::new("notebook.source.fixAll.ruff");
-const NOTEBOOK_SOURCE_ORGANIZE_IMPORTS_RUFF: CodeActionKind =
-    CodeActionKind::new("notebook.source.organizeImports.ruff");
+/// What a server calls the linter in what it answers.
+#[derive(Debug)]
+pub(crate) struct ToolNames {
+    /// The `source` of its diagnostics, which its code actions are named after too.
+    diagnostic: &'static str,
+    fix_all: CodeActionKind,
+    organize_imports: CodeActionKind,
+    optimize_imports: CodeActionKind,
+    format_and_organize_imports: CodeActionKind,
+    format_and_optimize_imports: CodeActionKind,
+    notebook_fix_all: CodeActionKind,
+    notebook_organize_imports: CodeActionKind,
+}
+
+static RUFF: ToolNames = ToolNames {
+    diagnostic: "ruff",
+    fix_all: CodeActionKind::new("source.fixAll.ruff"),
+    organize_imports: CodeActionKind::new("source.organizeImports.ruff"),
+    optimize_imports: CodeActionKind::new("source.optimizeImports.ruff"),
+    format_and_organize_imports: CodeActionKind::new("source.formatAndOrganizeImports.ruff"),
+    format_and_optimize_imports: CodeActionKind::new("source.formatAndOptimizeImports.ruff"),
+    notebook_fix_all: CodeActionKind::new("notebook.source.fixAll.ruff"),
+    notebook_organize_imports: CodeActionKind::new("notebook.source.organizeImports.ruff"),
+};
+
+pub(crate) static BY: ToolNames = ToolNames {
+    diagnostic: "by lint",
+    fix_all: CodeActionKind::new("source.fixAll.by"),
+    organize_imports: CodeActionKind::new("source.organizeImports.by"),
+    optimize_imports: CodeActionKind::new("source.optimizeImports.by"),
+    format_and_organize_imports: CodeActionKind::new("source.formatAndOrganizeImports.by"),
+    format_and_optimize_imports: CodeActionKind::new("source.formatAndOptimizeImports.by"),
+    notebook_fix_all: CodeActionKind::new("notebook.source.fixAll.by"),
+    notebook_organize_imports: CodeActionKind::new("notebook.source.organizeImports.by"),
+};
 
 /// A common result type used in most cases where a
 /// result type is needed.

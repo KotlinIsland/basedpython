@@ -8,17 +8,21 @@ use ty_project::{ProjectDatabase, SemanticDb as _};
 use types::CodeActionKind;
 
 use crate::db::Db;
-use crate::document::{RangeExt, ToRangeExt};
+use crate::document::{LanguageId, RangeExt, ToRangeExt};
 use crate::server::Result;
 use crate::server::api::RequestHandler;
 use crate::server::api::diagnostics::DiagnosticData;
 use crate::server::api::requests::api_lock::{STALE_API_LOCK, is_api_lock, regenerate_api_lock};
 use crate::server::api::requests::execute_command::add_dependency_command;
 
+use crate::lint::{FIX_ALL, text_with_checker_fixes};
+use crate::server::api::LSPResult;
 use crate::server::api::traits::{BackgroundDocumentRequestHandler, RetriableRequestHandler};
 use crate::session::DocumentSnapshot;
 use crate::session::client::Client;
 use crate::{DIAGNOSTIC_NAME, PositionEncoding};
+use lsp_server::ErrorCode;
+use ruff_db::files::File;
 
 /// the kind of the action that sorts a basedpython file's imports and removes the ones nothing
 /// uses
@@ -42,8 +46,8 @@ impl BackgroundDocumentRequestHandler for CodeActionRequestHandler {
         _client: &Client,
         params: types::CodeActionParams,
     ) -> Result<Option<Vec<CodeActionResponse>>> {
-        let diagnostics = params.context.diagnostics;
-        let only = params.context.only;
+        let diagnostics = params.context.diagnostics.clone();
+        let only = params.context.only.clone();
         let invoked = params.context.trigger_kind == Some(types::CodeActionTriggerKind::Invoked);
 
         if let Some(path) = snapshot.document().notebook_or_file_path().as_system()
@@ -62,7 +66,7 @@ impl BackgroundDocumentRequestHandler for CodeActionRequestHandler {
             return Ok(None);
         };
         let program_file = db.program_file(file);
-        let mut actions = Vec::new();
+        let mut actions = lint_actions(db, snapshot, file, params.clone())?;
 
         // a client that narrowed the request to kinds a quick fix is not one of is asking for no
         // quick fixes, and the same holds of the refactorings below
@@ -285,6 +289,99 @@ impl BackgroundDocumentRequestHandler for CodeActionRequestHandler {
             Ok(Some(actions))
         }
     }
+}
+
+/// the linter's actions: its quick fixes, and those that sort imports, format and fix the whole
+/// document
+fn lint_actions(
+    db: &ProjectDatabase,
+    snapshot: &DocumentSnapshot,
+    file: File,
+    params: types::CodeActionParams,
+) -> Result<Vec<CodeActionResponse>> {
+    let only = params.context.only.clone();
+    let fix_all_wanted = is_requested(only.as_deref(), &FIX_ALL);
+    let lints = snapshot.linter().is_some();
+    let mut actions = snapshot
+        .document_for(snapshot.linter_or_formatter(), db)
+        .map(|document| document.code_actions(params))
+        .transpose()
+        .unwrap_or_else(|error| {
+            // the type checker's actions are still offered
+            tracing::warn!("Failed to collect the linter's actions: {error:#}");
+            None
+        })
+        .unwrap_or_default();
+
+    let is_basedpython = file.source_type(db).is_basedpython();
+    actions.retain(|action| {
+        let CodeActionResponse::CodeAction(action) = action else {
+            return true;
+        };
+        let Some(kind) = action.kind.as_ref().map(CodeActionKind::as_str) else {
+            return true;
+        };
+        // the type checker knows better which imports of a basedpython file are used
+        !(is_basedpython && kind == OPTIMIZE_IMPORTS.as_str())
+            && is_lint_action_enabled(snapshot, kind)
+            // it is offered below, with the type checker's fixes
+            && kind != FIX_ALL.as_str()
+    });
+
+    if fix_all_wanted && !snapshot.document().is_cell() && !snapshot.is_django_template() && lints {
+        let deferred = snapshot
+            .resolved_client_capabilities()
+            .supports_code_action_edit_resolve();
+        // a file left out of the project, or one that isn't python, has no fix to offer
+        let is_offered = db
+            .document(file)
+            .and_then(|document| document.as_text())
+            .is_none_or(|text| text.language_id() != LanguageId::Other)
+            && snapshot.document_for(snapshot.linter(), db).is_some();
+        let edit = if deferred || !is_offered {
+            None
+        } else {
+            fix_all_edit(db, snapshot, file)?
+        };
+        if is_offered {
+            actions.push(CodeActionResponse::CodeAction(types::CodeAction {
+                title: "Fix all auto-fixable problems".to_string(),
+                kind: Some(FIX_ALL),
+                edit,
+                data: deferred
+                    .then(|| serde_json::to_value(snapshot.document().uri()).ok())
+                    .flatten(),
+                ..types::CodeAction::default()
+            }));
+        }
+    }
+    Ok(actions)
+}
+
+/// whether the client left on what an action of the linter's of `kind` does. sorting imports and
+/// removing unused ones is a command of its own, there while either linting or formatting is on
+pub(super) fn is_lint_action_enabled(snapshot: &DocumentSnapshot, kind: &str) -> bool {
+    let source_action = kind
+        .strip_prefix("notebook.")
+        .unwrap_or(kind)
+        .strip_prefix("source.");
+    let formats = source_action.is_some_and(|action| action.starts_with("formatAnd"));
+    let fixes = source_action.is_none_or(|action| action.starts_with("fixAll"));
+    (!formats || snapshot.formatter().is_some()) && (!fixes || snapshot.linter().is_some())
+}
+
+/// the edit that makes every safe fix of the document, the type checker's and then the linter's,
+/// or `None` for a document the linter leaves alone
+pub(super) fn fix_all_edit(
+    db: &ProjectDatabase,
+    snapshot: &DocumentSnapshot,
+    file: File,
+) -> Result<Option<types::WorkspaceEdit>> {
+    snapshot
+        .document_for(snapshot.linter(), db)
+        .map(|document| document.fix_all_from(text_with_checker_fixes(db, file)))
+        .transpose()
+        .with_failure_code(ErrorCode::InternalError)
 }
 
 /// The edits of an action, in the files they belong to, or `None` if it has none.

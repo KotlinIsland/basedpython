@@ -160,6 +160,27 @@ pub(super) fn request(req: server::Request) -> Task {
         requests::RulesHandler::METHOD => {
             background_request_task::<requests::RulesHandler>(req, BackgroundSchedule::Worker)
         }
+        requests::LintRulesHandler::METHOD => {
+            background_request_task::<requests::LintRulesHandler>(req, BackgroundSchedule::Worker)
+        }
+        requests::LintersHandler::METHOD => {
+            background_request_task::<requests::LintersHandler>(req, BackgroundSchedule::Worker)
+        }
+        requests::RuffOptionsHandler::METHOD => {
+            background_request_task::<requests::RuffOptionsHandler>(req, BackgroundSchedule::Worker)
+        }
+        requests::FormatHandler::METHOD => background_document_request_task::<
+            requests::FormatHandler,
+        >(req, BackgroundSchedule::Fmt),
+        requests::FormatRangeHandler::METHOD => background_document_request_task::<
+            requests::FormatRangeHandler,
+        >(req, BackgroundSchedule::Fmt),
+        requests::FormatSettingsHandler::METHOD => background_document_request_task::<
+            requests::FormatSettingsHandler,
+        >(req, BackgroundSchedule::Worker),
+        requests::FormatSampleHandler::METHOD => background_document_request_task::<
+            requests::FormatSampleHandler,
+        >(req, BackgroundSchedule::Worker),
         // what the options may hold, which no project changes
         requests::OptionsSchemaHandler::METHOD => background_request_task::<
             requests::OptionsSchemaHandler,

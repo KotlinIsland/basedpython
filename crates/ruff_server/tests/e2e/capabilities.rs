@@ -7,9 +7,9 @@ use lsp_types::{
 
 use crate::TestServerBuilder;
 
-/// the server names itself as buff, the name it shows in everything else
+/// the server names itself as ruff, the name it shows in everything else
 #[test]
-fn server_is_named_buff() -> Result<()> {
+fn server_is_named_ruff() -> Result<()> {
     let server = TestServerBuilder::new()?.build();
     let server_info = server
         .initialization_result()
@@ -18,7 +18,7 @@ fn server_is_named_buff() -> Result<()> {
         .as_ref()
         .expect("the server names itself");
 
-    assert_eq!(server_info.name, "buff");
+    assert_eq!(server_info.name, "ruff");
 
     Ok(())
 }

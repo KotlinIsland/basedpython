@@ -47,6 +47,7 @@ use crate::capabilities::{ResolvedClientCapabilities, server_diagnostic_options}
 use crate::command_line::{ByProgram, CommandLine};
 use crate::db::Db as _;
 use crate::document::{DocumentKey, DocumentVersion, LanguageId, NotebookDocument};
+use crate::lint::Linter;
 use crate::server::{
     Action, LazyWorkDoneProgress, ScriptProgress, SuspendedWorkspaceRequestKind, TranspileVerdicts,
     publish_all_document_diagnostics, publish_diagnostics_if_needed, publish_settings_diagnostics,
@@ -114,6 +115,9 @@ pub(crate) struct Session {
 
     /// Tracks what LSP features the client supports and doesn't support.
     resolved_client_capabilities: ResolvedClientCapabilities,
+
+    /// what lints and formats, `None` for a server that only checks types
+    linter: Option<Linter>,
 
     /// Tracks the pending requests between client and server.
     request_queue: RequestQueue,
@@ -320,6 +324,7 @@ impl Session {
     )]
     pub(crate) fn new(
         resolved_client_capabilities: ResolvedClientCapabilities,
+        linter: Option<Linter>,
         position_encoding: PositionEncoding,
         workspace_uris: Vec<Uri>,
         initialization_options: InitializationOptions,
@@ -359,6 +364,7 @@ impl Session {
             global_settings: Arc::new(GlobalSettings::default()),
             projects: BTreeMap::new(),
             resolved_client_capabilities,
+            linter,
             request_queue: RequestQueue::new(),
             shutdown_requested: false,
             in_test,
@@ -381,6 +387,11 @@ impl Session {
 
     pub(crate) fn system(&self) -> &dyn System {
         &*self.native_system
+    }
+
+    /// what lints and formats, `None` for a server that only checks types
+    pub(crate) fn linter(&self) -> Option<&Linter> {
+        self.linter.as_ref()
     }
 
     /// `by`'s command line, as the `by` that started this server describes it
@@ -1913,6 +1924,7 @@ impl Session {
             position_encoding: self.position_encoding,
             document,
             client_name: self.client_name,
+            linter: self.linter.clone(),
             transpile_verdicts: project
                 .map(|(_, project)| project.transpile_verdicts.clone())
                 .unwrap_or_default(),
@@ -1965,6 +1977,16 @@ impl Session {
     pub(crate) fn snapshot_session(&self) -> SessionSnapshot {
         SessionSnapshot {
             workspace_roots: self.projects.keys().cloned().collect(),
+            linters: self
+                .projects
+                .keys()
+                .map(|root| {
+                    let settings = self.workspaces.settings_for_path(root);
+                    self.linter
+                        .clone()
+                        .filter(|_| settings.is_some_and(|settings| settings.lints()))
+                })
+                .collect(),
             django_structure: self
                 .projects
                 .values()
@@ -2280,6 +2302,7 @@ pub(crate) struct DocumentSnapshot {
     position_encoding: PositionEncoding,
     document: DocumentRequestTarget,
     client_name: ClientName,
+    linter: Option<Linter>,
     transpile_verdicts: Arc<TranspileVerdicts>,
 }
 
@@ -2316,6 +2339,37 @@ impl DocumentSnapshot {
     /// Whether this document is a django template rather than python.
     pub(crate) fn is_django_template(&self) -> bool {
         self.document.is_django_template()
+    }
+
+    /// what lints the document, `None` where the client turned linting off
+    pub(crate) fn linter(&self) -> Option<&Linter> {
+        self.linter
+            .as_ref()
+            .filter(|_| self.workspace_settings.lints())
+    }
+
+    /// what formats the document, `None` where the client turned formatting off
+    pub(crate) fn formatter(&self) -> Option<&Linter> {
+        self.linter
+            .as_ref()
+            .filter(|_| self.workspace_settings.formats())
+    }
+
+    /// what makes the changes to the document that linting and formatting share, such as sorting its
+    /// imports. `None` where the client turned both off
+    pub(crate) fn linter_or_formatter(&self) -> Option<&Linter> {
+        self.linter().or_else(|| self.formatter())
+    }
+
+    /// the document for the linter or the formatter `tool`, or `None` for one it leaves alone
+    pub(crate) fn document_for(
+        &self,
+        tool: Option<&Linter>,
+        db: &ProjectDatabase,
+    ) -> Option<ruff_server::OpenDocument> {
+        let file = self.document.to_notebook_or_file(db)?;
+        let cell = self.document.is_cell().then(|| self.document.uri());
+        tool?.document(db, file, cell)
     }
 
     /// basedpython: what is known of whether the files of the document's project transpile
@@ -2486,6 +2540,9 @@ pub(crate) struct SessionSnapshot {
     /// The workspace root each of [`Self::projects`] is registered under, in the same order.
     workspace_roots: Vec<SystemPathBuf>,
 
+    /// what lints each of [`Self::projects`], in the same order, `None` for one that isn't linted
+    linters: Vec<Option<Linter>>,
+
     /// whether each of [`Self::projects`] has worked out its django structure, in the same order
     django_structure: Vec<Arc<DjangoStructureWarmth>>,
 
@@ -2507,6 +2564,15 @@ pub(crate) struct SessionSnapshot {
 impl SessionSnapshot {
     pub(crate) fn projects(&self) -> &[ProjectDatabase] {
         &self.projects
+    }
+
+    /// each project, with what lints it
+    pub(crate) fn projects_with_linters(
+        &self,
+    ) -> impl Iterator<Item = (&ProjectDatabase, Option<&Linter>)> {
+        self.projects
+            .iter()
+            .zip(self.linters.iter().map(Option::as_ref))
     }
 
     /// each project, with whether it has worked out its django structure

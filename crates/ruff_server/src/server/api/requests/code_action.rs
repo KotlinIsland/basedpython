@@ -4,7 +4,7 @@ use ruff_python_ast::{SourceType, TomlSourceType};
 use rustc_hash::FxHashSet;
 use types::CodeActionKind;
 
-use crate::DIAGNOSTIC_NAME;
+use crate::ToolNames;
 use crate::edit::WorkspaceEditTracker;
 use crate::lint::{DiagnosticFix, fixes_for_diagnostics};
 use crate::resolve::is_document_excluded_for_linting;
@@ -41,115 +41,118 @@ impl super::BackgroundDocumentRequestHandler for CodeActions {
             }
         };
 
-        let mut response = Vec::new();
-
-        let query = snapshot.query();
-
-        let is_python = match query.source_type_for_lint() {
-            SourceType::Python(_) => true,
-            SourceType::Toml(TomlSourceType::Pyproject | TomlSourceType::Ruff) => false,
-            SourceType::Toml(_) | SourceType::Markdown => return Ok(Some(response)),
-        };
-
-        let document_path = query.virtual_file_path();
-        let settings = query.project_settings();
-
-        if is_document_excluded_for_linting(
-            &document_path,
-            &settings.file_resolver,
-            &settings.linter,
-            query.text_document_language_id(),
-        ) {
-            return Ok(Some(response));
-        }
-
-        if query.settings().is_err() {
-            return Ok(Some(response));
-        }
-
-        let supported_code_actions = supported_code_actions(params.context.only.clone());
-        let asked_for = params.context.only.as_deref();
-
-        let fixes = fixes_for_diagnostics(params.context.diagnostics)
-            .with_failure_code(ErrorCode::InternalError)?;
-
-        if snapshot.client_settings().fix_violation()
-            && supported_code_actions.contains(&SupportedCodeAction::QuickFix)
-        {
-            response
-                .extend(quick_fix(&snapshot, &fixes).with_failure_code(ErrorCode::InternalError)?);
-        }
-
-        if is_python
-            && snapshot.client_settings().noqa_comments()
-            && supported_code_actions.contains(&SupportedCodeAction::QuickFix)
-        {
-            response.extend(noqa_comments(&snapshot, &fixes));
-        }
-
-        if snapshot.client_settings().fix_all() {
-            if supported_code_actions.contains(&SupportedCodeAction::SourceFixAll) {
-                if snapshot.is_notebook_cell() {
-                    // This is ignore here because the client requests this code action for each
-                    // cell in parallel and the server would send a workspace edit with the same
-                    // content which would result in applying the same edit multiple times
-                    // resulting in (possibly) duplicate code.
-                    tracing::debug!("Ignoring `source.fixAll` code action for a notebook cell");
-                } else {
-                    response.push(fix_all(&snapshot).with_failure_code(ErrorCode::InternalError)?);
-                }
-            } else if supported_code_actions.contains(&SupportedCodeAction::NotebookSourceFixAll) {
-                response
-                    .push(notebook_fix_all(&snapshot).with_failure_code(ErrorCode::InternalError)?);
-            }
-        }
-
-        if is_python && snapshot.client_settings().organize_imports() {
-            if supported_code_actions.contains(&SupportedCodeAction::SourceOrganizeImports) {
-                if snapshot.is_notebook_cell() {
-                    // This is ignore here because the client requests this code action for each
-                    // cell in parallel and the server would send a workspace edit with the same
-                    // content which would result in applying the same edit multiple times
-                    // resulting in (possibly) duplicate code.
-                    tracing::debug!(
-                        "Ignoring `source.organizeImports` code action for a notebook cell"
-                    );
-                } else {
-                    response.push(
-                        organize_imports(&snapshot).with_failure_code(ErrorCode::InternalError)?,
-                    );
-                }
-            } else if supported_code_actions
-                .contains(&SupportedCodeAction::NotebookSourceOrganizeImports)
-            {
-                response.push(
-                    notebook_organize_imports(&snapshot)
-                        .with_failure_code(ErrorCode::InternalError)?,
-                );
-            }
-        }
-
-        if is_python && !snapshot.is_notebook_cell() {
-            if named_in(asked_for, &crate::SOURCE_OPTIMIZE_IMPORTS_RUFF) {
-                response
-                    .push(optimize_imports(&snapshot).with_failure_code(ErrorCode::InternalError)?);
-            }
-            if named_in(asked_for, &crate::SOURCE_FORMAT_AND_ORGANIZE_IMPORTS_RUFF) {
-                response.push(
-                    format_and_organize_imports(&snapshot)
-                        .with_failure_code(ErrorCode::InternalError)?,
-                );
-            }
-            if named_in(asked_for, &crate::SOURCE_FORMAT_AND_OPTIMIZE_IMPORTS_RUFF) {
-                response.push(
-                    format_and_optimize_imports(&snapshot)
-                        .with_failure_code(ErrorCode::InternalError)?,
-                );
-            }
-        }
-
-        Ok(Some(response))
+        code_actions(&snapshot, params)
     }
+}
+
+pub(crate) fn code_actions(
+    snapshot: &DocumentSnapshot,
+    params: types::CodeActionParams,
+) -> Result<Option<Vec<types::CodeActionResponse>>> {
+    let mut response = Vec::new();
+
+    let query = snapshot.query();
+
+    let is_python = match query.source_type_for_lint() {
+        SourceType::Python(_) => true,
+        SourceType::Toml(TomlSourceType::Pyproject | TomlSourceType::Ruff) => false,
+        SourceType::Toml(_) | SourceType::Markdown => return Ok(Some(response)),
+    };
+
+    let document_path = query.virtual_file_path();
+    let settings = query.project_settings();
+
+    if is_document_excluded_for_linting(
+        &document_path,
+        &settings.file_resolver,
+        &settings.linter,
+        query.text_document_language_id(),
+    ) {
+        return Ok(Some(response));
+    }
+
+    if query.settings().is_err() {
+        return Ok(Some(response));
+    }
+
+    let supported_code_actions =
+        supported_code_actions(params.context.only.clone(), snapshot.names());
+    let asked_for = params.context.only.as_deref();
+
+    let fixes = fixes_for_diagnostics(params.context.diagnostics, snapshot.names().diagnostic)
+        .with_failure_code(ErrorCode::InternalError)?;
+
+    if snapshot.client_settings().fix_violation()
+        && supported_code_actions.contains(&SupportedCodeAction::QuickFix)
+    {
+        response.extend(quick_fix(snapshot, &fixes).with_failure_code(ErrorCode::InternalError)?);
+    }
+
+    if is_python
+        && snapshot.client_settings().noqa_comments()
+        && supported_code_actions.contains(&SupportedCodeAction::QuickFix)
+    {
+        response.extend(noqa_comments(snapshot, &fixes));
+    }
+
+    if snapshot.client_settings().fix_all() {
+        if supported_code_actions.contains(&SupportedCodeAction::SourceFixAll) {
+            if snapshot.is_notebook_cell() {
+                // This is ignore here because the client requests this code action for each
+                // cell in parallel and the server would send a workspace edit with the same
+                // content which would result in applying the same edit multiple times
+                // resulting in (possibly) duplicate code.
+                tracing::debug!("Ignoring `source.fixAll` code action for a notebook cell");
+            } else {
+                response.push(fix_all(snapshot).with_failure_code(ErrorCode::InternalError)?);
+            }
+        } else if supported_code_actions.contains(&SupportedCodeAction::NotebookSourceFixAll) {
+            response.push(notebook_fix_all(snapshot).with_failure_code(ErrorCode::InternalError)?);
+        }
+    }
+
+    if is_python && snapshot.client_settings().organize_imports() {
+        if supported_code_actions.contains(&SupportedCodeAction::SourceOrganizeImports) {
+            if snapshot.is_notebook_cell() {
+                // This is ignore here because the client requests this code action for each
+                // cell in parallel and the server would send a workspace edit with the same
+                // content which would result in applying the same edit multiple times
+                // resulting in (possibly) duplicate code.
+                tracing::debug!(
+                    "Ignoring `source.organizeImports` code action for a notebook cell"
+                );
+            } else {
+                response
+                    .push(organize_imports(snapshot).with_failure_code(ErrorCode::InternalError)?);
+            }
+        } else if supported_code_actions
+            .contains(&SupportedCodeAction::NotebookSourceOrganizeImports)
+        {
+            response.push(
+                notebook_organize_imports(snapshot).with_failure_code(ErrorCode::InternalError)?,
+            );
+        }
+    }
+
+    if is_python && !snapshot.is_notebook_cell() {
+        if named_in(asked_for, &snapshot.names().optimize_imports) {
+            response.push(optimize_imports(snapshot).with_failure_code(ErrorCode::InternalError)?);
+        }
+        if named_in(asked_for, &snapshot.names().format_and_organize_imports) {
+            response.push(
+                format_and_organize_imports(snapshot)
+                    .with_failure_code(ErrorCode::InternalError)?,
+            );
+        }
+        if named_in(asked_for, &snapshot.names().format_and_optimize_imports) {
+            response.push(
+                format_and_optimize_imports(snapshot)
+                    .with_failure_code(ErrorCode::InternalError)?,
+            );
+        }
+    }
+
+    Ok(Some(response))
 }
 
 /// Whether a request asked for `kind` by name.
@@ -188,7 +191,12 @@ fn quick_fix(
             )?;
 
             Ok(CodeActionResponse::CodeAction(types::CodeAction {
-                title: format!("{DIAGNOSTIC_NAME} ({}): {}", fix.code, fix.title),
+                title: format!(
+                    "{} ({}): {}",
+                    snapshot.names().diagnostic,
+                    fix.code,
+                    fix.title
+                ),
                 kind: Some(types::CodeActionKind::QuickFix),
                 edit: Some(tracker.into_workspace_edit()),
                 diagnostics: Some(vec![fix.fixed_diagnostic.clone()]),
@@ -219,7 +227,11 @@ fn noqa_comments(snapshot: &DocumentSnapshot, fixes: &[DiagnosticFix]) -> Vec<Co
                 .ok()?;
 
             Some(CodeActionResponse::CodeAction(types::CodeAction {
-                title: format!("{DIAGNOSTIC_NAME} ({}): Disable for this line", fix.code),
+                title: format!(
+                    "{} ({}): Disable for this line",
+                    snapshot.names().diagnostic,
+                    fix.code
+                ),
                 kind: Some(types::CodeActionKind::QuickFix),
                 edit: Some(tracker.into_workspace_edit()),
                 diagnostics: Some(vec![fix.fixed_diagnostic.clone()]),
@@ -260,8 +272,11 @@ fn fix_all(snapshot: &DocumentSnapshot) -> crate::Result<CodeActionResponse> {
     };
 
     Ok(CodeActionResponse::CodeAction(types::CodeAction {
-        title: format!("{DIAGNOSTIC_NAME}: Fix all auto-fixable problems"),
-        kind: Some(crate::SOURCE_FIX_ALL_RUFF),
+        title: format!(
+            "{}: Fix all auto-fixable problems",
+            snapshot.names().diagnostic
+        ),
+        kind: Some(snapshot.names().fix_all.clone()),
         edit,
         data,
         ..Default::default()
@@ -295,8 +310,11 @@ fn notebook_fix_all(snapshot: &DocumentSnapshot) -> crate::Result<CodeActionResp
     };
 
     Ok(CodeActionResponse::CodeAction(types::CodeAction {
-        title: format!("{DIAGNOSTIC_NAME}: Fix all auto-fixable problems"),
-        kind: Some(crate::NOTEBOOK_SOURCE_FIX_ALL_RUFF),
+        title: format!(
+            "{}: Fix all auto-fixable problems",
+            snapshot.names().diagnostic
+        ),
+        kind: Some(snapshot.names().notebook_fix_all.clone()),
         edit,
         data,
         ..Default::default()
@@ -330,8 +348,8 @@ fn organize_imports(snapshot: &DocumentSnapshot) -> crate::Result<CodeActionResp
     };
 
     Ok(CodeActionResponse::CodeAction(types::CodeAction {
-        title: format!("{DIAGNOSTIC_NAME}: Organize imports"),
-        kind: Some(crate::SOURCE_ORGANIZE_IMPORTS_RUFF),
+        title: format!("{}: Organize imports", snapshot.names().diagnostic),
+        kind: Some(snapshot.names().organize_imports.clone()),
         edit,
         data,
         ..Default::default()
@@ -365,8 +383,8 @@ fn notebook_organize_imports(snapshot: &DocumentSnapshot) -> crate::Result<CodeA
     };
 
     Ok(CodeActionResponse::CodeAction(types::CodeAction {
-        title: format!("{DIAGNOSTIC_NAME}: Organize imports"),
-        kind: Some(crate::NOTEBOOK_SOURCE_ORGANIZE_IMPORTS_RUFF),
+        title: format!("{}: Organize imports", snapshot.names().diagnostic),
+        kind: Some(snapshot.names().notebook_organize_imports.clone()),
         edit,
         data,
         ..Default::default()
@@ -383,8 +401,8 @@ fn optimize_imports(snapshot: &DocumentSnapshot) -> crate::Result<CodeActionResp
     })?;
 
     Ok(CodeActionResponse::CodeAction(types::CodeAction {
-        title: format!("{DIAGNOSTIC_NAME}: Optimize imports"),
-        kind: Some(crate::SOURCE_OPTIMIZE_IMPORTS_RUFF),
+        title: format!("{}: Optimize imports", snapshot.names().diagnostic),
+        kind: Some(snapshot.names().optimize_imports.clone()),
         edit,
         data,
         ..Default::default()
@@ -397,8 +415,11 @@ fn format_and_organize_imports(snapshot: &DocumentSnapshot) -> crate::Result<Cod
     })?;
 
     Ok(CodeActionResponse::CodeAction(types::CodeAction {
-        title: format!("{DIAGNOSTIC_NAME}: Format document and organize imports"),
-        kind: Some(crate::SOURCE_FORMAT_AND_ORGANIZE_IMPORTS_RUFF),
+        title: format!(
+            "{}: Format document and organize imports",
+            snapshot.names().diagnostic
+        ),
+        kind: Some(snapshot.names().format_and_organize_imports.clone()),
         edit,
         data,
         ..Default::default()
@@ -411,8 +432,11 @@ fn format_and_optimize_imports(snapshot: &DocumentSnapshot) -> crate::Result<Cod
     })?;
 
     Ok(CodeActionResponse::CodeAction(types::CodeAction {
-        title: format!("{DIAGNOSTIC_NAME}: Format document and optimize imports"),
-        kind: Some(crate::SOURCE_FORMAT_AND_OPTIMIZE_IMPORTS_RUFF),
+        title: format!(
+            "{}: Format document and optimize imports",
+            snapshot.names().diagnostic
+        ),
+        kind: Some(snapshot.names().format_and_optimize_imports.clone()),
         edit,
         data,
         ..Default::default()
@@ -445,6 +469,7 @@ fn deferred_or_resolved(
 /// the list is filtered.
 fn supported_code_actions(
     action_filter: Option<Vec<CodeActionKind>>,
+    names: &ToolNames,
 ) -> FxHashSet<SupportedCodeAction> {
     let Some(action_filter) = action_filter else {
         return SupportedCodeAction::all().collect();
@@ -452,6 +477,6 @@ fn supported_code_actions(
 
     action_filter
         .into_iter()
-        .flat_map(SupportedCodeAction::from_kind)
+        .flat_map(|kind| SupportedCodeAction::from_kind(kind, names))
         .collect()
 }

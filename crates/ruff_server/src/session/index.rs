@@ -23,6 +23,8 @@ use crate::{
     PositionEncoding, TextDocument,
     edit::{DocumentKey, DocumentVersion, NotebookDocument},
 };
+use ruff_linter::settings::types::ExtensionMapping;
+use ruff_python_ast::{PySourceType, SourceType};
 
 use super::settings::ClientSettings;
 
@@ -59,6 +61,8 @@ enum DocumentController {
 /// It also includes document settings.
 pub(crate) enum DocumentQuery {
     Text {
+        /// The version edits are for, `None` where no client has the document open.
+        edit_version: Option<DocumentVersion>,
         file_uri: Uri,
         document: Arc<TextDocument>,
         settings: Arc<RuffSettings>,
@@ -427,7 +431,7 @@ impl WorkspaceSettingsIndex {
         if workspace_uri.scheme() != "file" {
             tracing::info!("Ignoring non-file workspace URI: {workspace_uri}");
             client.show_warning_message(format_args!(
-                "buff does not support non-file workspaces; Ignoring {workspace_uri}"
+                "ruff does not support non-file workspaces; Ignoring {workspace_uri}"
             ));
             return Ok(());
         }
@@ -511,6 +515,7 @@ impl DocumentController {
             Self::Text(document) => DocumentQuery::Text {
                 script: OnceLock::new(),
                 file_uri,
+                edit_version: Some(document.version()),
                 document: document.clone(),
                 settings,
             },
@@ -547,6 +552,23 @@ impl DocumentController {
 }
 
 impl DocumentQuery {
+    /// A text document at `file_uri`, edits to which are for `edit_version` of it: `None` where no
+    /// client has it open.
+    pub(crate) fn text(
+        file_uri: Uri,
+        document: TextDocument,
+        edit_version: Option<DocumentVersion>,
+        settings: Arc<RuffSettings>,
+    ) -> Self {
+        Self::Text {
+            file_uri,
+            edit_version,
+            document: Arc::new(document),
+            settings,
+            script: OnceLock::new(),
+        }
+    }
+
     /// Retrieve the original key that describes this document query.
     pub(crate) fn make_key(&self) -> DocumentKey {
         match self {
@@ -602,7 +624,7 @@ impl DocumentQuery {
     /// Generate a Python source kind used by the linter.
     pub(crate) fn make_python_source_kind(
         &self,
-        source_type: ruff_python_ast::PySourceType,
+        source_type: PySourceType,
     ) -> ruff_linter::source_kind::SourceKind {
         match self {
             Self::Text { document, .. } => ruff_linter::source_kind::SourceKind::Python {
@@ -625,28 +647,30 @@ impl DocumentQuery {
     }
 
     /// Get the source type for linter-oriented operations.
-    pub(crate) fn source_type_for_lint(&self) -> ruff_python_ast::SourceType {
+    pub(crate) fn source_type_for_lint(&self) -> SourceType {
         match self {
-            Self::Text { settings, .. } => settings
-                .linter
-                .extension
-                .get_source_type(&self.virtual_file_path()),
-            Self::Notebook { .. } => {
-                ruff_python_ast::SourceType::Python(ruff_python_ast::PySourceType::Ipynb)
-            }
+            Self::Text { settings, .. } => self.source_type_of_text(&settings.linter.extension),
+            Self::Notebook { .. } => SourceType::Python(PySourceType::Ipynb),
         }
     }
 
+    /// The source type of a text document. The language of a document without an extension, as one
+    /// that was never saved has none, is the one the client says it is in.
+    fn source_type_of_text(&self, extension: &ExtensionMapping) -> SourceType {
+        let path = self.virtual_file_path();
+        if path.extension().is_none()
+            && self.text_document_language_id() == Some(LanguageId::BasedPython)
+        {
+            return SourceType::Python(PySourceType::BasedPython);
+        }
+        extension.get_source_type(&path)
+    }
+
     /// Get the source type for formatter-oriented operations.
-    pub(crate) fn source_type_for_format(&self) -> ruff_python_ast::SourceType {
+    pub(crate) fn source_type_for_format(&self) -> SourceType {
         match self {
-            Self::Text { settings, .. } => settings
-                .formatter
-                .extension
-                .get_source_type(&self.virtual_file_path()),
-            Self::Notebook { .. } => {
-                ruff_python_ast::SourceType::Python(ruff_python_ast::PySourceType::Ipynb)
-            }
+            Self::Text { settings, .. } => self.source_type_of_text(&settings.formatter.extension),
+            Self::Notebook { .. } => SourceType::Python(PySourceType::Ipynb),
         }
     }
 
@@ -665,7 +689,7 @@ impl DocumentQuery {
     /// cell has no version of its own to compare against — the notebook's version is not it.
     pub(crate) fn edit_version(&self) -> Option<DocumentVersion> {
         match self {
-            Self::Text { document, .. } => Some(document.version()),
+            Self::Text { edit_version, .. } => *edit_version,
             Self::Notebook { .. } => None,
         }
     }

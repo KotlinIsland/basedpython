@@ -11,10 +11,10 @@ use crate::format::FormatBackend;
 use crate::session::request_queue::RequestQueue;
 use crate::session::settings::GlobalClientSettings;
 use crate::workspace::Workspaces;
-use crate::{PositionEncoding, TextDocument, WorkspaceTrust};
+use crate::{PositionEncoding, TextDocument, ToolNames, WorkspaceTrust};
 
 pub(crate) use self::capabilities::ResolvedClientCapabilities;
-pub(crate) use self::index::DocumentQuery;
+pub(crate) use self::index::{DocumentQuery, RuffSettings};
 pub(crate) use self::options::ClientOptions;
 pub(crate) use self::options::{AllOptions, WorkspaceOptionsMap};
 pub(crate) use client::Client;
@@ -56,6 +56,7 @@ pub(crate) struct DocumentSnapshot {
     document_ref: index::DocumentQuery,
     position_encoding: PositionEncoding,
     workspace_trust: WorkspaceTrust,
+    names: &'static ToolNames,
 }
 
 impl Session {
@@ -112,6 +113,7 @@ impl Session {
             document_ref: self.index.make_document_ref(key, &self.global_settings)?,
             position_encoding: self.position_encoding,
             workspace_trust: self.workspace_trust,
+            names: &crate::RUFF,
         })
     }
 
@@ -223,6 +225,29 @@ impl Session {
 }
 
 impl DocumentSnapshot {
+    /// The snapshot of a document of a server other than this crate's.
+    pub(crate) fn new(
+        document_ref: DocumentQuery,
+        resolved_client_capabilities: Arc<ResolvedClientCapabilities>,
+        position_encoding: PositionEncoding,
+        names: &'static ToolNames,
+    ) -> Self {
+        Self {
+            resolved_client_capabilities,
+            client_settings: Arc::new(ClientSettings::without_syntax_errors()),
+            document_ref,
+            position_encoding,
+            // The internal formatter is the only one such a server uses, so nothing is run.
+            workspace_trust: WorkspaceTrust::Untrusted,
+            names,
+        }
+    }
+
+    /// What the server calls the linter.
+    pub(crate) fn names(&self) -> &'static ToolNames {
+        self.names
+    }
+
     pub(crate) fn format_backend(&self) -> FormatBackend {
         let backend = self.client_settings.editor_settings().format_backend();
         match self.workspace_trust {

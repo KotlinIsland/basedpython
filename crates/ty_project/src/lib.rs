@@ -1218,7 +1218,7 @@ pub(crate) fn is_project_file(db: &dyn Db, file: File) -> bool {
 /// we already collected them while resolving an import.
 ///
 /// Call this outside Salsa queries because uv initialization progress is untracked.
-fn should_report_diagnostics(db: &dyn Db, file: File) -> bool {
+pub fn should_report_diagnostics(db: &dyn Db, file: File) -> bool {
     let project = db.project();
     if project.effective_check_mode(db) == CheckMode::OpenFiles
         && !project.open_files(db).contains(&file)

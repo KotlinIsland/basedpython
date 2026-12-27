@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lsp_server::RequestId;
@@ -23,6 +23,7 @@ use ty_project::{Db as _, ProgressReporter, ProjectDatabase};
 use crate::PositionEncoding;
 use crate::capabilities::ResolvedClientCapabilities;
 use crate::document::DocumentKey;
+use crate::lint::{LintDiagnostics, Linter};
 use crate::server::api::diagnostics::{
     Diagnostics, to_lsp_diagnostic, unnecessary_hints_to_lsp_diagnostics,
 };
@@ -259,7 +260,8 @@ fn run_workspace_check(
     );
     let mut reporter = WorkspaceDiagnosticsProgressReporter::new(work_done_progress, writer);
 
-    for db in snapshot.projects() {
+    for (db, linter) in snapshot.projects_with_linters() {
+        reporter.linter = linter.cloned();
         db.check_with_reporter(&mut reporter);
     }
 
@@ -284,6 +286,8 @@ impl RetriableRequestHandler for WorkspaceDiagnosticRequestHandler {
 /// Diagnostics are only streamed if the client sends a partial result token.
 struct WorkspaceDiagnosticsProgressReporter<'a> {
     work_done: LazyWorkDoneProgress,
+    /// what lints the project being checked
+    linter: Option<Linter>,
     state: Mutex<ProgressReporterState<'a>>,
 }
 
@@ -297,7 +301,15 @@ impl<'a> WorkspaceDiagnosticsProgressReporter<'a> {
                 response,
             }),
             work_done,
+            linter: None,
         }
+    }
+
+    fn lint(&self, db: &ProjectDatabase, file: File) -> Arc<LintDiagnostics> {
+        self.linter
+            .as_ref()
+            .map(|linter| linter.diagnostics(db, file))
+            .unwrap_or_default()
     }
 
     fn into_final_report(self) -> WorkspaceDiagnosticReportResult {
@@ -315,6 +327,7 @@ impl ProgressReporter for WorkspaceDiagnosticsProgressReporter<'_> {
 
     fn report_checked_file(&self, db: &ProjectDatabase, file: File, diagnostics: &[Diagnostic]) {
         let unnecessary_hints = hints(db, file);
+        let lint = self.lint(db, file);
 
         // Another thread might have panicked at this point because of a salsa cancellation which
         // poisoned the result. If the response is poisoned, just don't report and wait for our thread
@@ -335,10 +348,14 @@ impl ProgressReporter for WorkspaceDiagnosticsProgressReporter<'_> {
 
         // `into_final_report` clears any previous diagnostics for files with empty results
         // and for files that are no longer part of the project.
-        if !diagnostics.is_empty() || !unnecessary_hints.is_empty() {
-            state
-                .response
-                .write_diagnostics_for_file(db, file, diagnostics, &unnecessary_hints);
+        if !diagnostics.is_empty() || !unnecessary_hints.is_empty() || !lint.is_empty() {
+            state.response.write_diagnostics_for_file(
+                db,
+                file,
+                diagnostics,
+                &unnecessary_hints,
+                &lint,
+            );
         }
 
         state.response.maybe_flush();
@@ -362,7 +379,13 @@ impl ProgressReporter for WorkspaceDiagnosticsProgressReporter<'_> {
 
         for (file, diagnostics) in by_file {
             let unnecessary_hints = hints(db, file);
-            response.write_diagnostics_for_file(db, file, &diagnostics, &unnecessary_hints);
+            response.write_diagnostics_for_file(
+                db,
+                file,
+                &diagnostics,
+                &unnecessary_hints,
+                &LintDiagnostics::default(),
+            );
         }
         response.maybe_flush();
     }
@@ -451,6 +474,7 @@ impl<'a> ResponseWriter<'a> {
         file: File,
         diagnostics: &[Diagnostic],
         unnecessary_hints: &[Hint],
+        lint: &LintDiagnostics,
     ) {
         let Some(uri) = file_to_uri(db, file) else {
             tracing::debug!("Failed to convert file path to URI at {}", file.path(db));
@@ -479,6 +503,7 @@ impl<'a> ResponseWriter<'a> {
             db,
             diagnostics.clone(),
             unnecessary_hints,
+            lint,
             self.client_capabilities,
         ) else {
             // Leave any previous result ID for `into_final_report` to clear. Without a previous
@@ -518,6 +543,10 @@ impl<'a> ResponseWriter<'a> {
                     self.position_encoding,
                     unnecessary_hints,
                 ));
+                lsp_diagnostics.extend(
+                    lint.iter()
+                        .flat_map(|(_, diagnostics)| diagnostics.iter().cloned()),
+                );
 
                 WorkspaceDocumentDiagnosticReport::WorkspaceFullDocumentDiagnosticReport(
                     WorkspaceFullDocumentDiagnosticReport {

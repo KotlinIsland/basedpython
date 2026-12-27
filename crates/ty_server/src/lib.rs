@@ -101,6 +101,7 @@ mod capabilities;
 mod command_line;
 mod db;
 mod document;
+mod lint;
 mod logging;
 pub mod project_server;
 mod server;

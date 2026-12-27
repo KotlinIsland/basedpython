@@ -74,7 +74,7 @@ pub(super) fn format_full_document(snapshot: &DocumentSnapshot) -> Result<Fixes>
 
 /// Formats either a full text document or an specific notebook cell. If the query within the snapshot is a notebook document
 /// with no selected cell, this will throw an error.
-fn format_document(snapshot: &DocumentSnapshot) -> Result<super::FormatResponse> {
+pub(crate) fn format_document(snapshot: &DocumentSnapshot) -> Result<super::FormatResponse> {
     let text_document = snapshot
         .query()
         .as_single_document()
@@ -162,7 +162,7 @@ fn format_text_document(
 }
 
 /// Special case - avoid adding a newline to a notebook cell if it didn't already exist.
-pub(super) fn keep_cell_trailing_newline<'a>(source: &str, formatted: &'a str) -> &'a str {
+pub(crate) fn keep_cell_trailing_newline<'a>(source: &str, formatted: &'a str) -> &'a str {
     let mut trimmed = formatted;
     if !source.ends_with("\r\n") {
         trimmed = trimmed.trim_end_matches("\r\n");

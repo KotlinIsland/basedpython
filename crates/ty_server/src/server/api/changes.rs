@@ -45,6 +45,15 @@ pub(crate) fn apply(session: &mut Session, client: &Client, changes: &[ChangeEve
         }
     }
 
+    if let Some(linter) = session.linter() {
+        linter.files_changed();
+        // no database reads ruff's configuration, which can extend a file of any name
+        changed |= changes
+            .iter()
+            .filter_map(ChangeEvent::system_path)
+            .any(|path| path.extension() == Some("toml"));
+    }
+
     // a change can move what there is to watch: a new virtual environment, a configuration
     // naming other search paths
     session.update_file_watcher(client);

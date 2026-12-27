@@ -70,6 +70,7 @@ fn pull_diagnostics_for_notebook_cells() -> anyhow::Result<()> {
     // VS Code includes the notebook type in the URI of an untitled notebook.
     let mut builder = NotebookBuilder {
         notebook_uri: "untitled:Untitled-1.ipynb?jupyter-notebook".parse()?,
+        first_cell: 0,
         cells: Vec::new(),
     };
     let first_cell = builder.add_python_cell("value: str = 1\n");
@@ -1087,6 +1088,8 @@ fn semantic_tokens_full_for_cell(
 #[derive(Debug)]
 pub(crate) struct NotebookBuilder {
     notebook_uri: lsp_types::Uri,
+    /// The number in the address of the first cell.
+    first_cell: usize,
     // The cells: (cell_metadata, content, language_id, version)
     cells: Vec<(lsp_types::NotebookCell, String, String, i32)>,
 }
@@ -1096,8 +1099,16 @@ impl NotebookBuilder {
         let uri: lsp_types::Uri = format!("vs-code:/{name}").parse().unwrap();
         Self {
             notebook_uri: uri,
+            first_cell: 0,
             cells: Vec::new(),
         }
+    }
+
+    /// Address the cells from `first` on, as a client that names them anew when it opens a
+    /// notebook again does.
+    pub(crate) fn with_cells_from(mut self, first: usize) -> Self {
+        self.first_cell = first;
+        self
     }
 
     pub(crate) fn add_python_cell(&mut self, content: &str) -> lsp_types::Uri {
@@ -1109,7 +1120,7 @@ impl NotebookBuilder {
         content: &str,
         version: i32,
     ) -> lsp_types::Uri {
-        let index = self.cells.len();
+        let index = self.first_cell + self.cells.len();
         let id = format!(
             "vscode-notebook-cell:/{}#{}",
             self.notebook_uri.path(),

@@ -50,7 +50,7 @@ impl super::BackgroundDocumentRequestHandler for Completion {
 
 /// every rule code that starts with what is written of the code at the position, when the
 /// position is among the codes of a `noqa` comment
-fn completions(
+pub(crate) fn completions(
     snapshot: &DocumentSnapshot,
     position: &types::TextDocumentPositionParams,
 ) -> Option<Vec<types::CompletionItem>> {

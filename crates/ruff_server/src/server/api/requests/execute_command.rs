@@ -1,11 +1,11 @@
 use std::fmt::Write;
 use std::str::FromStr;
 
+use crate::DocumentKey;
 use crate::edit::WorkspaceEditTracker;
 use crate::server::SupportedCommand;
 use crate::server::api::LSPResult;
 use crate::session::{Client, Session};
-use crate::{DIAGNOSTIC_NAME, DocumentKey};
 use crate::{edit::DocumentVersion, server};
 use lsp_server::ErrorCode;
 use lsp_types::{
@@ -89,7 +89,7 @@ impl super::SyncRequestHandler for ExecuteCommand {
         for Argument { uri, version } in arguments {
             let Some(snapshot) = session.take_snapshot(uri.clone()) else {
                 tracing::error!("Document at {uri} could not be opened");
-                client.show_error_message("buff does not recognize this file");
+                client.show_error_message("ruff does not recognize this file");
                 return Ok(None);
             };
             match command {
@@ -169,7 +169,7 @@ fn apply_edit(
     client.send_request::<ApplyWorkspaceEditRequest>(
         session,
         types::ApplyWorkspaceEditParams {
-            label: Some(format!("{DIAGNOSTIC_NAME}: {label}")),
+            label: Some(format!("{}: {label}", crate::RUFF.diagnostic)),
             edit,
             metadata: None,
         },
@@ -179,7 +179,7 @@ fn apply_edit(
                     .failure_reason
                     .unwrap_or_else(|| String::from("unspecified reason"));
                 tracing::error!("Failed to apply workspace edit: {reason}");
-                client.show_error_message(format_args!("buff was unable to apply edits: {reason}"));
+                client.show_error_message(format_args!("ruff was unable to apply edits: {reason}"));
             }
         },
     )

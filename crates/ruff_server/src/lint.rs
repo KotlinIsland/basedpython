@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    DIAGNOSTIC_NAME, PositionEncoding, TextDocument,
+    PositionEncoding, TextDocument,
     edit::{NotebookDocument, NotebookRange, ToRangeExt},
     resolve::is_document_excluded_for_linting,
     session::DocumentQuery,
@@ -78,6 +78,7 @@ pub(crate) fn check(
     encoding: PositionEncoding,
     show_syntax_errors: bool,
     supports_related_information: bool,
+    source_name: &str,
 ) -> DiagnosticsMap {
     let project_settings = query.project_settings();
     let document_path = query.virtual_file_path();
@@ -119,6 +120,7 @@ pub(crate) fn check(
         notebook: query.as_notebook(),
         supports_related_information,
         settings: project_settings,
+        source_name,
     };
 
     let mut diagnostics_map = DiagnosticsMap::default();
@@ -304,10 +306,11 @@ fn check_toml<'a>(
 /// Converts LSP diagnostics to a list of `DiagnosticFix`es by deserializing associated data on each diagnostic.
 pub(crate) fn fixes_for_diagnostics(
     diagnostics: Vec<lsp_types::Diagnostic>,
+    source: &str,
 ) -> crate::Result<Vec<DiagnosticFix>> {
     diagnostics
         .into_iter()
-        .filter(|diagnostic| diagnostic.source.as_deref() == Some(DIAGNOSTIC_NAME))
+        .filter(|diagnostic| diagnostic.source.as_deref() == Some(source))
         .map(move |mut diagnostic| {
             let Some(data) = diagnostic.data.take() else {
                 return Ok(None);
@@ -368,6 +371,8 @@ struct CheckResult<'a> {
 }
 
 struct LspDiagnosticContext<'a> {
+    /// what the server calls the linter
+    source_name: &'a str,
     source: &'a str,
     index: &'a LineIndex,
     notebook_index: Option<&'a NotebookIndex>,
@@ -528,7 +533,7 @@ fn to_lsp_diagnostic(
                     href: lsp_types::Uri::parse(url).ok()?,
                 })
             }),
-            source: Some(DIAGNOSTIC_NAME.into()),
+            source: Some(context.source_name.into()),
             message: body.into(),
             related_information,
             data,
@@ -691,6 +696,7 @@ mod tests {
             notebook: None,
             supports_related_information: true,
             settings: &settings,
+            source_name: "ruff",
         };
         let (_, lsp_diagnostic) = to_lsp_diagnostic(&diagnostic, None, &context);
 

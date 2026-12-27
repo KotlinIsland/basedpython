@@ -1,9 +1,9 @@
-//! `buff/rules` — every rule the linter reports under, for an editor to list them
+//! `by/lintRules` — every rule the linter reports under, for an editor to list them
 //!
 //! an editor that gives each rule an entry of its own, an inspection with a severity its user can
 //! change, needs the rules before any diagnostic arrives: each diagnostic names the rule it is
 //! reported under as its `code`, and this is the list those codes come from. the linters the
-//! rules come from are `buff/linters`', and the type checker's rules are `by`'s, under `by/rules`
+//! rules come from are `by/linters`', and the type checker's rules are `by/rules`'
 
 use lsp_types::{LspRequestMethod, MessageDirection, Request};
 use ruff_linter::FixAvailability;
@@ -13,20 +13,23 @@ use ruff_linter::rule_documentation;
 use ruff_linter::settings::default_rules;
 use strum::IntoEnumIterator;
 
-use crate::server::api::traits::{BackgroundRequestHandler, RequestHandler};
-use crate::session::{Client, Session};
+use crate::server::api::traits::{
+    BackgroundRequestHandler, RequestHandler, RetriableRequestHandler,
+};
+use crate::session::SessionSnapshot;
+use crate::session::client::Client;
 
-pub(crate) enum RulesRequest {}
+pub(crate) enum LintRulesRequest {}
 
-impl Request for RulesRequest {
-    type Params = Option<RulesParams>;
+impl Request for LintRulesRequest {
+    type Params = Option<LintRulesParams>;
     type Result = Vec<Rule>;
-    const METHOD: LspRequestMethod<'static> = LspRequestMethod::Custom("buff/rules");
+    const METHOD: LspRequestMethod<'static> = LspRequestMethod::Custom("by/lintRules");
     const MESSAGE_DIRECTION: MessageDirection = MessageDirection::ClientToServer;
 }
 
 /// nothing, an empty object or no `params` at all: the rules are the server's, whatever the
-/// project. a field this server does not know is ignored, so a client written for a later `buff`
+/// project. a field this server does not know is ignored, so a client written for a later `by`
 /// that sends one is still answered
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,7 +37,7 @@ impl Request for RulesRequest {
     clippy::empty_structs_with_brackets,
     reason = "the brackets make it the empty object a client sends, which a unit struct is not"
 )]
-pub(crate) struct RulesParams {}
+pub(crate) struct LintRulesParams {}
 
 /// a rule, as a diagnostic reported under it names it
 #[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -47,11 +50,11 @@ pub(crate) struct Rule {
     /// the rule's name, `unused-import`, which a diagnostic carries as its `code` instead of the
     /// noqa code under preview's human-readable names, unless `output-prefer-rule-codes` is set
     name: String,
-    /// the `prefix` `buff/linters` gives the linter the rule belongs to: `F`, `PL` for pylint's
+    /// the `prefix` `by/linters` gives the linter the rule belongs to: `F`, `PL` for pylint's
     /// `PLE0101` and the empty prefix for pycodestyle's `E501`. absent when `code` is
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linter: Option<String>,
-    /// a one-line summary, in markdown, as `buff rule` gives it: the first format the rule's
+    /// a one-line summary, in markdown, as `by explain rule` gives it: the first format the rule's
     /// messages are written with, so with placeholders such as `{name}` left in
     summary: String,
     /// whether a fix is offered for what the rule reports
@@ -61,7 +64,7 @@ pub(crate) struct Rule {
     /// whether the rule is selected when no configuration selects any and preview is off.
     /// preview's default selection is a different one
     default_selected: bool,
-    /// the rule's documentation, in markdown, as `buff/explainRule` and `buff rule` give it
+    /// the rule's documentation, in markdown, as `by/explainRule` and `by explain rule` give it
     documentation: String,
 }
 
@@ -86,28 +89,23 @@ pub(crate) enum RuleStatus {
     Deprecated,
 }
 
-pub(crate) struct RulesHandler;
+pub(crate) struct LintRulesHandler;
 
-impl RequestHandler for RulesHandler {
-    type RequestType = RulesRequest;
+impl RequestHandler for LintRulesHandler {
+    type RequestType = LintRulesRequest;
 }
 
-impl BackgroundRequestHandler for RulesHandler {
-    // the rules are a compiled-in table; there is no session state to snapshot
-    type Snapshot = ();
-
-    fn snapshot(_session: &Session, _params: &Option<RulesParams>) {}
-
-    fn run_with_snapshot(
-        (): (),
+impl BackgroundRequestHandler for LintRulesHandler {
+    fn run(
+        _snapshot: &SessionSnapshot,
         _client: &Client,
-        _params: Option<RulesParams>,
+        _params: Option<LintRulesParams>,
     ) -> crate::server::Result<Vec<Rule>> {
         Ok(rules())
     }
 }
 
-/// every rule a diagnostic can be reported under, in the order `buff rule --all` lists them. a
+/// every rule a diagnostic can be reported under, in the order `by explain rule` lists them. a
 /// removed rule reports nothing, and is left out
 fn rules() -> Vec<Rule> {
     let default_rules = default_rules();
@@ -138,6 +136,8 @@ fn rules() -> Vec<Rule> {
         .collect()
 }
 
+impl RetriableRequestHandler for LintRulesHandler {}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -148,15 +148,15 @@ mod tests {
     use super::*;
 
     /// the wire form, exactly as a client sends it: no parameters at all, an empty object, or one
-    /// with a field a later `buff` may know
+    /// with a field a later `by` may know
     #[test]
     fn the_params_a_client_sends_parse() {
-        let empty: Option<RulesParams> = serde_json::from_str("{}").expect("an empty object");
+        let empty: Option<LintRulesParams> = serde_json::from_str("{}").expect("an empty object");
         assert!(empty.is_some());
-        let later: Option<RulesParams> =
-            serde_json::from_str(r#"{"later":true}"#).expect("a field a later buff may know");
+        let later: Option<LintRulesParams> =
+            serde_json::from_str(r#"{"later":true}"#).expect("a field a later by may know");
         assert!(later.is_some());
-        let absent: Option<RulesParams> =
+        let absent: Option<LintRulesParams> =
             serde_json::from_value(serde_json::Value::Null).expect("no params");
         assert!(absent.is_none());
     }
@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(pylint.linter.as_deref(), Some("PL"));
     }
 
-    /// every rule's linter is one `buff/linters` lists, so a client can group the rules by it
+    /// every rule's linter is one `by/linters` lists, so a client can group the rules by it
     #[test]
     fn every_linter_a_rule_names_is_listed() {
         let prefixes: Vec<String> = linters().into_iter().map(|linter| linter.prefix).collect();

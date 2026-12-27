@@ -41,7 +41,7 @@ impl super::BackgroundRequestHandler for CodeActionResolve {
     fn run_with_snapshot(
         snapshot: Self::Snapshot,
         _client: &Client,
-        mut action: types::CodeAction,
+        action: types::CodeAction,
     ) -> Result<types::CodeAction> {
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
@@ -51,89 +51,97 @@ impl super::BackgroundRequestHandler for CodeActionResolve {
             }
         };
 
-        let query = snapshot.query();
+        resolve_code_action(&snapshot, action)
+    }
+}
 
-        if query.settings().is_err() {
-            action.edit = None;
-            return Ok(action);
-        }
+pub(crate) fn resolve_code_action(
+    snapshot: &DocumentSnapshot,
+    mut action: types::CodeAction,
+) -> Result<types::CodeAction> {
+    let query = snapshot.query();
 
-        let code_actions = SupportedCodeAction::from_kind(
-            action
-                .kind
-                .clone()
-                .ok_or(anyhow::anyhow!("No kind was given for code action"))
-                .with_failure_code(ErrorCode::InvalidParams)?,
-        )
-        .collect::<Vec<_>>();
+    if query.settings().is_err() {
+        action.edit = None;
+        return Ok(action);
+    }
 
-        // Ensure that the code action maps to _exactly one_ supported code action
-        let [action_kind] = code_actions.as_slice() else {
+    let code_actions = SupportedCodeAction::from_kind(
+        action
+            .kind
+            .clone()
+            .ok_or(anyhow::anyhow!("No kind was given for code action"))
+            .with_failure_code(ErrorCode::InvalidParams)?,
+        snapshot.names(),
+    )
+    .collect::<Vec<_>>();
+
+    // Ensure that the code action maps to _exactly one_ supported code action
+    let [action_kind] = code_actions.as_slice() else {
+        return Err(anyhow::anyhow!(
+            "Code action resolver did not expect code action kind {:?}",
+            action.kind.as_ref().unwrap()
+        ))
+        .with_failure_code(ErrorCode::InvalidParams);
+    };
+
+    match action_kind {
+        SupportedCodeAction::SourceFixAll | SupportedCodeAction::SourceOrganizeImports
+            if snapshot.is_notebook_cell() =>
+        {
+            // This should never occur because we ignore generating these code actions for a
+            // notebook cell in the `textDocument/codeAction` request handler.
             return Err(anyhow::anyhow!(
-                "Code action resolver did not expect code action kind {:?}",
-                action.kind.as_ref().unwrap()
+                "Code action resolver cannot resolve {:?} for a notebook cell",
+                action_kind.to_kind(snapshot.names()).as_str()
             ))
             .with_failure_code(ErrorCode::InvalidParams);
-        };
-
-        match action_kind {
-            SupportedCodeAction::SourceFixAll | SupportedCodeAction::SourceOrganizeImports
-                if snapshot.is_notebook_cell() =>
-            {
-                // This should never occur because we ignore generating these code actions for a
-                // notebook cell in the `textDocument/codeAction` request handler.
-                return Err(anyhow::anyhow!(
-                    "Code action resolver cannot resolve {:?} for a notebook cell",
-                    action_kind.to_kind().as_str()
-                ))
-                .with_failure_code(ErrorCode::InvalidParams);
-            }
-            _ => {}
         }
-
-        action.edit = match action_kind {
-            SupportedCodeAction::SourceFixAll | SupportedCodeAction::NotebookSourceFixAll => Some(
-                resolve_edit_for_fix_all(
-                    query,
-                    snapshot.resolved_client_capabilities(),
-                    snapshot.encoding(),
-                )
-                .with_failure_code(ErrorCode::InternalError)?,
-            ),
-            SupportedCodeAction::SourceOrganizeImports
-            | SupportedCodeAction::NotebookSourceOrganizeImports => Some(
-                resolve_edit_for_organize_imports(
-                    query,
-                    snapshot.resolved_client_capabilities(),
-                    snapshot.encoding(),
-                )
-                .with_failure_code(ErrorCode::InternalError)?,
-            ),
-            SupportedCodeAction::SourceOptimizeImports => Some(
-                resolve_edit_for_optimize_imports(
-                    query,
-                    snapshot.resolved_client_capabilities(),
-                    snapshot.encoding(),
-                )
-                .with_failure_code(ErrorCode::InternalError)?,
-            ),
-            SupportedCodeAction::SourceFormatAndOrganizeImports => Some(
-                resolve_edit_for_format_and_organize_imports(&snapshot)
-                    .with_failure_code(ErrorCode::InternalError)?,
-            ),
-            SupportedCodeAction::SourceFormatAndOptimizeImports => Some(
-                resolve_edit_for_format_and_optimize_imports(&snapshot)
-                    .with_failure_code(ErrorCode::InternalError)?,
-            ),
-            SupportedCodeAction::QuickFix => {
-                // The client may ask us to resolve a code action, as it has no way of knowing
-                // whether e.g. `command` field will be filled out by the resolution callback.
-                return Ok(action);
-            }
-        };
-
-        Ok(action)
+        _ => {}
     }
+
+    action.edit = match action_kind {
+        SupportedCodeAction::SourceFixAll | SupportedCodeAction::NotebookSourceFixAll => Some(
+            resolve_edit_for_fix_all(
+                query,
+                snapshot.resolved_client_capabilities(),
+                snapshot.encoding(),
+            )
+            .with_failure_code(ErrorCode::InternalError)?,
+        ),
+        SupportedCodeAction::SourceOrganizeImports
+        | SupportedCodeAction::NotebookSourceOrganizeImports => Some(
+            resolve_edit_for_organize_imports(
+                query,
+                snapshot.resolved_client_capabilities(),
+                snapshot.encoding(),
+            )
+            .with_failure_code(ErrorCode::InternalError)?,
+        ),
+        SupportedCodeAction::SourceOptimizeImports => Some(
+            resolve_edit_for_optimize_imports(
+                query,
+                snapshot.resolved_client_capabilities(),
+                snapshot.encoding(),
+            )
+            .with_failure_code(ErrorCode::InternalError)?,
+        ),
+        SupportedCodeAction::SourceFormatAndOrganizeImports => Some(
+            resolve_edit_for_format_and_organize_imports(snapshot)
+                .with_failure_code(ErrorCode::InternalError)?,
+        ),
+        SupportedCodeAction::SourceFormatAndOptimizeImports => Some(
+            resolve_edit_for_format_and_optimize_imports(snapshot)
+                .with_failure_code(ErrorCode::InternalError)?,
+        ),
+        SupportedCodeAction::QuickFix => {
+            // The client may ask us to resolve a code action, as it has no way of knowing
+            // whether e.g. `command` field will be filled out by the resolution callback.
+            return Ok(action);
+        }
+    };
+
+    Ok(action)
 }
 
 pub(super) fn resolve_edit_for_fix_all(
@@ -154,6 +162,44 @@ pub(super) fn fix_all_edit(
         return Ok(Fixes::default());
     };
     crate::fix::fix_all(query, &settings.linter, encoding)
+}
+
+/// Applies the linter's safe fixes to `text`, the text of the document with other changes made to
+/// it already, and answers all of the changes as edits of the document.
+///
+/// A notebook has no one text to be given, so it is fixed as it is.
+pub(crate) fn fix_all_edit_from(snapshot: &DocumentSnapshot, text: String) -> crate::Result<Fixes> {
+    let query = snapshot.query();
+    let DocumentQuery::Text {
+        file_uri,
+        document,
+        settings,
+        ..
+    } = query
+    else {
+        return fix_all_edit(query, snapshot.encoding());
+    };
+    let changed = DocumentQuery::text(
+        file_uri.clone(),
+        document.with_contents(text),
+        query.edit_version(),
+        settings.clone(),
+    );
+    let fixed = match changed.settings() {
+        Ok(settings) => crate::fix::fix_all_text(&changed, &settings.linter)?,
+        Err(_) => None,
+    };
+    let changed = changed.as_single_document()?.contents();
+    let modified = fixed.as_deref().unwrap_or(changed);
+    if modified == document.contents() {
+        return Ok(Fixes::default());
+    }
+    Ok(crate::fix::text_document_fixes(
+        query,
+        document.contents(),
+        modified,
+        snapshot.encoding(),
+    ))
 }
 
 pub(super) fn resolve_edit_for_organize_imports(

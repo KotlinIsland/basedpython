@@ -6,6 +6,7 @@ use lsp_types::{
     SemanticTokensOptions, ServerCapabilities, SignatureHelpOptions, TextDocumentSyncKind,
     TextDocumentSyncOptions, WorkDoneProgressOptions,
 };
+use ruff_server::OpenDocument;
 use std::str::FromStr;
 
 use crate::PositionEncoding;
@@ -806,9 +807,12 @@ pub fn command_line_capabilities() -> serde_json::Value {
 
 /// Creates the server capabilities based on the resolved client capabilities and resolved global
 /// settings from the initialization options.
+///
+/// `lints` is whether the server lints and formats too.
 pub(crate) fn server_capabilities(
     position_encoding: PositionEncoding,
     resolved_client_capabilities: ResolvedClientCapabilities,
+    lints: bool,
 ) -> ServerCapabilities {
     let diagnostic_provider =
         if resolved_client_capabilities.supports_diagnostic_dynamic_registration() {
@@ -822,20 +826,31 @@ pub(crate) fn server_capabilities(
             ))
         };
 
+    let mut code_action_kinds: Vec<_> = std::iter::once(CodeActionKind::QuickFix)
+        .chain(
+            ty_ide::RefactorKind::ALL
+                .iter()
+                .map(|kind| CodeActionKind::new(kind.code_action_kind())),
+        )
+        .chain(std::iter::once(OPTIMIZE_IMPORTS))
+        .collect();
+    if lints {
+        for kind in OpenDocument::code_action_kinds() {
+            if !code_action_kinds.contains(&kind) {
+                code_action_kinds.push(kind);
+            }
+        }
+    }
+
+    // each workspace can turn linting and formatting on or off, and has yet to say. where one is off
+    // its requests are answered with nothing
     ServerCapabilities {
+        document_formatting_provider: lints.then(|| true.into()),
+        document_range_formatting_provider: lints.then(|| true.into()),
         position_encoding: Some(position_encoding.into()),
         code_action_provider: Some(
             CodeActionOptions {
-                code_action_kinds: Some(
-                    std::iter::once(CodeActionKind::QuickFix)
-                        .chain(
-                            ty_ide::RefactorKind::ALL
-                                .iter()
-                                .map(|kind| CodeActionKind::new(kind.code_action_kind())),
-                        )
-                        .chain(std::iter::once(OPTIMIZE_IMPORTS))
-                        .collect(),
-                ),
+                code_action_kinds: Some(code_action_kinds),
                 resolve_provider: Some(true),
                 ..CodeActionOptions::default()
             }

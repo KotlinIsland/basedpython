@@ -31,11 +31,8 @@ mod completion;
 mod custom_extension;
 mod diagnostics;
 mod execute_command;
-mod format_sample;
-mod format_settings;
 mod hover;
 mod notebook;
-mod rules;
 mod workspace;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -1037,12 +1034,6 @@ impl TestServerBuilder {
             preview: None,
             client_capabilities,
         })
-    }
-
-    /// Set the initial client options for the test server
-    pub(crate) fn with_initialization_options(mut self, options: serde_json::Value) -> Self {
-        self.initialization_options = Some(options);
-        self
     }
 
     pub(crate) fn with_server_preview(mut self, preview: bool) -> Self {

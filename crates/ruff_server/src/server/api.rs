@@ -15,8 +15,9 @@ use crate::{
 };
 
 mod diagnostics;
+pub(crate) use diagnostics::generate_diagnostics;
 mod notifications;
-mod requests;
+pub(crate) mod requests;
 mod traits;
 
 use self::traits::{NotificationHandler, RequestHandler};
@@ -57,36 +58,18 @@ pub(super) fn request(req: server::Request) -> Task {
         request::Completion::METHOD => {
             background_request_task::<request::Completion>(req, BackgroundSchedule::Worker)
         }
-        request::ConfigOptionsHandler::METHOD => background_request_task::<
-            request::ConfigOptionsHandler,
-        >(req, BackgroundSchedule::Worker),
         request::DocumentDiagnostic::METHOD => {
             background_request_task::<request::DocumentDiagnostic>(req, BackgroundSchedule::Worker)
         }
         request::ExecuteCommand::METHOD => sync_request_task::<request::ExecuteCommand>(req),
-        request::ExplainRule::METHOD => {
-            background_request_task::<request::ExplainRule>(req, BackgroundSchedule::Worker)
-        }
         request::Format::METHOD => {
             background_request_task::<request::Format>(req, BackgroundSchedule::Fmt)
-        }
-        request::FormatSettingsHandler::METHOD => background_request_task::<
-            request::FormatSettingsHandler,
-        >(req, BackgroundSchedule::Worker),
-        request::FormatSampleHandler::METHOD => {
-            background_request_task::<request::FormatSampleHandler>(req, BackgroundSchedule::Fmt)
         }
         request::FormatRange::METHOD => {
             background_request_task::<request::FormatRange>(req, BackgroundSchedule::Fmt)
         }
         request::Hover::METHOD => {
             background_request_task::<request::Hover>(req, BackgroundSchedule::Worker)
-        }
-        request::LintersHandler::METHOD => {
-            background_request_task::<request::LintersHandler>(req, BackgroundSchedule::Worker)
-        }
-        request::RulesHandler::METHOD => {
-            background_request_task::<request::RulesHandler>(req, BackgroundSchedule::Worker)
         }
         lsp_types::ShutdownRequest::METHOD => sync_request_task::<requests::ShutdownHandler>(req),
         method => {
@@ -103,7 +86,7 @@ pub(super) fn request(req: server::Request) -> Task {
 
         Task::sync(move |_session, client| {
             client.show_error_message(
-                "buff failed to handle a request from the editor. Check the logs for more details.",
+                "ruff failed to handle a request from the editor. Check the logs for more details.",
             );
             respond_silent_error(
                 id,
@@ -157,7 +140,7 @@ pub(super) fn notification(notif: server::Notification) -> Task {
         tracing::error!("Encountered error when routing notification: {err}");
         Task::sync(|_session, client| {
             client.show_error_message(
-                "buff failed to handle a notification from the editor. \
+                "ruff failed to handle a notification from the editor. \
                 Check the logs for more details.",
             );
         })
@@ -253,7 +236,7 @@ fn sync_notification_task<N: SyncNotificationHandler>(notif: server::Notificatio
         if let Err(err) = N::run(session, client, params) {
             tracing::error!("An error occurred while running {id}: {err}");
             client
-                .show_error_message("buff encountered a problem. Check the logs for more details.");
+                .show_error_message("ruff encountered a problem. Check the logs for more details.");
         }
     }))
 }
@@ -292,7 +275,7 @@ where
 
                         tracing::error!(message);
                         client.show_error_message(
-                            "buff encountered a panic. Check the logs for more details.",
+                            "ruff encountered a panic. Check the logs for more details.",
                         );
                         return;
                     }
@@ -301,7 +284,7 @@ where
             if let Err(err) = result {
                 tracing::error!("An error occurred while running {id}: {err}");
                 client.show_error_message(
-                    "buff encountered a problem. Check the logs for more details.",
+                    "ruff encountered a problem. Check the logs for more details.",
                 );
             }
         })
@@ -349,7 +332,7 @@ fn respond<Req>(
 {
     if let Err(err) = &result {
         tracing::error!("An error occurred with request ID {id}: {err}");
-        client.show_error_message("buff encountered a problem. Check the logs for more details.");
+        client.show_error_message("ruff encountered a problem. Check the logs for more details.");
     }
     if let Err(err) = client.respond(id, result) {
         tracing::error!("Failed to send response: {err}");

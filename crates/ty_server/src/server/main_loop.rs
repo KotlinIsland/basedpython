@@ -750,6 +750,7 @@ mod tests {
             SystemPath::from_std_path(directory.path()).context("UTF-8 working directory")?;
         let mut session = Session::new(
             ResolvedClientCapabilities::empty(),
+            None,
             PositionEncoding::default(),
             vec![],
             InitializationOptions::default(),
@@ -818,6 +819,7 @@ mod tests {
         let client = Client::new(sender, writer);
         let mut session = Session::new(
             ResolvedClientCapabilities::empty(),
+            None,
             PositionEncoding::default(),
             vec![root_uri.clone()],
             InitializationOptions::default(),

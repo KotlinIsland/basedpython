@@ -18,6 +18,7 @@ use ty_python_semantic::{ProgramEnvironment, with_display_for_file};
 
 use crate::capabilities::ResolvedClientCapabilities;
 use crate::document::{PositionExt, ToRangeExt};
+use crate::server::api::requests::hover::is_in_comment;
 use crate::server::api::traits::{
     BackgroundDocumentRequestHandler, RequestHandler, RetriableRequestHandler,
 };
@@ -86,7 +87,12 @@ impl BackgroundDocumentRequestHandler for CompletionRequestHandler {
             offset,
         );
         if completions.is_empty() {
-            return Ok(None);
+            // the codes of a `noqa` comment are the linter's
+            return Ok(is_in_comment(db, file, offset)
+                .then(|| snapshot.document_for(snapshot.linter(), db))
+                .flatten()
+                .and_then(|document| document.completions(&params.text_document_position_params))
+                .map(CompletionResponse::CompletionItemList));
         }
 
         let list = completion_list(db, snapshot, file, &env, completions);

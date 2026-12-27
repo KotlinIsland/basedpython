@@ -8,6 +8,9 @@ use crate::session::DocumentSnapshot;
 use crate::session::client::Client;
 use lsp_types::HoverRequest;
 use lsp_types::{HoverParams, MarkupContent, Uri};
+use ruff_db::files::File;
+use ruff_db::source::source_text;
+use ruff_text_size::TextSize;
 use ty_ide::{MarkupKind, django_template_hover, hover};
 use ty_project::{ProjectDatabase, SemanticDb as _};
 
@@ -74,7 +77,11 @@ impl BackgroundDocumentRequestHandler for HoverRequestHandler {
         };
 
         let Some((contents, range)) = hovered else {
-            return Ok(None);
+            // what a `noqa` comment names is the linter's to know
+            return Ok(is_in_comment(db, file, offset)
+                .then(|| snapshot.document_for(snapshot.linter(), db))
+                .flatten()
+                .and_then(|document| document.hover(&params.text_document_position_params)));
         };
 
         Ok(Some(lsp_types::Hover {
@@ -91,3 +98,11 @@ impl BackgroundDocumentRequestHandler for HoverRequestHandler {
 }
 
 impl RetriableRequestHandler for HoverRequestHandler {}
+
+/// whether there is a `#` before `offset` on its line, without which it is in no comment
+pub(super) fn is_in_comment(db: &ProjectDatabase, file: File, offset: TextSize) -> bool {
+    let source = source_text(db, file);
+    let before = &source.as_str()[..offset.to_usize()];
+    let line = before.rfind(['\n', '\r']).map_or(0, |newline| newline + 1);
+    before[line..].contains('#')
+}

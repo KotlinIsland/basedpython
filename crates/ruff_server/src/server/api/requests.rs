@@ -1,17 +1,11 @@
 mod code_action;
 mod code_action_resolve;
 mod completion;
-mod config_options;
 mod diagnostic;
 mod execute_command;
-mod explain_rule;
 mod format;
 mod format_range;
-mod format_sample;
-mod format_settings;
 mod hover;
-mod linters;
-mod rules;
 mod shutdown;
 
 use super::{
@@ -22,19 +16,19 @@ use super::{
     },
 };
 pub(super) use code_action::CodeActions;
+pub(crate) use code_action::code_actions;
 pub(super) use code_action_resolve::CodeActionResolve;
+pub(crate) use code_action_resolve::{fix_all_edit_from, resolve_code_action};
 pub(super) use completion::Completion;
-pub(super) use config_options::ConfigOptionsHandler;
+pub(crate) use completion::completions;
 pub(super) use diagnostic::DocumentDiagnostic;
 pub(super) use execute_command::ExecuteCommand;
-pub(super) use explain_rule::ExplainRule;
 pub(super) use format::Format;
+pub(crate) use format::{format_document, keep_cell_trailing_newline};
 pub(super) use format_range::FormatRange;
-pub(super) use format_sample::FormatSampleHandler;
-pub(super) use format_settings::FormatSettingsHandler;
+pub(crate) use format_range::format_document_range;
 pub(super) use hover::Hover;
-pub(super) use linters::LintersHandler;
-pub(super) use rules::RulesHandler;
+pub(crate) use hover::hover;
 pub(super) use shutdown::ShutdownHandler;
 
 type FormatResponse = Option<Vec<lsp_types::TextEdit>>;

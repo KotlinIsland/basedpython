@@ -66,6 +66,27 @@ impl NotebookDocument {
         &self.uri
     }
 
+    /// the cells as the client describes them, without their contents
+    pub(crate) fn to_lsp_cells(&self) -> Vec<lsp_types::NotebookCell> {
+        self.cells
+            .iter()
+            .map(|cell| lsp_types::NotebookCell {
+                kind: cell.kind,
+                document: cell.uri.clone(),
+                metadata: None,
+                execution_summary: cell.execution_summary,
+            })
+            .collect()
+    }
+
+    /// the metadata as the client describes it
+    pub(crate) fn to_lsp_metadata(&self) -> serde_json::Map<String, serde_json::Value> {
+        match serde_json::to_value(&self.metadata) {
+            Ok(serde_json::Value::Object(metadata)) => metadata,
+            _ => serde_json::Map::default(),
+        }
+    }
+
     /// Generates a pseudo-representation of a notebook that lacks per-cell metadata and contextual information
     /// but should still work with Ruff's linter.
     pub(crate) fn to_ruff_notebook(&self, index: &Index) -> ruff_notebook::Notebook {

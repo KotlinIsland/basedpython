@@ -195,7 +195,7 @@ impl Server {
                         pattern: None,
                     })
                     .into(),
-                    // a `.by` file, which buff formats as it does python
+                    // a `.by` file, which ruff formats as it does python
                     types::TextDocumentFilter::Language(types::TextDocumentFilterLanguage {
                         language: "basedpython".to_string(),
                         scheme: None,

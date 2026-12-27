@@ -47,6 +47,8 @@ pub(crate) struct ExperimentalSettings;
 #[derive(Default, Debug)]
 pub(crate) struct WorkspaceSettings {
     pub(super) disable_language_services: bool,
+    pub(super) lint: bool,
+    pub(super) format: bool,
     pub(super) inlay_hints: InlayHintSettings,
     pub(super) completions: CompletionSettings,
     pub(super) configuration_file: Option<SystemPathBuf>,
@@ -58,6 +60,16 @@ pub(crate) struct WorkspaceSettings {
 impl WorkspaceSettings {
     pub(crate) fn is_language_services_disabled(&self) -> bool {
         self.disable_language_services
+    }
+
+    /// whether the server lints the workspace
+    pub(crate) fn lints(&self) -> bool {
+        self.lint
+    }
+
+    /// whether the server formats the workspace
+    pub(crate) fn formats(&self) -> bool {
+        self.format
     }
 
     pub(crate) fn configuration_file(&self) -> Option<&SystemPathBuf> {

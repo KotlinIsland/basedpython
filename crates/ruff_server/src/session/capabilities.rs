@@ -13,7 +13,7 @@ pub(crate) struct ResolvedClientCapabilities {
 }
 
 impl ResolvedClientCapabilities {
-    pub(super) fn new(client_capabilities: &ClientCapabilities) -> Self {
+    pub(crate) fn new(client_capabilities: &ClientCapabilities) -> Self {
         let code_action_settings = client_capabilities
             .text_document
             .as_ref()

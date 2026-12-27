@@ -34,7 +34,7 @@ pub(crate) enum FormatResult {
     Formatted(String),
     Unchanged,
     /// the formatter gave no output: the python source does not parse, or its file type is one
-    /// buff does not format. why is logged where it is found
+    /// ruff does not format. why is logged where it is found
     Unformattable,
 }
 

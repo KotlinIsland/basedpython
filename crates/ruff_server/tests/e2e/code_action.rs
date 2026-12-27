@@ -59,14 +59,14 @@ fn script_cannot_enable_unsafe_fixes() -> Result<()> {
     assert_json_snapshot!(server.code_action_request("script.py", vec![]), @r#"
     [
       {
-        "title": "buff: Fix all auto-fixable problems",
+        "title": "ruff: Fix all auto-fixable problems",
         "kind": "source.fixAll.ruff",
         "edit": {
           "changes": {}
         }
       },
       {
-        "title": "buff: Organize imports",
+        "title": "ruff: Organize imports",
         "kind": "source.organizeImports.ruff",
         "edit": {
           "changes": {}
@@ -92,7 +92,7 @@ fn code_actions_for_python() -> Result<()> {
         @r#"
     [
       {
-        "title": "buff: Fix all auto-fixable problems",
+        "title": "ruff: Fix all auto-fixable problems",
         "kind": "source.fixAll.ruff",
         "edit": {
           "changes": {
@@ -115,7 +115,7 @@ fn code_actions_for_python() -> Result<()> {
         }
       },
       {
-        "title": "buff: Organize imports",
+        "title": "ruff: Organize imports",
         "kind": "source.organizeImports.ruff",
         "edit": {
           "changes": {}
@@ -158,7 +158,7 @@ extend-select = ["F401"]
     assert_json_snapshot!(actions, @r#"
     [
       {
-        "title": "buff (rule-codes-in-selectors): Replace rule code with `unused-import`",
+        "title": "ruff (rule-codes-in-selectors): Replace rule code with `unused-import`",
         "kind": "quickfix",
         "diagnostics": [
           {
@@ -177,7 +177,7 @@ extend-select = ["F401"]
             "codeDescription": {
               "href": "https://kotlinisland.github.io/basedpython/rules/rule-codes-in-selectors"
             },
-            "source": "buff",
+            "source": "ruff",
             "message": "Rule code used instead of name in `lint.extend-select`\n\nhelp: Replace rule code with `unused-import`",
             "tags": []
           }
@@ -205,7 +205,7 @@ extend-select = ["F401"]
         "data": "file://<temp_dir>/ruff.toml"
       },
       {
-        "title": "buff: Fix all auto-fixable problems",
+        "title": "ruff: Fix all auto-fixable problems",
         "kind": "source.fixAll.ruff",
         "edit": {
           "changes": {
@@ -272,8 +272,8 @@ preview = true
         })
         .collect();
 
-    assert!(titles.contains(&"buff (unused-import): Remove unused import: `os`"));
-    assert!(titles.contains(&"buff (unused-import): Disable for this line"));
+    assert!(titles.contains(&"ruff (unused-import): Remove unused import: `os`"));
+    assert!(titles.contains(&"ruff (unused-import): Disable for this line"));
 
     Ok(())
 }
@@ -298,7 +298,7 @@ fn invalid_code_action_resolve_data_returns_unchanged_action() -> Result<()> {
     let mut server = TestServerBuilder::new()?.with_workspace(".")?.build();
 
     let action = CodeAction {
-        title: "buff: Fix all auto-fixable problems".to_string(),
+        title: "ruff: Fix all auto-fixable problems".to_string(),
         kind: Some(CodeActionKind::from("source.fixAll.ruff")),
         data: Some(serde_json::json!("not-a-uri")),
         ..Default::default()

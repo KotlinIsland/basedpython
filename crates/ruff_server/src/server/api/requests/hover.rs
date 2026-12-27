@@ -43,7 +43,7 @@ impl super::BackgroundDocumentRequestHandler for Hover {
     }
 }
 
-fn hover(
+pub(crate) fn hover(
     snapshot: &DocumentSnapshot,
     position: &types::TextDocumentPositionParams,
 ) -> Option<types::Hover> {

@@ -30,6 +30,7 @@ pub struct TextDocument {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum LanguageId {
     Python,
+    BasedPython,
     Markdown,
     Other,
 }
@@ -37,7 +38,8 @@ pub(crate) enum LanguageId {
 impl From<LanguageKind> for LanguageId {
     fn from(language_id: LanguageKind) -> Self {
         match language_id.as_str() {
-            "python" | "by" | "bython" | "basedpython" => Self::Python,
+            "python" => Self::Python,
+            "by" | "bython" | "basedpython" => Self::BasedPython,
             "markdown" => Self::Markdown,
             _ => Self::Other,
         }
@@ -59,6 +61,14 @@ impl TextDocument {
     pub(crate) fn with_language_id(mut self, language_id: LanguageKind) -> Self {
         self.language_id = Some(LanguageId::from(language_id));
         self
+    }
+
+    /// The same document, holding `contents`.
+    pub(crate) fn with_contents(&self, contents: String) -> Self {
+        Self {
+            language_id: self.language_id,
+            ..Self::new(contents, self.version)
+        }
     }
 
     pub(crate) fn into_contents(self) -> String {

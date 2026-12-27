@@ -103,7 +103,7 @@ impl ChangeEvent {
         self.system_path().and_then(|path| path.file_name())
     }
 
-    pub(crate) fn system_path(&self) -> Option<&SystemPath> {
+    pub fn system_path(&self) -> Option<&SystemPath> {
         match self {
             ChangeEvent::Opened(path)
             | ChangeEvent::Created { path, .. }

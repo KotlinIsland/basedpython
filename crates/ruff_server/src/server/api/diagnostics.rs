@@ -5,7 +5,7 @@ use crate::{
 
 use super::LSPResult;
 
-pub(super) fn generate_diagnostics(snapshot: &DocumentSnapshot) -> DiagnosticsMap {
+pub(crate) fn generate_diagnostics(snapshot: &DocumentSnapshot) -> DiagnosticsMap {
     if snapshot.client_settings().lint() {
         let document = snapshot.query();
         crate::lint::check(
@@ -15,6 +15,7 @@ pub(super) fn generate_diagnostics(snapshot: &DocumentSnapshot) -> DiagnosticsMa
             snapshot
                 .resolved_client_capabilities()
                 .diagnostic_related_information,
+            snapshot.names().diagnostic,
         )
     } else {
         DiagnosticsMap::default()

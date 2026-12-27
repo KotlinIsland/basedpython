@@ -95,13 +95,14 @@ a rule that looks for an import does not see a name that is
 [available without one](implicit-typing.md). `UP045` rewrites `Optional[int]` to `int | None`
 only when `Optional` is imported
 
-## formatting in an editor
+## linting and formatting in an editor
 
-`by ruff server` formats `.by` files in an editor, either the whole file or a selection
+[`by server`](editor.md) shows what `by lint` reports, and formats a whole file or a selection as
+`by format` does. its settings `ty.lint.enable` and `ty.format.enable` turn either off
 
 ## rules and options in an editor
 
-`by ruff server` completes the codes in a `# noqa:` or `# ruff: noqa:` comment, with the
+the editor completes the codes in a `# noqa:` or `# ruff: noqa:` comment, with the
 documentation of each rule. hovering a code shows its rule:
 
 ```python
@@ -112,5 +113,5 @@ this offers `F401` to `F407`
 
 codes are not completed after `# ruff: ignore[`, `# ruff: disable[` or `# ruff: enable[`
 
-`by server` completes the rules in a `# ty: ignore[...]` comment. see
+in a `# ty: ignore[...]` comment, it completes the rules of `by check`. see
 [quick fixes](editor.md#quick-fixes)

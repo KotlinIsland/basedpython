@@ -43,7 +43,7 @@ impl GlobalClientSettings {
                 Ok(settings) => settings,
                 Err(settings) => {
                     self.client.show_error_message(
-                        "buff received invalid settings from the editor. \
+                        "ruff received invalid settings from the editor. \
                         Refer to the logs for more information.",
                     );
                     settings
@@ -80,11 +80,27 @@ pub(crate) struct ClientSettings {
     pub(super) editor_settings: EditorSettings,
 }
 
+impl ClientSettings {
+    /// Every feature on, but for the syntax errors, which a server with a parser of its own
+    /// already reports.
+    pub(super) fn without_syntax_errors() -> Self {
+        Self {
+            fix_all: true,
+            organize_imports: true,
+            lint_enable: true,
+            disable_rule_comment_enable: true,
+            fix_violation_enable: true,
+            show_syntax_errors: false,
+            editor_settings: EditorSettings::default(),
+        }
+    }
+}
+
 /// Contains the resolved values of 'editor settings' - Ruff configuration for the linter/formatter that was passed in via
 /// LSP client settings or server arguments. These fields are optional because we don't want to override file-based linter/formatting settings
 /// if these were un-set.
-#[derive(Clone, Debug)]
-#[cfg_attr(test, derive(Default, PartialEq, Eq))]
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) struct EditorSettings {
     /// Preview mode supplied when starting the server. This overrides configuration files and
     /// editor settings.

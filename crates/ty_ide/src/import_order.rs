@@ -633,6 +633,7 @@ fn settings_for(
             directory,
             project_root,
             user_config_directory.as_deref(),
+            &EditorsOptions::new(metadata, &files, project_root),
         )
     });
     let resolved = Arc::new(Resolved {
@@ -682,19 +683,24 @@ fn basedpythons_project(
     } else {
         LinterConfiguration::discover(directory, files.system, files).and_then(|configuration| {
             match configuration {
-                LinterConfiguration::Basedpython(found) => to_project(
+                LinterConfiguration::Basedpython(found) => match metadata {
+                    Some(metadata) if metadata.root() == found.root() => to_project(metadata),
+                    Some(metadata) => to_project(&found.with_an_editors_options_of(metadata)),
+                    None => to_project(&found),
+                },
+                LinterConfiguration::User(user) => to_project(
                     metadata
-                        .filter(|metadata| metadata.root() == found.root())
-                        .unwrap_or(&found),
+                        .filter(|metadata| metadata.has_an_editors_linter_options())
+                        .unwrap_or(&user),
                 ),
-                // no file configures the linter of basedpython, and an editor can
-                LinterConfiguration::User(_) | LinterConfiguration::Ruff
+                // where ruff's configuration applies, the editor's options are set over it
+                LinterConfiguration::Ruff
                     if let Some(metadata) =
-                        metadata.filter(|metadata| metadata.has_an_editors_linter_options()) =>
+                        metadata.filter(|metadata| metadata.has_an_editors_linter_options())
+                        && !is_configured_by_ruff(files, directory) =>
                 {
                     to_project(metadata)
                 }
-                LinterConfiguration::User(user) => to_project(&user),
                 LinterConfiguration::Ruff => Ok(None),
             }
         })
@@ -706,21 +712,73 @@ fn basedpythons_project(
     })
 }
 
+/// whether a configuration file of ruff's applies to `directory`, the user's own included
+fn is_configured_by_ruff(files: &RecordedFiles, directory: &SystemPath) -> bool {
+    find_settings_toml_in(files, directory.as_std_path())
+        .ok()
+        .flatten()
+        .is_some()
+        || files
+            .system
+            .user_config_directory()
+            .is_some_and(|directory| {
+                user_settings_toml_in(files, directory.as_std_path()).is_some()
+            })
+}
+
+/// what an editor sets of `by lint` and `by format`, over what ruff's configuration sets.
+/// `overrides` are basedpython's, and are not applied to a project configured for ruff.
+/// `None` where the editor sets nothing, or something invalid, which leaves ruff's as it is
+struct EditorsOptions(Option<Configuration>);
+
+impl EditorsOptions {
+    fn new(metadata: Option<&ProjectMetadata>, files: &RecordedFiles, project_root: &Path) -> Self {
+        let configuration = metadata
+            .map_or(Ok(None), |metadata| {
+                metadata.editors_linter_configuration(files)
+            })
+            .and_then(|configuration| {
+                // a selector is only looked up once the settings are resolved
+                if let Some(configuration) = &configuration {
+                    Project::resolve(configuration.clone(), project_root, &Unchanged)?;
+                }
+                Ok(configuration)
+            });
+        Self(configuration.unwrap_or_else(|error| {
+            tracing::warn!(
+                "The editor's linter configuration is ignored, as it is invalid: {error:#}"
+            );
+            None
+        }))
+    }
+}
+
+impl ConfigurationTransformer for EditorsOptions {
+    fn transform(&self, configuration: Configuration) -> Configuration {
+        match &self.0 {
+            Some(editors) => editors.clone().combine(configuration),
+            None => configuration,
+        }
+    }
+}
+
 /// the settings ruff reads for a file in `directory`, from the configuration files of
 /// `files`. a configuration file that can't be read or is invalid is passed over for the next,
-/// as ruff falls back on the next configuration too
+/// as ruff falls back on the next configuration too. `transformer` is applied to the one that is
+/// used, and to the defaults where there is none
 fn resolve(
     files: &RecordedFiles,
     directory: &Path,
     project_root: &Path,
     user_config_directory: Option<&SystemPath>,
+    transformer: &dyn ConfigurationTransformer,
 ) -> Project {
     if let Some(path) = find_settings_toml_in(files, directory).ok().flatten()
         && let Ok(project) = resolve_root_settings_in(
             files,
             project_root,
             &path,
-            &Unchanged,
+            transformer,
             ConfigurationOrigin::Ancestor,
         )
     {
@@ -735,7 +793,7 @@ fn resolve(
             files,
             project_root,
             &path,
-            &Unchanged,
+            transformer,
             ConfigurationOrigin::UserSettings {
                 fallback_directory: project_root,
             },
@@ -747,7 +805,7 @@ fn resolve(
         target_version: find_fallback_target_version_in(files, directory).map(Into::into),
         ..Configuration::default()
     };
-    Project::resolve(configuration, project_root, &Unchanged)
+    Project::resolve(configuration, project_root, transformer)
         .unwrap_or_else(|_| Project::fallback(project_root))
 }
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::panic::AssertUnwindSafe;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use by_stage::emit::{project_config, transpile_failure_diagnostic};
 use lsp_types::{Code, PublishDiagnosticsNotification};
@@ -29,6 +29,7 @@ use ty_project::{Db as _, ProjectDatabase};
 
 use crate::capabilities::ResolvedClientCapabilities;
 use crate::document::{DocumentVersion, FileRangeExt, ToRangeExt};
+use crate::lint::{LintDiagnostics, Linter};
 use crate::server::api::requests::api_lock::api_lock_document_diagnostics;
 use crate::server::api::requests::detached_transpile::transpile_detached;
 use crate::server::main_loop::Action;
@@ -43,6 +44,8 @@ use crate::{PositionEncoding, Session};
 pub(super) struct Diagnostics {
     items: Vec<ruff_db::diagnostic::Diagnostic>,
     unnecessary_hints: Vec<Hint>,
+    /// what the linter reports
+    lint: Arc<LintDiagnostics>,
     encoding: PositionEncoding,
     file_or_notebook: File,
 }
@@ -55,10 +58,11 @@ impl Diagnostics {
         db: &dyn Db,
         diagnostics: impl Iterator<Item = &'a ruff_db::diagnostic::Diagnostic> + Clone,
         unnecessary_hints: &[Hint],
+        lint: &LintDiagnostics,
         client_capabilities: ResolvedClientCapabilities,
     ) -> Option<String> {
         let diagnostic_count = diagnostics.clone().count();
-        if diagnostic_count == 0 && unnecessary_hints.is_empty() {
+        if diagnostic_count == 0 && unnecessary_hints.is_empty() && lint.is_empty() {
             return None;
         }
 
@@ -70,6 +74,7 @@ impl Diagnostics {
             diagnostic.hash(&mut hasher);
         }
         unnecessary_hints.hash(&mut hasher);
+        lint.hash().hash(&mut hasher);
 
         if client_capabilities.supports_full_diagnostic_output() {
             // The rendered output includes source snippets that aren't part of the raw diagnostic.
@@ -111,6 +116,7 @@ impl Diagnostics {
             db,
             self.items.iter(),
             &self.unnecessary_hints,
+            &self.lint,
             client_capabilities,
         )
     }
@@ -165,6 +171,13 @@ impl Diagnostics {
                     .push(lsp_diagnostic);
             }
 
+            for (cell, diagnostics) in self.lint.iter() {
+                cell_diagnostics
+                    .entry(cell.clone())
+                    .or_default()
+                    .extend(diagnostics.iter().cloned());
+            }
+
             LspDiagnostics::NotebookDocument(cell_diagnostics)
         } else {
             let mut diagnostics = self
@@ -180,6 +193,11 @@ impl Diagnostics {
                 self.encoding,
                 &self.unnecessary_hints,
             ));
+            diagnostics.extend(
+                self.lint
+                    .iter()
+                    .flat_map(|(_, diagnostics)| diagnostics.iter().cloned()),
+            );
             LspDiagnostics::TextDocument(diagnostics)
         }
     }
@@ -328,6 +346,7 @@ pub(in crate::server) fn publish_document_diagnostics(uri: Uri, version: Documen
                             snapshot.global_settings(),
                             snapshot.is_django_template(),
                             snapshot.transpile_verdicts(),
+                            snapshot.linter(),
                         );
                         match diagnostics
                             .to_lsp_diagnostics(&db, snapshot.resolved_client_capabilities())
@@ -462,6 +481,7 @@ pub(super) fn compute_diagnostics(
     global_settings: &GlobalSettings,
     template: bool,
     transpile_verdicts: &TranspileVerdicts,
+    linter: Option<&Linter>,
 ) -> Diagnostics {
     // A django template is not python. It is never handed to the type checker or
     // to the hints — either would parse an html file as python — and what it does
@@ -472,6 +492,7 @@ pub(super) fn compute_diagnostics(
         return Diagnostics {
             items: diagnostics,
             unnecessary_hints: Vec::new(),
+            lint: Arc::default(),
             encoding,
             file_or_notebook: file,
         };
@@ -492,6 +513,9 @@ pub(super) fn compute_diagnostics(
     Diagnostics {
         items: diagnostics,
         unnecessary_hints,
+        lint: linter
+            .map(|linter| linter.diagnostics(db, file))
+            .unwrap_or_default(),
         encoding,
         file_or_notebook: file,
     }

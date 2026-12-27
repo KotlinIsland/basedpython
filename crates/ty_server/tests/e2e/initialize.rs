@@ -49,6 +49,8 @@ fn malformed_initialization_options_preserve_workspace_trust() -> Result<()> {
         diagnostics
             .diagnostics
             .iter()
+            // no option was read, so the server lints too
+            .filter(|diagnostic| diagnostic.source.as_deref() == Some("ty"))
             .map(|diagnostic| diagnostic.code.as_ref())
             .collect::<Vec<_>>(),
         [Some(&Code::String("unresolved-reference".to_string()))],

@@ -285,6 +285,37 @@ impl ProjectMetadata {
         })
     }
 
+    /// what an editor sets of `by lint` and `by format` for the project, and its python version.
+    /// the editor's overrides are left out. `None` where it sets none of these
+    pub fn editors_linter_configuration(
+        &self,
+        files: &dyn ConfigurationFiles,
+    ) -> Result<Option<Configuration>> {
+        let target_version = self
+            .override_options()
+            .and_then(|options| options.environment.as_ref())
+            .and_then(|environment| environment.python_version.as_ref())
+            .map(|version| (**version).into());
+        let configuration = self
+            .editors_linter_options()
+            .map(|options| {
+                Configuration::from_options_in(
+                    files,
+                    options.into_ruff(),
+                    None,
+                    self.root().as_std_path(),
+                )
+            })
+            .transpose()?;
+        if configuration.is_none() && target_version.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Configuration {
+            target_version,
+            ..configuration.unwrap_or_default()
+        }))
+    }
+
     /// this project as the linter and the formatter read it, `transformer` applied to its
     /// settings
     pub fn to_linter_project(

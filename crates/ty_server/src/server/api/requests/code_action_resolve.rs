@@ -8,16 +8,20 @@ use ty_ide::RefactorKind;
 use ty_project::{ProjectDatabase, SemanticDb as _};
 
 use crate::document::{RangeExt, text_range_to_lsp_range};
+use crate::lint::FIX_ALL;
 use crate::server::api::RequestHandler;
-use crate::server::api::requests::code_action::{RefactorData, to_lsp_edits};
+use crate::server::api::requests::code_action::{
+    RefactorData, fix_all_edit, is_lint_action_enabled, to_lsp_edits,
+};
 use crate::server::api::traits::{BackgroundDocumentRequestHandler, RetriableRequestHandler};
 use crate::server::{Error, Result};
 use crate::session::DocumentSnapshot;
 use crate::session::client::Client;
 
-/// Computes the edit of a refactoring offered by `textDocument/codeAction`.
+/// Computes the edit of a refactoring, or of an action on the whole document, offered by
+/// `textDocument/codeAction`.
 ///
-/// Only the refactorings are resolved: every other action already carries its edit.
+/// Every other action already carries its edit.
 pub(crate) struct CodeActionResolveRequestHandler;
 
 impl RequestHandler for CodeActionResolveRequestHandler {
@@ -28,10 +32,14 @@ impl BackgroundDocumentRequestHandler for CodeActionResolveRequestHandler {
     fn document_uri(params: &types::CodeAction) -> Cow<'_, Uri> {
         // an action this server did not offer names no document; one that is never
         // open is answered as not open
-        Cow::Owned(refactor_data(params).map_or_else(
-            || Uri::from_str("untitled:unresolvable-code-action").expect("a valid URI"),
-            |data| data.uri,
-        ))
+        Cow::Owned(
+            refactor_data(params)
+                .map(|data| data.uri)
+                .or_else(|| lint_action_document(params))
+                .unwrap_or_else(|| {
+                    Uri::from_str("untitled:unresolvable-code-action").expect("a valid URI")
+                }),
+        )
     }
 
     fn run_with_snapshot(
@@ -40,6 +48,31 @@ impl BackgroundDocumentRequestHandler for CodeActionResolveRequestHandler {
         _client: &Client,
         mut action: types::CodeAction,
     ) -> Result<types::CodeAction> {
+        if lint_action_document(&action).is_some() {
+            if action.kind == Some(FIX_ALL) {
+                action.edit = snapshot
+                    .document()
+                    .to_notebook_or_file(db)
+                    .map(|file| fix_all_edit(db, snapshot, file))
+                    .transpose()?
+                    .flatten();
+                return Ok(action);
+            }
+            // turned off since the action was offered
+            if action
+                .kind
+                .as_ref()
+                .is_some_and(|kind| !is_lint_action_enabled(snapshot, kind.as_str()))
+            {
+                return Ok(action);
+            }
+            return match snapshot.document_for(snapshot.linter_or_formatter(), db) {
+                Some(document) => document
+                    .resolve_code_action(action)
+                    .map_err(|(code, error)| Error { code, error }),
+                None => Ok(action),
+            };
+        }
         let Some(data) = refactor_data(&action) else {
             return Err(invalid_params(
                 "the code action carries no refactoring to resolve",
@@ -121,6 +154,11 @@ impl BackgroundDocumentRequestHandler for CodeActionResolveRequestHandler {
 impl RetriableRequestHandler for CodeActionResolveRequestHandler {}
 
 fn refactor_data(action: &types::CodeAction) -> Option<RefactorData> {
+    serde_json::from_value(action.data.clone()?).ok()
+}
+
+/// the document of an action of the linter's, whose `data` is the document's address alone
+fn lint_action_document(action: &types::CodeAction) -> Option<Uri> {
     serde_json::from_value(action.data.clone()?).ok()
 }
 

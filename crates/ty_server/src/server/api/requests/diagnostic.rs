@@ -58,6 +58,7 @@ impl BackgroundDocumentRequestHandler for DocumentDiagnosticRequestHandler {
             snapshot.global_settings(),
             snapshot.is_django_template(),
             snapshot.transpile_verdicts(),
+            snapshot.linter(),
         );
         let result_id = diagnostics.result_id(db, snapshot.resolved_client_capabilities());
 

@@ -1,10 +1,12 @@
-//! `buff/rules`, `buff/linters` and `buff/configOptions` over the wire: the linter's rules, the
+//! `by/lintRules`, `by/linters` and `by/ruffOptions` over the wire: the linter's rules, the
 //! linters they come from and the options of its configuration, for an editor to list them before
 //! any diagnostic arrives
 
 use anyhow::Result;
 use lsp_types::{DocumentDiagnosticReport, LspRequestMethod, MessageDirection, Request};
 use serde_json::{Value, json};
+
+use ruff_db::system::SystemPath;
 
 use crate::TestServerBuilder;
 
@@ -22,20 +24,24 @@ macro_rules! json_request {
     };
 }
 
-json_request!(Rules, "buff/rules");
-json_request!(Linters, "buff/linters");
-json_request!(ConfigOptions, "buff/configOptions");
-json_request!(ExplainRule, "buff/explainRule");
+json_request!(Rules, "by/lintRules");
+json_request!(Linters, "by/linters");
+json_request!(RuffOptions, "by/ruffOptions");
+json_request!(ExplainRule, "by/explainRule");
 
-/// the code a diagnostic carries is a rule's `code`, of a linter `buff/linters` lists, and a rule
+/// the code a diagnostic carries is a rule's `code`, of a linter `by/linters` lists, and a rule
 /// the default selection reports is `defaultSelected`
 #[test]
 fn a_diagnostics_code_is_a_listed_rule() -> Result<()> {
-    let mut server = TestServerBuilder::new()?.with_workspace(".")?.build();
+    let mut server = TestServerBuilder::new()?
+        .with_lint()
+        .with_workspace(SystemPath::new("."), None)?
+        .build()
+        .wait_until_workspaces_are_initialized();
     server.open_text_document("test.py", "import os\n", 1);
 
     let DocumentDiagnosticReport::RelatedFullDocumentDiagnosticReport(report) =
-        server.document_diagnostic_request("test.py", None)
+        server.document_diagnostic_request(SystemPath::new("test.py"), None)
     else {
         anyhow::bail!("expected a full diagnostic report");
     };
@@ -90,13 +96,14 @@ fn a_diagnostics_code_is_a_listed_rule() -> Result<()> {
 /// the name
 #[test]
 fn a_rule_without_a_code_is_reported_by_its_name() -> Result<()> {
-    let mut server = TestServerBuilder::new()?
-        .with_workspace(".")?
+    let mut server = TestServerBuilder::new()?.with_lint()
+        .with_workspace(SystemPath::new("."), None)?
         .with_file(
             "pyproject.toml",
             "[tool.ruff]\npreview = true\n\n[tool.ruff.lint]\nselect = [\"pytest-fixture-autouse\"]\n",
         )?
-        .build();
+        .build()
+        .wait_until_workspaces_are_initialized();
     server.open_text_document(
         "test.py",
         "import pytest\n\n@pytest.fixture(autouse=True)\ndef f():\n    pass\n",
@@ -104,7 +111,7 @@ fn a_rule_without_a_code_is_reported_by_its_name() -> Result<()> {
     );
 
     let DocumentDiagnosticReport::RelatedFullDocumentDiagnosticReport(report) =
-        server.document_diagnostic_request("test.py", None)
+        server.document_diagnostic_request(SystemPath::new("test.py"), None)
     else {
         anyhow::bail!("expected a full diagnostic report");
     };
@@ -115,7 +122,10 @@ fn a_rule_without_a_code_is_reported_by_its_name() -> Result<()> {
         .filter_map(|diagnostic| diagnostic.code)
         .map(|code| serde_json::to_value(code).expect("json"))
         .collect();
-    assert_eq!(codes, vec![json!("pytest-fixture-autouse")]);
+    assert!(
+        codes.contains(&json!("pytest-fixture-autouse")),
+        "{codes:?}"
+    );
 
     let rules = server.send_request_await::<Rules>(Value::Null);
     let autouse = rules
@@ -132,19 +142,24 @@ fn a_rule_without_a_code_is_reported_by_its_name() -> Result<()> {
     Ok(())
 }
 
-/// each rule's documentation is the very text `buff/explainRule` answers for it
+/// each rule's documentation is the very text `by/explainRule` answers for it
 #[test]
 fn each_rule_is_documented_as_explain_rule_documents_it() -> Result<()> {
-    let mut server = TestServerBuilder::new()?.with_workspace(".")?.build();
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("."), None)?
+        .build()
+        .wait_until_workspaces_are_initialized();
 
     let rules = server.send_request_await::<Rules>(json!({}));
     let rules = rules.as_array().expect("a list of rules");
     assert!(!rules.is_empty());
     for rule in rules {
-        let explanation = server.send_request_await::<ExplainRule>(json!({ "code": rule["name"] }));
+        let explanation = server.send_request_await::<ExplainRule>(
+            json!({ "name": rule["code"].as_str().or(rule["name"].as_str()) }),
+        );
         assert_eq!(
             rule["documentation"], explanation["documentation"],
-            "{} is documented as buff/explainRule documents it",
+            "{} is documented as by/explainRule documents it",
             rule["name"]
         );
         assert!(
@@ -159,10 +174,13 @@ fn each_rule_is_documented_as_explain_rule_documents_it() -> Result<()> {
 }
 
 /// pycodestyle's codes start with one of two prefixes, so its own is empty and each prefix is one
-/// of its categories, as `buff linter --output-format json` lists it
+/// of its categories, as `by ruff linter --output-format json` lists it
 #[test]
 fn a_linter_with_categories_lists_them() -> Result<()> {
-    let mut server = TestServerBuilder::new()?.with_workspace(".")?.build();
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("."), None)?
+        .build()
+        .wait_until_workspaces_are_initialized();
 
     let linters = server.send_request_await::<Linters>(Value::Null);
     let pycodestyle = linters
@@ -200,10 +218,13 @@ fn a_linter_with_categories_lists_them() -> Result<()> {
 /// first
 #[test]
 fn an_option_is_listed_after_its_section() -> Result<()> {
-    let mut server = TestServerBuilder::new()?.with_workspace(".")?.build();
+    let mut server = TestServerBuilder::new()?
+        .with_workspace(SystemPath::new("."), None)?
+        .build()
+        .wait_until_workspaces_are_initialized();
 
     for params in [Value::Null, json!({}), json!({ "later": true })] {
-        let options = server.send_request_await::<ConfigOptions>(params);
+        let options = server.send_request_await::<RuffOptions>(params);
         let options = options.as_array().expect("a list of options");
         let position = |name: &str| {
             options

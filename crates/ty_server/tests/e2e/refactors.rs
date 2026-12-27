@@ -6,6 +6,7 @@ use lsp_types::{
     TextDocumentContentChangeEvent, TextDocumentContentChangeWholeDocument, TextDocumentIdentifier,
 };
 use ruff_db::system::SystemPath;
+use serde_json::json;
 
 const SOURCE: &str = "\
 def f():
@@ -59,7 +60,9 @@ fn server(resolve: bool) -> Result<(TestServer, &'static SystemPath)> {
     let file = SystemPath::new("src/main.py");
     let mut builder = TestServerBuilder::new()?
         .with_workspace(workspace_root, None)?
-        .with_file(file, SOURCE)?;
+        .with_file(file, SOURCE)?
+        // which offers to sort the imports of every file
+        .with_raw_initialization_options(json!({ "format": { "enable": false } }));
     if resolve {
         builder = builder.enable_code_action_edit_resolve();
     }
@@ -121,6 +124,7 @@ def f(flag):
     let mut server = TestServerBuilder::new()?
         .with_workspace(workspace_root, None)?
         .with_file(file, source)?
+        .with_raw_initialization_options(json!({ "format": { "enable": false } }))
         .enable_code_action_edit_resolve()
         .build()
         .wait_until_workspaces_are_initialized();

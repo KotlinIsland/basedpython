@@ -4,7 +4,7 @@ expression: actions
 ---
 [
   {
-    "title": "buff: Optimize imports",
+    "title": "ruff: Optimize imports",
     "kind": "source.optimizeImports.ruff",
     "edit": {
       "changes": {

@@ -3,7 +3,7 @@ source: crates/ty_server/tests/e2e/pull_diagnostics.rs
 expression: diagnostics
 ---
 {
-  "resultId": "85dd16176be52279",
+  "resultId": "adf006577f6a6def",
   "items": [
     {
       "range": {

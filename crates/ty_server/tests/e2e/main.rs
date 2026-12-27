@@ -54,6 +54,7 @@ mod evaluatable_expression;
 mod expression_types;
 mod file_watching;
 mod folding_range;
+mod format;
 mod git_merge;
 mod goto_definition;
 mod hover;
@@ -64,6 +65,8 @@ mod injections;
 mod inlay_hint_catalog;
 mod inlay_hints;
 mod input_status;
+mod lint;
+mod lint_rules;
 mod merge_conflicts;
 mod move_symbol;
 mod named_text;
@@ -144,6 +147,7 @@ use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use ty_project::UseUv;
+use ty_project::metadata::pyproject::ConfigurationNames;
 #[cfg(feature = "test-uv")]
 use ty_project::uv_test_env_vars;
 use ty_server::{ByProgram, ClientOptions, CommandLine, LogLevel, Server, init_logging};
@@ -1222,10 +1226,18 @@ impl TestServer {
         path: impl AsRef<SystemPath>,
         previous_result_id: Option<String>,
     ) -> DocumentDiagnosticReport {
+        self.document_diagnostic_request_at(self.file_uri(path), previous_result_id)
+    }
+
+    /// Send a `textDocument/diagnostic` request for the document at `uri`, which has no path
+    /// where it was never saved.
+    pub(crate) fn document_diagnostic_request_at(
+        &mut self,
+        uri: Uri,
+        previous_result_id: Option<String>,
+    ) -> DocumentDiagnosticReport {
         let params = DocumentDiagnosticParams {
-            text_document: TextDocumentIdentifier {
-                uri: self.file_uri(path),
-            },
+            text_document: TextDocumentIdentifier { uri },
             identifier: Some("ty".to_string()),
             previous_result_id,
             work_done_progress_params: WorkDoneProgressParams::default(),
@@ -1571,6 +1583,8 @@ pub(crate) struct TestServerBuilder {
     by: ByProgram,
     current_directory: Option<SystemPathBuf>,
     held_commands: Option<crossbeam::channel::Receiver<()>>,
+    /// whether the server lints, which the tests of everything else would report on otherwise
+    lint: bool,
     /// the server's worker threads: one, unless a test of work running side by side asks for more
     worker_threads: NonZeroUsize,
 }
@@ -1616,6 +1630,7 @@ impl TestServerBuilder {
             by: ByProgram::default(),
             current_directory: None,
             held_commands: None,
+            lint: false,
             worker_threads: NonZeroUsize::MIN,
         }
     }
@@ -2141,6 +2156,12 @@ impl TestServerBuilder {
         self
     }
 
+    /// start the server as `by ty server` does, which checks types as ty would
+    pub(crate) fn running_as_ty(mut self) -> Self {
+        self.by.configuration = ConfigurationNames::Ty;
+        self
+    }
+
     /// Start the server as the `by` at `executable`, which it runs a project's program through.
     #[cfg(unix)]
     pub(crate) fn with_by_executable(mut self, executable: &SystemPath) -> Self {
@@ -2170,8 +2191,26 @@ impl TestServerBuilder {
         Ok(self)
     }
 
+    /// have the server lint, as it does unless a client turns it off
+    pub(crate) fn with_lint(mut self) -> Self {
+        self.lint = true;
+        self
+    }
+
     /// Build the test server
-    pub(crate) fn build(self) -> TestServer {
+    pub(crate) fn build(mut self) -> TestServer {
+        if !self.lint
+            && let Some(options) = self
+                .initialization_options
+                .get_or_insert_with(|| json!({}))
+                .as_object_mut()
+        {
+            // options that are not set are sent as `null`
+            let lint = options.entry("lint").or_insert(Value::Null);
+            if lint.is_null() {
+                *lint = json!({ "enable": false });
+            }
+        }
         TestServer::new(
             self.workspaces,
             self.test_context,

@@ -17,6 +17,8 @@ Open text documents: 0
 Workspace XXX
 Settings: WorkspaceSettings {
     disable_language_services: false,
+    lint: false,
+    format: true,
     inlay_hints: InlayHintSettings {
         variable_types: true,
         call_argument_names: true,

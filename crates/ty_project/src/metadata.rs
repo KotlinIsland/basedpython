@@ -19,7 +19,7 @@ use ty_python_semantic::{PythonEnvironment, UserPackages};
 use crate::Db;
 use crate::linter::warn_of_unread_linter_options;
 use crate::metadata::options::{
-    EnvironmentOptions, OptionDiagnostic, OptionsContext, ProgramSettingsDiagnostic,
+    EnvironmentOptions, LinterOptions, OptionDiagnostic, OptionsContext, ProgramSettingsDiagnostic,
     ProjectManager, ToProgramSettingsError, ToSettingsError,
 };
 use crate::metadata::pyproject::{
@@ -586,6 +586,21 @@ impl ProjectMetadata {
             .is_some_and(Options::configures_linter)
     }
 
+    /// what the options an editor gives set of `by lint` and `by format`, their overrides left out
+    pub(crate) fn editors_linter_options(&self) -> Option<LinterOptions> {
+        self.override_options
+            .as_deref()
+            .filter(|options| options.configures_linter())
+            .map(Options::linter_options)
+    }
+
+    /// this project with the options an editor gives `other`, which contains it
+    #[must_use]
+    pub fn with_an_editors_options_of(mut self, other: &Self) -> Self {
+        self.override_options.clone_from(&other.override_options);
+        self
+    }
+
     /// Where the project's own options are written: the file an edit to them changes.
     ///
     /// `None` for a project that has no `pyproject.toml` and no configuration file to write
@@ -870,7 +885,7 @@ pub enum ConfigurationLocation<'a> {
 
 impl ConfigurationLocation<'_> {
     /// the path of the file
-    pub fn path(&self) -> &SystemPath {
+    pub(crate) fn path(&self) -> &SystemPath {
         match self {
             Self::Pyproject(path) => path,
             Self::File(path) => path,

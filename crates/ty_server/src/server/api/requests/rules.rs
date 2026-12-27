@@ -3,7 +3,7 @@
 //! an editor that gives each rule an entry of its own, an inspection with a severity its user can
 //! change, needs the rules before any diagnostic arrives: each diagnostic names the rule it is
 //! reported under as its `code`, and this is the list those codes come from, each with what it
-//! means as `by/explainRule` answers it. the linter's rules are `buff`'s, under `buff/rules`
+//! means as `by/explainRule` answers it. the linter's rules are `by/lintRules`'
 
 use lsp_types::{LspRequestMethod, MessageDirection, Request};
 use ty_python_semantic::default_lint_registry;
