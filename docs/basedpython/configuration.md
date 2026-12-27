@@ -22,7 +22,8 @@ main = "app.cli"
 override-raise = "ignore"
 ```
 
-`by check`, `by run`, `by build` and the other commands all read the same options
+`by check`, `by lint`, `by format`, `by run`, `by build` and the other commands all read the same
+configuration
 
 ## experimental features
 
@@ -79,13 +80,15 @@ under `ty-compatible`: naming it in `rules` is reported as an unknown rule, and
 | `src`         | which files belong to the project (`include`, `exclude`, `respect-ignore-files`) |
 | `rules`       | the severity of each diagnostic: `ignore`, `warn` or `error`                     |
 | `analysis`    | how types are inferred, including the basedpython-only strictness switches       |
+| `lint`        | which rules [`by lint`](features/linter.md) reports, and the options of each     |
+| `format`      | how `by format` [writes files](#linting-and-formatting)                          |
 | `terminal`    | diagnostic output format, and whether warnings fail the run                      |
 | `run`         | the project entry point for [`by run`](by-run.md)                                |
 | `build`       | what a build and a wheel hold (see [packaging](packaging.md))                    |
 | `lowering`    | how the transpiler writes some constructs as python                              |
 | `compile`     | what [native compilation](features/compilation.md) may assume                    |
 | `editor`      | editor behaviour                                                                 |
-| `overrides`   | per-path variations of `rules` and `analysis`                                    |
+| `overrides`   | per-path variations of `rules`, `analysis`, `lint` and `format`                  |
 
 individual options are documented with the feature they belong to, for example
 [`analysis.sound-types`](features/sound-types.md),
@@ -93,11 +96,71 @@ individual options are documented with the feature they belong to, for example
 [`rules.override-raise`](features/exceptions.md#overrides). `by check --help`
 lists the command line equivalents
 
+## linting and formatting
+
+`by lint` and `by format` are configured beside everything else. `line-length` and
+`indent-width` are for both:
+
+```toml
+[tool.basedpython]
+line-length = 100
+
+[tool.basedpython.lint]
+select = ["E", "F", "I", "BY"]
+
+[tool.basedpython.lint.isort]
+combine-as-imports = true
+
+[tool.basedpython.format]
+quote-style = "single"
+```
+
+the `lint` and `format` tables have the options of ruff's
+[`lint`](https://docs.astral.sh/ruff/settings/#lint) and
+[`format`](https://docs.astral.sh/ruff/settings/#format) tables
+
+the settings `by check` already has are not repeated for the linter:
+
+| ruff's setting                         | what `by lint` and `by format` use                      |
+| -------------------------------------- | ------------------------------------------------------- |
+| `target-version`                       | `environment.python-version`, or else `requires-python` |
+| `src`                                  | `environment.root`, or else the layout of the project   |
+| `include`, `exclude`, `extend-exclude` | `src.include` and `src.exclude`                         |
+| `respect-gitignore`                    | `src.respect-ignore-files`                              |
+| `output-format`                        | `terminal.output-format`                                |
+
+ruff's other settings outside `lint` and `format`, such as `fix` and `cache-dir`, have no place in
+the configuration. most of them can be given as command line options, such as `by lint --fix`
+
+one configuration is for the whole project. a `ruff.toml` or a `[tool.ruff]` in one of its
+directories is not read, with a warning. use an [override](#per-path-overrides) where a directory differs.
+a directory with a `basedpython.toml` or a `[tool.basedpython]` of its own is
+[another project](#project-discovery), and is linted and formatted with that configuration
+
+a file is linted the same wherever the command is run, and in an editor. a directory configured by a
+`ty.toml` or a `[tool.ty]` is linted with the configuration above it, unless it also has a
+`ruff.toml` or a `[tool.ruff]`
+
+### projects configured for ruff
+
+a project with no basedpython configuration is linted and formatted as ruff does it, from its
+`ruff.toml` or `[tool.ruff]`. once the project has a `basedpython.toml` or a
+`[tool.basedpython]`, ruff's configuration is ignored as a whole, with a warning. to move it:
+
+- `[tool.ruff.lint]` becomes `[tool.basedpython.lint]`, and `[tool.ruff.format]` becomes
+    `[tool.basedpython.format]`
+- `line-length` and `indent-width` move to `[tool.basedpython]`
+- the settings in the table above move to the options beside them. `src.include` and `src.exclude`
+    match paths from the root of the project, so ruff's `exclude = ["legacy"]`, which leaves out
+    every directory of that name, is `src.exclude = ["**/legacy"]`
+- the configuration of a nested directory becomes an `[[tool.basedpython.overrides]]`
+
 ## ty's names are read too
 
 basedpython is built on [ty](https://github.com/astral-sh/ty), and a project
 configured for ty is checked with that configuration: a `ty.toml` is read like a
-`basedpython.toml`, and a `[tool.ty]` section like `[tool.basedpython]`
+`basedpython.toml`, and a `[tool.ty]` section like `[tool.basedpython]`. they do not
+configure the linter or the formatter
 
 where both appear, basedpython's name wins and ty's is ignored as a whole, with a
 warning. the two are never mixed:
@@ -119,9 +182,10 @@ ty's names and never basedpython's
 for a given project, highest precedence first:
 
 1. command line options, such as `--python-version`, `--error` and `--config KEY=VALUE`
-1. the file given to `--config-file`, which replaces the project's own configuration
-1. the project's `basedpython.toml`, else its `ty.toml`, else the `[tool.basedpython]` section of
-    its `pyproject.toml`, else the `[tool.ty]` section
+1. the file given to `--config-file`, which replaces the project's own configuration. `by lint` and
+    `by format` have no `--config-file`: their `--config` takes a file as well as `KEY=VALUE`
+1. the project's `basedpython.toml`, else the `[tool.basedpython]` section of its `pyproject.toml`,
+    else its `ty.toml`, else the `[tool.ty]` section
 1. the [user-level configuration](#user-level-configuration)
 
 where a configuration file replaces the `pyproject.toml` sections, the `[project]`
@@ -149,12 +213,16 @@ a `basedpython.toml` in the config directory applies to every project:
 | windows      | `%APPDATA%\basedpython\basedpython.toml` |
 
 `$XDG_CONFIG_HOME` is honoured where it is set, and `ty/ty.toml` in the same
-directory is read as a fallback. any project setting beats it
+directory is read as a fallback. a project's setting beats the same setting here, but an
+`[[overrides]]` here still applies over the project's top-level settings
+
+its `lint` and `format` settings apply to a project with a basedpython configuration, and where
+neither basedpython nor ruff is configured. they do not apply to a project configured for ruff
 
 ## per-path overrides
 
-an override applies `rules` and `analysis` settings to the files it matches. use one
-to turn a strict option on or off for part of a project:
+an override applies settings to the files it matches: `rules`, `analysis`, `lint`, `format`,
+`line-length` and `indent-width`. use one to turn a strict option on or off for part of a project:
 
 ```toml
 [analysis]
@@ -167,11 +235,26 @@ include = ["src/core/**"]
 sound-types = true
 ```
 
+or to lint and format the tests differently:
+
+```toml
+[[overrides]]
+include = ["tests/**"]
+
+[overrides.lint]
+extend-select = ["PT"]
+
+[overrides.format]
+quote-style = "double"
+```
+
+`extend-select` adds to the rules of the project, and `select` replaces them
+
 an override cannot set the preset
 
 `include` defaults to everything and `exclude` to nothing; within one override
 `exclude` wins. later overrides beat earlier ones, and all of them beat the
-top-level `rules` and `analysis`
+top-level settings
 
 ## per-file configuration
 
@@ -196,6 +279,8 @@ user-level configuration still fills in under it, and an explicit
 
 a script with neither table is configured by its project like any other file,
 and an `[[overrides]]` entry that matches it applies
+
+`by lint` and `by format` do not read the table: they configure a script by its project
 
 the table can also choose the preset the script's `rules` and `analysis` start
 from:

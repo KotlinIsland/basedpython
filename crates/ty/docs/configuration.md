@@ -30,6 +30,123 @@ Diagnostic baselines are in preview. The file format may change between ty relea
 
 ---
 
+## `format`
+
+Configures `by format`. These are the options of
+[ruff's `format` table](https://docs.astral.sh/ruff/settings/#format).
+
+Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+has no effect in a `ty.toml` or a `[tool.ty]`.
+
+**Default value**: `{...}`
+
+**Type**: `dict`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.format]
+    quote-style = "single"
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [format]
+    quote-style = "single"
+    ```
+
+---
+
+## `indent-width`
+
+How many spaces a level of indentation is, for `by format` and for the width of a tab.
+
+Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+has no effect in a `ty.toml` or a `[tool.ty]`.
+
+**Default value**: `4`
+
+**Type**: `int`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty]
+    indent-width = 2
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    indent-width = 2
+    ```
+
+---
+
+## `line-length`
+
+How long a line may be: the width `by format` wraps lines to, and the length the lint rules
+about long lines allow.
+
+Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+has no effect in a `ty.toml` or a `[tool.ty]`.
+
+**Default value**: `88`
+
+**Type**: `int`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty]
+    line-length = 120
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    line-length = 120
+    ```
+
+---
+
+## `lint`
+
+Configures `by lint`. These are the options of
+[ruff's `lint` table](https://docs.astral.sh/ruff/settings/#lint).
+
+Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+has no effect in a `ty.toml` or a `[tool.ty]`.
+
+**Default value**: `{...}`
+
+**Type**: `dict`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [tool.ty.lint]
+    select = ["E", "F", "I"]
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [lint]
+    select = ["E", "F", "I"]
+    ```
+
+---
+
 ## `rules`
 
 Configures the enabled rules and their severity.
@@ -2601,6 +2718,42 @@ If not specified, defaults to `[]` (excludes no files).
 
 ---
 
+### `format`
+
+Configures `by format`. These are the options of
+[ruff's `format` table](https://docs.astral.sh/ruff/settings/#format).
+
+Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+has no effect in a `ty.toml` or a `[tool.ty]`.
+
+**Default value**: `{...}`
+
+**Type**: `dict`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.format]
+    quote-style = "single"
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.format]
+    quote-style = "single"
+    ```
+
+---
+
 ### `include`
 
 A list of file and directory patterns to include for this override.
@@ -2635,6 +2788,101 @@ If not specified, defaults to `["**"]` (matches all files).
         "src",
         "tests",
     ]
+    ```
+
+---
+
+### `indent-width`
+
+How many spaces a level of indentation is, for `by format` and for the width of a tab.
+
+Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+has no effect in a `ty.toml` or a `[tool.ty]`.
+
+**Default value**: `4`
+
+**Type**: `int`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    indent-width = 2
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    indent-width = 2
+    ```
+
+---
+
+### `line-length`
+
+How long a line may be: the width `by format` wraps lines to, and the length the lint rules
+about long lines allow.
+
+Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+has no effect in a `ty.toml` or a `[tool.ty]`.
+
+**Default value**: `88`
+
+**Type**: `int`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    line-length = 120
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    line-length = 120
+    ```
+
+---
+
+### `lint`
+
+Configures `by lint`. These are the options of
+[ruff's `lint` table](https://docs.astral.sh/ruff/settings/#lint).
+
+Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+has no effect in a `ty.toml` or a `[tool.ty]`.
+
+**Default value**: `{...}`
+
+**Type**: `dict`
+
+**Example usage**:
+
+=== "pyproject.toml"
+
+    ```toml
+    [[tool.ty.overrides]]
+    include = ["src"]
+
+    [tool.ty.overrides.lint]
+    select = ["E", "F", "I"]
+    ```
+
+=== "ty.toml"
+
+    ```toml
+    [[overrides]]
+    include = ["src"]
+
+    [overrides.lint]
+    select = ["E", "F", "I"]
     ```
 
 ---

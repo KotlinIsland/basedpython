@@ -38,6 +38,10 @@ pub struct Settings {
     #[cache_key(ignore)]
     pub show_fixes: bool,
 
+    /// The settings of some of the project's files that differ from these, as text. Only for the
+    /// cache, which holds the results of a package's files under the settings of the package.
+    pub overrides: Option<String>,
+
     pub file_resolver: FileResolverSettings,
     pub linter: LinterSettings,
     pub formatter: FormatterSettings,
@@ -51,7 +55,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn new(project_root: &Path) -> Self {
+    pub(crate) fn new(project_root: &Path) -> Self {
         Self {
             preview: PreviewMode::Disabled,
             cache_dir: cache_dir(project_root),
@@ -61,6 +65,7 @@ impl Settings {
             output_prefer_rule_codes: false,
             show_fixes: false,
             unsafe_fixes: UnsafeFixes::default(),
+            overrides: None,
             linter: LinterSettings::new(project_root),
             file_resolver: FileResolverSettings::new(project_root),
             formatter: FormatterSettings::default(),

@@ -42,10 +42,10 @@ pub(crate) fn check_stdin(
         }
     }
     let stdin = read_from_stdin()?;
-    let settings = resolver.root_settings();
+    let project = resolver.project_of_stdin(filename, overrides)?;
+    let settings = &project.settings;
     let source_type =
         filename.map_or_default(|path| settings.linter.extension.get_source_type(path));
-    let project = &root_project.project;
     let script = match script(
         project,
         overrides,

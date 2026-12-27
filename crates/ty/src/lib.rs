@@ -4,6 +4,7 @@ mod by_commands;
 mod by_coverage;
 mod by_export_environment;
 mod by_init;
+mod by_lint;
 mod by_lowering;
 mod by_merge_driver;
 mod by_project_server;
@@ -186,12 +187,12 @@ fn run_command(command: Command) -> anyhow::Result<ExitStatus> {
         Command::Lint(ByLintCommand {
             lint,
             global_options,
-        }) => ruff::run_in_process(ruff::args::Args::check(lint, global_options))
+        }) => ruff::check_with_configuration(lint, global_options, by_lint::SOURCE)
             .map(ExitStatus::from),
         Command::Format(ByFormatCommand {
             format,
             global_options,
-        }) => ruff::run_in_process(ruff::args::Args::format(format, global_options))
+        }) => ruff::format_with_configuration(format, global_options, by_lint::SOURCE)
             .map(ExitStatus::from),
         Command::Ruff(PassedOn { args }) => {
             let args = std::iter::once(OsString::from("by ruff")).chain(args);

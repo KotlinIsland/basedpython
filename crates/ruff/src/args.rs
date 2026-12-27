@@ -32,7 +32,7 @@ use ruff_source_file::{LineIndex, OneIndexed, PositionEncoding};
 use ruff_text_size::TextRange;
 use ruff_workspace::configuration::{Configuration, RuleSelection};
 use ruff_workspace::options::{Options, PycodestyleOptions};
-use ruff_workspace::resolver::ConfigurationTransformer;
+use ruff_workspace::resolver::{ConfigurationTransformer, DirectoryConfiguration, RootProject};
 use ruff_workspace::script::ScriptConfiguration;
 use rustc_hash::FxHashMap;
 use toml;
@@ -43,7 +43,8 @@ use toml;
 pub struct GlobalConfigArgs {
     #[clap(flatten)]
     log_level_args: LogLevelArgs,
-    /// Either a path to a TOML configuration file (`pyproject.toml` or `ruff.toml`),
+    /// Either a path to a TOML configuration file (`pyproject.toml` or `ruff.toml`, and
+    /// `basedpython.toml` for `by lint` and `by format`),
     /// or a TOML `<KEY> = <VALUE>` pair
     /// (such as you might find in a `ruff.toml` configuration file)
     /// overriding a specific configuration option
@@ -114,24 +115,6 @@ pub struct Args {
     pub(crate) command: Command,
     #[clap(flatten)]
     pub(crate) global_options: GlobalConfigArgs,
-}
-
-impl Args {
-    /// The arguments of `ruff check`, parsed by another command line.
-    pub fn check(command: CheckCommand, global_options: GlobalConfigArgs) -> Self {
-        Self {
-            command: Command::Check(command),
-            global_options,
-        }
-    }
-
-    /// The arguments of `ruff format`, parsed by another command line.
-    pub fn format(command: FormatCommand, global_options: GlobalConfigArgs) -> Self {
-        Self {
-            command: Command::Format(command),
-            global_options,
-        }
-    }
 }
 
 #[expect(clippy::large_enum_variant)]
@@ -732,9 +715,30 @@ pub struct ConfigArguments {
     /// These overrides take precedence over all configuration files,
     /// and also over all overrides specified using any `--config "KEY=VALUE"` flags.
     per_flag_overrides: ExplicitConfigOverrides,
+    /// Finds the configuration of the program that runs ruff's command, ahead of ruff's own.
+    source: Option<ConfigurationSource>,
+}
+
+/// finds the projects configured by another program than ruff, `None` where ruff's own
+/// configuration applies
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigurationSource {
+    /// the project of the command, given its arguments and the file standard input is said to be
+    pub root: fn(&ConfigArguments, Option<&Path>) -> anyhow::Result<Option<RootProject>>,
+    /// what configures a directory, where each can have its own
+    pub directory: fn(&ConfigArguments, &Path) -> anyhow::Result<DirectoryConfiguration>,
 }
 
 impl ConfigArguments {
+    pub(crate) fn with_source(mut self, source: Option<ConfigurationSource>) -> Self {
+        self.source = source;
+        self
+    }
+
+    pub(crate) fn source(&self) -> Option<ConfigurationSource> {
+        self.source
+    }
+
     pub(crate) fn script_configuration(&self) -> ScriptConfiguration {
         if self.isolated || self.config_file.is_some() {
             ScriptConfiguration::Disabled
@@ -743,7 +747,7 @@ impl ConfigArguments {
         }
     }
 
-    pub(crate) fn config_file(&self) -> Option<&Path> {
+    pub fn config_file(&self) -> Option<&Path> {
         self.config_file.as_deref()
     }
 
@@ -812,6 +816,7 @@ You cannot specify more than one configuration file on the command line.
             config_file,
             overrides,
             per_flag_overrides,
+            source: None,
         })
     }
 }
@@ -820,6 +825,13 @@ impl ConfigurationTransformer for ConfigArguments {
     fn transform(&self, config: Configuration) -> Configuration {
         let with_config_overrides = self.overrides.clone().combine(config);
         self.per_flag_overrides.transform(with_config_overrides)
+    }
+
+    fn configuration_of(&self, directory: &Path) -> anyhow::Result<DirectoryConfiguration> {
+        self.source
+            .map_or(Ok(DirectoryConfiguration::Ruffs), |source| {
+                (source.directory)(self, directory)
+            })
     }
 }
 

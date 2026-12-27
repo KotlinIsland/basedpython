@@ -115,8 +115,17 @@ fn read_project(files: &dyn PackageFiles, directory: &Path) -> Option<FoundProje
     let pyproject = files
         .read_to_string(&directory.join("pyproject.toml"))
         .map(|contents| Pyproject::parse(&contents));
+    // a `[tool.basedpython]` table is read over a `ty.toml`
+    let has_basedpythons_table = matches!(
+        &pyproject,
+        Some(Ok(Pyproject {
+            has_basedpythons_table: true,
+            ..
+        }))
+    );
     let configuration_file = CONFIGURATION_FILES
         .iter()
+        .filter(|name| **name != "ty.toml" || !has_basedpythons_table)
         .find_map(|name| files.read_to_string(&directory.join(name)));
 
     let (configures_basedpython, name, environment) = match (pyproject, configuration_file) {
@@ -218,6 +227,8 @@ struct Pyproject {
     name: Option<String>,
     /// whether it has a `[tool.basedpython]` or `[tool.ty]` table
     configures_basedpython: bool,
+    /// whether it has a `[tool.basedpython]` table
+    has_basedpythons_table: bool,
     /// the `environment` options of its `[tool.basedpython]` table, or else of its `[tool.ty]`
     /// table
     environment: Environment,
@@ -249,6 +260,10 @@ impl Pyproject {
             .map(|name| normalize_package_name(&name).ok_or(()))
             .transpose()?;
         // `[tool.ty]` is not looked at beside `[tool.basedpython]`, so a mistake in it is no error
+        let has_basedpythons_table = file
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.basedpython.is_some());
         let options = file.tool.and_then(|tool| tool.basedpython.or(tool.ty));
         let configures_basedpython = options.is_some();
         let environment = options
@@ -260,6 +275,7 @@ impl Pyproject {
         Ok(Self {
             name,
             configures_basedpython,
+            has_basedpythons_table,
             environment,
         })
     }

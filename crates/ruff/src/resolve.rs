@@ -32,6 +32,13 @@ pub fn resolve(
         });
     }
 
+    // a program that runs ruff's command has its own configuration read first
+    if let Some(source) = config_arguments.source()
+        && let Some(root_project) = (source.root)(config_arguments, stdin_filename)?
+    {
+        return Ok(root_project);
+    }
+
     // Second priority: the user specified a `pyproject.toml` file. Use that
     // `pyproject.toml` for _all_ configuration, and resolve paths relative to the
     // current working directory. (This matches ESLint's behavior.)

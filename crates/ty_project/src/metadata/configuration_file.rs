@@ -71,6 +71,11 @@ impl ConfigurationFile {
         Ok(None)
     }
 
+    /// whether it is a `basedpython.toml`, rather than a `ty.toml`
+    pub(crate) fn is_basedpythons(&self) -> bool {
+        self.path.file_name() == Some("basedpython.toml")
+    }
+
     /// Returns the path to the configuration file.
     pub(crate) fn path(&self) -> &SystemPath {
         &self.path

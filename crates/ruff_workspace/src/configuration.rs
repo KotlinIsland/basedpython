@@ -345,6 +345,7 @@ impl Configuration {
             output_format: self.output_format.unwrap_or_default(),
             output_prefer_rule_codes: self.output_prefer_rule_codes.unwrap_or_default(),
             show_fixes: self.show_fixes.unwrap_or(false),
+            overrides: None,
 
             file_resolver: FileResolverSettings {
                 exclude: FilePatternSet::try_from_iter(
@@ -523,7 +524,7 @@ impl Configuration {
 
     /// the configuration `options` read from `path`, as [`Self::from_options`] converts them,
     /// with the `src` and `namespace-packages` globs matched against `files`
-    pub(crate) fn from_options_in(
+    pub fn from_options_in(
         files: &dyn ConfigurationFiles,
         options: Options,
         path: Option<&Path>,

@@ -69,7 +69,7 @@ alignment is on by default, in both `.py` and `.by` files. black does not do thi
 turn it off:
 
 ```toml
-[tool.ruff.format]
+[tool.basedpython.format]
 assignment-alignment = "disabled"
 ```
 

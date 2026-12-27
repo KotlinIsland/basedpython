@@ -124,6 +124,7 @@ pub use goto::{goto_declaration, goto_definition, goto_type_definition};
 pub use goto_implementation::goto_implementation;
 pub use hints::{Hint, HintKind, UnreachableCode, hints, unreachable_code};
 pub use hover::hover;
+pub use import_order::linter_project;
 pub use inherited_members::{ClassInheritedMembers, InheritedMember, document_inherited_members};
 pub use injection::{Injection, InjectionOrigin, Injections, injections};
 pub use inlay_hint_catalog::{

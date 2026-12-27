@@ -103,8 +103,18 @@ impl NamespacePackages {
         if self.paths.is_empty() {
             return Ok(None);
         }
+        // a `ty.toml` is not read beside a `[tool.basedpython]` table
+        let has_basedpythons_table = fs::read_to_string(self.project_root.join("pyproject.toml"))
+            .ok()
+            .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+            .is_some_and(|document| {
+                document
+                    .get("tool")
+                    .is_some_and(|tool| tool.get("basedpython").is_some())
+            });
         let configuration = CONFIGURATION_FILES
             .iter()
+            .filter(|name| **name != "ty.toml" || !has_basedpythons_table)
             .map(|name| self.project_root.join(name))
             .find(|path| path.is_file());
         let (path, in_pyproject) = match configuration {

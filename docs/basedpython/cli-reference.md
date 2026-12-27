@@ -39,8 +39,9 @@ by ruff check --select F401
 by ty check
 ```
 
-each reads its own tool's configuration, `[tool.ruff]` or `[tool.ty]`, and never
-`[tool.basedpython]`. `by ty check` also uses the `ty-compatible`
+each is configured by its own tool's configuration, `[tool.ruff]` or `[tool.ty]`, and not by
+`[tool.basedpython]`. the one thing `by ruff` takes from there is which directories are packages, for
+the rules about a missing `__init__.py`. `by ty check` also uses the `ty-compatible`
 [preset](configuration.md#the-preset), so it reports what ty would
 
 a link to `by` named `ruff` or `ty` runs that tool, for a program that looks for one by name

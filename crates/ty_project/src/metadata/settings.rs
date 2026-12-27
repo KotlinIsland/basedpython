@@ -148,7 +148,7 @@ impl Default for TerminalSettings {
 #[derive(Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub struct SrcSettings {
     pub respect_ignore_files: bool,
-    pub(crate) exclude_scripts: bool,
+    pub exclude_scripts: bool,
     pub(crate) files: IncludeExcludeFilter,
 }
 impl SrcSettings {

@@ -159,7 +159,8 @@ pub fn script(
         return Ok(None);
     }
 
-    let Some(metadata) = script_metadata(path, source, script_configuration)? else {
+    let Some(metadata) = script_metadata(path, source, script_configuration, project.has_scope())?
+    else {
         return Ok(None);
     };
 
@@ -167,6 +168,14 @@ pub fn script(
     let options = metadata.tool.and_then(|tool| tool.ruff);
     let has_ruff_table = options.is_some();
     let declared = requires_python.is_some() || has_ruff_table;
+
+    // a project configured by another program than ruff reads no configuration of ruff's
+    let script_configuration =
+        if project.has_scope() && script_configuration == ScriptConfiguration::Enabled {
+            ScriptConfiguration::RequiresPythonOnly
+        } else {
+            script_configuration
+        };
 
     let config_error = |err| ScriptSettingsError::configuration(path, &err);
     let resolve = |configuration, root: &Path| {
@@ -224,6 +233,7 @@ fn script_metadata(
     path: Option<&Path>,
     source: &str,
     script_configuration: ScriptConfiguration,
+    ignores_ruffs_table: bool,
 ) -> Result<Option<ScriptMetadata>, ScriptSettingsError> {
     let Some(tag) = ScriptTag::parse(source) else {
         return Ok(None);
@@ -235,7 +245,10 @@ fn script_metadata(
         ScriptSettingsError::new(span, err.message())
     };
 
-    let root = toml::de::DeTable::parse(tag.metadata()).map_err(toml_error)?;
+    let mut root = toml::de::DeTable::parse(tag.metadata()).map_err(toml_error)?;
+    if ignores_ruffs_table {
+        root.get_mut().remove("tool");
+    }
     // As with project configuration, report a version mismatch before an unknown
     // option introduced in a newer Ruff. Only enforce the version if we use these settings.
     if script_configuration == ScriptConfiguration::Enabled {

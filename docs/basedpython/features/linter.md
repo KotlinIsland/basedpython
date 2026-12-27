@@ -1,12 +1,15 @@
 # linting
 
 `by lint` lints `.by` and `.py` files, and `by format` formats them. they are ruff, so they have every
-rule of ruff and read the same configuration:
+rule and option of ruff:
 
 ```toml
-[tool.ruff.lint]
+[tool.basedpython.lint]
 select = ["E", "F", "BY"]
 ```
+
+see [configuration](../configuration.md#linting-and-formatting) for how they are configured, and
+what happens in a project that already configures ruff
 
 ## basedpython rules
 

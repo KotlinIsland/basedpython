@@ -58,6 +58,7 @@ mod db;
 mod files;
 pub mod git_merge;
 pub mod glob;
+pub mod linter;
 pub mod metadata;
 pub mod parallel;
 mod prefetch;

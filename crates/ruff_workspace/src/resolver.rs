@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -13,7 +14,7 @@ use globset::{Candidate, GlobSet};
 use ignore::{DirEntry, Error, ParallelVisitor, WalkBuilder, WalkState};
 use itertools::Itertools;
 use log::debug;
-use matchit::{InsertError, Match, Router};
+use matchit::{InsertError, Router};
 use path_absolutize::path_dedot;
 use path_slash::PathExt;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -68,6 +69,9 @@ pub struct Resolver<'a> {
     projects: Vec<Project>,
     /// A router from path to index into the `projects` vector.
     router: Router<usize>,
+    /// A project with each set of its overrides that applies to a file: by its index in
+    /// `projects`, `None` for the root project, and the overrides' indices.
+    overridden: FxHashMap<(Option<usize>, Box<[usize]>), Project>,
 }
 
 impl<'a> Resolver<'a> {
@@ -77,7 +81,63 @@ impl<'a> Resolver<'a> {
             root_project,
             projects: Vec::new(),
             router: Router::new(),
+            overridden: FxHashMap::default(),
         }
+    }
+
+    /// the project of the file at `path`, read from standard input: the root project, with the
+    /// overrides for the file
+    pub fn project_of_stdin(
+        &mut self,
+        path: Option<&Path>,
+        transformer: &dyn ConfigurationTransformer,
+    ) -> Result<&Project> {
+        let Some(path) = path else {
+            return Ok(&self.root_project.project);
+        };
+        let path = fs::normalize_path(path);
+        let root = &self.root_project.project;
+        let applied = root.overrides_of(&path);
+        if applied.is_empty() {
+            return Ok(root);
+        }
+        let project = root.with_overrides(&applied, transformer)?;
+        Ok(self.overridden.entry((None, applied)).or_insert(project))
+    }
+
+    /// resolve the projects of `files` with the overrides for each file, for
+    /// [`Self::resolve_with_path`] to answer
+    fn apply_all_overrides<'p>(
+        &mut self,
+        files: impl Iterator<Item = &'p Path>,
+        transformer: &dyn ConfigurationTransformer,
+    ) -> Result<()> {
+        for path in files {
+            let (index, project) = self.project_at(path);
+            let applied = project.overrides_of(path);
+            if applied.is_empty() || self.overridden.contains_key(&(index, applied.clone())) {
+                continue;
+            }
+            let project = project.with_overrides(&applied, transformer)?;
+            self.overridden.insert((index, applied), project);
+        }
+        Ok(())
+    }
+
+    /// the project of `path` before its overrides, and its index in `projects`, `None` for the
+    /// root project
+    fn project_at(&self, path: &Path) -> (Option<usize>, &Project) {
+        if self.is_hierarchical()
+            && let Ok(found) = self.router.at(path.to_slash_lossy().as_ref())
+        {
+            return (Some(*found.value), &self.projects[*found.value]);
+        }
+        (None, &self.root_project.project)
+    }
+
+    /// whether the choice of files of the project of `path` leaves it out
+    fn is_out_of_scope(&self, path: &Path, visited: Visited) -> bool {
+        self.project_at(path).1.leaves_out(path, visited)
     }
 
     /// Return the [`Settings`] from the [`RootProject`].
@@ -136,14 +196,13 @@ impl<'a> Resolver<'a> {
 
     /// Return the appropriate [`Settings`] and config file path for a given [`Path`].
     pub fn resolve_with_path(&self, path: &Path) -> &Project {
-        match self.root_project.strategy {
-            PyprojectDiscoveryStrategy::Fixed => &self.root_project.project,
-            PyprojectDiscoveryStrategy::Hierarchical => self
-                .router
-                .at(path.to_slash_lossy().as_ref())
-                .map(|Match { value, .. }| &self.projects[*value])
-                .unwrap_or(&self.root_project.project),
+        let (index, project) = self.project_at(path);
+        if self.overridden.is_empty() {
+            return project;
         }
+        self.overridden
+            .get(&(index, project.overrides_of(path)))
+            .unwrap_or(project)
     }
 
     /// Return a mapping from Python package to its package root.
@@ -216,6 +275,63 @@ impl<'a> Resolver<'a> {
     pub fn settings(&self) -> impl Iterator<Item = &Settings> + Clone {
         std::iter::once(self.root_settings())
             .chain(self.projects.iter().map(|entry| &entry.settings))
+            .chain(self.overridden.values().map(|entry| &entry.settings))
+    }
+}
+
+/// how a [`FileFilter`] is asked about a path
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visited {
+    /// about a directory a walk found, having asked about each above it
+    Directory,
+    /// about a file a walk found, having asked about each directory above it
+    File,
+    /// about a file on its own
+    Alone,
+}
+
+/// a choice of files made by the configuration of another program than ruff
+pub trait FileFilter: std::fmt::Debug + Send + Sync + UnwindSafe + RefUnwindSafe {
+    /// whether `path` is one of the files, or a directory that may hold one
+    fn includes(&self, path: &Path, visited: Visited) -> bool;
+
+    /// whether the file at `path`, one of the files, is python whatever its name. one that isn't
+    /// is linted where ruff's `include` has it
+    fn is_python(&self, _path: &Path) -> bool {
+        false
+    }
+}
+
+/// settings for some of a project's files
+#[derive(Debug)]
+pub struct Override {
+    /// the files
+    pub files: Box<dyn FileFilter>,
+    /// what is set for them, over the project's configuration
+    pub configuration: Configuration,
+}
+
+/// what the configuration of another program than ruff decides of a project beside its settings.
+/// a script's `[tool.ruff]` table does not configure a file of such a project
+#[derive(Debug, Default)]
+pub struct ProjectScope {
+    /// the project's files, among those the settings include. `None` for all of them
+    pub files: Option<Box<dyn FileFilter>>,
+    /// settings for some of the files, a later one's over an earlier one's
+    pub overrides: Vec<Override>,
+    /// the overrides as text, which tells results cached with others from this project's
+    pub overrides_text: Option<String>,
+}
+
+impl ProjectScope {
+    /// the indices of the overrides for the file at `path`
+    fn overrides_of(&self, path: &Path) -> Box<[usize]> {
+        self.overrides
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.files.includes(path, Visited::Alone))
+            .map(|(index, _)| index)
+            .collect()
     }
 }
 
@@ -232,6 +348,8 @@ pub struct Project {
     pub settings: Settings,
     /// Absolute, normalized path to the configuration file, if one was loaded.
     config_path: Option<PathBuf>,
+    /// What decides the project's files and overrides, where its configuration isn't ruff's.
+    scope: Option<Box<ProjectScope>>,
 }
 
 impl Project {
@@ -248,6 +366,7 @@ impl Project {
             configuration,
             settings,
             config_path: None,
+            scope: None,
         })
     }
 
@@ -257,6 +376,7 @@ impl Project {
             configuration: Configuration::default(),
             settings: Settings::new(project_root),
             config_path: None,
+            scope: None,
         }
     }
 
@@ -272,6 +392,73 @@ impl Project {
 
     pub fn config_path(&self) -> Option<&Path> {
         self.config_path.as_deref()
+    }
+
+    /// this project, configured by the file at `config_path` of another program than ruff
+    #[must_use]
+    pub fn with_scope(mut self, scope: ProjectScope, config_path: Option<PathBuf>) -> Self {
+        self.settings.overrides.clone_from(&scope.overrides_text);
+        self.scope = Some(Box::new(scope));
+        self.config_path = config_path;
+        self
+    }
+
+    /// whether the project's own choice of files leaves `path` out
+    pub fn leaves_out(&self, path: &Path, visited: Visited) -> bool {
+        self.scope
+            .as_deref()
+            .and_then(|scope| scope.files.as_deref())
+            .is_some_and(|files| !files.includes(path, visited))
+    }
+
+    /// whether the project's own choice of files has the file at `path` as python
+    fn has_as_python(&self, path: &Path) -> bool {
+        self.scope
+            .as_deref()
+            .and_then(|scope| scope.files.as_deref())
+            .is_some_and(|files| files.is_python(path))
+    }
+
+    /// the indices of the overrides for the file at `path`
+    pub fn overrides_of(&self, path: &Path) -> Box<[usize]> {
+        self.scope
+            .as_deref()
+            .map(|scope| scope.overrides_of(path))
+            .unwrap_or_default()
+    }
+
+    /// this project with its overrides at the indices `applied`, a later one's settings over an
+    /// earlier one's
+    pub fn with_overrides(
+        &self,
+        applied: &[usize],
+        transformer: &dyn ConfigurationTransformer,
+    ) -> Result<Self> {
+        let mut configuration = self.configuration.clone();
+        for entry in applied
+            .iter()
+            .filter_map(|index| self.scope.as_deref()?.overrides.get(*index))
+        {
+            configuration = entry.configuration.clone().combine(configuration);
+        }
+        let mut project = Self::resolve(
+            configuration,
+            &self.settings.file_resolver.project_root,
+            transformer,
+        )?;
+        project
+            .settings
+            .overrides
+            .clone_from(&self.settings.overrides);
+        project.config_path.clone_from(&self.config_path);
+        // it stays a project of another program's configuration
+        project.scope = self.scope.as_ref().map(|_| Box::default());
+        Ok(project)
+    }
+
+    /// whether the project is configured by another program's configuration than ruff's
+    pub(crate) fn has_scope(&self) -> bool {
+        self.scope.is_some()
     }
 }
 
@@ -309,11 +496,54 @@ fn is_package_with_cache<'a>(
         .or_insert_with(|| is_package(path, settings, lookups))
 }
 
+/// what configures a directory, to a program that runs ruff and has its own configuration
+#[derive(Debug)]
+pub enum DirectoryConfiguration {
+    /// the program's own configuration in the directory
+    Own(Box<Project>),
+    /// nothing in the directory: the program's configuration above it applies, and one of ruff's
+    /// in it is ignored
+    Above,
+    /// ruff's configuration, where the directory has one
+    Ruffs,
+}
+
 /// Applies a transformation to a [`Configuration`].
 ///
 /// Used to override options with the values provided by the CLI.
 pub trait ConfigurationTransformer {
     fn transform(&self, config: Configuration) -> Configuration;
+
+    /// what configures `directory`
+    fn configuration_of(&self, _directory: &Path) -> Result<DirectoryConfiguration> {
+        Ok(DirectoryConfiguration::Ruffs)
+    }
+}
+
+/// the project configured in `directory`, by the program running ruff or by ruff's configuration
+fn project_in(
+    directory: &Path,
+    transformer: &dyn ConfigurationTransformer,
+    origin: ConfigurationOrigin,
+    cache: Option<&ConfigurationCache>,
+) -> Result<Option<Project>> {
+    match transformer.configuration_of(directory)? {
+        DirectoryConfiguration::Own(project) => return Ok(Some(*project)),
+        DirectoryConfiguration::Above => return Ok(None),
+        DirectoryConfiguration::Ruffs => {}
+    }
+    settings_toml(directory)?
+        .map(|pyproject| {
+            resolve_scoped_settings_in(
+                &HostFiles,
+                &path_dedot::CWD,
+                &pyproject,
+                transformer,
+                origin,
+                cache,
+            )
+        })
+        .transpose()
 }
 
 /// Configurations shared during one traversal, before inheritance and overrides.
@@ -556,15 +786,12 @@ pub fn project_files_in_path<'a>(
         for path in &paths {
             for ancestor in path.ancestors() {
                 if seen.insert(ancestor) {
-                    if let Some(pyproject) = settings_toml(ancestor)? {
-                        let settings = resolve_scoped_settings_in(
-                            &HostFiles,
-                            &path_dedot::CWD,
-                            &pyproject,
-                            transformer,
-                            ConfigurationOrigin::Ancestor,
-                            Some(&configuration_cache),
-                        )?;
+                    if let Some(settings) = project_in(
+                        ancestor,
+                        transformer,
+                        ConfigurationOrigin::Ancestor,
+                        Some(&configuration_cache),
+                    )? {
                         resolver.add(ancestor, settings);
                         // We found the closest configuration.
                         break;
@@ -610,7 +837,9 @@ pub fn project_files_in_path<'a>(
     let mut visitor = PythonFilesVisitorBuilder::new(transformer, &state);
     walker.visit(&mut visitor);
 
-    state.finish()
+    let (files, mut resolver) = state.finish()?;
+    resolver.apply_all_overrides(files.iter().flatten().map(ResolvedFile::path), transformer)?;
+    Ok((files, resolver))
 }
 
 type ResolvedFiles = Vec<Result<ResolvedFile, ignore::Error>>;
@@ -733,6 +962,15 @@ impl ParallelVisitor for PythonFilesVisitor<'_, '_> {
                         debug!("Ignored path via `extend-exclude`: {path:?}");
                         return WalkState::Skip;
                     }
+                    let visited = if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                        Visited::Directory
+                    } else {
+                        Visited::File
+                    };
+                    if resolver.is_out_of_scope(path, visited) {
+                        debug!("Ignored path the project leaves out: {path:?}");
+                        return WalkState::Skip;
+                    }
                 } else {
                     debug!("Ignored path due to error in parsing: {path:?}");
                     return WalkState::Skip;
@@ -748,27 +986,19 @@ impl ParallelVisitor for PythonFilesVisitor<'_, '_> {
                     .file_type()
                     .is_some_and(|file_type| file_type.is_dir())
                 {
-                    match settings_toml(entry.path()) {
-                        Ok(Some(pyproject)) => match resolve_scoped_settings_in(
-                            &HostFiles,
-                            &path_dedot::CWD,
-                            &pyproject,
-                            self.transformer,
-                            ConfigurationOrigin::Ancestor,
-                            Some(&self.global.configuration_cache),
-                        ) {
-                            Ok(settings) => {
-                                self.global
-                                    .resolver
-                                    .write()
-                                    .unwrap()
-                                    .add(entry.path(), settings);
-                            }
-                            Err(err) => {
-                                self.local_error = Err(err);
-                                return WalkState::Quit;
-                            }
-                        },
+                    match project_in(
+                        entry.path(),
+                        self.transformer,
+                        ConfigurationOrigin::Ancestor,
+                        Some(&self.global.configuration_cache),
+                    ) {
+                        Ok(Some(settings)) => {
+                            self.global
+                                .resolver
+                                .write()
+                                .unwrap()
+                                .add(entry.path(), settings);
+                        }
                         Ok(None) => {}
                         Err(err) => {
                             self.local_error = Err(err);
@@ -797,6 +1027,9 @@ impl ParallelVisitor for PythonFilesVisitor<'_, '_> {
                         Some(ResolvedFile::Nested(entry.into_path()))
                     } else if settings.file_resolver.extend_include.is_match(path) {
                         debug!("Included path via `extend-include`: {path:?}");
+                        Some(ResolvedFile::Nested(entry.into_path()))
+                    } else if resolver.project_at(path).1.has_as_python(path) {
+                        debug!("Included path the project has as python: {path:?}");
                         Some(ResolvedFile::Nested(entry.into_path()))
                     } else {
                         None
@@ -879,15 +1112,9 @@ pub fn project_file_at_path(
     // Search for `pyproject.toml` files in all parent directories.
     if resolver.is_hierarchical() {
         for ancestor in path.ancestors() {
-            if let Some(pyproject) = settings_toml(ancestor)? {
-                let settings = resolve_scoped_settings_in(
-                    &HostFiles,
-                    &path_dedot::CWD,
-                    &pyproject,
-                    transformer,
-                    ConfigurationOrigin::Unknown,
-                    None,
-                )?;
+            if let Some(settings) =
+                project_in(ancestor, transformer, ConfigurationOrigin::Unknown, None)?
+            {
                 resolver.add(ancestor, settings);
                 break;
             }
@@ -900,9 +1127,14 @@ pub fn project_file_at_path(
 
 /// Return `true` if the given top-level [`Path`] should be excluded.
 fn is_file_excluded(path: &Path, resolver: &Resolver) -> bool {
+    if resolver.is_out_of_scope(path, Visited::Alone) {
+        debug!("Ignored path the project leaves out: {path:?}");
+        return true;
+    }
     // TODO(charlie): Respect gitignore.
     for path in path.ancestors() {
-        let settings = resolver.resolve(path);
+        // an override sets no exclusions of the project's
+        let settings = &resolver.project_at(path).1.settings;
         if let Some(file_name) = path.file_name() {
             let file_path = Candidate::new(path);
             let file_basename = Candidate::new(file_name);

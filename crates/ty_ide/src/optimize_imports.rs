@@ -33,7 +33,12 @@ pub fn optimize_imports(db: &dyn Db, file: ProgramFile<'_>) -> Option<Edit> {
         .path(db)
         .as_system_path()
         .map_or_else(|| root.join("untitled.by"), ToOwned::to_owned);
-    let imports = ModuleImports::new(db.system(), path.as_std_path(), root.as_std_path());
+    let imports = ModuleImports::new(
+        db.system(),
+        db.project().metadata(db),
+        path.as_std_path(),
+        root.as_std_path(),
+    );
 
     // sorting puts a required import that is missing back, but not in an empty module, and not
     // with the comment it had

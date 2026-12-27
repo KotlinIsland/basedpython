@@ -1,8 +1,9 @@
 use crate::GlobFilterCheckMode;
 use crate::glob::{
-    AbsolutePortableGlobPattern, ExcludeFilter, IncludeExcludeFilter, IncludeFilter,
-    PortableGlobKind,
+    AbsolutePortableGlobPattern, ExcludeFilter, ExcludeFilterBuilder, IncludeExcludeFilter,
+    IncludeFilter, IncludeFilterBuilder, PortableGlobKind, PortableGlobPattern,
 };
+use crate::linter::LinterOption;
 use crate::metadata::pyproject::{ResolveRequiresPythonError, resolve_requires_python_lower_bound};
 use crate::metadata::python_version::SupportedPythonVersion;
 use crate::metadata::settings::{BuildSettings, OverrideSettings, SrcSettings};
@@ -12,6 +13,7 @@ use super::PackagingEnvironment;
 use super::settings::{EditorSettings, Override, Settings, TerminalSettings};
 use crate::metadata::value::{RelativeGlobPattern, RelativePathBuf};
 use crate::uv::WorkspaceMember;
+use anyhow::Context;
 use ordermap::OrderMap;
 use pep440_rs::VersionSpecifiers;
 use ruff_db::RustDoc;
@@ -26,12 +28,14 @@ use ruff_db::diagnostic::{
 };
 use ruff_db::system::{System, SystemPath, SystemPathBuf};
 use ruff_db::vendored::VendoredFileSystem;
+use ruff_linter::line_width::{IndentWidth, LineLength};
 use ruff_macros::{Combine, OptionsMetadata, RustDoc};
 use ruff_options_metadata::{OptionSet, OptionSetKind, OptionsMetadata, Visit};
 use ruff_python_ast::PythonVersion;
 use ruff_python_stdlib::identifiers::is_identifier;
 use ruff_ranged_value::{RangedValue, ValueSource, ValueSourceGuard};
 use ruff_text_size::TextRange;
+use ruff_workspace::options::{FormatOptions, LintOptions};
 use rustc_hash::FxHasher;
 use serde::de::value::SeqAccessDeserializer;
 use serde::de::{IntoDeserializer, SeqAccess, Visitor};
@@ -193,6 +197,67 @@ pub struct Options {
     #[option_group]
     pub editor: Option<EditorOptions>,
 
+    /// How long a line may be: the width `by format` wraps lines to, and the length the lint rules
+    /// about long lines allow.
+    ///
+    /// Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+    /// has no effect in a `ty.toml` or a `[tool.ty]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = "88",
+        value_type = "int",
+        example = r#"
+            line-length = 120
+        "#
+    )]
+    pub line_length: Option<LinterOption<LineLength>>,
+
+    /// How many spaces a level of indentation is, for `by format` and for the width of a tab.
+    ///
+    /// Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+    /// has no effect in a `ty.toml` or a `[tool.ty]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = "4",
+        value_type = "int",
+        example = r#"
+            indent-width = 2
+        "#
+    )]
+    pub indent_width: Option<LinterOption<IndentWidth>>,
+
+    /// Configures `by lint`. These are the options of
+    /// [ruff's `lint` table](https://docs.astral.sh/ruff/settings/#lint).
+    ///
+    /// Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+    /// has no effect in a `ty.toml` or a `[tool.ty]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"{...}"#,
+        value_type = "dict",
+        scope = "lint",
+        example = r#"
+            select = ["E", "F", "I"]
+        "#
+    )]
+    pub lint: Option<LinterOption<LintOptions>>,
+
+    /// Configures `by format`. These are the options of
+    /// [ruff's `format` table](https://docs.astral.sh/ruff/settings/#format).
+    ///
+    /// Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+    /// has no effect in a `ty.toml` or a `[tool.ty]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"{...}"#,
+        value_type = "dict",
+        scope = "format",
+        example = r#"
+            quote-style = "single"
+        "#
+    )]
+    pub format: Option<LinterOption<FormatOptions>>,
+
     /// Override configurations for specific file patterns.
     ///
     /// Each override specifies include/exclude patterns and rule configurations
@@ -203,7 +268,117 @@ pub struct Options {
     pub overrides: Option<OverridesOptions>,
 }
 
+/// what a layer of configuration, or an override in it, sets of `by lint` and `by format`
+#[derive(Debug, Default)]
+pub(crate) struct LinterOptions {
+    pub(crate) line_length: Option<LinterOption<LineLength>>,
+    pub(crate) indent_width: Option<LinterOption<IndentWidth>>,
+    pub(crate) lint: Option<LinterOption<LintOptions>>,
+    pub(crate) format: Option<LinterOption<FormatOptions>>,
+}
+
+/// the files the patterns of an `include` and an `exclude` choose, as [`build_include_filter`] and
+/// [`build_exclude_filter`] read them, for a caller without a database to report mistakes in
+fn file_filter(
+    include: Option<&Vec<RelativeGlobPattern>>,
+    exclude: Option<&Vec<RelativeGlobPattern>>,
+    default_excludes: &[&str],
+    mut includes: IncludeFilterBuilder,
+    project_root: &SystemPath,
+    system: &dyn System,
+) -> anyhow::Result<IncludeExcludeFilter> {
+    match include {
+        Some(patterns) => {
+            for pattern in patterns {
+                let added = pattern
+                    .absolute(project_root, system, PortableGlobKind::Include)
+                    .and_then(|absolute| Ok(includes.add(&absolute)?));
+                added.with_context(|| format!("Invalid include pattern `{pattern}`"))?;
+            }
+        }
+        None => {
+            let all = PortableGlobPattern::parse("**", PortableGlobKind::Include)?;
+            includes.add(&all.into_absolute(""))?;
+        }
+    }
+    let mut excludes = ExcludeFilterBuilder::new();
+    for pattern in default_excludes {
+        let pattern = PortableGlobPattern::parse(pattern, PortableGlobKind::Exclude)?;
+        excludes.add(&pattern.into_absolute(project_root))?;
+    }
+    for pattern in exclude.into_iter().flatten() {
+        let added = pattern
+            .absolute(project_root, system, PortableGlobKind::Exclude)
+            .and_then(|absolute| Ok(excludes.add(&absolute)?));
+        added.with_context(|| format!("Invalid exclude pattern `{pattern}`"))?;
+    }
+    Ok(IncludeExcludeFilter::new(
+        includes.build()?,
+        excludes.build()?,
+    ))
+}
+
 impl Options {
+    pub(crate) fn linter_options(&self) -> LinterOptions {
+        LinterOptions {
+            line_length: self.line_length.clone(),
+            indent_width: self.indent_width.clone(),
+            lint: self.lint.clone(),
+            format: self.format.clone(),
+        }
+    }
+
+    /// whether it sets anything of `by lint` or `by format`, for the project or in an override
+    pub(crate) fn configures_linter(&self) -> bool {
+        self.line_length.is_some()
+            || self.indent_width.is_some()
+            || self.lint.is_some()
+            || self.format.is_some()
+            || self.overrides.as_ref().is_some_and(|overrides| {
+                overrides.iter().any(|section| section.configures_linter())
+            })
+    }
+
+    /// the files `src` says are the project's
+    pub(crate) fn source_filter(
+        &self,
+        project_root: &SystemPath,
+        system: &dyn System,
+    ) -> anyhow::Result<IncludeExcludeFilter> {
+        let src = self.src.or_default();
+        file_filter(
+            src.include.as_deref(),
+            src.exclude.as_deref(),
+            DEFAULT_SRC_EXCLUDES,
+            IncludeFilterBuilder::new(),
+            project_root,
+            system,
+        )
+    }
+
+    /// the directories the project's own modules are imported from: `environment.root`, or else
+    /// those its layout has and its root
+    pub(crate) fn first_party_roots(
+        &self,
+        project_root: &SystemPath,
+        project_name: &str,
+        system: &dyn System,
+    ) -> Vec<SystemPathBuf> {
+        if let Some(roots) = self
+            .environment
+            .as_ref()
+            .and_then(|environment| environment.root.as_ref())
+        {
+            return roots
+                .iter()
+                .map(|root| root.absolute(project_root, system))
+                .collect();
+        }
+        let mut roots = layout_module_roots(project_root, project_name, system);
+        roots.push(project_root.to_path_buf());
+        roots
+    }
+
     /// Translates an explicit uv mode into ty configuration overrides.
     pub fn from_uv_mode(mode: Option<RangedValue<UseUv>>) -> Self {
         Self {
@@ -2114,8 +2289,6 @@ fn build_include_filter(
     context: GlobFilterContext,
     diagnostics: &mut Vec<OptionDiagnostic>,
 ) -> Result<IncludeFilter, Box<OptionDiagnostic>> {
-    use crate::glob::{IncludeFilterBuilder, PortableGlobPattern};
-
     let system = db.system();
     let mut includes = match context {
         // basedpython: the build walk descends into a directory its include may match
@@ -2207,8 +2380,6 @@ fn build_exclude_filter(
     context: GlobFilterContext,
     diagnostics: &mut Vec<OptionDiagnostic>,
 ) -> Result<ExcludeFilter, Box<OptionDiagnostic>> {
-    use crate::glob::{ExcludeFilterBuilder, PortableGlobPattern};
-
     let system = db.system();
     let mut excludes = ExcludeFilterBuilder::new();
 
@@ -4866,9 +5037,99 @@ pub struct OverrideOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[option_group]
     analysis: Option<AnalysisOptions>,
+
+    /// How long a line may be: the width `by format` wraps lines to, and the length the lint rules
+    /// about long lines allow.
+    ///
+    /// Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+    /// has no effect in a `ty.toml` or a `[tool.ty]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = "88",
+        value_type = "int",
+        example = r#"
+            line-length = 120
+        "#
+    )]
+    line_length: Option<LinterOption<LineLength>>,
+
+    /// How many spaces a level of indentation is, for `by format` and for the width of a tab.
+    ///
+    /// Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+    /// has no effect in a `ty.toml` or a `[tool.ty]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = "4",
+        value_type = "int",
+        example = r#"
+            indent-width = 2
+        "#
+    )]
+    indent_width: Option<LinterOption<IndentWidth>>,
+
+    /// Configures `by lint`. These are the options of
+    /// [ruff's `lint` table](https://docs.astral.sh/ruff/settings/#lint).
+    ///
+    /// Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+    /// has no effect in a `ty.toml` or a `[tool.ty]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"{...}"#,
+        value_type = "dict",
+        scope = "lint",
+        example = r#"
+            select = ["E", "F", "I"]
+        "#
+    )]
+    lint: Option<LinterOption<LintOptions>>,
+
+    /// Configures `by format`. These are the options of
+    /// [ruff's `format` table](https://docs.astral.sh/ruff/settings/#format).
+    ///
+    /// Only basedpython's configuration sets it, a `basedpython.toml` or a `[tool.basedpython]`. It
+    /// has no effect in a `ty.toml` or a `[tool.ty]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[option(
+        default = r#"{...}"#,
+        value_type = "dict",
+        scope = "format",
+        example = r#"
+            quote-style = "single"
+        "#
+    )]
+    format: Option<LinterOption<FormatOptions>>,
 }
 
 impl OverrideOptions {
+    /// the files it applies to, and what it sets of `by lint` and `by format`. `None` where it
+    /// sets nothing of either
+    pub(crate) fn linter_options(
+        &self,
+        project_root: &SystemPath,
+        system: &dyn System,
+    ) -> anyhow::Result<Option<(IncludeExcludeFilter, LinterOptions)>> {
+        if !self.configures_linter() {
+            return Ok(None);
+        }
+        let files = file_filter(
+            self.include.as_deref(),
+            self.exclude.as_deref(),
+            &[],
+            IncludeFilterBuilder::files_only(),
+            project_root,
+            system,
+        )?;
+        Ok(Some((
+            files,
+            LinterOptions {
+                line_length: self.line_length.clone(),
+                indent_width: self.indent_width.clone(),
+                lint: self.lint.clone(),
+                format: self.format.clone(),
+            },
+        )))
+    }
+
     fn lint(db: &dyn Db, section: &RangedValue<Self>, diagnostics: &mut Vec<OptionDiagnostic>) {
         if let Some(rules) = &section.rules {
             rules.lint(db, diagnostics);
@@ -4883,10 +5144,13 @@ impl OverrideOptions {
                 Severity::Warning,
             );
 
-            diagnostic = if section.rules.is_none() && section.analysis.is_none() {
+            diagnostic = if section.rules.is_none()
+                && section.analysis.is_none()
+                && !section.configures_linter()
+            {
                 diagnostic = diagnostic.sub(SubDiagnostic::new(
                     SubDiagnosticSeverity::Info,
-                    "It has no `rules` or `analysis` table",
+                    "It has no `rules`, `analysis`, `lint` or `format` table",
                 ));
                 diagnostic.sub(SubDiagnostic::new(
                     SubDiagnosticSeverity::Info,
@@ -4973,7 +5237,21 @@ impl OverrideOptions {
         }
     }
 
+    /// whether it sets nothing
     fn is_empty(&self) -> bool {
+        self.checks_as_the_project() && !self.configures_linter()
+    }
+
+    /// whether it sets anything of `by lint` or `by format`
+    fn configures_linter(&self) -> bool {
+        self.line_length.is_some()
+            || self.indent_width.is_some()
+            || self.lint.is_some()
+            || self.format.is_some()
+    }
+
+    /// whether it sets nothing of `by check`
+    fn checks_as_the_project(&self) -> bool {
         self.rules.as_ref().is_none_or(Rules::is_empty)
             && self
                 .analysis
@@ -4990,7 +5268,7 @@ impl OverrideOptions {
         global_analysis: Option<&AnalysisOptions>,
         diagnostics: &mut Vec<OptionDiagnostic>,
     ) -> Result<Option<Override>, Box<OptionDiagnostic>> {
-        if self.is_empty() {
+        if self.checks_as_the_project() {
             return Ok(None);
         }
 

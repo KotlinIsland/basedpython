@@ -1145,7 +1145,7 @@ fn overrides_no_actual_overrides() -> anyhow::Result<()> {
       |
     5 | [[tool.ty.overrides]]
       | ^^^^^^^^^^^^^^^^^^^^^ This overrides section overrides no settings
-    info: It has no `rules` or `analysis` table
+    info: It has no `rules`, `analysis`, `lint` or `format` table
     info: Add a `[overrides.rules]` or `[overrides.analysis]` table...
     info: or remove the `[[overrides]]` section if there's nothing to override
 

@@ -50,7 +50,8 @@ pub(crate) fn format_stdin(
     }
 
     let path = cli.stdin_filename.as_deref();
-    let settings = &resolver.root_settings().formatter;
+    let project = resolver.project_of_stdin(path, config_arguments)?;
+    let settings = &project.settings.formatter;
 
     let source_type = path.map_or_default(|path| settings.extension.get_source_type(path));
     if source_type.is_toml() {
@@ -69,7 +70,6 @@ pub(crate) fn format_stdin(
             return Ok(ExitStatus::Error);
         }
     };
-    let project = &root_project.project;
     let script = match script(
         project,
         config_arguments,

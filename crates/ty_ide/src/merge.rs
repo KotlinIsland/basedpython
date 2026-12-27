@@ -61,6 +61,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use rustc_hash::FxHashSet;
 use salsa::Setter as _;
 use ty_project::metadata::options::{EnvironmentOptions, Options};
+use ty_project::metadata::pyproject::ConfigurationNames;
 use ty_project::metadata::python_version::SupportedPythonVersion;
 use ty_project::{ProjectDatabase, ProjectMetadata, SemanticDb as _};
 use ty_python_core::{FileScopeId, semantic_index};
@@ -137,9 +138,14 @@ pub fn resolve_file_merge_conflicts(
         .and_then(|path| path.extension())
         .and_then(PySourceType::try_from_extension)
         .unwrap_or_default();
+    let names = db.project().metadata(db).configuration_names();
     let isort = match path {
-        Some(path) => IsortConfig::for_file(db.system(), path.as_std_path(), root.as_std_path()),
-        None => IsortConfig::for_directory(db.system(), root.as_std_path(), root.as_std_path()),
+        Some(path) => {
+            IsortConfig::for_file(db.system(), names, path.as_std_path(), root.as_std_path())
+        }
+        None => {
+            IsortConfig::for_directory(db.system(), names, root.as_std_path(), root.as_std_path())
+        }
     };
     resolve_merge_conflicts(texts, conflicts, source_type, &|source| {
         isort.sort(source, source_type)
@@ -1903,9 +1909,19 @@ impl MergeReader {
                 let system: &dyn System = system.as_ref();
                 Importer::new(db, file, &parsed).sorted_by(move || {
                     let config = if system.is_directory(path) {
-                        IsortConfig::for_directory(system, path.as_std_path(), root.as_std_path())
+                        IsortConfig::for_directory(
+                            system,
+                            ConfigurationNames::default(),
+                            path.as_std_path(),
+                            root.as_std_path(),
+                        )
                     } else {
-                        IsortConfig::for_file(system, path.as_std_path(), root.as_std_path())
+                        IsortConfig::for_file(
+                            system,
+                            ConfigurationNames::default(),
+                            path.as_std_path(),
+                            root.as_std_path(),
+                        )
                     };
                     Some(config.into_order())
                 })
@@ -2248,7 +2264,12 @@ pub fn file_import_writer<'a>(
         .and_then(PySourceType::try_from_extension)
         .unwrap_or_default();
     IsortWriter {
-        isort: IsortConfig::for_file(system, path.as_std_path(), project_root.as_std_path()),
+        isort: IsortConfig::for_file(
+            system,
+            ConfigurationNames::default(),
+            path.as_std_path(),
+            project_root.as_std_path(),
+        ),
         source_type,
     }
 }

@@ -150,8 +150,12 @@ mod tests {
                     None => source,
                 };
             let root = self.db.project().root(&self.db);
-            let config =
-                IsortConfig::for_file(self.db.system(), path.as_std_path(), root.as_std_path());
+            let config = IsortConfig::for_file(
+                self.db.system(),
+                self.db.project().metadata(&self.db).configuration_names(),
+                path.as_std_path(),
+                root.as_std_path(),
+            );
             let (settings, package) = config.settings();
             let mut settings = settings.clone();
             settings.rules = RuleTable::from_iter([Rule::UnsortedImports]);

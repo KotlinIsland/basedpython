@@ -637,13 +637,14 @@ Log levels:
 Global options:
       --config <CONFIG_OPTION>
           Either a path to a TOML configuration file (`pyproject.toml` or
-          `ruff.toml`), or a TOML `<KEY> = <VALUE>` pair (such as you might
-          find in a `ruff.toml` configuration file) overriding a specific
-          configuration option (e.g., `--config "line-length = 100"` or
-          `--config "format.quote-style = 'single'"`). Overrides of individual
-          settings using this option always take precedence over all
-          configuration files, including configuration files that were also
-          specified using `--config`
+          `ruff.toml`, and `basedpython.toml` for `by lint` and `by format`),
+          or a TOML `<KEY> = <VALUE>` pair (such as you might find in a
+          `ruff.toml` configuration file) overriding a specific configuration
+          option (e.g., `--config "line-length = 100"` or `--config
+          "format.quote-style = 'single'"`). Overrides of individual settings
+          using this option always take precedence over all configuration
+          files, including configuration files that were also specified using
+          `--config`
       --isolated
           Ignore all configuration files
       --color <WHEN>
@@ -784,13 +785,14 @@ Log levels:
 Global options:
       --config <CONFIG_OPTION>
           Either a path to a TOML configuration file (`pyproject.toml` or
-          `ruff.toml`), or a TOML `<KEY> = <VALUE>` pair (such as you might
-          find in a `ruff.toml` configuration file) overriding a specific
-          configuration option (e.g., `--config "line-length = 100"` or
-          `--config "format.quote-style = 'single'"`). Overrides of individual
-          settings using this option always take precedence over all
-          configuration files, including configuration files that were also
-          specified using `--config`
+          `ruff.toml`, and `basedpython.toml` for `by lint` and `by format`),
+          or a TOML `<KEY> = <VALUE>` pair (such as you might find in a
+          `ruff.toml` configuration file) overriding a specific configuration
+          option (e.g., `--config "line-length = 100"` or `--config
+          "format.quote-style = 'single'"`). Overrides of individual settings
+          using this option always take precedence over all configuration
+          files, including configuration files that were also specified using
+          `--config`
       --isolated
           Ignore all configuration files
       --color <WHEN>
@@ -883,13 +885,14 @@ Log levels:
 Global options:
       --config <CONFIG_OPTION>
           Either a path to a TOML configuration file (`pyproject.toml` or
-          `ruff.toml`), or a TOML `<KEY> = <VALUE>` pair (such as you might
-          find in a `ruff.toml` configuration file) overriding a specific
-          configuration option (e.g., `--config "line-length = 100"` or
-          `--config "format.quote-style = 'single'"`). Overrides of individual
-          settings using this option always take precedence over all
-          configuration files, including configuration files that were also
-          specified using `--config`
+          `ruff.toml`, and `basedpython.toml` for `by lint` and `by format`),
+          or a TOML `<KEY> = <VALUE>` pair (such as you might find in a
+          `ruff.toml` configuration file) overriding a specific configuration
+          option (e.g., `--config "line-length = 100"` or `--config
+          "format.quote-style = 'single'"`). Overrides of individual settings
+          using this option always take precedence over all configuration
+          files, including configuration files that were also specified using
+          `--config`
       --isolated
           Ignore all configuration files
       --color <WHEN>

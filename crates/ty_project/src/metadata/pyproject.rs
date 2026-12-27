@@ -61,7 +61,7 @@ impl OptionsTable {
     }
 
     /// its name below `tool`
-    const fn key(self) -> &'static str {
+    pub(crate) const fn key(self) -> &'static str {
         match self {
             Self::Basedpython => "basedpython",
             Self::Ty => "ty",
@@ -70,7 +70,7 @@ impl OptionsTable {
 }
 
 /// whose configuration is read: which tables of a `pyproject.toml`, and which files
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, get_size2::GetSize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, get_size2::GetSize)]
 #[cfg_attr(test, derive(Serialize))]
 pub enum ConfigurationNames {
     /// basedpython's, or ty's where a project has none of basedpython's
@@ -82,7 +82,7 @@ pub enum ConfigurationNames {
 
 impl ConfigurationNames {
     /// the tables read, in precedence order
-    pub(crate) const fn tables(self) -> &'static [OptionsTable] {
+    const fn tables(self) -> &'static [OptionsTable] {
         match self {
             Self::Basedpython => &OptionsTable::PRECEDENCE,
             Self::Ty => &[OptionsTable::Ty],

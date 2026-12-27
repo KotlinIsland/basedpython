@@ -21,7 +21,8 @@ use ruff_linter::{SuppressionKind, fs, warn_user, warn_user_once};
 use ruff_workspace::Settings;
 
 use crate::args::{
-    AnalyzeCommand, AnalyzeGraphCommand, Args, CheckCommand, Command, FormatCommand,
+    AnalyzeCommand, AnalyzeGraphCommand, Args, CheckCommand, Command, ConfigurationSource,
+    FormatCommand,
 };
 use crate::printer::{Flags as PrinterFlags, Printer};
 
@@ -213,14 +214,47 @@ pub fn run_command(
             Ok(ExitStatus::Success)
         }
         Command::Check(args) => check(args, global_options),
-        Command::Format(args) => format(args, global_options),
+        Command::Format(args) => format(args, global_options, None),
         Command::Server(args) => server(args),
         Command::Analyze(AnalyzeCommand::Graph(args)) => analyze_graph(args, global_options),
     }
 }
 
-fn format(args: FormatCommand, global_options: GlobalConfigArgs) -> Result<ExitStatus> {
+/// run `ruff check`, configured by what `source` finds ahead of ruff's own configuration
+pub fn check_with_configuration(
+    args: CheckCommand,
+    global_options: GlobalConfigArgs,
+    source: ConfigurationSource,
+) -> Result<ExitStatus> {
+    set_up_output(&global_options)?;
+    check_configured(args, global_options, Some(source))
+}
+
+/// run `ruff format`, configured by what `source` finds ahead of ruff's own configuration
+pub fn format_with_configuration(
+    args: FormatCommand,
+    global_options: GlobalConfigArgs,
+    source: ConfigurationSource,
+) -> Result<ExitStatus> {
+    set_up_output(&global_options)?;
+    format(args, global_options, Some(source))
+}
+
+/// color the output as asked, and start logging
+fn set_up_output(global_options: &GlobalConfigArgs) -> Result<()> {
+    // Set color before so all outputs are properly colored
+    let color = TerminalColor::resolve(global_options.color);
+    colored::control::set_override(color.should_colorize(&io::stdout()));
+    set_up_logging(global_options.log_level())
+}
+
+fn format(
+    args: FormatCommand,
+    global_options: GlobalConfigArgs,
+    source: Option<ConfigurationSource>,
+) -> Result<ExitStatus> {
     let (cli, config_arguments) = args.partition(global_options)?;
+    let config_arguments = config_arguments.with_source(source);
     let root_project = resolve::resolve(&config_arguments, cli.stdin_filename.as_deref())?;
     if is_stdin(&cli.files, cli.stdin_filename.as_deref()) {
         commands::format_stdin::format_stdin(&cli, &config_arguments, &root_project)
@@ -243,7 +277,16 @@ fn server(args: ServerCommand) -> Result<ExitStatus> {
 }
 
 pub fn check(args: CheckCommand, global_options: GlobalConfigArgs) -> Result<ExitStatus> {
+    check_configured(args, global_options, None)
+}
+
+fn check_configured(
+    args: CheckCommand,
+    global_options: GlobalConfigArgs,
+    source: Option<ConfigurationSource>,
+) -> Result<ExitStatus> {
     let (cli, config_arguments) = args.partition(global_options)?;
+    let config_arguments = config_arguments.with_source(source);
 
     // Construct the "default" settings. These are used when no `pyproject.toml`
     // files are present, or files are injected from outside of the hierarchy.

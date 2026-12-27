@@ -2,10 +2,12 @@
 //!
 //! an import added to a file is placed where `by lint --select I001 --fix` would put it, so
 //! adding one never leaves a block ruff then reports as unsorted. ruff reads its configuration
-//! the way ruff does: from the closest `ruff.toml`, `.ruff.toml` or `pyproject.toml` with a
-//! `[tool.ruff]` table above the file, then from the user's own configuration, and otherwise its
-//! defaults with the `target-version` the closest `requires-python` implies. this resolves it
-//! with the same `ruff_workspace` code, so the two agree on sections, known modules and order
+//! the way `by lint` does: from the project's `[tool.basedpython]` or `basedpython.toml`, which
+//! [`LinterConfiguration`] finds, and where it has neither, from the closest `ruff.toml`,
+//! `.ruff.toml` or `pyproject.toml` with a `[tool.ruff]` table above the file, then from the user's
+//! own configuration, and otherwise its defaults with the `target-version` the closest
+//! `requires-python` implies. this resolves it with the same `ruff_workspace` code, so the two
+//! agree on sections, known modules and order
 //!
 //! the configuration files are read through the database's [`System`], as everything else the
 //! project reads is, but not tracked by it: they need not be in a directory the server watches,
@@ -37,8 +39,8 @@ use ruff_linter::rules::isort::SORTING_RULES;
 use ruff_linter::rules::isort::placement::{ImportOrder, sort_import_statements_in};
 use ruff_linter::settings::LinterSettings;
 use ruff_linter::settings::flags::Noqa;
-use ruff_linter::settings::types::UnsafeFixes;
 use ruff_linter::source_kind::SourceKind;
+use ruff_python_ast::script::ScriptTag;
 use ruff_python_ast::{PySourceType, PythonVersion};
 use ruff_workspace::configuration::Configuration;
 use ruff_workspace::files::{ConfigurationFiles, GlobResult, glob_by_listing};
@@ -46,11 +48,16 @@ use ruff_workspace::pyproject::{
     find_fallback_target_version_in, find_settings_toml_in, user_settings_toml_in,
 };
 use ruff_workspace::resolver::{
-    ConfigurationOrigin, ConfigurationTransformer, match_any_exclusion, resolve_root_settings_in,
+    ConfigurationOrigin, ConfigurationTransformer, Project, Visited, match_any_exclusion,
+    resolve_root_settings_in,
 };
-use ruff_workspace::{FileResolverSettings, Settings};
 use rustc_hash::FxHashMap;
 use ty_project::Db;
+use ty_project::build_output::is_build_output;
+use ty_project::linter::{LayoutRoots, LinterConfiguration};
+use ty_project::metadata::ProjectMetadata;
+use ty_project::metadata::pyproject::ConfigurationNames;
+use ty_project::metadata::{project_configuration_candidates, user_configuration_candidates};
 use ty_python_core::ProgramFile;
 use ty_python_semantic::importer::Importer;
 
@@ -69,8 +76,11 @@ pub(crate) fn importer<'a>(
 fn order<'a>(db: &'a dyn Db, file: ProgramFile<'a>) -> Option<ImportOrder<ProjectFiles<'a>>> {
     let path = file.file(db).path(db).as_system_path()?.as_std_path();
     let files = ProjectFiles(db);
+    let metadata = db.project().metadata(db);
     let config = IsortConfig::new(
         db.system(),
+        metadata.configuration_names(),
+        Some(metadata),
         &files,
         path.parent().unwrap_or(path),
         Some(path),
@@ -84,6 +94,49 @@ fn order<'a>(db: &'a dyn Db, file: ProgramFile<'a>) -> Option<ImportOrder<Projec
     ))
 }
 
+/// the project whose settings the file at `path` is linted and formatted with, its overrides for
+/// the file applied, or `None` where the project leaves the file out. a file with no path is given
+/// the settings of the project's root
+pub fn linter_project(db: &dyn Db, path: Option<&SystemPath>) -> Option<Arc<Project>> {
+    let root = db.project().root(db).as_std_path();
+    let metadata = db.project().metadata(db);
+    let path = path.map(SystemPath::as_std_path);
+    let settings = settings_for(
+        db.system(),
+        metadata.configuration_names(),
+        Some(metadata),
+        path.map_or(root, |path| path.parent().unwrap_or(path)),
+        path,
+        root,
+    );
+    if settings.leaves_out {
+        return None;
+    }
+    // the settings are resolved without reading the files of a system other than the host's, which
+    // tell a script and what a build wrote
+    if settings.is_basedpythons
+        && let Some(path) = path.and_then(SystemPath::from_std_path)
+    {
+        let is_excluded_script = || {
+            db.project().settings(db).src().exclude_scripts
+                && db
+                    .system()
+                    .read_to_string(path)
+                    .is_ok_and(|source| ScriptTag::parse(&source).is_some())
+        };
+        let is_built = || {
+            path.ancestors()
+                .skip(1)
+                .take_while(|directory| *directory != db.project().root(db))
+                .any(|directory| is_build_output(db.system(), directory))
+        };
+        if is_excluded_script() || is_built() {
+            return None;
+        }
+    }
+    Some(settings.project.clone())
+}
+
 /// ruff's rules about the imports of the module at `path`
 pub(crate) struct ModuleImports<'a> {
     system: &'a dyn System,
@@ -94,17 +147,30 @@ pub(crate) struct ModuleImports<'a> {
 
 impl<'a> ModuleImports<'a> {
     /// `None` where ruff's configuration excludes the module from linting
-    pub(crate) fn new(system: &'a dyn System, path: &'a Path, project_root: &Path) -> Option<Self> {
+    pub(crate) fn new(
+        system: &'a dyn System,
+        metadata: &ProjectMetadata,
+        path: &'a Path,
+        project_root: &Path,
+    ) -> Option<Self> {
         let directory = path.parent().unwrap_or(path);
-        let settings = settings_for(system, directory, project_root);
-        match_any_exclusion(
-            path,
-            &settings.file_resolver,
-            Some(&settings.linter.exclude),
-            None,
-        )
-        .is_none()
-        .then_some(Self {
+        let settings = settings_for(
+            system,
+            metadata.configuration_names(),
+            Some(metadata),
+            directory,
+            Some(path),
+            project_root,
+        );
+        let is_excluded = settings.leaves_out
+            || match_any_exclusion(
+                path,
+                &settings.project.settings.file_resolver,
+                Some(&settings.linter.exclude),
+                None,
+            )
+            .is_some();
+        (!is_excluded).then_some(Self {
             system,
             path,
             directory,
@@ -138,7 +204,7 @@ impl<'a> ModuleImports<'a> {
             self.path,
             package_root.map(PackageRoot::root),
             Noqa::Enabled,
-            self.settings.unsafe_fixes,
+            self.settings.project.settings.unsafe_fixes,
             &linter,
             &source,
             source_type,
@@ -166,9 +232,16 @@ pub(crate) struct IsortConfig<'a> {
 impl<'a> IsortConfig<'a> {
     /// the configuration that applies to the file at `path`. `project_root` stands in for the
     /// directory ruff resolves `src` against when no configuration file is found
-    pub(crate) fn for_file(system: &'a dyn System, path: &Path, project_root: &Path) -> Self {
+    pub(crate) fn for_file(
+        system: &'a dyn System,
+        names: ConfigurationNames,
+        path: &Path,
+        project_root: &Path,
+    ) -> Self {
         Self::new(
             system,
+            names,
+            None,
             &SystemFiles(system),
             path.parent().unwrap_or(path),
             Some(path),
@@ -180,21 +253,34 @@ impl<'a> IsortConfig<'a> {
     /// version, which only a file's path can match
     pub(crate) fn for_directory(
         system: &'a dyn System,
+        names: ConfigurationNames,
         directory: &Path,
         project_root: &Path,
     ) -> Self {
-        Self::new(system, &SystemFiles(system), directory, None, project_root)
+        Self::new(
+            system,
+            names,
+            None,
+            &SystemFiles(system),
+            directory,
+            None,
+            project_root,
+        )
     }
 
     /// the configuration of a file in `directory`, its package found in `files`
     fn new(
         system: &'a dyn System,
+        names: ConfigurationNames,
+        metadata: Option<&ProjectMetadata>,
         files: &dyn PackageFiles,
         directory: &Path,
         file: Option<&Path>,
         project_root: &Path,
     ) -> Self {
-        let settings = settings_for(system, directory, project_root).linter.clone();
+        let settings = settings_for(system, names, metadata, directory, file, project_root)
+            .linter
+            .clone();
         let package_root =
             detect_package_root_in(files, directory, &settings).map(Path::to_path_buf);
         let target_version = file
@@ -340,6 +426,8 @@ fn read_to_string(system: &dyn System, path: &Path) -> Option<String> {
 struct RecordedFiles<'a> {
     system: &'a dyn System,
     revisions: RefCell<Vec<(PathBuf, Option<FileRevision>)>>,
+    /// the layout of the project the files configure, where basedpython's configuration does
+    layout: RefCell<Option<LayoutRoots>>,
 }
 
 impl RecordedFiles<'_> {
@@ -400,80 +488,222 @@ impl ConfigurationTransformer for Unchanged {
     }
 }
 
+/// whether the project leaves a file out, and which of its overrides the file is given
+type Applied = (bool, Box<[usize]>);
+
 /// the settings resolved for a directory, and the revision of every file resolving them looked
 /// at
 struct Resolved {
     revisions: Vec<(PathBuf, Option<FileRevision>)>,
-    settings: Arc<RuffSettings>,
+    /// the metadata of the project the settings were resolved for, where it was given
+    metadata: Option<ProjectMetadata>,
+    project: Arc<Project>,
+    /// the layout of a project of basedpython's, which decides its source roots
+    layout: Option<LayoutRoots>,
+    /// whether basedpython's configuration configures the project
+    is_basedpythons: bool,
+    /// the settings, by what applies to the file
+    settings: Mutex<FxHashMap<Applied, Arc<RuffSettings>>>,
+}
+
+impl Resolved {
+    fn is_current(&self, system: &dyn System, metadata: Option<&ProjectMetadata>) -> bool {
+        self.metadata.as_ref() == metadata
+            && self
+                .layout
+                .as_ref()
+                .is_none_or(|layout| layout.is_current(system))
+            && self
+                .revisions
+                .iter()
+                .all(|(path, revision)| file_revision(system, path) == *revision)
+    }
+
+    /// the settings of `file`, a file of the directory, or of any with no path of its own
+    fn settings_of(&self, file: Option<&Path>) -> Arc<RuffSettings> {
+        let (leaves_out, applied) = file
+            .map(|file| {
+                (
+                    self.project.leaves_out(file, Visited::Alone),
+                    self.project.overrides_of(file),
+                )
+            })
+            .unwrap_or_default();
+        let mut settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        settings
+            .entry((leaves_out, applied))
+            .or_insert_with_key(|(leaves_out, applied)| {
+                let project = if applied.is_empty() {
+                    self.project.clone()
+                } else {
+                    let root = &self.project.settings.file_resolver.project_root;
+                    let project = self.project.with_overrides(applied, &Unchanged);
+                    Arc::new(project.unwrap_or_else(|error| {
+                        warn_of_invalid(&error);
+                        Project::fallback(root)
+                    }))
+                };
+                Arc::new(RuffSettings {
+                    linter: Arc::new(project.settings.linter.clone()),
+                    project,
+                    leaves_out: *leaves_out,
+                    is_basedpythons: self.is_basedpythons,
+                })
+            })
+            .clone()
+    }
 }
 
 /// the settings ruff sorts a file's imports with
 struct RuffSettings {
+    /// the linter's settings of `project`
     linter: Arc<LinterSettings>,
-    /// which files ruff leaves alone
-    file_resolver: FileResolverSettings,
-    unsafe_fixes: UnsafeFixes,
+    project: Arc<Project>,
+    /// whether the project leaves the file out
+    leaves_out: bool,
+    /// whether basedpython's configuration configures the project
+    is_basedpythons: bool,
 }
 
-impl From<Settings> for RuffSettings {
-    fn from(settings: Settings) -> Self {
-        Self {
-            linter: Arc::new(settings.linter),
-            file_resolver: settings.file_resolver,
-            unsafe_fixes: settings.unsafe_fixes,
-        }
-    }
+fn warn_of_invalid(error: &dyn std::fmt::Display) {
+    tracing::warn!("The linter's defaults are used, as its configuration is invalid: {error:#}");
 }
 
 /// the resolved settings, by the directory, project root and user configuration directory they
-/// were resolved for
-static RESOLVED: LazyLock<Mutex<FxHashMap<ResolvedKey, Resolved>>> = LazyLock::new(Mutex::default);
+/// were resolved for, and whether an editor configures the project
+static RESOLVED: LazyLock<Mutex<FxHashMap<ResolvedKey, Arc<Resolved>>>> =
+    LazyLock::new(Mutex::default);
 
-type ResolvedKey = (PathBuf, PathBuf, Option<SystemPathBuf>);
+type ResolvedKey = (
+    PathBuf,
+    PathBuf,
+    Option<SystemPathBuf>,
+    ConfigurationNames,
+    bool,
+);
 
 /// the settings ruff reads for a file in `directory`, from the cache while no file resolving them
-/// looked at has changed
-fn settings_for(system: &dyn System, directory: &Path, project_root: &Path) -> Arc<RuffSettings> {
+/// looked at has changed. `metadata` is of the project the file is checked in, whose
+/// configuration can come from an editor as well as from the files above `directory`
+fn settings_for(
+    system: &dyn System,
+    names: ConfigurationNames,
+    metadata: Option<&ProjectMetadata>,
+    directory: &Path,
+    file: Option<&Path>,
+    project_root: &Path,
+) -> Arc<RuffSettings> {
+    let metadata = metadata.filter(|metadata| {
+        names == ConfigurationNames::Basedpython && metadata.is_configured_by_an_editor()
+    });
     let user_config_directory = system.user_config_directory();
     let key = (
         directory.to_path_buf(),
         project_root.to_path_buf(),
         user_config_directory.clone(),
+        names,
+        metadata.is_some(),
     );
+    let cached = RESOLVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    if let Some(resolved) = cached
+        && resolved.is_current(system, metadata)
     {
-        let cache = RESOLVED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(resolved) = cache.get(&key)
-            && resolved
-                .revisions
-                .iter()
-                .all(|(path, revision)| file_revision(system, path) == *revision)
-        {
-            return resolved.settings.clone();
-        }
+        return resolved.settings_of(file);
     }
     let files = RecordedFiles {
         system,
         revisions: RefCell::default(),
+        layout: RefCell::default(),
     };
-    let settings = Arc::new(resolve(
-        &files,
-        directory,
-        project_root,
-        user_config_directory.as_deref(),
-    ));
+    let basedpythons = match names {
+        ConfigurationNames::Basedpython => basedpythons_project(&files, metadata, directory),
+        ConfigurationNames::Ty => None,
+    };
+    let is_basedpythons = basedpythons.is_some();
+    let project = basedpythons.unwrap_or_else(|| {
+        resolve(
+            &files,
+            directory,
+            project_root,
+            user_config_directory.as_deref(),
+        )
+    });
+    let resolved = Arc::new(Resolved {
+        revisions: files.revisions.into_inner(),
+        layout: files.layout.into_inner(),
+        is_basedpythons,
+        metadata: metadata.cloned(),
+        project: Arc::new(project),
+        settings: Mutex::default(),
+    });
     RESOLVED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            key,
-            Resolved {
-                revisions: files.revisions.into_inner(),
-                settings: settings.clone(),
-            },
-        );
-    settings
+        .insert(key, resolved.clone());
+    resolved.settings_of(file)
+}
+
+/// the project of `directory` where basedpython's configuration configures it. `metadata` is of a
+/// project an editor configures
+fn basedpythons_project(
+    files: &RecordedFiles,
+    metadata: Option<&ProjectMetadata>,
+    directory: &Path,
+) -> Option<Project> {
+    let directory = SystemPath::from_std_path(directory)?;
+    // finding the project reads its configuration past `files`
+    let ruffs = directory
+        .ancestors()
+        .flat_map(|ancestor| [".ruff.toml", "ruff.toml"].map(|name| ancestor.join(name)));
+    for path in project_configuration_candidates(directory, false)
+        .into_iter()
+        .chain(user_configuration_candidates(files.system))
+        .chain(ruffs)
+    {
+        files.revision(path.as_std_path());
+    }
+    let to_project = |metadata: &ProjectMetadata| {
+        files.layout.replace(metadata.layout_roots(files.system));
+        metadata
+            .to_linter_project(files.system, files, &Unchanged)
+            .map(Some)
+    };
+    let project = if let Some(metadata) = metadata
+        && metadata.is_configured_by_a_selected_file()
+    {
+        to_project(metadata)
+    } else {
+        LinterConfiguration::discover(directory, files.system, files).and_then(|configuration| {
+            match configuration {
+                LinterConfiguration::Basedpython(found) => to_project(
+                    metadata
+                        .filter(|metadata| metadata.root() == found.root())
+                        .unwrap_or(&found),
+                ),
+                // no file configures the linter of basedpython, and an editor can
+                LinterConfiguration::User(_) | LinterConfiguration::Ruff
+                    if let Some(metadata) =
+                        metadata.filter(|metadata| metadata.has_an_editors_linter_options()) =>
+                {
+                    to_project(metadata)
+                }
+                LinterConfiguration::User(user) => to_project(&user),
+                LinterConfiguration::Ruff => Ok(None),
+            }
+        })
+    };
+    // a mistake in basedpython's configuration does not make ruff's the one that is read
+    project.unwrap_or_else(|error| {
+        warn_of_invalid(&error);
+        Some(Project::fallback(directory.as_std_path()))
+    })
 }
 
 /// the settings ruff reads for a file in `directory`, from the configuration files of
@@ -484,9 +714,9 @@ fn resolve(
     directory: &Path,
     project_root: &Path,
     user_config_directory: Option<&SystemPath>,
-) -> RuffSettings {
+) -> Project {
     if let Some(path) = find_settings_toml_in(files, directory).ok().flatten()
-        && let Ok(settings) = resolve_root_settings_in(
+        && let Ok(project) = resolve_root_settings_in(
             files,
             project_root,
             &path,
@@ -494,14 +724,14 @@ fn resolve(
             ConfigurationOrigin::Ancestor,
         )
     {
-        return settings.settings.into();
+        return project;
     }
     // the user's own configuration resolves its paths against the current directory ruff runs
     // in, which the project root stands in for, and takes the target version the closest
     // `requires-python` there implies over its own
     if let Some(config_directory) = user_config_directory
         && let Some(path) = user_settings_toml_in(files, config_directory.as_std_path())
-        && let Ok(settings) = resolve_root_settings_in(
+        && let Ok(project) = resolve_root_settings_in(
             files,
             project_root,
             &path,
@@ -511,16 +741,14 @@ fn resolve(
             },
         )
     {
-        return settings.settings.into();
+        return project;
     }
     let configuration = Configuration {
         target_version: find_fallback_target_version_in(files, directory).map(Into::into),
         ..Configuration::default()
     };
-    configuration
-        .into_settings(project_root)
-        .unwrap_or_else(|_| Settings::new(project_root))
-        .into()
+    Project::resolve(configuration, project_root, &Unchanged)
+        .unwrap_or_else(|_| Project::fallback(project_root))
 }
 
 #[cfg(test)]
@@ -528,16 +756,27 @@ mod tests {
     use std::path::Path;
 
     use ruff_db::system::{SystemPathBuf, TestSystem};
+    use ty_project::metadata::pyproject::ConfigurationNames;
 
     use super::IsortConfig;
 
     /// the line length ruff reads for `/project/main.py` of `system`
     fn line_length(system: &TestSystem) -> usize {
-        IsortConfig::for_file(system, Path::new("/project/main.py"), Path::new("/project"))
-            .settings
-            .line_length
-            .value()
-            .into()
+        line_length_read_by(system, ConfigurationNames::default())
+    }
+
+    /// [`line_length`], for a server that reads the configuration of `names`
+    fn line_length_read_by(system: &TestSystem, names: ConfigurationNames) -> usize {
+        IsortConfig::for_file(
+            system,
+            names,
+            Path::new("/project/main.py"),
+            Path::new("/project"),
+        )
+        .settings
+        .line_length
+        .value()
+        .into()
     }
 
     fn system(files: &[(&str, &str)]) -> TestSystem {
@@ -591,6 +830,71 @@ mod tests {
         assert_eq!(line_length(&system), 60);
     }
 
+    /// basedpython's configuration is read in place of ruff's, with the override for the file, and
+    /// an edit to it is seen
+    #[test]
+    fn basedpythons_configuration_is_read() {
+        let system = system(&[
+            ("/project/main.py", ""),
+            ("/project/ruff.toml", "line-length = 40\n"),
+        ]);
+        assert_eq!(line_length(&system), 40);
+        let write = |content: &str| {
+            system
+                .memory_file_system()
+                .write_file("/project/basedpython.toml", content)
+                .expect("file to be written");
+        };
+        write("line-length = 50\n");
+        assert_eq!(line_length(&system), 50);
+        write("line-length = 50\n[[overrides]]\ninclude = [\"main.py\"]\nline-length = 70\n");
+        assert_eq!(line_length(&system), 70);
+    }
+
+    /// a mistake in basedpython's configuration does not make ruff's the one that is read
+    #[test]
+    fn invalid_configuration_of_basedpythons_is_not_replaced_by_ruffs() {
+        let system = system(&[
+            ("/project/main.py", ""),
+            ("/project/ruff.toml", "line-length = 40\n"),
+            (
+                "/project/basedpython.toml",
+                "line-length = 50\n[lint]\nselect = [\"NOPE\"]\n",
+            ),
+        ]);
+        assert_eq!(line_length(&system), 88);
+    }
+
+    /// a server that runs as ty does not read basedpython's configuration
+    #[test]
+    fn basedpythons_configuration_is_not_read_as_ty() {
+        let system = system(&[
+            ("/project/main.py", ""),
+            ("/project/ruff.toml", "line-length = 40\n"),
+            ("/project/basedpython.toml", "line-length = 50\n"),
+        ]);
+        assert_eq!(line_length_read_by(&system, ConfigurationNames::Ty), 40);
+        assert_eq!(line_length(&system), 50);
+    }
+
+    /// ruff's configuration, created where only the user's own of basedpython was found, is read
+    #[test]
+    fn ruffs_configuration_created_later_replaces_the_users() {
+        let system = system(&[
+            ("/project/main.py", ""),
+            ("/config/basedpython/basedpython.toml", "line-length = 60\n"),
+        ]);
+        system
+            .in_memory()
+            .set_user_configuration_directory(Some(SystemPathBuf::from("/config")));
+        assert_eq!(line_length(&system), 60);
+        system
+            .memory_file_system()
+            .write_file("/project/ruff.toml", "line-length = 40\n")
+            .expect("file to be written");
+        assert_eq!(line_length(&system), 40);
+    }
+
     /// `src` globs are matched against the system's files: a module in a matched directory is
     /// the project's own
     #[test]
@@ -603,6 +907,7 @@ mod tests {
         ]);
         let config = IsortConfig::for_file(
             &system,
+            ConfigurationNames::default(),
             Path::new("/project/main.py"),
             Path::new("/project"),
         );

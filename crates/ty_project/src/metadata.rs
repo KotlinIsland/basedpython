@@ -17,19 +17,21 @@ use ty_python_core::program::{FallibleStrategy, MisconfigurationStrategy, Progra
 use ty_python_semantic::{PythonEnvironment, UserPackages};
 
 use crate::Db;
+use crate::linter::warn_of_unread_linter_options;
 use crate::metadata::options::{
     EnvironmentOptions, OptionDiagnostic, OptionsContext, ProgramSettingsDiagnostic,
     ProjectManager, ToProgramSettingsError, ToSettingsError,
 };
 use crate::metadata::pyproject::{
-    ConfigurationNames, Project, PyProject, PyProjectError, ResolveRequiresPythonError,
+    ConfigurationNames, OptionsTable, Project, PyProject, PyProjectError,
+    ResolveRequiresPythonError,
 };
 use crate::metadata::settings::Settings;
 use crate::metadata::value::RelativePathBuf;
 use crate::uv::{self, UvWorkspace};
 pub use options::Options;
 use options::TyTomlError;
-mod configuration_file;
+pub(crate) mod configuration_file;
 pub mod options;
 pub mod pyproject;
 pub mod python_version;
@@ -359,7 +361,12 @@ impl ProjectMetadata {
         };
 
         // A configuration file takes precedence over a `pyproject.toml`.
+        // A `[tool.basedpython]` section does so over a `ty.toml`, which is not read.
+        let section = pyproject.as_ref().and_then(PyProject::options_table_name);
         let config_file = names.files().iter().find_map(|name| {
+            if *name == "ty.toml" && section == Some(OptionsTable::Basedpython.name()) {
+                return None;
+            }
             let path = project_root.join(name);
             let content = system.read_to_string(&path).ok()?;
             Some((path, content))
@@ -378,6 +385,10 @@ impl ProjectMetadata {
                     });
                 }
             };
+
+            if config_path.file_name() == Some("ty.toml") {
+                warn_of_unread_linter_options(&options, &format!("`{config_path}`"));
+            }
 
             // TODO: Consider using diagnostics for the two warnings below
             for ignored in names
@@ -422,6 +433,24 @@ impl ProjectMetadata {
         };
 
         if let Some(table) = pyproject.options_table_name() {
+            if table == OptionsTable::Ty.name()
+                && let Some(options) = pyproject.options()
+            {
+                warn_of_unread_linter_options(
+                    options,
+                    &format!("`[tool.ty]` of `{pyproject_path}`"),
+                );
+            }
+            for ignored in names
+                .files()
+                .iter()
+                .map(|name| project_root.join(name))
+                .filter(|path| system.path_exists(path))
+            {
+                tracing::warn!(
+                    "Ignoring `{ignored}` because the `{table}` section in `{pyproject_path}` takes precedence."
+                );
+            }
             for ignored in pyproject.ignored_tables() {
                 tracing::warn!(
                     "Ignoring the `{ignored}` section in `{pyproject_path}` because `{table}` takes precedence."
@@ -536,6 +565,25 @@ impl ProjectMetadata {
             | ConfigurationSource::Pyproject
             | ConfigurationSource::Ty { .. } => None,
         }
+    }
+
+    /// whether an editor or a command line selects the configuration file, a `basedpython.toml`
+    pub fn is_configured_by_a_selected_file(&self) -> bool {
+        self.config_file_override()
+            .is_some_and(|path| path.file_name() == Some("basedpython.toml"))
+    }
+
+    /// whether options or a configuration file given by an editor or a command line configure the
+    /// project, beside the files it was discovered by
+    pub fn is_configured_by_an_editor(&self) -> bool {
+        self.override_options.is_some() || self.is_configured_by_a_selected_file()
+    }
+
+    /// whether options an editor gives set something of `by lint` or `by format`
+    pub fn has_an_editors_linter_options(&self) -> bool {
+        self.override_options
+            .as_deref()
+            .is_some_and(Options::configures_linter)
     }
 
     /// Where the project's own options are written: the file an edit to them changes.
@@ -763,6 +811,18 @@ impl ProjectMetadata {
             .collect()
     }
 
+    /// the layers of options the linter is configured by, from highest to lowest precedence
+    pub(crate) fn linter_layers(&self) -> impl Iterator<Item = &Options> {
+        self.options_in_precedence_order(&self.options, None)
+    }
+
+    /// the path of the user-level configuration, where one is applied
+    pub(crate) fn user_configuration_path(&self) -> Option<&SystemPath> {
+        self.user_configuration
+            .as_deref()
+            .map(|(path, _)| path.as_path())
+    }
+
     /// Returns all option layers merged according to their precedence.
     pub fn to_merged_options(&self) -> MergedOptions<'_> {
         let mut options = Options::default();
@@ -806,6 +866,16 @@ pub enum ConfigurationLocation<'a> {
     /// a `basedpython.toml`, a `ty.toml` or a file `--config-file` names, which holds nothing
     /// else
     File(&'a SystemPath),
+}
+
+impl ConfigurationLocation<'_> {
+    /// the path of the file
+    pub fn path(&self) -> &SystemPath {
+        match self {
+            Self::Pyproject(path) => path,
+            Self::File(path) => path,
+        }
+    }
 }
 
 /// The merged options for a project and the metadata needed to resolve them.
