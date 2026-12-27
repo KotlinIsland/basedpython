@@ -32076,6 +32076,9 @@ fn init_creates_the_environment_with_uv_sync() {
         fs::read_to_string(dir.path().join("demo/ran-uv")).unwrap(),
         "sync --inexact\n"
     );
+    // `by` is in the environment that made, and need not be on `PATH`
+    let stderr = output_text(&output.stderr);
+    assert!(stderr.contains("run it with `uv run by run`"), "{stderr}");
 }
 
 /// `--no-sync` starts a project without running `uv` at all

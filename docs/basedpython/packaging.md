@@ -53,12 +53,15 @@ my-library/src/my_library/__init__.by
 ```
 
 without `--lib`, it writes a `main.by` in place of the `__init__.by` and configures
-the entry point, so `by run` works immediately. a directory below `src/` that holds a
+the entry point, so `uv run by run` works immediately. a directory below `src/` that holds a
 module is a package even without an `__init__.by` (see
 [packages without `__init__.by`](features/packages.md))
 
+the project has basedpython as a development dependency, so `uv run by` and `uv run buff` run the
+version its `uv.lock` pins
+
 `by init` then runs `uv sync` in the new project. that creates a `.venv` with the
-python `.python-version` names, and installs the project into it. it needs the network
+python `.python-version` names, and installs the project and basedpython into it. it needs the network
 the first time, and downloads the python if it isn't installed. `by run` and
 `by check` use that `.venv`, unless another environment is activated (see
 [running on the right python](#running-on-the-right-python)). an existing `.venv` is

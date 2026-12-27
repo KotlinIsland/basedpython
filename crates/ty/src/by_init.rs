@@ -10,7 +10,8 @@
 //!
 //! A new project also gets its environment, by `uv sync`: the `.venv` `by run` and
 //! `by check` find, on the python the project targets, with the project installed
-//! into it.
+//! into it. `by` and `buff` are there too, as a development dependency, so everyone
+//! who works on the project runs the version its lock file pins.
 //!
 //! It also sets up git's merges of the project, for a new project or one that is
 //! already there: `by merge-driver` as the driver git runs for its python and
@@ -247,7 +248,7 @@ fn create_environment(uv: &Path, root: &Path) -> anyhow::Result<()> {
     if venv.exists() {
         eprintln!(
             "`{}` was already there, so it was left as it is: `uv sync` installs the project \
-             into it",
+             and basedpython into it",
             venv.display()
         );
         return Ok(());
@@ -273,8 +274,8 @@ fn create_environment(uv: &Path, root: &Path) -> anyhow::Result<()> {
     }
     if let Some(active) = active {
         eprintln!(
-            "the activated environment `{}` comes before the project's `.venv`: deactivate it \
-             for `by run` and `by check` to use the project's",
+            "the activated environment `{}` comes before the project's `.venv`: deactivate it, \
+             or run them through `uv run`, for `by run` and `by check` to use the project's",
             Path::new(&active).display()
         );
     }
@@ -284,7 +285,9 @@ fn create_environment(uv: &Path, root: &Path) -> anyhow::Result<()> {
 #[expect(clippy::print_stderr)]
 fn report_next_steps(kind: ProjectKind) {
     if kind == ProjectKind::Application {
-        eprintln!("run it with `by run`");
+        // through `uv run`, because the `by` that is running may be on nobody's `PATH`: `uvx`
+        // runs one from its cache. the project's environment has its own
+        eprintln!("run it with `uv run by run`");
     }
     eprintln!("build a wheel with `uv build`");
 }
@@ -299,7 +302,8 @@ def main():
 ";
 
 /// The package index that lists the wheels attached to basedpython's github releases. A
-/// pre-release is on this index and not on pypi, so a project made by one needs it to build.
+/// pre-release is on this index and not on pypi, so a project made by one needs it to install
+/// basedpython.
 const PACKAGE_INDEX: &str = "https://kotlinisland.github.io/basedpython/simple/";
 
 fn render_pyproject(
@@ -331,8 +335,11 @@ description = \"\"
 readme = \"README.md\"
 requires-python = \">={python_version}\"
 dependencies = []
+
+[dependency-groups]
+dev = [\"basedpython>={backend_version}\"]
 {entry_point}
-# the backend comes from basedpython's own package index, and nothing else does
+# basedpython comes from its own package index, and nothing else does
 [[tool.uv.index]]
 name = \"basedpython\"
 url = \"{PACKAGE_INDEX}\"
@@ -424,6 +431,15 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("requires-python = \">=3.12\""));
+        // a build requirement is not installed into the project's environment, and `uv run by`
+        // needs one that is
+        assert!(
+            rendered.contains(&format!(
+                "[dependency-groups]\ndev = [\"basedpython>={}\"]\n",
+                by_version::VERSION
+            )),
+            "{rendered}"
+        );
         // pinned to basedpython's package index, which uv reads for `build-system.requires`
         // too, so the `uv sync` that follows finds the backend
         assert!(
