@@ -4330,10 +4330,23 @@ under `experimental.repl` in its answer to `initialize`
     seconds of that it ends. an input that ends the session itself, as `sys.exit()` does, is
     followed by no `finished`, but by the connection closing
 
-    the session ends with its standard input, and not with the connection, which a console can
-    close its own end of and still hear of the session. of a connection that is gone altogether
-    the session learns once an event cannot be sent, and ends then, or once the input that is
-    running, or had arrived by then, has finished
+    the session ends with its standard input, and that ends with the console. a console that goes
+    without closing it, as one whose session is in a container does, closes its end of the
+    connection as it goes, which is the end of standard input too, for the session and for a
+    program that reads `sys.stdin`. what has arrived by then is read first, and an input that is
+    running goes on, so the session ends once it has finished. a console keeps its end open, then,
+    for as long as it wants the session, and is sent nothing once it has closed it. what learns of
+    it later, or not at all:
+
+    - a session on windows, and one with a terminal as its standard input and output, that is
+        waiting for an input already ends at the next one
+    - a process the program starts, `os.read(0, …)`, `select` and `asyncio`, and `input()` where
+        standard input and output are a terminal, read or wait for it by themselves, and it is as
+        open as it was. so does a session that one of them takes a line from as it arrives
+    - a read that gives up by itself, other than of a terminal or of what does not block, as one of
+        a socket with a timeout does, waits until something arrives or the console goes
+    - a connection that a network has lost is closed when the system finds out, which it does as
+        it sends an event
 
 - **interrupting.** a `SIGINT` sent to `by repl` outside a terminal interrupts the running input,
     which raises one `KeyboardInterrupt`, and the session goes on. a console that has no process to
@@ -4353,8 +4366,7 @@ under `experimental.repl` in its answer to `initialize`
     `by repl` alone. in a terminal, a console's own included, `by repl` leaves a `SIGINT` to the
     terminal, which sends one to the input for the ctrl-c typed there: a console with a terminal
     writes that character to it, or asks over the connection. a session on windows takes no
-    request, and `eventsInterrupt` is not among what its `by` says it takes. a console that asks
-    for nothing more can close its end of the connection, and still hears of the session
+    request, and `eventsInterrupt` is not among what its `by` says it takes
 
 - **output.** the program's output, the printed values and the tracebacks are the process's
     standard output and standard error, as they are python's. prompts are written only when

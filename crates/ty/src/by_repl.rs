@@ -23,11 +23,12 @@
 
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs as _};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -125,19 +126,30 @@ pub(crate) fn cmd_repl(
     if let Some(path) = &session_file {
         fs::write(path, "").with_context(|| format!("could not write {}", path.display()))?;
     }
-    let events = flags.events.map(connect_events).transpose()?;
-    if let Some(events) = &events {
-        let requests = events
+    let editor = flags
+        .events
+        .map(|address| anyhow::Ok(Editor::new(connect_events(address)?)))
+        .transpose()?;
+    if let Some(editor) = &editor {
+        let requests = editor
+            .events
             .try_clone()
             .context("could not read the editor's requests")?;
         let interrupter = signals.interrupter();
+        let presence = Arc::clone(&editor.presence);
         // it ends with the process: nothing waits for an editor to ask for something
         std::thread::Builder::new()
             .name("by repl requests".to_owned())
-            .spawn(move || serve_requests(BufReader::new(requests), &interrupter))
+            .spawn(move || {
+                serve_requests(BufReader::new(&requests), &interrupter);
+                presence.leave();
+                // an event that waits for the editor to take it waits no longer
+                let _ = requests.shutdown(Shutdown::Write);
+            })
             .context("could not read the editor's requests")?;
     }
-    let mut repl = Repl::new(rebuilder, config, entry, session_file, events)?;
+    let presence = editor.as_ref().map(|editor| Arc::clone(&editor.presence));
+    let mut repl = Repl::new(rebuilder, config, entry, session_file, editor)?;
     // a session that cannot start in the module it was asked to has said why, and does not start
     if !repl.prepare_start()? {
         return Ok(ExitStatus::Failure);
@@ -146,6 +158,10 @@ pub(crate) fn cmd_repl(
     let listener =
         TcpListener::bind(("127.0.0.1", 0)).context("could not listen for the session")?;
     let port = listener.local_addr()?.port();
+    // of its own, so that a connection to one is never taken for a connection to the other
+    let presence_listener =
+        TcpListener::bind(("127.0.0.1", 0)).context("could not listen for the session")?;
+    let presence_port = presence_listener.local_addr()?.port();
     let token = token();
     let mut command = Command::new(&interpreter.path);
     crate::by_commands::runner_environment(&mut command, &run);
@@ -156,6 +172,7 @@ pub(crate) fn cmd_repl(
     command
         .env("BY_REPL_PORT", port.to_string())
         .env("BY_REPL_TOKEN", &token)
+        .env("BY_REPL_EDITOR_PORT", presence_port.to_string())
         // set either way, so a value this process was started with is never the session's
         .env(
             "BY_REPL_EVENTS",
@@ -171,13 +188,19 @@ pub(crate) fn cmd_repl(
         )
     })?;
 
-    let served =
-        accept(&listener, &token, || Ok(signals.has_ended(&mut child)?)).and_then(|reader| {
-            match reader {
-                Some(reader) => repl.serve(reader),
-                None => Ok(()),
-            }
-        });
+    let served = (|| {
+        let mut has_ended = || Ok(signals.has_ended(&mut child)?);
+        let Some(reader) = accept(&listener, &token, &mut has_ended)? else {
+            return Ok(());
+        };
+        if let Some(presence) = presence {
+            let Some(connection) = accept(&presence_listener, &token, &mut has_ended)? else {
+                return Ok(());
+            };
+            presence.tell(connection.into_inner());
+        }
+        repl.serve(reader)
+    })();
     if let Err(error) = &served {
         eprintln!("error: the session ended: {error:#}");
         // the interpreter is left with no one to answer it
@@ -192,6 +215,73 @@ pub(crate) fn cmd_repl(
     drop(run);
     drop(signals);
     std::process::exit(code);
+}
+
+/// the editor that listens for the session's events
+struct Editor {
+    /// its connection, which each event the interpreter reports is passed on to
+    events: TcpStream,
+    presence: Arc<Presence>,
+}
+
+impl Editor {
+    fn new(events: TcpStream) -> Self {
+        Self {
+            events,
+            presence: Arc::new(Presence(Mutex::new(EditorIs::There(None)))),
+        }
+    }
+
+    /// pass `event` on, unless the editor has gone. fails for one that is there and takes none
+    fn send(&mut self, event: &Value) -> std::io::Result<()> {
+        if self.presence.has_left() {
+            return Ok(());
+        }
+        match send_event(&mut self.events, event) {
+            Err(_) if self.presence.has_left() => Ok(()),
+            Err(error) if !is_transient(&error) && error.kind() != ErrorKind::TimedOut => {
+                self.presence.leave();
+                Ok(())
+            }
+            sent => sent,
+        }
+    }
+}
+
+/// whether the editor is there, which it is until its end of the connection of the session's
+/// events closes, whether it closed it, ended or cannot be reached
+///
+/// the session's standard input ends with the editor, but can stay open without one: a container's
+/// does. so the interpreter, which is what waits for it, is told by a connection of its own, which
+/// nothing is sent on and which closes when the editor's does
+struct Presence(Mutex<EditorIs>);
+
+enum EditorIs {
+    /// with the connection that tells the interpreter otherwise, once it has made it
+    There(Option<TcpStream>),
+    Gone,
+}
+
+impl Presence {
+    fn lock(&self) -> MutexGuard<'_, EditorIs> {
+        // a value that is replaced whole is never left half-written by a panic
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn has_left(&self) -> bool {
+        matches!(*self.lock(), EditorIs::Gone)
+    }
+
+    fn leave(&self) {
+        *self.lock() = EditorIs::Gone;
+    }
+
+    /// have `interpreter` close once the editor has gone, which it can have already
+    fn tell(&self, interpreter: TcpStream) {
+        if let EditorIs::There(connection) = &mut *self.lock() {
+            *connection = Some(interpreter);
+        }
+    }
 }
 
 /// the editor's connection for the session's events, to `address`, with the token it set in
@@ -227,7 +317,7 @@ fn send_event(events: &mut TcpStream, event: &Value) -> std::io::Result<()> {
 }
 
 /// do what the editor asks for on the connection of the session's events, a line of json at a
-/// time, until it asks for nothing more, which closing its end of the connection says too
+/// time, until its end of the connection closes
 ///
 /// a request is an object, whose keys this `by` does not know are for a later one
 fn serve_requests(requests: impl BufRead, interrupter: &Interrupter) {
@@ -277,7 +367,7 @@ fn token() -> String {
 fn accept(
     listener: &TcpListener,
     token: &str,
-    mut has_ended: impl FnMut() -> anyhow::Result<bool>,
+    has_ended: &mut dyn FnMut() -> anyhow::Result<bool>,
 ) -> anyhow::Result<Option<BufReader<TcpStream>>> {
     listener.set_nonblocking(true)?;
     let expected = format!("{token}\n").into_bytes();
@@ -332,10 +422,7 @@ fn accept(
 
 /// whether `error`, from a socket that does not block, only says to try again
 fn is_transient(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-    )
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
 }
 
 /// the session as this process holds it: the module, the db that checks it, and what each
@@ -370,9 +457,8 @@ struct Repl {
     next: u32,
     /// `--session-file`: where an editor reads the session's source
     session_file: Option<PathBuf>,
-    /// `--events`: the editor's connection, which each event the interpreter reports is
-    /// passed on to
-    events: Option<TcpStream>,
+    /// `--events`: the editor that is told each event the interpreter reports
+    editor: Option<Editor>,
     /// why the editor could not be sent an event of an input that runs, which the first event
     /// after the input says
     unsent: Option<std::io::Error>,
@@ -406,7 +492,7 @@ impl Repl {
         config: Config,
         start_in: Option<Entry>,
         session_file: Option<PathBuf>,
-        events: Option<TcpStream>,
+        editor: Option<Editor>,
     ) -> anyhow::Result<Self> {
         let (rebuilder, mut db, module, module_dir, started_in) = match start_in {
             None => {
@@ -475,7 +561,7 @@ impl Repl {
             pending: None,
             next: 1,
             session_file,
-            events,
+            editor,
             unsent: None,
         })
     }
@@ -692,13 +778,13 @@ impl Repl {
     }
 
     /// pass `event`, sent while an input runs, on to the editor listening for it, if one is. an
-    /// editor that has gone ends the session, but with the first event after the input, and not
-    /// under the program's work
+    /// editor that takes no events ends the session, but with the first event after the input, and
+    /// not under the program's work
     fn event_of_running(&mut self, event: &Value) {
-        if let Some(events) = &mut self.events
+        if let Some(editor) = &mut self.editor
             && self.unsent.is_none()
         {
-            self.unsent = send_event(events, event).err();
+            self.unsent = editor.send(event).err();
         }
     }
 
@@ -708,10 +794,12 @@ impl Repl {
             self.event_of_running(event);
             return Ok(());
         }
-        if let Some(events) = &mut self.events {
+        if let Some(editor) = &mut self.editor
+            && !editor.presence.has_left()
+        {
             self.unsent
                 .take()
-                .map_or_else(|| send_event(events, event), Err)
+                .map_or_else(|| editor.send(event), Err)
                 .context("the editor stopped listening for the session's events")?;
         }
         Ok(())
@@ -883,7 +971,7 @@ mod tests {
             .expect("sends");
 
         let started = Instant::now();
-        let reader = accept(&listener, "secret", || Ok(child.try_wait()?.is_some()))
+        let reader = accept(&listener, "secret", &mut || Ok(child.try_wait()?.is_some()))
             .expect("accepts")
             .expect("a connection");
         assert!(started.elapsed() < Duration::from_secs(5));

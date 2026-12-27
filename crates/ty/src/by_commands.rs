@@ -3179,6 +3179,9 @@ import sys
 import threading
 import types
 
+if sys.platform != "win32":
+    import termios
+
 import _by_runner
 
 # what a terminal sends around a paste, and an editor around an input it sends whole
@@ -3191,6 +3194,51 @@ _TYPED = _INTERACTIVE and sys.stdout.isatty()
 # whether an editor listens for events: what standard input is read for, and what becomes of an
 # input
 _EVENTS = os.environ.pop("BY_REPL_EVENTS", None) == "1"
+
+
+# a program can take either away, or put its own in its place. windows has no `poll`
+_SELECT, _POLL = select.select, getattr(select, "poll", None)
+_READ = getattr(select, "POLLIN", None)
+
+
+def _ready(files, timeout=0):
+    """The descriptors of `files` a read of which does not wait, once there is one, or at once with
+    a `timeout` of 0."""
+    try:
+        return [file.fileno() for file in _SELECT(files, [], [], timeout)[0]]
+    except ValueError:
+        # one is over 1023. `poll` takes any, but on macos no device, and it misses the end of a fifo
+        if _POLL is None:
+            raise
+    poll = _POLL()
+    for file in files:
+        poll.register(file, _READ)
+    return [descriptor for descriptor, _ in poll.poll(timeout)]
+
+
+def _read_waits(descriptor):
+    """Whether a read of `descriptor` waits until something arrives, as far as it says."""
+    if not os.get_blocking(descriptor):
+        return False
+    try:
+        attributes = termios.tcgetattr(descriptor)
+    except termios.error:
+        # it is no terminal
+        return True
+    # a program can have a terminal give up on a read by itself
+    return bool(attributes[3] & termios.ICANON) or attributes[6][termios.VMIN] != 0
+
+
+def _holds_input(pipe):
+    """Whether there is anything to read in `pipe`, on windows."""
+    import _winapi
+    import msvcrt
+
+    try:
+        return _winapi.PeekNamedPipe(msvcrt.get_osfhandle(pipe.fileno()), 0)[0] > 0
+    except OSError:
+        # its other end has closed, or it is a console
+        return False
 
 
 # the most bytes that one read of standard input asks for, which is what a pipe holds
@@ -3338,6 +3386,8 @@ class _Stdin(io.RawIOBase):
         self._is_input_owed = False
         # tells an editor what is waited for
         self.say = lambda purpose, again: None
+        # closes when the editor has gone, and is never written to. `None` with no editor
+        self.editor = None
 
     def for_session(self, purpose, read):
         """What `read` returns, whose reads of this are the session's, for `purpose`."""
@@ -3396,7 +3446,9 @@ class _Stdin(io.RawIOBase):
 
     def typed(self, purpose, prompt):
         """The next line typed for the session at the terminal this is, which python reads by
-        itself."""
+        itself, so an editor that goes while one is waited for is not noticed until the next."""
+        if self._editor_has_gone() and not self._has_arrived():
+            raise EOFError
         with _HoldingCtrlC():
             # python starts a line of its own, so no rest of one is on its way
             self._cut = b""
@@ -3417,7 +3469,24 @@ class _Stdin(io.RawIOBase):
 
     def _has_arrived(self):
         """Whether a read is known not to wait. Windows says so of no pipe."""
-        return sys.platform != "win32" and bool(select.select([self], [], [], 0)[0])
+        return sys.platform != "win32" and bool(_ready([self]))
+
+    def _editor_has_gone(self):
+        return self.editor is not None and bool(_ready([self.editor]))
+
+    def _has_ended(self):
+        """Whether nothing more arrives because the editor has gone, once that is known: something
+        that has arrived is read first. Windows waits for no pipe and a socket at once, so there it
+        is known only of an editor that has gone before this is waited for."""
+        if self.editor is None:
+            return False
+        if sys.platform == "win32":
+            return self._editor_has_gone() and not _holds_input(self)
+        timeout = None if _read_waits(self.fileno()) else 0
+        if _ready([self, self.editor], timeout) != [self.editor.fileno()]:
+            return False
+        # they are looked at one after the other, and the editor can have sent something between
+        return not _ready([self])
 
     def readinto(self, buffer):
         if not len(buffer):
@@ -3429,9 +3498,11 @@ class _Stdin(io.RawIOBase):
                 self._waits(self._session_waits_for if is_for_session else "program")
                 stdin = self._stdin.buffer.raw
                 if not _CTRL_C.is_held() or (is_for_session and self._in_line):
-                    arrived = stdin.read(len(buffer))
+                    arrived = b"" if self._has_ended() else stdin.read(len(buffer))
                 else:
-                    arrived = _CTRL_C.read(stdin.readinto, len(buffer))
+                    arrived = _CTRL_C.read(
+                        lambda data: 0 if self._has_ended() else stdin.readinto(data), len(buffer)
+                    )
                 if arrived is None:
                     return None
                 self._ahead = arrived
@@ -3535,7 +3606,14 @@ class _Session:
         # the start of an input, read along with the end of the one before it
         self.next_line = None
         # alone on its line, which is all `by repl` reads of a connection before it is the token
-        self._socket.sendall((token + "\n").encode("ascii"))
+        token = (token + "\n").encode("ascii")
+        self._socket.sendall(token)
+        # closes when the editor has gone, and is never written to
+        self.editor = None
+        editor_port = int(os.environ.pop("BY_REPL_EDITOR_PORT"))
+        if _EVENTS:
+            self.editor = socket.create_connection(("127.0.0.1", editor_port))
+            self.editor.sendall(token)
 
     def _send(self, message):
         data = (json.dumps(message) + "\n").encode("utf-8")
@@ -3827,6 +3905,10 @@ def _session():
         _RAW_STDIN.say = lambda purpose, again: session.event(
             {"reading": purpose, "again": True} if again else {"reading": purpose}
         )
+        _RAW_STDIN.editor = session.editor
+        if hasattr(os, "register_at_fork"):
+            # a process the program forks reads by itself, and can have closed what it was given
+            os.register_at_fork(after_in_child=lambda: setattr(_RAW_STDIN, "editor", None))
     try:
         start = session.ask({"start": True})
         _CTRL_C.check()

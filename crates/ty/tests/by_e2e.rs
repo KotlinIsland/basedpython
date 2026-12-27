@@ -20749,9 +20749,8 @@ fn repl_sends_an_editor_the_session_s_source() {
 
 /// an editor with no process of the session's to signal, which runs on another machine, interrupts
 /// it over the connection its events come on: the running input raises one `KeyboardInterrupt` and
-/// the session goes on. what the editor asks for that this `by` does not know is passed over, what
-/// is no request is said to be none, and an editor that closes its end has nothing more to ask, and
-/// still hears of the session
+/// the session goes on. what the editor asks for that this `by` does not know is passed over, and
+/// what is no request is said to be none
 #[cfg(unix)]
 #[test]
 fn repl_is_interrupted_over_the_connection_of_its_events() {
@@ -20772,11 +20771,6 @@ fn repl_is_interrupted_over_the_connection_of_its_events() {
     assert!(asked.elapsed() < Duration::from_secs(30));
     session.expect(&serde_json::json!({ "reading": "input" }));
 
-    session
-        .events
-        .get_ref()
-        .shutdown(std::net::Shutdown::Write)
-        .expect("the editor closes its end");
     session.send_input("print('went on')");
     session.expect(&serde_json::json!({ "finished": 2, "ran": true }));
     session.expect(&serde_json::json!({ "reading": "input" }));
@@ -21442,53 +21436,429 @@ raise Slow",
     assert_eq!(status, Some(0), "{stderr}");
 }
 
-/// an editor that goes while the session waits for an input ends it, but not under the input that
-/// runs next, which is the program's work, whatever standard input it reads
+/// how an editor's end of the connection of a session's events closes
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum Goes {
+    /// with nothing left unread in it
+    Closed,
+    /// with something unread, which resets it
+    Reset,
+    /// for writing alone, as a proxy passes on that the editor behind it has gone
+    HalfClosed,
+}
+
+#[cfg(unix)]
+impl EditorSession {
+    /// the editor goes as `goes` says, leaving standard input open, as a container's stays: what
+    /// the session printed and how it ended, which it has to do by itself
+    #[track_caller]
+    fn left(self, goes: Goes) -> (Option<i32>, String, String) {
+        let Self {
+            mut child,
+            stdin,
+            events,
+            inputs: _,
+        } = self;
+        let half_closed = match goes {
+            Goes::Closed | Goes::Reset => {
+                drop(events);
+                None
+            }
+            Goes::HalfClosed => {
+                events
+                    .get_ref()
+                    .shutdown(std::net::Shutdown::Write)
+                    .expect("the editor closes its end");
+                Some(events)
+            }
+        };
+        let started = Instant::now();
+        while child.try_wait().expect("the session").is_none() {
+            if started.elapsed() > Duration::from_secs(120) {
+                child.kill().expect("the session can be killed");
+                panic!("the session did not end with its editor, {goes:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().expect("the session's output");
+        drop((stdin, half_closed));
+        (
+            output.status.code(),
+            output_text(&output.stdout),
+            output_text(&output.stderr),
+        )
+    }
+
+    /// wait until the session has sent `last`, and leave it unread
+    #[track_caller]
+    fn leaves_unread(&self, last: &str) {
+        let mut unread = [0; 4096];
+        let started = Instant::now();
+        loop {
+            let read = self.events.get_ref().peek(&mut unread).expect("an event");
+            let text = String::from_utf8_lossy(&unread[..read]);
+            if text.ends_with(last) {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(120), "{text}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// a session that waits for an input ends once its editor has gone, however it went, as it does
+/// at the end of its standard input: which the editor of a session in a container does not close
+/// as it goes
+#[cfg(unix)]
+#[test]
+fn repl_waiting_for_an_input_ends_with_its_editor() {
+    std::thread::scope(|scope| {
+        for goes in [Goes::Closed, Goes::Reset, Goes::HalfClosed] {
+            scope.spawn(move || {
+                let dir = tempdir().expect("tempdir");
+                let mut session = EditorSession::start(dir.path(), &[]);
+                session.expect(&serde_json::json!({ "reading": "input" }));
+                session.send_input("import atexit\n_ = atexit.register(print, 'tidied up')");
+                if matches!(goes, Goes::Reset) {
+                    session.leaves_unread("{\"reading\":\"input\"}\n");
+                } else {
+                    session.expect(&serde_json::json!({ "finished": 1, "ran": true }));
+                    session.expect(&serde_json::json!({ "reading": "input" }));
+                }
+                assert_eq!(
+                    session.left(goes),
+                    (Some(0), "tidied up\n".to_owned(), String::new()),
+                    "{goes:?}"
+                );
+            });
+        }
+    });
+}
+
+/// so does one that waits for the rest of an input, framed or not, which is then not run
+#[cfg(unix)]
+#[test]
+fn repl_waiting_for_the_rest_of_an_input_ends_with_its_editor() {
+    std::thread::scope(|scope| {
+        for start in ["if True:\n", "\x1b[200~print('framed')\n", "print('a line"] {
+            scope.spawn(move || {
+                let dir = tempdir().expect("tempdir");
+                let mut session = EditorSession::start(dir.path(), &[]);
+                session.expect(&serde_json::json!({ "reading": "input" }));
+                session.send(start);
+                std::thread::sleep(Duration::from_millis(500));
+                let (status, stdout, stderr) = session.left(Goes::Reset);
+                assert_eq!((status, &*stdout), (Some(0), ""), "{start:?}: {stderr}");
+            });
+        }
+    });
+}
+
+/// an input that runs as its editor goes is the program's work, and runs to its end, reading what
+/// had arrived for it. what it waits for after that is the end of standard input
 #[cfg(unix)]
 #[test]
 fn repl_runs_an_input_to_its_end_for_an_editor_that_has_gone() {
+    std::thread::scope(|scope| {
+        for goes in [Goes::Closed, Goes::Reset, Goes::HalfClosed] {
+            scope.spawn(move || {
+                let dir = tempdir().expect("tempdir");
+                let mut session = EditorSession::start(dir.path(), &[]);
+                session.expect(&serde_json::json!({ "reading": "input" }));
+                session.send_input(
+                    "import pathlib\nimport sys\nimport time\npathlib.Path('runs').touch()\n\
+                     while not pathlib.Path('gone').exists(): time.sleep(0.01)\n\
+                     print([input(), input()], sys.stdin.read() == '')\n\
+                     try:\n    input()\nexcept EOFError:\n    print('no more')",
+                );
+                wait_for(&dir.path().join("runs"));
+                session.send("one\ntwo\n");
+                let gone = dir.path().join("gone");
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_secs(1));
+                    fs::write(gone, "").expect("the file can be written");
+                });
+                let (status, stdout, stderr) = session.left(goes);
+                assert_eq!(status, Some(0), "{goes:?}: {stderr}");
+                assert_eq!(
+                    stdout, "['one', 'two'] True\nno more\n",
+                    "{goes:?}: {stderr}"
+                );
+                assert_eq!(stderr, "", "{goes:?}");
+            });
+        }
+    });
+}
+
+/// an input that had arrived when the editor went runs, as one before the end of standard input
+/// does, and an input that already waits for a line gets the end of it
+#[cfg(unix)]
+#[test]
+fn repl_reads_what_had_arrived_when_its_editor_went() {
     let dir = tempdir().expect("tempdir");
     let mut session = EditorSession::start(dir.path(), &[]);
     session.expect(&serde_json::json!({ "reading": "input" }));
-    // what is read of the events before the peek is not there for it
-    session.send("\x1b[200~1\x1b[201~\n");
-    // a connection closed with something unread in it is reset, so the next event fails at once.
-    // the last one before an input is that it is waited for
-    let mut unread = [0; 4096];
-    let started = Instant::now();
-    loop {
-        let read = session
-            .events
-            .get_ref()
-            .peek(&mut unread)
-            .expect("an event");
-        let text = String::from_utf8_lossy(&unread[..read]);
-        if let Some((_, after)) = text.split_once("finished")
-            && after.ends_with("\"input\"}\n")
-        {
-            break;
+    session.send_input("line = input()");
+    session.expect(&serde_json::json!({ "reading": "program" }));
+    let (status, stdout, stderr) = session.left(Goes::Closed);
+    assert_eq!((status, &*stdout), (Some(0), ""), "{stderr}");
+    assert_eq!(stderr.matches("EOFError").count(), 1, "{stderr}");
+
+    let mut session = EditorSession::start(dir.path(), &[]);
+    session.expect(&serde_json::json!({ "reading": "input" }));
+    session.send_input("import pathlib\nimport time\npathlib.Path('runs').touch()\ntime.sleep(1)");
+    wait_for(&dir.path().join("runs"));
+    session.send("\x1b[200~print('first')\x1b[201~\n\x1b[200~print('second')\x1b[201~\n");
+    let (status, stdout, stderr) = session.left(Goes::Closed);
+    assert_eq!(
+        (status, &*stdout, &*stderr),
+        (Some(0), "first\nsecond\n", "")
+    );
+}
+
+/// an event that the editor has left unread, and that waits for room, waits no longer once the
+/// editor has closed its end: that is no editor that is there and takes no events
+#[cfg(unix)]
+#[test]
+fn repl_waiting_to_send_an_event_goes_on_when_its_editor_goes() {
+    std::thread::scope(|scope| {
+        for goes in [Goes::Closed, Goes::HalfClosed] {
+            scope.spawn(move || {
+                let dir = tempdir().expect("tempdir");
+                let mut session = EditorSession::start(dir.path(), &[]);
+                session.expect(&serde_json::json!({ "reading": "input" }));
+                // more than both ends of the connection hold: the source goes with each input
+                let text = "x".repeat(8 << 20);
+                session.send_input(&format!("import pathlib\n_ = len('{text}')"));
+                session.send("\x1b[200~pathlib.Path('second').touch()\nprint('second')\x1b[201~\n");
+                std::thread::sleep(Duration::from_secs(5));
+                assert!(!dir.path().join("second").exists(), "nothing waited");
+                let left = Instant::now();
+                assert_eq!(
+                    session.left(goes),
+                    (Some(0), "second\n".to_owned(), String::new()),
+                    "{goes:?}"
+                );
+                assert!(left.elapsed() < Duration::from_secs(20), "{goes:?}");
+            });
         }
-        assert!(started.elapsed() < Duration::from_secs(120), "{text}");
-        std::thread::sleep(Duration::from_millis(5));
+    });
+}
+
+/// a line that was typed at a terminal before the editor went runs, as one that had arrived in a
+/// pipe does, and the session then ends, though the terminal stays. by its own name the terminal is
+/// a device, which macos does not poll
+#[cfg(unix)]
+#[test]
+fn repl_at_a_terminal_runs_what_was_typed_when_its_editor_went() {
+    let driver = "\
+import os, pty, socket, sys, threading, time
+
+deadline = time.monotonic() + 100
+listener = socket.create_server((\"127.0.0.1\", 0))
+pid, terminal = pty.fork()
+if pid == 0:
+    if sys.argv[1] != \"inherited\":
+        _ = os.dup2(os.open(sys.argv[1], os.O_RDWR), 0)
+    port = str(listener.getsockname()[1])
+    os.execvp(sys.argv[2], [*sys.argv[2:], \"--events\", port])
+
+
+def drain():
+    # a terminal nobody reads holds up what sets its attributes
+    try:
+        while os.read(terminal, 1024):
+            pass
+    except OSError:
+        pass
+
+
+threading.Thread(target=drain, daemon=True).start()
+listener.settimeout(100)
+connection = listener.accept()[0]
+connection.settimeout(100)
+events = connection.makefile()
+
+
+def wait_for(event):
+    for line in events:
+        if event in line:
+            return
+    sys.exit(\"the session ended\")
+
+
+wait_for('\"reading\"')
+_ = os.write(terminal, b\"import os, time\\n\")
+wait_for('\"finished\"')
+wait_for('\"reading\"')
+_ = os.write(terminal, b\"exec('while not os.path.exists(\\\"gone\\\"): time.sleep(0.01)')\\n\")
+wait_for('\"input\"')
+_ = os.write(terminal, b\"open('typed', 'w').close()\\n\")
+events.close()
+connection.close()
+# once the session has heard of it
+time.sleep(1)
+open(\"gone\", \"w\").close()
+while os.waitpid(pid, os.WNOHANG)[0] == 0:
+    if time.monotonic() > deadline:
+        sys.exit(\"the session did not end\")
+    time.sleep(0.05)
+";
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    for stdin in ["inherited", "/dev/tty"] {
+        let dir = tempdir().expect("tempdir");
+        let output = without_user_configuration(&mut Command::new(&python))
+            .args([
+                "-c",
+                driver,
+                stdin,
+                by_executable(),
+                "repl",
+                "--python",
+                &python,
+            ])
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .envs(cache_home(test_cache_home()))
+            .current_dir(dir.path())
+            .output()
+            .expect("the driver runs");
+        assert!(output.status.success(), "{stdin}: {output:?}");
+        assert!(
+            dir.path().join("typed").exists(),
+            "{stdin}: what was typed ran"
+        );
     }
-    let EditorSession {
-        child,
-        mut stdin,
-        events,
-        inputs: _,
-    } = session;
-    drop(events);
-    stdin
-        .write_all(
-            b"\x1b[200~import pathlib\nimport time\ntime.sleep(0.5)\ninput()\ninput()\n\
-              pathlib.Path('ran').touch()\x1b[201~\none\ntwo\n",
-        )
-        .expect("the session reads");
-    let output = child.wait_with_output().expect("the session ends");
-    let stderr = output_text(&output.stderr);
-    assert!(dir.path().join("ran").exists(), "{stderr}");
-    assert!(stderr.contains("the editor stopped listening"), "{stderr}");
-    drop(stdin);
+}
+
+/// a session with an editor reads its standard input as one without does: a fifo has an end, and a
+/// terminal that a program has set to give up on a read does so. so does a process that a program
+/// forks, which can have closed all it was given
+#[cfg(unix)]
+#[test]
+fn repl_reads_with_its_editor_there_as_it_does_without() {
+    let driver = "\
+import os, pty, socket, subprocess, sys
+
+listener = socket.create_server((\"127.0.0.1\", 0))
+command = [*sys.argv[2:], \"--events\", str(listener.getsockname()[1])]
+if sys.argv[1] != \"terminal\":
+    os.mkfifo(\"fifo\")
+    # opened for both first, as either end alone waits for the other
+    both = os.open(\"fifo\", os.O_RDWR)
+    theirs, ours = os.open(\"fifo\", os.O_RDONLY), os.open(\"fifo\", os.O_WRONLY)
+    os.close(both)
+else:
+    ours, theirs = pty.openpty()
+session = subprocess.Popen(command, stdin=theirs)
+connection = listener.accept()[0]
+events = connection.makefile()
+
+
+def wait_for(event):
+    for line in events:
+        if event in line:
+            return
+    sys.exit(\"the session ended\")
+
+
+wait_for('\"reading\"')
+_ = os.write(ours, b\"exec(open('reads.py').read())\\n\")
+wait_for('\"finished\"')
+wait_for('\"reading\"')
+if sys.argv[1] != \"terminal\":
+    os.close(ours)
+else:
+    _ = os.write(ours, b\"\\x04\")
+sys.exit(session.wait(60))
+";
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let reads_a_terminal = "\
+import sys, termios
+
+before = termios.tcgetattr(0)
+timed = termios.tcgetattr(0)
+timed[3] &= ~termios.ICANON
+timed[6][termios.VMIN], timed[6][termios.VTIME] = 0, 1
+termios.tcsetattr(0, termios.TCSANOW, timed)
+print('read' + sys.stdin.read(1))
+termios.tcsetattr(0, termios.TCSANOW, before)
+";
+    let forks = "\
+import os, sys
+
+if os.fork() == 0:
+    try:
+        theirs, ours = os.pipe()
+        _ = os.write(ours, b'read')
+        os.dup2(theirs, 0)
+        os.closerange(3, 256)
+        _ = os.write(1, sys.stdin.read().encode())
+    finally:
+        os._exit(0)
+_ = os.wait()
+";
+    for (stdin, reads) in [
+        ("fifo", "print('read')"),
+        ("fifo", forks),
+        ("terminal", reads_a_terminal),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        fs::write(dir.path().join("reads.py"), reads).unwrap();
+        let output = without_user_configuration(&mut Command::new(&python))
+            .args([
+                "-c",
+                driver,
+                stdin,
+                by_executable(),
+                "repl",
+                "--python",
+                &python,
+            ])
+            .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+            .envs(cache_home(test_cache_home()))
+            .current_dir(dir.path())
+            .output()
+            .expect("the driver runs");
+        assert!(output.status.success(), "{reads}: {output:?}");
+        // a terminal is prompted at
+        let stdout = output_text(&output.stdout).replace(">>> ", "");
+        assert_eq!(stdout.trim(), "read", "{reads}: {output:?}");
+    }
+}
+
+/// an editor's session goes on whatever descriptors it was started with, and without the
+/// `select.poll` that a library which replaces what blocks takes away
+#[cfg(unix)]
+#[test]
+fn repl_waits_for_its_editor_past_the_descriptors_select_takes() {
+    let dir = tempdir().expect("tempdir");
+    let driver = "\
+import os, resource, socket, subprocess, sys
+
+_, most = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (4096, most))
+listener = socket.create_server((\"127.0.0.1\", 0))
+port = str(listener.getsockname()[1])
+for _ in range(1100):
+    os.set_inheritable(os.open(os.devnull, os.O_RDONLY), True)
+session = subprocess.Popen(
+    [*sys.argv[1:], \"--events\", port], stdin=subprocess.PIPE, close_fds=False
+)
+connection = listener.accept()[0]
+_ = session.communicate(b\"import select; del select.poll\\nprint('ran')\\n\")
+sys.exit(session.returncode)
+";
+    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python3".to_owned());
+    let output = without_user_configuration(&mut Command::new(&python))
+        .args(["-c", driver, by_executable(), "repl", "--python", &python])
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .envs(cache_home(test_cache_home()))
+        .current_dir(dir.path())
+        .output()
+        .expect("the driver runs");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output_text(&output.stdout), "ran\n");
 }
 
 /// an interrupt that arrives while the session waits for an input does what a `SIGINT` sent to

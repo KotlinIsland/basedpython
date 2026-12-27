@@ -193,7 +193,8 @@ pub(crate) enum Command {
         /// talks to it through pipes cannot tell otherwise whether a line it sends is an input or
         /// a line for the program. the first line carries the token `BY_REPL_EVENTS_TOKEN` holds,
         /// for the editor to know the connection is the session's. a line `{"interrupt": true}`
-        /// the editor writes there interrupts the session as ctrl-c does, but on windows
+        /// the editor writes there interrupts the session as ctrl-c does, but on windows. the
+        /// editor closing the connection is the end of the session's standard input
         #[arg(long, value_name = "[HOST:]PORT")]
         events: Option<EventsAddress>,
         /// start in MODULE, a module of the project named, or the path of a file of it, as `by
