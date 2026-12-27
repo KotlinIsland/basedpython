@@ -77,7 +77,7 @@ explicit = true
 basedpython = { index = "basedpython" }
 ```
 
-with `explicit = true`, uv only resolved `basedpython` from that index
+with `explicit = true`, uv only resolves `basedpython` from that index
 
 as a tool:
 
