@@ -42,6 +42,7 @@ run with::
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -56,6 +57,8 @@ from landing import (
     BUILD_OUTPUT,
     CI,
     KNOWN_FAILURES,
+    NOT_INSTALLED,
+    TEST_ENVIRONMENT,
     Check,
     Refused,
     Test,
@@ -69,6 +72,7 @@ from landing import (
     known_failures,
     land,
     rebase,
+    why_not_installed,
     with_packages,
 )
 
@@ -936,7 +940,10 @@ def nextest_log(*failed: Test, passed: tuple[Test, ...] = ()) -> str:
 
 
 def judged(code: int, log: str, *alone: Test, whole_suite: bool = False) -> Verdict:
-    return judge_tests(code, log, KNOWN, lambda t: t in alone, whole_suite=whole_suite)
+    def fails_alone(test: Test) -> list[str] | None:
+        return None if test in alone else []
+
+    return judge_tests(code, log, KNOWN, fails_alone, whole_suite=whole_suite)
 
 
 def test_only_a_test_that_fails_alone_fails_the_run():
@@ -983,6 +990,39 @@ def test_a_known_failure_that_does_not_fail_is_reported(
 def test_a_run_that_does_not_add_up_is_no_pass(log: str, code: int):
     everything = {("by_ir", "tests::a_real one")}
     assert not judged(code, log, *everything).passed
+
+
+def test_a_test_whose_packages_could_not_be_installed_says_so():
+    log = f"""
+    test panicked: {NOT_INSTALLED}: `uv sync` failed with exit code Some(1):
+    Using CPython 3.13.18
+    error: Failed to download `attrs==26.1.0`
+      cause: Network connectivity is disabled
+"""
+    why = why_not_installed(log)
+    assert why == [
+        "its packages were not installed: Failed to download `attrs==26.1.0`"
+    ]
+    verdict = judge_tests(
+        100, nextest_log(REAL), KNOWN, lambda _: why, whole_suite=False
+    )
+    assert not verdict.passed
+    assert verdict.said[1:] == ["FAILS ALONE: by_ir tests::a_real one", f"  {why[0]}"]
+    outdated = f"test panicked: {NOT_INSTALLED}: Lockfile is out of date. Use one of"
+    # nextest ends every run that fails with an error of its own
+    outdated += "\nerror: test run failed\n"
+    assert why_not_installed(outdated) == [
+        "its packages were not installed: Lockfile is out of date. Use one of"
+    ]
+    assert why_not_installed("error: unexpected error: [invalid-assignment]") == []
+
+
+def test_the_mdtests_of_real_libraries_are_not_skipped():
+    # they pass without a word where the variable the harness reads is not set
+    harness = (CI.parents[2] / "crates/ty_test/src/lib.rs").read_text(encoding="utf-8")
+    named = re.findall(r'const MDTEST_EXTERNAL: &str = "(\w+)";', harness)
+    assert [TEST_ENVIRONMENT.get(variable) for variable in named] == ["1"]
+    assert f'expect("{NOT_INSTALLED}")' in harness
 
 
 def test_a_test_is_named_exactly():

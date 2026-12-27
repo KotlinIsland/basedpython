@@ -19,6 +19,10 @@ uv run scripts/landing.py --clean
 `BY_HAWK_DIR` is the directory holding the `cargo-hawk` of the release ci runs. it can be left out
 where that one is on the `PATH`
 
+the tests include the mdtests that type check against real libraries, such as django and pydantic.
+`uv` installs what they need, as the lock file beside each of them has it, so the first run needs the
+network
+
 a check that passes is remembered for the exact tree it ran on, so running the script again after a
 failure, a crash or a reboot repeats only what has not passed. a commit that changes any file starts
 over. the checkout has to be clean, and a check that leaves it otherwise fails
@@ -49,7 +53,8 @@ a test that fails in the suite is run again by itself:
     listed and passes is reported, so that it is taken off
 - **passes alone**: it lost a race with the rest of the suite, or with the machine. it is listed and
     does not fail the run
-- **fails alone**: the run fails
+- **fails alone**: the run fails. where the libraries of an mdtest could not be installed, the script
+    says so, and why
 
 `--clean` deletes what the checks built, which is tens of gigabytes, and nothing else
 

@@ -23,6 +23,9 @@ branch but its own: `main` stays where it is, and nothing is pushed
 rebases again. `--no-rebase` checks the branch as it is, and is what a detached HEAD or a
 branch with a merge commit of its own needs
 
+the suite type checks against real libraries too, django and pydantic among them. `uv` installs
+each set as its lock file has it, over the network where its cache lacks one
+
 a test that fails is run again alone and falls in one of three groups: known to fail here,
 listed with a reason in `known_test_failures.toml`; passes alone; or fails alone, the only
 one that fails the run
@@ -74,7 +77,12 @@ TEST_ENVIRONMENT = {
     "INSTA_FORCE_PASS": "1",
     "INSTA_UPDATE": "always",
     "MDTEST_UPDATE_SNAPSHOTS": "1",
+    # without it the mdtests that need a library installed pass and check nothing
+    "MDTEST_EXTERNAL": "1",
 }
+
+# what an mdtest panics with where the libraries it needs could not be installed
+NOT_INSTALLED = "Failed to setup in-memory virtual environment with dependencies"
 
 # past this many the build is broken rather than the machine busy
 MOST_RUN_ALONE = 40
@@ -585,15 +593,30 @@ def known_failures(path: Path) -> dict[Test, str]:
     return {(entry["binary"], entry["test"]): entry["reason"] for entry in entries}
 
 
+def why_not_installed(log: str) -> list[str]:
+    """What kept the libraries of an mdtest from being installed, if anything did."""
+    _, failed, after = log.partition(f"{NOT_INSTALLED}: ")
+    if not failed:
+        return []
+    why = after.partition("\n")[0]
+    # nextest has an `error:` of its own further down, for a failure that is not one of uv
+    if why.startswith("`uv sync` failed"):
+        error = re.search(r"^ *error: (.*)$", after, re.MULTILINE)
+        why = error[1] if error else why
+    return [f"its packages were not installed: {why}"]
+
+
 def judge_tests(
     code: int,
     log: str,
     known: dict[Test, str],
-    passes_alone: Callable[[Test], bool],
+    fails_alone: Callable[[Test], list[str] | None],
     *,
     whole_suite: bool,
 ) -> Verdict:
-    """Sort the failures of a test run into the three groups."""
+    """Sort the failures of a test run into the three groups.
+
+    `fails_alone` runs one test, and gives what there is to say of its failure if it fails"""
     run = TestRun.read(code, log)
     if isinstance(run, str):
         return Verdict(False, [run])
@@ -603,16 +626,17 @@ def judge_tests(
 
     real = False
     for test in run.failed:
-        alone = passes_alone(test)
+        why = fails_alone(test)
         name = " ".join(test)
-        if alone:
+        if why is None:
             said.append(f"passes alone: {name}")
         elif test in known:
             said.append(f"known to fail here: {name}: {known[test]}")
         else:
             real = True
             said.append(f"FAILS ALONE: {name}")
-        if alone and test in known:
+        said += [f"  {line}" for line in why or []]
+        if why is None and test in known:
             said.append("  it is listed as a known failure: take it off")
     for test in known:
         if test in run.passed:
@@ -687,23 +711,23 @@ def tests(
         "CARGO_TERM_COLOR": "never",
     }
 
-    def passes_alone(test: Test) -> bool:
+    def fails_alone(test: Test) -> list[str] | None:
         output = scratch / f"{name}.alone.log"
         with output.open("wb") as out:
             code = execute(ROOT, nextest(exactly(test)), environment, out)
         said = output.read_text(errors="replace")
         run = TestRun.read(code, said)
-        passed = isinstance(run, TestRun) and run.passed == {test}
-        if not passed:
-            with (state / git(ROOT, "rev-parse", TREE) / f"{name}.alone.log").open(
-                "a", encoding="utf-8"
-            ) as log:
-                _ = log.write(said)
-        return passed
+        if isinstance(run, TestRun) and run.passed == {test}:
+            return None
+        with (state / git(ROOT, "rev-parse", TREE) / f"{name}.alone.log").open(
+            "a", encoding="utf-8"
+        ) as log:
+            _ = log.write(said)
+        return why_not_installed(said)
 
     def judge(code: int, log: str) -> Verdict:
         known = known_failures(KNOWN_FAILURES)
-        return judge_tests(code, log, known, passes_alone, whole_suite=whole_suite)
+        return judge_tests(code, log, known, fails_alone, whole_suite=whole_suite)
 
     return Check(name, nextest(filterset), True, environment, judge)
 
