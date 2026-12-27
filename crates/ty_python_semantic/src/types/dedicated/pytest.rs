@@ -1120,9 +1120,20 @@ fn lookup_at_node<'db>(
 }
 
 /// what the fixture `fixture`, found by `name` for the tests collected under `node`, finds when it
-/// asks for the name itself: the fixture it overrides. a fixture none of the node's classes or
-/// modules gives is a plugin's, behind which only other plugins' are found: none where no other
-/// plugin provides one, and `None` otherwise, as their order among the plugins is not read
+/// asks for the name itself: the fixture it overrides. a fixture the node's classes and modules hold
+/// only under other names overrides nothing, and asks for the name as any other fixture does:
+///
+/// ```py
+/// @pytest.fixture
+/// def client(client): ...  # given what `conftest.py` calls `client`
+///
+/// wrapped = client
+/// del client
+/// ```
+///
+/// one they do not hold at all is a plugin's, behind which only other plugins' are found: none
+/// where no other plugin provides one, and `None` otherwise, as their order among the plugins is
+/// not read
 fn overridden_fixture<'db>(
     db: &'db dyn Db,
     node: &nodes::CollectionNode<'db>,
@@ -1132,7 +1143,16 @@ fn overridden_fixture<'db>(
     let modules: Vec<(ProgramFile<'db>, bool)> = std::iter::once((node.module, true))
         .chain(searched_conftests(db, node.module).iter().copied())
         .collect();
-    let Some(position) = registered_position(db, &node.classes, &modules, name, fixture) else {
+    let registered = registered_position(db, &node.classes, &modules, name, fixture);
+    let Some((position, overrider)) = registered
+        .map(|position| (position, Some(Overrider::Nearest(fixture))))
+        .or_else(|| {
+            search_scopes(db, &node.classes, &modules)
+                .flatten()
+                .any(|scope| fixtures::holds(db, scope, fixture))
+                .then_some((0, None))
+        })
+    else {
         return matches!(
             fixtures::plugin_fixtures(db, node.module, name, Some(fixture)),
             fixtures::PluginFixtures::Missing
@@ -1146,7 +1166,7 @@ fn overridden_fixture<'db>(
         &node.classes,
         &modules,
         position,
-        Some(Overrider::Nearest(fixture)),
+        overrider,
         name,
         None,
     ))
@@ -1272,14 +1292,23 @@ fn replayed_override<'db>(
             .next()
             .map(|position| (position, Overrider::Nearest(fixture)))
     };
-    let Some((position, overrider)) = asking else {
+    let is_held = || {
+        search_scopes(db, &node.classes, &modules)
+            .flatten()
+            .any(|scope| fixtures::holds(db, scope, fixture))
+    };
+    let Some((position, overrider)) = asking
+        .map(|(position, overrider)| (position, Some(overrider)))
+        // one asking again asks further out than it did, which ends the walk
+        .or_else(|| (!is_asking_again && is_held()).then_some((0, None)))
+    else {
         let behind = fixtures::plugin_fixtures_behind(db, node.module, name, fixture);
         return ReplayedLookup {
             lookup: plugin_lookup(db, node.module, behind),
             dynamic: None,
         };
     };
-    replayed_lookup(db, node, position, Some(overrider), name)
+    replayed_lookup(db, node, position, overrider, name)
 }
 
 /// the position of `scope` among `classes` then `modules`, as [`lookup_in_scopes`] counts them
@@ -1338,6 +1367,21 @@ fn registered_positions<'db>(
     name: &Name,
     fixture: Definition<'db>,
 ) -> impl Iterator<Item = usize> {
+    search_scopes(db, classes, modules)
+        .enumerate()
+        .filter(move |(_, scope)| {
+            scope.is_some_and(|scope| fixtures::registers(db, scope, name, fixture))
+        })
+        .map(|(position, _)| position)
+}
+
+/// the scopes a lookup among `classes` then `modules` searches in turn, `None` for a class that is
+/// not read
+fn search_scopes<'db>(
+    db: &'db dyn Db,
+    classes: &[Definition<'db>],
+    modules: &[(ProgramFile<'db>, bool)],
+) -> impl Iterator<Item = Option<fixtures::FixtureSearchScope<'db>>> {
     let class_scopes = classes
         .iter()
         .map(|class| original_class_type(db, *class).map(fixtures::FixtureSearchScope::Class));
@@ -1346,13 +1390,7 @@ fn registered_positions<'db>(
             db, *module,
         )))
     });
-    class_scopes
-        .chain(module_scopes)
-        .enumerate()
-        .filter(move |(_, scope)| {
-            scope.is_some_and(|scope| fixtures::registers(db, scope, name, fixture))
-        })
-        .map(|(position, _)| position)
+    class_scopes.chain(module_scopes)
 }
 
 /// look up `name` from where `function` is declared, the node its tests would be collected under

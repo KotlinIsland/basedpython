@@ -670,13 +670,31 @@ impl<'a, 'db> GraphBuilder<'a, 'db> {
             .filter(|name| *name != "request")
             .map(|name| ReadRequest {
                 name: name.clone(),
-                answer: if own_name.as_ref() == Some(name) {
+                answer: if own_name.as_ref() == Some(name) && self.may_override(fixture, name) {
                     self.overridden(fixture, name)
                 } else {
                     ReadAnswer::from_levels(self.every_level(name))
                 },
             })
             .collect()
+    }
+
+    /// whether a request `fixture` makes of `name`, the name it declares, is one of the fixture it
+    /// overrides. one the node's scopes hold only under other names overrides none, and is given
+    /// any fixture of the name, as a fixture of another name is:
+    ///
+    /// ```py
+    /// @pytest.fixture
+    /// def client(client): ...
+    ///
+    /// plain = client
+    ///
+    /// @pytest.fixture
+    /// def client(plain): ...  # `plain` is given the `client` further out than this one
+    /// ```
+    fn may_override(&self, fixture: Definition<'db>, name: &Name) -> bool {
+        self.registrations.contains_key(&(name.clone(), fixture))
+            || !self.registrations.keys().any(|(_, held)| *held == fixture)
     }
 
     /// what `fixture`, which pytest finds under `name`, is given when it asks for `name` itself:

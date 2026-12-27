@@ -5499,6 +5499,18 @@ def test_marked(): ...
         assert_snapshot!(overriding.rename_fixture("database"), @"Refused: cannot rename the fixture `backend`: it overrides the fixture at `conftest.py:4`, which the tests it serves would find in its place");
     }
 
+    /// the `made` a class body reads before it binds one is the module's
+    #[test]
+    fn rename_fixture_a_class_reads_and_binds_by_its_name_is_refused() {
+        let test = pytest_builder()
+            .source(
+                "test_made.py",
+                "import pytest\n\n@pytest.fixture\ndef ma<CURSOR>de(): ...\n\nclass TestMade:\n    made = staticmethod(made)\n\n    def test_it(self, made): ...\n\ndef test_it(made): ...\n",
+            )
+            .build();
+        assert_snapshot!(test.rename_fixture("built"), @"Refused: cannot rename the fixture `made`: the class at `test_made.py:7` reads it before it binds a `made` of its own");
+    }
+
     /// a fixture asking for its own name asks for the one it overrides
     #[test]
     fn rename_fixture_asking_for_its_own_name_is_refused() {

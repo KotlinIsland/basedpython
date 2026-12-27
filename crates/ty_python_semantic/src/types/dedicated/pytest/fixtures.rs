@@ -62,12 +62,12 @@ use ty_python_core::ast_ids::try_scoped_use_id;
 use ty_python_core::definition::{
     Definition, DefinitionKind, DefinitionState, ParameterDefinitionNodeKind,
 };
-use ty_python_core::place::PlaceTable;
+use ty_python_core::place::{PlaceExprRef, PlaceTable};
 use ty_python_core::scope::{FileScopeId, NodeWithScopeKind, ScopeId, ScopeKind};
 use ty_python_core::symbol::{ScopedSymbolId, Symbol};
 use ty_python_core::{
-    BindingWithConstraintsIterator, Program, ProgramFile, Truthiness, UseDefMap, global_scope,
-    place_table, semantic_index, use_def_map,
+    BindingWithConstraintsIterator, EnclosingSnapshotResult, Program, ProgramFile, Truthiness,
+    UseDefMap, global_scope, place_table, semantic_index, use_def_map,
 };
 
 use super::is_available_at_home;
@@ -76,7 +76,9 @@ use super::plugins::{PluginScope, installed_plugins, session_plugins};
 use crate::lexical_name_path::lexical_name_path_for_definition;
 use crate::place::definitions::{DefinitionResolution, definitions_for_module_global};
 use crate::place::known_module_symbol;
-use crate::reachability::{is_range_reachable, literal_condition_truthiness};
+use crate::reachability::{
+    evaluate_assuming_calls_return, is_range_reachable, literal_condition_truthiness,
+};
 use crate::types::call::CallArguments;
 use crate::types::function::{FunctionType, KnownFunction};
 use crate::types::generics::Specialization;
@@ -476,6 +478,15 @@ pub(super) fn registers<'db>(
     exposures_in_search_scope(db, name, search_scope)
         .iter()
         .any(|(_, exposure)| exposure.fixture == fixture)
+}
+
+/// whether `search_scope` holds `fixture` in an attribute, whatever name it is registered under
+pub(super) fn holds<'db>(
+    db: &'db dyn Db,
+    search_scope: FixtureSearchScope<'db>,
+    fixture: Definition<'db>,
+) -> bool {
+    exposed_fixtures(db, search_scope).any(|(_, held)| held == fixture)
 }
 
 /// resolves `name` among the fixtures a module, a test module or a `conftest.py`, provides: those
@@ -2246,7 +2257,7 @@ fn unbound_fixtures<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> UnboundFixt
             // a fixture the module declares, written again under another name
             if let Some(ast::Expr::Name(source)) = value {
                 let declared: Vec<(FixtureName, bool, Definition<'db>)> =
-                    fixture_exposures_for_name_in_scope(self.db, self.scope, source.id.clone())
+                    exposures_read_by(self.db, self.file, source)
                         .iter()
                         .filter_map(|exposure| {
                             let declaration =
@@ -3369,10 +3380,21 @@ fn unread_definition<'db>(
             FixtureName::Default | FixtureName::Explicit { .. } => {}
         }
     }
+    let source = alias_reading(db, definition);
     if !exposures_contributed_by_definition(db, definition, name).is_empty() {
-        return UnreadDefinition::Read;
+        return match source {
+            AliasReading::Read | AliasReading::Nested => UnreadDefinition::Read,
+            AliasReading::Unread | AliasReading::Rebound => {
+                UnreadDefinition::Unread(UnreadBinding::OwnName)
+            }
+        };
     }
-    UnreadDefinition::Unread(unread_binding(db, definition))
+    UnreadDefinition::Unread(match (unread_binding(db, definition), source) {
+        // the bindings the alias's type is read from hold no fixture, but others may have run
+        (UnreadBinding::NotAFixture, AliasReading::Rebound) => UnreadBinding::OwnName,
+        (_, AliasReading::Nested) => UnreadBinding::NotAFixture,
+        (binding, _) => binding,
+    })
 }
 
 /// the bindings of `scope` that may run although the checker never reaches them, with what each
@@ -5263,26 +5285,9 @@ fn exposures_contributed_by_definition<'db>(
         DefinitionKind::Assignment(assignment) if fixture_declaration(db, definition).is_none() => {
             // `alias = resource`: pytest finds the fixture again under `alias`, unless its
             // decorator names it
-            let parsed = parsed_module(db, definition.python_file(db)).load(db);
-            let ast::Expr::Name(source) =
-                unwrap_static_method(db, definition, assignment.value(&parsed))
-            else {
-                return Vec::new();
-            };
-            let scope = definition.scope(db);
-            let table = place_table(db, scope);
-            let scope = if table
-                .symbol_id(&source.id)
-                .is_some_and(|symbol| table.symbol(symbol).is_bound())
-            {
-                scope
-            } else {
-                global_scope(db, definition.program_file(db))
-            };
-            fixture_exposures_for_name_in_scope(db, scope, source.id.clone())
+            aliased_exposures(db, definition)
                 .iter()
-                .filter(|source| source.local_binding != definition)
-                .filter_map(|source| {
+                .filter_map(|(source, _)| {
                     let declaration = fixture_declaration(db, source.fixture).as_ref()?;
                     FixtureExposure::new(
                         symbol_name,
@@ -5325,6 +5330,312 @@ fn exposures_contributed_by_definition<'db>(
         }
         _ => Vec::new(),
     }
+}
+
+/// the exposures of the name the assignment `definition` binds its target to, `resource` in
+/// `alias = resource`, or in `alias = staticmethod(resource)` in a class body, each with whether
+/// the target holds the fixture in a `staticmethod`. empty where it assigns anything else
+///
+/// a class gives back what one `staticmethod` holds, so one that holds another gives no fixture:
+///
+/// ```py
+/// class TestIt:
+///     held = staticmethod(resource)
+///     alias = held  # the fixture
+///     nothing = staticmethod(held)  # a `staticmethod`
+/// ```
+///
+/// an alias in a loop may read itself, which gives nothing until another binding does
+#[salsa::tracked(
+    returns(deref),
+    cycle_initial = |_, _, _, _| Box::default(),
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn aliased_exposures<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Box<[(FixtureExposure<'db>, bool)]> {
+    let _home = super::project::HomeComputation::enter("pytest::fixtures::aliased_exposures");
+    let DefinitionKind::Assignment(assignment) = definition.kind(db) else {
+        return Box::default();
+    };
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    let value = assignment.value(&parsed);
+    let ast::Expr::Name(source) = unwrap_static_method(db, definition, value) else {
+        return Box::default();
+    };
+    let wraps = !value.is_name_expr();
+    exposures_read_by(db, definition.program_file(db), source)
+        .into_iter()
+        .filter_map(|exposure| {
+            let is_wrapped = aliased_exposures(db, exposure.local_binding)
+                .iter()
+                .any(|(held, is_wrapped)| *is_wrapped && held.fixture == exposure.fixture);
+            (!(wraps && is_wrapped)).then_some((exposure, wraps || is_wrapped))
+        })
+        .collect()
+}
+
+/// how much of what an alias may hold is read (see [`alias_reading`])
+#[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
+enum AliasReading {
+    /// all of it, or the definition is no alias
+    Read,
+    /// one of the bindings that reach the alias may hold a fixture that is not read
+    Unread,
+    /// something other than the bindings that reach the alias may have bound its source before it
+    Rebound,
+    /// a `staticmethod` in another, which is no fixture
+    Nested,
+}
+
+/// whether the name the alias `definition` reads (see [`aliased_exposures`]) may hold a fixture
+/// there that the checker does not read, as a lookup of the name itself would find one that is not
+/// read: the alias then holds what is not read either
+///
+/// ```py
+/// globals()["made"] = make_fixture()
+/// exposed = made  # not the `made` the module binds
+/// ```
+///
+/// an alias in a loop may read itself, which is unread only through another binding
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _| AliasReading::Read,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+fn alias_reading<'db>(db: &'db dyn Db, definition: Definition<'db>) -> AliasReading {
+    let _home = super::project::HomeComputation::enter("pytest::fixtures::alias_reading");
+    let DefinitionKind::Assignment(assignment) = definition.kind(db) else {
+        return AliasReading::Read;
+    };
+    let file = definition.program_file(db);
+    let parsed = parsed_module(db, definition.python_file(db)).load(db);
+    let value = assignment.value(&parsed);
+    let ast::Expr::Name(source) = unwrap_static_method(db, definition, value) else {
+        return AliasReading::Read;
+    };
+    let scope = definition.scope(db);
+    let may_read_module =
+        scope.node(db).scope_kind().is_module() || reads_module_name(db, scope, source);
+    if may_read_module {
+        let unbound = unbound_fixtures(db, file);
+        if unbound.may_rebind(&source.id)
+            || unbound.unread.names.contains(&source.id)
+            || unbound
+                .unread
+                .patterns
+                .iter()
+                .any(|pattern| pattern.matches(&source.id))
+        {
+            return AliasReading::Rebound;
+        }
+    }
+    let Some(use_id) = try_scoped_use_id(db, file, ast::ExprRef::Name(source)) else {
+        return AliasReading::Read;
+    };
+    let may_hold_fixture = |binding: Definition<'db>| {
+        fixture_declaration(db, binding).is_some()
+            || !exposures_contributed_by_definition(db, binding, &source.id).is_empty()
+            || !matches!(unread_binding(db, binding), UnreadBinding::NotAFixture)
+    };
+    let use_def = use_def_map(db, scope);
+    let resolution = end_of_scope_resolution(db, scope, use_def.bindings_at_use(use_id));
+    let is_wrapped = |binding: &Definition<'db>| {
+        let held = aliased_exposures(db, *binding);
+        !held.is_empty() && held.iter().all(|(_, is_wrapped)| *is_wrapped)
+    };
+    if !value.is_name_expr()
+        && !may_read_module
+        && !resolution.definitions().is_empty()
+        && resolution.definitions().iter().all(is_wrapped)
+    {
+        return AliasReading::Nested;
+    }
+    let mut reading = AliasReading::Read;
+    for binding in resolution.definitions().iter().copied() {
+        if is_type_checking_only(db, binding) {
+            // pytest reads what another binding gave the name, which the checker does not
+            if let Some(symbol) = binding.place(db).as_symbol()
+                && use_def
+                    .reachable_symbol_bindings(symbol)
+                    .filter_map(|other| other.binding.definition())
+                    .any(|other| !is_type_checking_only(db, other) && may_hold_fixture(other))
+            {
+                return AliasReading::Rebound;
+            }
+            continue;
+        }
+        match unread_definition(db, binding, &source.id) {
+            UnreadDefinition::Read | UnreadDefinition::Unread(UnreadBinding::NotAFixture) => {}
+            UnreadDefinition::Unnamed { .. }
+            | UnreadDefinition::Pattern { .. }
+            | UnreadDefinition::Unread(UnreadBinding::OwnName | UnreadBinding::AnyName) => {
+                reading = AliasReading::Unread;
+            }
+        }
+    }
+    reading
+}
+
+/// whether `scope`, a class body, may read `name` from outside itself, as it reads a name it has
+/// not bound yet: `made` in `made = staticmethod(made)`
+fn reads_module_name<'db>(db: &'db dyn Db, scope: ScopeId<'db>, name: &ast::ExprName) -> bool {
+    scope.node(db).scope_kind().is_class()
+        && try_scoped_use_id(db, scope.program_file(db), ast::ExprRef::Name(name)).is_some_and(
+            |use_id| {
+                reaching_boundness(
+                    db,
+                    &ProgramEnvironment::from_scope(scope),
+                    use_def_map(db, scope).bindings_at_use(use_id),
+                )
+                .1
+            },
+        )
+}
+
+/// the first name in a class body of `file` that reads `fixture` as the module's `name`, in an alias
+/// (see [`aliased_exposures`]) where the class binds the name too:
+///
+/// ```py
+/// class TestIt:
+///     made = staticmethod(made)
+/// ```
+///
+/// the two are different names spelled alike, and nothing but the order tells them apart
+pub(super) fn class_alias_of_module_name<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    fixture: Definition<'db>,
+    name: &Name,
+) -> Option<FileRange> {
+    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    semantic_index(db, file)
+        .scope_ids()
+        .filter(|scope| {
+            let table = place_table(db, *scope);
+            scope.node(db).scope_kind().is_class()
+                && table
+                    .symbol_id(name)
+                    .is_some_and(|symbol| table.symbol(symbol).is_bound())
+        })
+        .flat_map(|scope| use_def_map(db, scope).definitions_with_usage())
+        .find_map(|(_, definition, _)| {
+            let DefinitionKind::Assignment(assignment) = definition.kind(db) else {
+                return None;
+            };
+            let value = unwrap_static_method(db, definition, assignment.value(&parsed));
+            let source = value.as_name_expr().filter(|source| source.id == *name)?;
+            (reads_module_name(db, definition.scope(db), source)
+                && aliased_exposures(db, definition)
+                    .iter()
+                    .any(|(exposure, _)| exposure.fixture == fixture))
+            .then(|| FileRange::new(file.file(db), source.range()))
+        })
+}
+
+/// the exposures `name` holds where `file` reads it. a binding after the read changes nothing:
+///
+/// ```py
+/// @pytest.fixture
+/// def resource() -> int: ...
+///
+/// alias = resource  # the `int`
+///
+/// @pytest.fixture
+/// def resource() -> str: ...
+/// ```
+///
+/// a class body reads a name it may not have bound yet from the module, as the module is where the
+/// class is defined. a function is taken to run once the module has, and the checker records nothing
+/// for a read it does not reach: both are given what the scope holds at its end
+fn exposures_read_by<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    name: &ast::ExprName,
+) -> Vec<FixtureExposure<'db>> {
+    let index = semantic_index(db, file);
+    let expression = ast::ExprRef::Name(name);
+    let module = global_scope(db, file);
+    let at_end_of =
+        |scope| fixture_exposures_for_name_in_scope(db, scope, name.id.clone()).to_vec();
+    let (Some(scope), Some(use_id)) = (
+        index.try_expression_scope_id(&expression),
+        try_scoped_use_id(db, file, expression),
+    ) else {
+        return at_end_of(module);
+    };
+    let scope = scope.to_scope_id(db, file);
+    if !matches!(
+        scope.node(db).scope_kind(),
+        ScopeKind::Module | ScopeKind::Class
+    ) {
+        return at_end_of(module);
+    }
+    let env = ProgramEnvironment::from_scope(scope);
+    let from_bindings = |bindings| {
+        let resolution =
+            DefinitionResolution::from_bindings_assuming_calls_return(db, &env, bindings);
+        fixture_exposures_from_symbol_definitions(db, &name.id, resolution.definitions())
+    };
+    let symbol = place_table(db, scope)
+        .symbol_id(&name.id)
+        .map(|symbol| place_table(db, scope).symbol(symbol));
+    let use_def = use_def_map(db, scope);
+    let (is_bound, may_be_unbound) = reaching_boundness(db, &env, use_def.bindings_at_use(use_id));
+    if !is_bound && !may_be_unbound {
+        return at_end_of(if symbol.is_some_and(Symbol::is_bound) {
+            scope
+        } else {
+            module
+        });
+    }
+    let mut exposures = from_bindings(use_def.bindings_at_use(use_id));
+    if may_be_unbound
+        && scope != module
+        && let Some(symbol) = symbol
+    {
+        let snapshot = index.enclosing_snapshot(
+            db,
+            module.file_scope_id(db),
+            PlaceExprRef::Symbol(symbol),
+            scope.file_scope_id(db),
+        );
+        exposures.extend(match snapshot {
+            EnclosingSnapshotResult::FoundBindings(bindings) => from_bindings(bindings),
+            _ => at_end_of(module),
+        });
+    }
+    exposures
+}
+
+/// whether one of `bindings` may bind the name where it is read, and whether it may be unbound
+/// there, with every call before them taken to return, as [`end_of_scope_resolution`] does
+fn reaching_boundness<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    mut bindings: BindingWithConstraintsIterator<'db, 'db>,
+) -> (bool, bool) {
+    let (mut is_bound, mut may_be_unbound) = (false, false);
+    while let Some(binding) = bindings.next() {
+        if evaluate_assuming_calls_return(
+            db,
+            env,
+            bindings.reachability_constraints(),
+            bindings.predicates(),
+            binding.reachability_constraint,
+        )
+        .is_always_false()
+        {
+            continue;
+        }
+        if matches!(binding.binding, DefinitionState::Defined(_)) {
+            is_bound = true;
+        } else {
+            may_be_unbound = true;
+        }
+    }
+    (is_bound, may_be_unbound)
 }
 
 /// Returns fixture exposures for a stub class member from its runtime source class.

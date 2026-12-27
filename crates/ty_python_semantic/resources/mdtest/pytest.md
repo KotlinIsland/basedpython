@@ -31375,6 +31375,418 @@ def test_missing(missing) -> None:  # error: [unknown-fixture] "No fixture named
     ...
 ```
 
+### An alias of a name that is bound again holds what the name held before
+
+An alias takes the fixture its source holds where the alias reads it, so a fixture defined under the
+source's name later is not what the alias gives:
+
+```toml
+[environment]
+python = "/.venv"
+python-version = "3.12"
+```
+
+`/.venv/<path-to-site-packages>/pytest/__init__.pyi`:
+
+```pyi
+from _pytest.fixtures import fixture as fixture
+```
+
+`/.venv/<path-to-site-packages>/_pytest/__init__.py`:
+
+```py
+```
+
+`/.venv/<path-to-site-packages>/_pytest/fixtures.pyi`:
+
+```pyi
+from typing import Any, Callable, overload
+
+class FixtureFunctionDefinition:
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+class FixtureFunctionMarker:
+    def __call__(self, function: Callable[..., Any]) -> FixtureFunctionDefinition: ...
+
+@overload
+def fixture(function: Callable[..., Any], *, scope: str = ..., name: str | None = None) -> FixtureFunctionDefinition: ...
+@overload
+def fixture(function: None = ..., *, scope: str = ..., name: str | None = None) -> FixtureFunctionMarker: ...
+```
+
+`/.venv/<path-to-site-packages>/_pytest/config/__init__.py`:
+
+```py
+default_plugins = ()
+builtin_plugins = {*default_plugins, "pytester"}
+```
+
+`/.venv/<path-to-site-packages>/_pytest/_version.py`:
+
+```py
+__version_tuple__ = version_tuple = (9, 0, 0)
+```
+
+`hidden/conftest.py`:
+
+```py
+from typing import Any
+
+_hidden: Any = None
+exposed = _hidden
+```
+
+`hidden/test_hidden.py`:
+
+```py
+# error: [unknown-fixture] "No fixture named `exposed` is defined"
+def test_it(exposed, missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+What the source holds is read where the alias reads it, so a binding of the source after the alias
+changes nothing, and an alias of a value that may be a fixture may hold one, under any name:
+
+`rebound_after/conftest.py`:
+
+```py
+import json
+
+_loaded = json.loads("{}")
+exposed = _loaded
+_loaded = None
+```
+
+`rebound_after/test_rebound_after.py`:
+
+```py
+def test_it(anything) -> None:  # no diagnostic
+    ...
+```
+
+An alias that reads itself, as one in a loop does, holds only what its other sources hold:
+
+`loop/conftest.py`:
+
+```py
+from typing import Any
+
+value: Any = None
+for _ in range(2):
+    value = value
+```
+
+`loop/test_loop.py`:
+
+```py
+def test_it(missing) -> None:  # error: [unknown-fixture] "No fixture named `missing` is defined"
+    ...
+```
+
+while one in a loop reads what a later pass of the loop binds:
+
+`test_module.py`:
+
+```py
+from typing import reveal_type
+import pytest
+
+@pytest.fixture
+def made() -> int:
+    return 1
+
+exposed = made
+again = exposed
+
+@pytest.fixture
+def made() -> str:
+    return ""
+
+later = made
+
+def test_it(exposed, again, later, made) -> None:
+    reveal_type(exposed)  # revealed: int
+    reveal_type(again)  # revealed: int
+    reveal_type(later)  # revealed: str
+    reveal_type(made)  # revealed: str
+```
+
+The same goes for a name an import binds again:
+
+`first.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def held() -> int:
+    return 1
+```
+
+`second.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def held() -> str:
+    return ""
+```
+
+`test_imported.py`:
+
+```py
+from typing import reveal_type
+from first import held
+
+exposed = held
+from second import held
+
+def test_it(exposed, held) -> None:
+    reveal_type(exposed)  # revealed: int
+    reveal_type(held)  # revealed: str
+```
+
+A class body reads a name it has not bound yet from the module, as the module is where the class is
+defined:
+
+`test_class.py`:
+
+```py
+from typing import reveal_type
+import pytest
+
+@pytest.fixture
+def _made() -> int:
+    return 1
+
+class TestIt:
+    exposed = staticmethod(_made)
+    @pytest.fixture
+    def _made(self) -> bytes:
+        return b""
+    own = _made
+
+    def test_it(self, exposed, own) -> None:
+        reveal_type(exposed)  # revealed: int
+        reveal_type(own)  # revealed: bytes
+
+@pytest.fixture
+def _made() -> str:
+    return ""
+
+class TestLater:
+    exposed = staticmethod(_made)
+
+    def test_it(self, exposed) -> None:
+        reveal_type(exposed)  # revealed: str
+```
+
+What the source is bound to later may be no fixture at all:
+
+`test_gone.py`:
+
+```py
+from typing import reveal_type
+import pytest
+
+@pytest.fixture
+def _made() -> int:
+    return 1
+
+exposed = _made
+_made = None  # error: [invalid-assignment]
+missing = _made
+
+def test_it(exposed) -> None:
+    reveal_type(exposed)  # revealed: int
+
+# error: [unknown-fixture] "No fixture named `missing` is defined"
+def test_missing(missing) -> None: ...
+```
+
+An alias in a loop may hold what an earlier iteration bound:
+
+`test_loop.py`:
+
+```py
+from typing import reveal_type
+import pytest
+
+@pytest.fixture
+def _first() -> int:
+    return 1
+
+@pytest.fixture
+def _second() -> str:
+    return ""
+
+_held = _first
+for _ in range(2):
+    exposed = _held
+    _held = _second
+
+def test_it(exposed) -> None:
+    reveal_type(exposed)  # revealed: int | str
+```
+
+A name written through `globals()` is an alias too:
+
+`test_written.py`:
+
+```py
+from typing import reveal_type
+import pytest
+
+@pytest.fixture
+def _made() -> int:
+    return 1
+
+globals()["exposed"] = _made
+
+@pytest.fixture
+def _made() -> str:
+    return ""
+
+def test_it(exposed) -> None:
+    reveal_type(exposed)  # revealed: int
+```
+
+An alias of a name that something else may have rebound before the read is as unknown as the name:
+
+`test_rebound.py`:
+
+```py
+from typing import TYPE_CHECKING
+
+import pytest
+
+@pytest.fixture
+def _number() -> int:
+    return 1
+
+@pytest.fixture
+def _text() -> str:
+    return ""
+
+written = None
+globals()["written"] = _number
+exposed_written = written
+
+@pytest.fixture
+def written() -> int:
+    return 1
+
+swapped = _number
+
+def swap() -> None:
+    global swapped
+    swapped = _text
+
+swap()
+exposed_swapped = swapped
+
+@pytest.fixture
+def swapped() -> int:
+    return 1
+
+checked = _number
+if TYPE_CHECKING:
+    checked = _number
+exposed_checked = checked
+checked = _number
+
+def test_it(
+    exposed_written: int,  # error: [unverifiable-fixture-type]
+    exposed_swapped: str,  # error: [unverifiable-fixture-type]
+    exposed_checked: int,  # error: [unverifiable-fixture-type]
+) -> None: ...
+```
+
+A class gives back what one `staticmethod` holds, so one inside another holds no fixture, and the
+name is looked up further out:
+
+`static/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def exposed() -> str:
+    return ""
+```
+
+`static/test_static.py`:
+
+```py
+from typing import reveal_type
+
+import pytest
+
+@pytest.fixture
+def made() -> int:
+    return 1
+
+class TestStatic:
+    made = staticmethod(made)
+    exposed = staticmethod(made)
+    again = made
+
+    def test_it(self, made, exposed, again) -> None:
+        reveal_type(made)  # revealed: int
+        reveal_type(exposed)  # revealed: str
+        reveal_type(again)  # revealed: int
+```
+
+A fixture held only by its alias overrides nothing. When it asks for its own name, it is given the
+fixture of that name a test would be:
+
+`kept/conftest.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def client() -> int:
+    return 1
+```
+
+`kept/test_deleted.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def client(client: int) -> str:  # no diagnostic
+    return str(client)
+
+wrapped = client
+del client
+
+def test_it(wrapped: str, client: int) -> None: ...
+```
+
+`kept/test_overridden.py`:
+
+```py
+from typing import reveal_type
+
+import pytest
+
+@pytest.fixture
+def client(client: int) -> str:  # no diagnostic
+    return str(client)
+
+plain = client
+
+@pytest.fixture
+def client(plain: str) -> bytes:
+    return plain.encode()
+
+def test_it(client) -> None:
+    reveal_type(client)  # revealed: bytes
+```
+
 ### In basedpython an alias of a declared type may hold a converted value
 
 A basedpython assignment to a declared type converts the value it assigns where the two types call

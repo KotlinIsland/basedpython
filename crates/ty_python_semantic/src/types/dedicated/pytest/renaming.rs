@@ -79,6 +79,9 @@ pub enum FixtureRenameConflict<'db> {
     Taken(Option<Definition<'db>>),
     /// this request of the new name would find the fixture once it is renamed
     Captures(FileRange),
+    /// a class body reads the fixture here as the module's name, where the class binds a name
+    /// spelled alike
+    ReadByClassBindingName(FileRange),
     /// this request finds the fixture and another one, for different tests
     Shared(FileRange),
     /// a `parametrize` mark of the test making this request passes the name to the fixture with
@@ -306,6 +309,9 @@ pub fn fixture_rename_conflict_in_file<'db>(
     old: &Name,
     new: &Name,
 ) -> Option<FixtureRenameConflict<'db>> {
+    if let Some(read) = fixtures::class_alias_of_module_name(db, file, fixture, old) {
+        return Some(FixtureRenameConflict::ReadByClassBindingName(read));
+    }
     let module = parsed_module(db, file.python_file(db)).load(db);
     let index = semantic_index(db, file);
     let mut functions = FunctionCollector::default();

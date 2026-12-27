@@ -396,6 +396,10 @@ fn refusal(
             "`{}` asks for `{new_name}`, and would be given this fixture",
             place(*request),
         ),
+        FixtureRenameConflict::ReadByClassBindingName(read) => format!(
+            "the class at `{}` reads it before it binds a `{old}` of its own",
+            place(*read)
+        ),
         FixtureRenameConflict::Shared(request) => format!(
             "`{}` asks for it, and is given another fixture for some of its tests",
             place(*request)
