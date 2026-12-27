@@ -39,8 +39,8 @@ use super::nodes::{
 use super::values::{ParamsDeclaration, direct_values, home_direct_values, params_declaration};
 use super::{
     FixtureLookup, FixtureResolution, UnknownFixture, literal_requests, marks_may_be_unread,
-    may_be_xfailed, may_use_fixture_name, missing_under, parametrized_names, passed_type,
-    resolution_of, values,
+    may_be_xfailed, may_use_fixture_name, missing_under, parametrized_names, passed_request,
+    passed_type, resolution_of, values,
 };
 use super::{RoleReading, collected_role};
 use crate::Db;
@@ -298,7 +298,11 @@ pub(super) fn named_value<'db>(
         }
     }
     let file = env.program_file_of(db, function.file(db));
+    let passed = matches!(lookup, FixtureLookup::Request)
+        .then(|| passed_request(db, env, function, reading.roles()))
+        .flatten();
     let ty = match resolution_of(db, env, file, &lookup) {
+        FixtureResolution::Resolved(_) if passed.is_some() => passed,
         FixtureResolution::Resolved(resolved) => resolved.provided_type,
         FixtureResolution::Undetermined | FixtureResolution::Missing => None,
     };

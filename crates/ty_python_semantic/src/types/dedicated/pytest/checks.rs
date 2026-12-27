@@ -22,7 +22,6 @@ use ty_python_core::{global_scope, place_table, semantic_index};
 
 use ty_python_core::definition::{Definition, DefinitionKind};
 
-use super::collected_role;
 use super::fixture_values::{fixture_value_request, home_fixture_value_request};
 use super::nodes::CollectionNode;
 use super::values::{self, PassedValue};
@@ -35,7 +34,9 @@ use super::{
     report_unknown_fixture, request_param_site, requested_fixture_names, requests_may_be_recursive,
     resolution_of, resolve_fixture, scope_mismatch, test_marks_may_be_unread,
 };
+use super::{RoleReading, collected_role};
 use super::{Unread, UnreadScope, fixtures, plugins, relative_path};
+use crate::types::constraints::ConstructionBudget;
 use crate::types::context::InferContext;
 use crate::types::dedicated::role::{FunctionFrameworkRole, function_framework_role};
 use crate::types::diagnostic::{
@@ -48,6 +49,7 @@ use crate::types::infer::{
 };
 use crate::types::optional_chain::optional_chain_present;
 use crate::types::signatures::Parameter;
+use crate::types::typevar::TypeVarSet;
 use crate::types::{FunctionType, ProgramEnvironment, Type, UnionType, binding_type};
 use crate::{Db, FxIndexMap};
 
@@ -229,7 +231,8 @@ impl<'db, 'a> Checks<'db, 'a> {
                     resolution_of(db, self.env, self.file, lookup)
                 {
                     if matches!(lookup, FixtureLookup::Request)
-                        && let Some(passed) = passed_request(db, self.env, function)
+                        && let Some(passed) =
+                            passed_request(db, self.env, function, RoleReading::Collected)
                     {
                         fixture.provided_type = Some(passed);
                     }
@@ -280,6 +283,28 @@ impl<'db, 'a> Checks<'db, 'a> {
         };
         let declared = parameter.annotated_type();
         if provided.is_assignable_to(db, env, declared) {
+            return;
+        }
+        // pytest calls the function with the value, so a type variable of the annotation is solved
+        // to one that takes it, where its bound or constraints allow one. a search that gives up
+        // has not ruled one out
+        let may_be_solved_for = |value: Type<'db>| {
+            value
+                .when_constraint_set_assignable_to_owned(db, env, declared, TypeVarSet::All)
+                .query(|_, when| {
+                    !matches!(
+                        when.try_has_no_valid_solutions(db, env, &ConstructionBudget::default()),
+                        Ok(true)
+                    )
+                })
+        };
+        if declared.has_typevar(db, env)
+            && match provided {
+                // each call passes one value, and is solved for that one
+                Type::Union(union) => union.elements(db).iter().copied().all(may_be_solved_for),
+                _ => may_be_solved_for(provided),
+            }
+        {
             return;
         }
         let Some(builder) = self

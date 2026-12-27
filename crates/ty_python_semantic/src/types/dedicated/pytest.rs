@@ -299,14 +299,16 @@ fn request_instance<'db>(
 
 /// the `request` pytest passes `function`: a `SubRequest` when it is a fixture and a `TopRequest`
 /// when it is a test. both are private subclasses of `FixtureRequest`, the public class an
-/// unannotated `request` is typed as, so only an annotation is held against them. `None` where
-/// `function` is neither, or the installed pytest has no such class
+/// unannotated `request` is typed as, so they are read only for an annotation and for
+/// `request.getfixturevalue("request")`. `None` where `function`, whose role `roles` reads, is
+/// neither, or the installed pytest has no such class
 fn passed_request<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     function: FunctionType<'db>,
+    roles: RoleReading,
 ) -> Option<Type<'db>> {
-    let class = match collected_role(db, function)? {
+    let class = match roles.role(db, function)? {
         FunctionFrameworkRole::PytestTest => "TopRequest",
         FunctionFrameworkRole::PytestFixture => "SubRequest",
         FunctionFrameworkRole::Composable => return None,

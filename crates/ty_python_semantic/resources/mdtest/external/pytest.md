@@ -108,6 +108,93 @@ def test_unannotated(request, unannotated) -> None:
     reveal_type(request)  # revealed: FixtureRequest
 ```
 
+`request.getfixturevalue("request")` gives the request it is called on:
+
+`test_request_by_name.py`:
+
+```py
+import pytest
+from _pytest.fixtures import SubRequest, TopRequest
+
+@pytest.fixture
+def by_name(request) -> int:
+    again: SubRequest = request.getfixturevalue("request")  # ok
+    wrong: TopRequest = request.getfixturevalue("request")  # error: [invalid-assignment]
+    return 1
+
+def test_by_name(request, by_name) -> None:
+    again: TopRequest = request.getfixturevalue("request")  # ok
+```
+
+## A parameter annotated with a type variable
+
+pytest calls a test or a fixture with the values of its fixtures, so a type variable in an
+annotation is solved as in any other call:
+
+`test_type_variable.py`:
+
+```py
+import pytest
+from _pytest.fixtures import SubRequest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+@pytest.fixture
+def names() -> list[str]:
+    return []
+
+@pytest.fixture
+def same[R: SubRequest](request: R) -> R:  # ok
+    return request
+
+def test_any[T](number: T, names: list[T]) -> None: ...  # ok
+def test_bound[T: int](number: T) -> None: ...  # ok
+def test_constrained[T: (int, str)](number: T) -> None: ...  # ok
+```
+
+A fixture that provides a union passes each call one value of it, which the type variable is solved
+for:
+
+`test_type_variable_union.py`:
+
+```py
+import pytest
+
+@pytest.fixture(params=[1, "a"])
+def value(request) -> int | str:
+    return request.param
+
+@pytest.fixture
+def values() -> list[int] | list[str]:
+    return [1]
+
+def test_constrained[T: (int, str)](value: T) -> None: ...  # ok
+def test_list[T](values: list[T]) -> None: ...  # ok
+def test_one_member[T: int](value: T) -> None: ...  # error: [invalid-fixture-type]
+```
+
+A value outside the bound or the constraints of the type variable is reported, and so is one no type
+variable makes fit:
+
+`test_type_variable_mismatch.py`:
+
+```py
+import pytest
+
+@pytest.fixture
+def number() -> int:
+    return 1
+
+def test_bound[T: str](number: T) -> None: ...  # error: [invalid-fixture-type]
+def test_constrained[T: (str, bytes)](number: T) -> None: ...  # error: [invalid-fixture-type]
+def test_list[T](number: list[T]) -> None: ...  # error: [invalid-fixture-type]
+
+class TestGeneric[T: str]:
+    def test_method(self, number: T) -> None: ...  # error: [invalid-fixture-type]
+```
+
 ## Fixture type mismatch across a conftest
 
 A fixture defined in `conftest.py` resolves for a test in a sibling file; a parameter annotation the
