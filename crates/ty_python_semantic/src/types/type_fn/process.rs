@@ -15,6 +15,14 @@ use crate::TypeFunctionInterpreter;
 
 const WORKER: &str = include_str!("worker.py");
 
+/// Runs the source its standard input starts with, the length of which in bytes is its argument,
+/// as `python -c` would run it. Windows limits a command line to 32 KiB, which [`WORKER`] passes.
+///
+/// The read may buffer more than the source, so nothing may follow the source until the worker
+/// says that it is ready.
+const LOADER: &str =
+    "import sys; exec(compile(sys.stdin.buffer.read(int(sys.argv.pop())), '<string>', 'exec'))";
+
 /// How long python may take over one application, with the applications its body makes. Time the
 /// checker spends answering questions is not counted.
 ///
@@ -124,18 +132,24 @@ impl Worker {
         };
         let mut child = Command::new(interpreter)
             .arg("-c")
-            .arg(WORKER)
+            .arg(LOADER)
+            .arg(WORKER.len().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(failed)
             .inspect_err(count_unanswered)?;
-        let (Some(requests), Some(stdout), Some(mut errors)) =
+        let (Some(mut requests), Some(stdout), Some(mut errors)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             return Err(format!("could not talk to `{interpreter}`"));
         };
+
+        // the source is longer than a pipe may hold, so an interpreter that never reads it would
+        // block the checker. the write ends when the process does
+        let loading =
+            std::thread::spawn(move || requests.write_all(WORKER.as_bytes()).map(|()| requests));
 
         // a pipe has no read with a timeout, so a thread reads and the checker waits on a channel.
         // both threads end when the process does
@@ -164,7 +178,7 @@ impl Worker {
         let mut worker = Self {
             interpreter: started.clone(),
             child,
-            requests: Some(requests),
+            requests: None,
             runs_again: false,
             replies,
             stderr,
@@ -180,6 +194,8 @@ impl Worker {
         let (Some(major), Some(minor)) = (part(0), part(1)) else {
             return Err(format!("`{interpreter}` did not say which python it is"));
         };
+        // a worker that says which python it is has read all of its source
+        worker.requests = loading.join().ok().and_then(Result::ok);
         worker.version = PythonVersion { major, minor };
         worker.runs_again = ready["again"] == true;
         // starting python is not part of the application's time
