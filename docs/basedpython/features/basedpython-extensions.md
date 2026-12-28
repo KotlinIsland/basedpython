@@ -97,7 +97,7 @@ unimplemented abstract method, and only when its metaclass is `abc.ABCMeta`
 
 python looks an `@abstract` method up as it does an `@abc.abstractmethod`, so unlike an
 `abstract def` it isn't implemented by
-[a class mixed in later](modifiers.md#a-class-mixed-in-later-implements-an-abstract-method)
+[a class mixed in later](modifiers.md#abstract-methods-in-multiple-inheritance)
 
 ## `builtin_function`
 
