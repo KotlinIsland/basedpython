@@ -31336,7 +31336,12 @@ answer += [m.Sub(1, 2).__getstate__(), m.Again(1, 2).__getstate__()]",
     ]
     .map(|body| after(&format!("{shared}{body}")));
     let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
-    if let Some(compiled) = agree_python_built("statewritten", source, &calls) {
+    let Some(compiled) = agree_python_built("statewritten", source, &calls) else {
+        return;
+    };
+    // below 3.12 there is nowhere past a builtin's instance to keep `Row`'s field, so the module
+    // runs from its interpreted definitions
+    if environment().is_some_and(|(_, toolchain)| supports(&toolchain, (3, 12))) {
         assert_compiled_methods(
             &compiled,
             "by_diff_statewritten",
