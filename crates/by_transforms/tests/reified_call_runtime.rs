@@ -330,10 +330,7 @@ fn a_bare_call_is_given_its_type_arguments_however_it_is_reached() {
         ..Config::default()
     };
     let lowered = transpile(PROGRAM, &config).expect("the program should transpile");
-    let output = Command::new(&python.command)
-        .args(["-c", &lowered])
-        .output()
-        .expect("python should run");
+    let output = common::run_source(&mut Command::new(&python.command), &lowered);
     assert!(
         output.status.success(),
         "{}\n--- lowered ---\n{lowered}",

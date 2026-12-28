@@ -54,15 +54,16 @@ final-status-level = "slow"
 # scratch: that, not starting the processes, is the cost, and it grows with every
 # basedpython feature that adds mdtest blocks.
 #
-# The corpus is spread over eight shards by `shard_of` in
+# The corpus is spread over sixteen shards by `shard_of` in
 # `crates/ty/tests/mdtest_divergence.rs`, each a test of its own, so the limit holds
 # one shard rather than the whole corpus. Even so a shard is minutes of work on a
 # two-core runner, and windows spawns processes far more slowly than linux, so the
-# shards are exempt from the 60s deadlock cutoff. If a shard approaches this limit,
-# the lever is more shards, not a higher limit.
+# shards are exempt from the 60s deadlock cutoff. The slowest runners took 20 minutes
+# over one of eight. If a shard approaches this limit, the lever is more shards, not a
+# higher limit.
 [[profile.ci.overrides]]
 filter = 'test(clean_mdtest_blocks_run)'
-slow-timeout = { period = "60s", terminate-after = 20 }
+slow-timeout = { period = "60s", terminate-after = 30 }
 
 # External-dependency mdtests provision a real virtualenv with `uv` (a network
 # install of the framework plus its stubs) before type-checking, so on the fork's

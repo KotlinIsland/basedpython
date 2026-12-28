@@ -2286,9 +2286,9 @@ fn a_module_runs_against_the_basedpython_extensions_distribution() {
         .strip_prefix("3.")
         .and_then(|minor| minor.parse().ok())
         .unwrap_or(0);
-    // below 3.12 the distribution's `override` comes from `typing_extensions`, which a
-    // virtual environment made without pip does not have
-    if minor < 12 {
+    // below 3.13 the distribution's `TypeVar`, whose parameters have defaults, comes from
+    // `typing_extensions`, which a virtual environment made without pip does not have
+    if minor < 13 {
         eprintln!("skipping: python {version} needs `typing_extensions` for the distribution");
         return;
     }
@@ -31245,7 +31245,10 @@ fn a_compile_holds_the_soundness_checks_the_project_configures() {
         let stderr = output_text(&output.stderr);
         assert!(output.status.success(), "by compile failed:\n{stderr}");
         for written in ["build/main.py", "build/main.c"] {
-            let text = fs::read_to_string(dir.path().join(written)).expect(written);
+            // a long string in C is written as adjacent literals, a line each
+            let text = fs::read_to_string(dir.path().join(written))
+                .expect(written)
+                .replace("\"\n\"", "");
             assert_eq!(
                 text.contains("_soundness_check(t(), str)"),
                 checked,

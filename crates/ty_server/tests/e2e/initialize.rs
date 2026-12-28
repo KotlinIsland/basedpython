@@ -1,14 +1,14 @@
 use anyhow::Result;
 use lsp_types::{
-    Code, HoverParams, HoverRequest, Position, PublishDiagnosticsNotification, RegistrationRequest,
-    ShowMessageNotification, TextDocumentIdentifier, TextDocumentPositionParams,
-    WorkDoneProgressParams,
+    Code, HoverParams, HoverRequest, InitializeResult, Position, PublishDiagnosticsNotification,
+    RegistrationRequest, ShowMessageNotification, TextDocumentIdentifier,
+    TextDocumentPositionParams, WorkDoneProgressParams,
 };
 use ruff_db::system::SystemPath;
 use serde_json::{Value, json};
 use ty_server::{ClientOptions, DiagnosticMode};
 
-use crate::TestServerBuilder;
+use crate::{TestServer, TestServerBuilder};
 
 #[test]
 #[should_panic(expected = "Invalid initialization options: Invalid `untrustedWorkspace` setting")]
@@ -90,13 +90,29 @@ fn untrusted_workspace_overrides_editor_project_manager() -> Result<()> {
     Ok(())
 }
 
+/// what the server answers `initialize` with, without the one flag that windows doesn't have.
+/// `initialization_names_the_command_line_flags_an_editor_starts_by_with` tests that flag
+fn initialization_result(server: &TestServer) -> InitializeResult {
+    let mut initialization_result = server.initialization_result().unwrap().clone();
+    if let Some(repl) = initialization_result
+        .capabilities
+        .experimental
+        .as_mut()
+        .and_then(|experimental| experimental.get_mut("repl"))
+        .and_then(Value::as_object_mut)
+    {
+        repl.remove("eventsInterrupt");
+    }
+    initialization_result
+}
+
 #[test]
 fn empty_workspace_folders() -> Result<()> {
     let server = TestServerBuilder::new()?
         .build()
         .wait_until_workspaces_are_initialized();
 
-    let initialization_result = server.initialization_result().unwrap();
+    let initialization_result = initialization_result(&server);
 
     insta::assert_json_snapshot!("initialization", initialization_result);
 
@@ -111,7 +127,7 @@ fn single_workspace_folder() -> Result<()> {
         .build()
         .wait_until_workspaces_are_initialized();
 
-    let initialization_result = server.initialization_result().unwrap();
+    let initialization_result = initialization_result(&server);
 
     insta::assert_json_snapshot!("initialization_with_workspace", initialization_result);
 

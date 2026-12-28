@@ -30903,7 +30903,7 @@ def told(o):
     return type(o).__name__, vars(o), getattr(o, 'args', None), [getattr(o, n, None) for n in names]
 def told_state(o):
     reduced = str((o.__reduce__(), o.__reduce_ex__(2)))
-    return o.__getstate__(), re.sub(' at 0x[0-9a-f]+', '', reduced)
+    return o.__getstate__(), re.sub(' at 0x[0-9a-fA-F]+', '', reduced)
 o = {made}
 answer = [told(o), told_state(o)]
 for name, value in list(vars(o).items()):

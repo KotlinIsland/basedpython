@@ -508,6 +508,43 @@ const REQUIRES: &[(&str, Option<&str>, u8, &str)] = &[
         "a function that forwards its type argument takes it through its native pep 695 \
          type-parameter list",
     ),
+    (
+        "basedpython_call_distribution.md",
+        Some("naming the specializations"),
+        12,
+        "a reified generic keeps its native pep 695 type-parameter list",
+    ),
+    (
+        "basedpython_call_distribution.md",
+        Some("a type argument the callee is given at runtime"),
+        12,
+        "a reified generic keeps its native pep 695 type-parameter list",
+    ),
+    (
+        "basedpython_call_distribution.md",
+        Some("a method of an extension"),
+        12,
+        "a reified generic keeps its native pep 695 type-parameter list",
+    ),
+    (
+        "basedpython_call_distribution.md",
+        Some("a type argument the callee passes on or records"),
+        12,
+        "a reified generic keeps its native pep 695 type-parameter list",
+    ),
+    (
+        "basedpython_extensions.md",
+        Some("a method may read its own type parameter"),
+        12,
+        "a reified generic keeps its native pep 695 type-parameter list",
+    ),
+    (
+        "basedpython_extensions.md",
+        Some("a method may forward its own type parameter"),
+        12,
+        "a function that forwards its type argument takes it through its native pep 695 \
+         type-parameter list",
+    ),
 ];
 
 /// the sections whose checker-clean blocks diverge on a target older than a python version,
@@ -517,7 +554,36 @@ const REQUIRES: &[(&str, Option<&str>, u8, &str)] = &[
 /// section still runs, and has to diverge: an entry none of whose blocks diverges there fails
 /// the test, so the list cannot outlive its reasons. from its version on, the section runs like
 /// any other
-const DIVERGES_BELOW: &[(&str, &str, u8, &str)] = &[];
+const DIVERGES_BELOW: &[(&str, &str, u8, &str)] = &[
+    (
+        "anonymous_named_tuple.md",
+        "A named tuple can be recursive with other type arguments",
+        12,
+        "a recursive `type` alias is a call of `TypeAliasType` that reads the alias before it is \
+         bound",
+    ),
+    (
+        "anonymous_named_tuple.md",
+        "Named tuples that are recursive with other type arguments can be compared and matched",
+        12,
+        "a recursive `type` alias is a call of `TypeAliasType` that reads the alias before it is \
+         bound",
+    ),
+    (
+        "basedpython_bare_generics.md",
+        "a type parameter whose default is the generic itself",
+        13,
+        "a type parameter whose default is its own alias is a `TypeVar` that reads the alias before \
+         it is bound",
+    ),
+    (
+        "basedpython_parametric_is.md",
+        "an erased union of a method answers from the call site",
+        12,
+        "the call site gives the specialization through a native pep 695 type-parameter list, and a \
+         target without one reports the test and answers `False`",
+    ),
+];
 
 /// every mdtest under `dir`, at any depth, in a stable order
 fn markdown_files(dir: &Path) -> Vec<PathBuf> {
@@ -562,7 +628,7 @@ fn with_reveal_stub(transpiled: &str) -> String {
 /// how many tests the blocks are spread over. each is a test of its own, so nextest runs them
 /// beside one another and holds each to its own time limit, where one test running the whole
 /// corpus was held to a limit that the corpus outgrows as features add blocks
-const SHARDS: u64 = 8;
+const SHARDS: u64 = 16;
 
 /// the shard the blocks of the mdtest at `name` run in. a path's FNV-1a hash keeps a file in
 /// one shard as others come and go, and spreads the files without a list to rebalance. an
@@ -588,6 +654,14 @@ const SHARD_WORKERS: usize = 2;
 #[test_case(5)]
 #[test_case(6)]
 #[test_case(7)]
+#[test_case(8)]
+#[test_case(9)]
+#[test_case(10)]
+#[test_case(11)]
+#[test_case(12)]
+#[test_case(13)]
+#[test_case(14)]
+#[test_case(15)]
 fn clean_mdtest_blocks_run(shard: u64) {
     run_shard(shard);
 }
@@ -858,6 +932,10 @@ fn run_shard(shard: u64) {
                         continue;
                     }
                     if !has_typing_extensions && transpiled.contains("typing_extensions") {
+                        // whether it still diverges is unknown, so its entry is left alone
+                        if let Some(entry) = item.diverges_below {
+                            diverged.lock().unwrap()[entry] = true;
+                        }
                         continue;
                     }
                     if !has_frozendict && transpiled.contains("frozendict") {

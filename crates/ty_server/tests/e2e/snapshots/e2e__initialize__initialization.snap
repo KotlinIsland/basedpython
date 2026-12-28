@@ -221,7 +221,6 @@ expression: initialization_result
       "repl": {
         "events": true,
         "eventsHost": true,
-        "eventsInterrupt": true,
         "eventsSession": true,
         "inPlace": true,
         "module": true,
