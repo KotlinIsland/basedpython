@@ -30188,6 +30188,17 @@ const BUILTIN_SUBCLASS_ARGUMENTS: [(&str, &str); 10] = [
     ("Octets", "b'x'"),
 ];
 
+/// how many references a class has, for a test that none leaks. a free-threaded python from 3.14
+/// counts those its instances held in each thread and keeps them once the instances are gone, for a
+/// class written in python as for any other, so the count says nothing there
+const REFERENCES: &str = "\
+import sys, sysconfig
+def references(cls):
+    if sys.version_info >= (3, 14) and sysconfig.get_config_var('Py_GIL_DISABLED'):
+        return 0
+    return sys.getrefcount(cls)
+";
+
 /// the compiled build answers for these classes itself, rather than leaving their interpreted
 /// definitions standing, which would agree about everything below
 fn assert_compiled_methods(dir: &Path, module: &str, methods: &[&str]) {
@@ -30512,7 +30523,7 @@ answer.append(r())
         calls.push(after(&format!(
             "\
 import gc, sys
-held = object()
+{REFERENCES}held = object()
 def go(times):
     for _ in range(times):
         o = {made}
@@ -30521,7 +30532,7 @@ def go(times):
         vars(o)
     o = None
     gc.collect()
-    return sys.getrefcount(held), sys.getrefcount(type({made}))
+    return sys.getrefcount(held), references(type({made}))
 before = go(5)
 after = go(200)
 answer = [a - b for a, b in zip(after, before)]
@@ -30956,7 +30967,7 @@ answer += [r() is None, sorted(own)]
         calls.push(after(&format!(
             "\
 import copy, gc, sys
-held = object()
+{REFERENCES}held = object()
 def go(times):
     for _ in range(times):
         o = {made}
@@ -30973,7 +30984,7 @@ def go(times):
                 e.with_traceback(None)
     o = c = None
     gc.collect()
-    return sys.getrefcount(held), sys.getrefcount(type({made}))
+    return sys.getrefcount(held), references(type({made}))
 before = go(5)
 after = go(200)
 answer = [a - b for a, b in zip(after, before)]
