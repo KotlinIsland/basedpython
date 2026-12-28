@@ -54,4 +54,6 @@ jobs:
           printf '%s' "$PLAN" > "$RUNNER_TEMP/plan-dist-manifest.json"
           uv run --locked scripts/package_index.py pypi --wheels "$RUNNER_TEMP/wheels" --out "$RUNNER_TEMP/pypi" --manifest "$RUNNER_TEMP/plan-dist-manifest.json" --tag "$RELEASE_TAG"
       - name: Publish to PyPi
-        run: uv publish -v "$RUNNER_TEMP"/pypi/*
+        # basedpython: pypi refuses the attestations uv makes here. they name `release.yml`, which
+        # calls this workflow, and the project's trusted publisher is this one
+        run: uv publish -v --no-attestations "$RUNNER_TEMP"/pypi/*
