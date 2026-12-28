@@ -50,6 +50,20 @@ class Overloaded:
     var x: list[int] = []
         get() = field
 
+class Box[T]: ...
+
+class Labelled:
+    init(let n: int)
+    var x: (a: int, b: list[int]) = (a=1, b=[])
+        get() = field
+    var y: object = Box[T=int]
+        get() = field
+
+one, other = Labelled(1), Labelled(2)
+one.x.b.append(1)
+assert (one.x.b, other.x.b, one.x.a, one.n) == ([1], [], 1, 1)
+assert str(one.y) == str(Box[int])
+
 NoConstructor().x.append(1)
 assert NoConstructor().x == []
 

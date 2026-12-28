@@ -580,13 +580,21 @@ fn names_bound(value: &Expr) -> BTreeSet<&str> {
 }
 
 /// Whether `value` binds a name with `:=` in the scope it stands in, which one inside a lambda
-/// does not.
+/// does not. A label shares the node of a `:=` and binds nothing, as in `A[T=int]` and the named
+/// tuple `(x=1)`.
 fn binds_a_name(value: &Expr) -> bool {
     struct Bindings(bool);
     impl<'a> Visitor<'a> for Bindings {
         fn visit_expr(&mut self, expr: &'a Expr) {
             match expr {
-                Expr::Named(_) => self.0 = true,
+                Expr::Named(named)
+                    if named
+                        .target
+                        .as_name_expr()
+                        .is_some_and(|name| name.ctx.is_store()) =>
+                {
+                    self.0 = true;
+                }
                 Expr::Lambda(_) => {}
                 _ => walk_expr(self, expr),
             }
@@ -1704,6 +1712,29 @@ mod tests {
     fn an_initial_value_that_binds_a_name_is_refused() {
         let refused = crate::transpile(
             "class A:\n    var x: int = (k := 3)\n        get() = field\n",
+            &crate::Config::test_default(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("the property `x` cannot use `:=`"),
+            "{refused}"
+        );
+    }
+
+    /// a label has the node of a `:=`, and binds nothing
+    #[test]
+    fn an_initial_value_with_a_label_is_kept() {
+        for value in ["(a=1, b=2)", "Box[T=int]", "[Box[T=int]()]"] {
+            let kept = crate::transpile(
+                &format!(
+                    "class Box[T]: ...\nclass A:\n    var x: object = {value}\n        get() = field\n"
+                ),
+                &crate::Config::test_default(),
+            );
+            assert!(kept.is_ok(), "`{value}`: {kept:?}");
+        }
+        let refused = crate::transpile(
+            "class A:\n    var x: object = (a=(k := 3), b=2)\n        get() = field\n",
             &crate::Config::test_default(),
         )
         .unwrap_err();
