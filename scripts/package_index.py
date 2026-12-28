@@ -42,6 +42,7 @@ pins them still installs. editing the notes deploys nothing: dispatch the docs w
 from __future__ import annotations
 
 import argparse
+import contextlib
 import email
 import hashlib
 import html
@@ -535,7 +536,7 @@ def listed_files(page: str) -> dict[str, str | None]:
 
 
 def fetch_url(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=60) as response:
+    with contextlib.closing(urllib.request.urlopen(url, timeout=60)) as response:
         return bytes(response.read())
 
 

@@ -164,7 +164,8 @@ def check(by: Path, directory: Path, found: list[Example]) -> None:
     if result.returncode:
         sys.exit(f"`by check` failed:\n{result.stderr}")
     by_file = {example.file: example for example in found}
-    for match in map(DIAGNOSTIC.match, result.stdout.splitlines()):
+    for line in result.stdout.splitlines():
+        match = DIAGNOSTIC.match(line)
         if match is None or match[4] in ELIDED or match[1] not in by_file:
             continue
         example = by_file[match[1]]
