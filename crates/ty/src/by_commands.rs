@@ -3193,6 +3193,7 @@ import os
 import select
 import signal
 import socket
+import stat
 import sys
 import threading
 import types
@@ -3590,7 +3591,9 @@ def _stdin():
     if _EVENTS:
         # an editor writes utf-8, whatever the machine python runs on takes a user to type
         stdin.reconfigure(encoding="utf-8", errors=stdin.errors)
-    if stdin.seekable() or (_INTERACTIVE and not _EVENTS):
+    # on windows a pipe says that it is seekable too
+    is_file = stdin.seekable() and not stat.S_ISFIFO(os.fstat(stdin.fileno()).st_mode)
+    if is_file or (_INTERACTIVE and not _EVENTS):
         return stdin
     lines = _SharedText(
         _Stdin(stdin),

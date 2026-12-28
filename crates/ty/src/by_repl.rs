@@ -29,6 +29,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -130,24 +131,11 @@ pub(crate) fn cmd_repl(
         .events
         .map(|address| anyhow::Ok(Editor::new(connect_events(address)?)))
         .transpose()?;
-    if let Some(editor) = &editor {
-        let requests = editor
-            .events
-            .try_clone()
-            .context("could not read the editor's requests")?;
-        let interrupter = signals.interrupter();
-        let presence = Arc::clone(&editor.presence);
-        // it ends with the process: nothing waits for an editor to ask for something
-        std::thread::Builder::new()
-            .name("by repl requests".to_owned())
-            .spawn(move || {
-                serve_requests(BufReader::new(&requests), &interrupter);
-                presence.leave();
-                // an event that waits for the editor to take it waits no longer
-                let _ = requests.shutdown(Shutdown::Write);
-            })
-            .context("could not read the editor's requests")?;
-    }
+    let requests = editor
+        .as_ref()
+        .map(|editor| Requests::serve(editor, signals.interrupter()))
+        .transpose()
+        .context("could not read the editor's requests")?;
     let presence = editor.as_ref().map(|editor| Arc::clone(&editor.presence));
     let mut repl = Repl::new(rebuilder, config, entry, session_file, editor)?;
     // a session that cannot start in the module it was asked to has said why, and does not start
@@ -210,6 +198,7 @@ pub(crate) fn cmd_repl(
         .wait(&mut child)
         .context("the session's interpreter could not be waited for")?;
     drop(repl);
+    drop(requests);
     let code = crate::by_commands::exit_code(status);
     // `process::exit` skips destructors: the run directory's lock goes with the process
     drop(run);
@@ -244,6 +233,45 @@ impl Editor {
                 Ok(())
             }
             sent => sent,
+        }
+    }
+}
+
+/// the thread that does what the editor asks for, which is told to end, and waited for briefly, when
+/// this is dropped
+///
+/// windows resets a connection that a process ends while reading, and the editor then loses the
+/// events it has not read yet
+struct Requests {
+    connection: TcpStream,
+    thread: JoinHandle<()>,
+}
+
+impl Requests {
+    fn serve(editor: &Editor, interrupter: Interrupter) -> std::io::Result<Self> {
+        let connection = editor.events.try_clone()?;
+        let requests = connection.try_clone()?;
+        let presence = Arc::clone(&editor.presence);
+        let thread = std::thread::Builder::new()
+            .name("by repl requests".to_owned())
+            .spawn(move || {
+                serve_requests(BufReader::new(&requests), &interrupter);
+                presence.leave();
+                // an event that waits for the editor to take it waits no longer
+                let _ = requests.shutdown(Shutdown::Write);
+            })?;
+        Ok(Self { connection, thread })
+    }
+}
+
+impl Drop for Requests {
+    fn drop(&mut self) {
+        // a read that waits ends with this
+        let _ = self.connection.shutdown(Shutdown::Both);
+        // the thread can also be waiting to write to a standard error that nothing reads
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !self.thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
