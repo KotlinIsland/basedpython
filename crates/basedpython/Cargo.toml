@@ -11,7 +11,7 @@
 # if that entrypoint changes
 [package]
 name = "basedpython"
-version = "0.0.10-b1"
+version = "0.0.10"
 edition = "2024"
 rust-version = "1.97"
 publish = false

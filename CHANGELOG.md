@@ -2,6 +2,156 @@
 
 ruff's changelog, from before basedpython forked it, is in [`changelogs/`](https://github.com/KotlinIsland/basedpython/tree/main/changelogs)
 
+## 0.0.10
+
+```sh
+uv add --dev "basedpython>=0.0.10"
+```
+
+everything in [0.0.10-b1](https://github.com/KotlinIsland/basedpython/releases/tag/0.0.10-b1) is new to
+pypi too
+
+### one command
+
+- `buff` is gone: basedpython is
+    [one command](https://kotlinisland.github.io/basedpython/cli-reference/#ruff-and-ty), `by`, and
+    `basedpython` is the same command under its full name, so `uvx basedpython` runs it. `buff check`
+    is now `by lint`, and `buff format` is `by format`. `by ruff` and `by ty` take the whole command
+    line of ruff and of ty
+- `[tool.basedpython]` configures
+    [linting and formatting](https://kotlinisland.github.io/basedpython/configuration/#linting-and-formatting)
+    too, with ruff's `lint` and `format` tables, `line-length` and `indent-width`. in a project that
+    has it, `[tool.ruff]` and `[tool.ty]` are ignored as a whole, with a warning, where `[tool.ty]`
+    was joined with it option by option. it is also read over a `ty.toml` beside it, which took
+    precedence before
+- [`by server`](https://kotlinisland.github.io/basedpython/features/linter/#linting-and-formatting-in-an-editor)
+    lints and formats beside checking types, so an editor runs one server
+- `by explain rule` explains the rules of the type checker and of the linter. its json is a list
+- the [git hooks](https://kotlinisland.github.io/basedpython/getting-started/#git-hooks) `buff-check`
+    and `buff-format` are now `by-lint` and `by-format`
+
+### language
+
+- [only `dynamic` leaves a type unchecked](https://kotlinisland.github.io/basedpython/features/explicit-gradual/)
+    in a `.by` file. `(...) -> R` is any callable that returns `R`, which can't be called, and the
+    unchecked one is `Callable[dynamic, R]`. `tuple[int, ...]`, `(int, ...) -> R` and
+    `Callable[..., R]` are errors. a generic with no arguments, `xs: list`, is `list[*]`, and the
+    unchecked one is `list[dynamic]`
+- a tuple keeps [any number of runs](https://kotlinisland.github.io/basedpython/features/tuple-types/#several-runs),
+    `(*: int, *: str)`, in the order they are written, where they were merged into one, and a subscript
+    takes a run as `*=T` or `**=T`
+- `_` in a type is a [hole](https://kotlinisland.github.io/basedpython/features/type-holes/), which
+    is inferred
+- a parameter specification takes its parameter list as one type argument, `A[(int, str)]`, where
+    `A[int, str]` is now an error
+- the body of a [`type def`](https://kotlinisland.github.io/basedpython/features/type-def/) is type
+    checked, asks the checker about its arguments, as in `X <= Y` and `X.members`, and can return any
+    type
+- a [call type](https://kotlinisland.github.io/basedpython/features/symbolic-type-ops/#call-types)
+    takes keyword arguments, `*Bs` and `**P`
+- an [attribute typed as a callable](https://kotlinisland.github.io/basedpython/features/callable-attributes/)
+    reads as that callable on an instance too, where python would make a method of it, and a
+    decorated method binds whatever its decorator returned. one that can't take the instance is the
+    new `missing-method-receiver`
+- `class let x = 1` and `class var x = 1` may leave out the type
+- a modifier that means nothing on a parameter is reported by `by check`, where only transpiling
+    refused it
+
+### type checking
+
+- the new [`invalid-descriptor-override`](https://kotlinisland.github.io/basedpython/features/descriptor-overrides/)
+    reports a `__get__` that gives something other than what the base class promises
+- an exit method is read by the
+    [truthiness of its return type](https://kotlinisland.github.io/basedpython/features/exceptions/#with-statements),
+    as python reads it, so one that returns `True` swallows every exception.
+    `analysis.truthy-exit-suppression = false` turns this off
+- an argument of a function cached with `functools.cache` or `lru_cache` has to be hashable
+- `functools.partial` of a union, a lambda passed to one and an argument converted for one are checked
+    against every member
+- a call whose argument is a union is solved for each of its types where that gives a better answer
+- a function written in C, as `size = len` in a class body, doesn't bind the instance it is read
+    through
+- a class declared `abstract` can't be constructed even where it has no abstract method
+- [`basedpython_extensions`](https://kotlinisland.github.io/basedpython/features/basedpython-extensions/)
+    is the module of the typing features basedpython adds, as `UnsafeUnion` and `LiteralRange`, which
+    were imported from `ty_extensions`, and the return value markers and `required_init`, which were in
+    `basedpython.markers`. it is a distribution of its own, `basedpython-extensions`, released apart
+    from this one. a `.by` file needs neither for the names that are in scope in it
+
+### django
+
+- the names in [database functions, `Window` and `OuterRef()`](https://kotlinisland.github.io/basedpython/frameworks/django/#queries),
+    and in the expressions of a model's indexes and constraints, are checked
+- the lookups and transforms after a field are checked against those django answers for its class, so
+    `filter(title__startwith="a")` is `invalid-field-lookup`
+- field names complete in the keywords of `filter()` and the other queryset methods, in `Q`, and in
+    the strings that name a field, with the lookups after them
+- a setting assigned more than once is read as python runs the module, where it turned template
+    diagnostics off
+
+### pytest
+
+- a fixture is read through `@override`, `@final` and `@abstractmethod`
+- `request` may be annotated `SubRequest` in a fixture and `TopRequest` in a test, and a parameter may
+    be annotated with a type variable
+- an alias of a fixture, two fixtures one name may hold, and a fixture that other code sets on the
+    module are read as pytest reads them, with fewer false reports of a missing or cyclic fixture
+- pytest 9.2 is supported
+
+### playwright
+
+- [playwright support](https://kotlinisland.github.io/basedpython/frameworks/playwright/): an
+    assertion that doesn't wait for the page is `non-retrying-assertion`, with a fix to the `expect`
+    that does, and a selector playwright can't parse is `invalid-playwright-selector`
+
+### editor
+
+- [completion](https://kotlinisland.github.io/basedpython/features/editor/#names-that-are-not-imported)
+    offers the members an extension in a module not yet imported would add, and imports it
+- a long signature is broken over lines in a hover
+- `it` in a block has a type where the callee is overloaded
+
+### linting and formatting
+
+- the formatter keeps the comments of a cast, a property, a named tuple and a declaration without a
+    body where they are, and no longer dedents a string in an implicit concatenation, which changed
+    its value
+- an import that a class body reads before it binds the name itself is no longer `unused-import`
+
+### transpiling and building
+
+- a project with a `[tool.maturin]` table has its
+    [rust extension](https://kotlinisland.github.io/basedpython/packaging/#a-rust-extension) compiled
+    by `uv build`, into a wheel for the platform and python it was built with
+- [`build.soundness`](https://kotlinisland.github.io/basedpython/features/soundness/#in-a-build) sets
+    the runtime soundness checks a wheel is built with
+- packaging a project installs its `dependencies` for the build, so `uv build`, `uv sync` and
+    `pip install` work where there is no `.venv` yet, and only an error in a `.by` file the wheel
+    ships [fails the build](https://kotlinisland.github.io/basedpython/packaging/#what-a-build-is-checked-against).
+    an active environment other than the project's own is no longer used. projects that depend on
+    each other are [built without isolation](https://kotlinisland.github.io/basedpython/packaging/#building-without-isolation)
+- a wheel depends on `typing_extensions` wherever its lowering imports it
+- a wheel and a source distribution leave out `.DS_Store` and `Thumbs.db`
+- a call of a [reified generic](https://kotlinisland.github.io/basedpython/features/types-at-runtime/#reified-type-parameters-of-a-function)
+    function is about four times faster, and so is one whose result has its type arguments checked.
+    it is given its type arguments however it is reached, as through an optional chain or a union
+- `x is list[*]` transpiles, and a test of a class with only some of its arguments written, as
+    `D[str, *]`, tests those, where it was always false
+- `x cast! 1` compares with the value, where it raised for `1`
+- a property with an accessor block and an initial value sets the value on each instance, where a
+    class with some constructors shared it
+- `class let a: dict[int, A] = {}`, whose type names its own class or one further down, transpiles for
+    python 3.10 to 3.13
+- `by transpile DIR` keeps a file that holds something else, names it and exits with 1. `--overwrite`
+    replaces it
+- a project `by init` writes has basedpython as a development dependency and a `.gitignore`
+
+### compiling
+
+- a compiled class over a builtin takes attributes and weak references as python's does, and a
+    compiled exception keeps its fields in `__dict__`, so `copy` and `pickle` keep them
+- a module whose name `import` can't spell, as a django migration, is compiled beside its python
+
 ## 0.0.10-b1
 
 ```sh
@@ -109,19 +259,7 @@ and not on pypi. uv and pip pass over it unless a pre-release is asked for, as t
 
 ### transpiling and building
 
-- a project with a `[tool.maturin]` table has its
-    [rust extension](https://kotlinisland.github.io/basedpython/packaging/#a-rust-extension) compiled
-    by `uv build`, into a wheel for the platform and python it was built with
-- [`build.soundness`](https://kotlinisland.github.io/basedpython/features/soundness/#in-a-build) sets
-    the runtime soundness checks a wheel is built with
-- packaging a project installs its `dependencies` for the build, so `uv build`, `uv sync` and
-    `pip install` work where there is no `.venv` yet, and only an error in a `.by` file the wheel
-    ships [fails the build](https://kotlinisland.github.io/basedpython/packaging/#what-a-build-is-checked-against).
-    an active environment other than the project's own is no longer used. projects that depend on
-    each other are [built without isolation](https://kotlinisland.github.io/basedpython/packaging/#building-without-isolation)
 - a cast that checks nothing is lowered to its value, where it was a call of `typing.cast`
-- a call of a [reified generic](https://kotlinisland.github.io/basedpython/features/types-at-runtime/#reified-type-parameters-of-a-function)
-    function is about four times faster, and so is one whose result has its type arguments checked
 - `uv build` of a src-layout project that has a `.DS_Store` or a `.gitignore` both beside `src/` and
     in it no longer fails
 

@@ -4780,7 +4780,7 @@ declare_lint! {
     /// Return a callable that takes the instance, or add `@staticmethod` above the decorator.
     pub(crate) static MISSING_METHOD_RECEIVER = {
         summary: "detects decorated methods that can't take the instance they are read through",
-        status: LintStatus::stable("0.0.72"),
+        status: LintStatus::stable("0.0.10"),
         default_level: Level::Error,
         ty_compat: TyCompat::BasedPython,
     }

@@ -22,7 +22,7 @@ env:
   ACTIONS_CACHE_MODE: none
   # the released basedpython that transpiles the distribution's `.by` source: the build backend
   # each wheel is built with is held to it. it is one `build-system.requires` allows
-  BASEDPYTHON_VERSION: "0.0.10b2"
+  BASEDPYTHON_VERSION: "0.0.10"
 
 jobs:
   build:

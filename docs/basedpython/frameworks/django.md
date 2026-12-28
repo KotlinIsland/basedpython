@@ -146,8 +146,8 @@ these rules report other calls that django raises an error for:
 
 these are not checked:
 
-- the name of a lookup or transform on a field, so `filter(title__startwith="x")` is not reported, and
-    the values of text lookups such as `__startswith`, because django converts them to strings
+- the values of text lookups such as `__startswith`, because django converts them to strings
+- the name of a lookup on a json, array or hstore field, or on a field whose class overrides `get_lookup`
 - a `Q` that is passed as a variable
 - a queryset method that your own class overrides
 - names that are not written out, as in `annotate(**names)`
@@ -161,7 +161,8 @@ in an editor, completion offers the names the check accepts. `Book.objects.filte
 `Q(...)`, `create()` and `update()` too, and in field names written as strings, without the `=`. the
 names include `pk`, `id`, `author_id`, reverse relations and the names an earlier `annotate()` added.
 in `prefetch_related()` a reverse relation is offered by its attribute name, such as `book_set`.
-lookups such as `__startswith` are not offered
+after a field and `__` it offers the lookups and transforms of that field, such as `year` for
+`published__`
 
 ### names added by a query
 
