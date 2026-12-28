@@ -110,6 +110,7 @@ extra_javascript:
   - js/rule-filters.js
 exclude_docs: |
   /basedpython/
+  /development/
 not_in_nav: |
   /rules/*
   /formatter/*
