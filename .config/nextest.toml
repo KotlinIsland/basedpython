@@ -77,6 +77,12 @@ slow-timeout = { period = "60s", terminate-after = 30 }
 filter = 'test(mdtest::external/)'
 slow-timeout = { period = "60s", terminate-after = 30 }
 
+# the mdtest of `type def` runs python for the applications in each of its many sections, no one of
+# which takes long. it took 124s to 160s on fork runners, and went past 180s on a slower one
+[[profile.ci.overrides]]
+filter = 'test(=mdtest::basedpython_type_def.md)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # The native backend's stdlib corpus compiles a real module end to end — lowering it,
 # emitting C, and running the C compiler and linker over it — in an unoptimized build.
 # A module to a test keeps each one attributable and lets them overlap, but even the
