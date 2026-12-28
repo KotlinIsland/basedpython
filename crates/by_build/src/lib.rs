@@ -659,7 +659,9 @@ fn compile_privately(
     let source = scratch.path().join(name.relative_path(".c"));
     create_parent(&source)?;
     fs::write(&source, c).with_context(|| format!("could not write {}", source.display()))?;
-    let compiled = scratch.path().join(toolchain.extension_path(name));
+    // the linker of mingw cannot write a file whose name the code page of windows does not hold, so
+    // the extension gets its module's name when it is renamed into place
+    let compiled = scratch.path().join("compiled.ext");
     compile(toolchain, &source, &compiled, scratch.path())?;
     let bytes =
         fs::read(&compiled).with_context(|| format!("could not read {}", compiled.display()))?;
