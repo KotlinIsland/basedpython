@@ -28,5 +28,6 @@ else
     cp "$here/answer.json" "$out"
 fi
 if [ -f "$here/speak" ]; then
+    # shellcheck source=/dev/null
     . "$here/speak"
 fi
