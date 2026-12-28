@@ -188,17 +188,17 @@ see [native compilation](features/compilation.md)
 
 ## git hooks
 
-[basedpython-prek](https://github.com/KotlinIsland/basedpython-prek) runs `buff check`,
-`buff format` and `by check` as [prek](https://github.com/j178/prek) hooks:
+[basedpython-prek](https://github.com/KotlinIsland/basedpython-prek) runs `by lint`,
+`by format` and `by check` as [prek](https://github.com/j178/prek) hooks:
 
 ```toml
 # prek.toml
 [[repos]]
 repo = "https://github.com/KotlinIsland/basedpython-prek"
-rev = "v0.0.9"
+rev = "v0.0.10"
 hooks = [
-  { id = "buff-check", args = ["--fix"] },
-  { id = "buff-format" },
+  { id = "by-lint", args = ["--fix"] },
+  { id = "by-format" },
   { id = "by-check" },
 ]
 ```
