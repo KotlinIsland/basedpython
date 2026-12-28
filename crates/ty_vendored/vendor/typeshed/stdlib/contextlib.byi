@@ -206,7 +206,7 @@ class closing[in out SupportsCloseT: SupportsClose](AbstractContextManager[Suppo
 
     init(self, thing: SupportsCloseT)
     override def __enter__(self) -> SupportsCloseT
-    override def __exit__(self, *exc_info: Unused)
+    override def __exit__(self, *exc_info: Unused) -> None
 
 @type_check_only
 private protocol SupportsAclose:
@@ -269,7 +269,7 @@ class _RedirectStream[in out SupportsRedirectT: SupportsRedirect?](AbstractConte
     override def __enter__(self) -> SupportsRedirectT
     override def __exit__(
         self, exctype: type[BaseException]?, excinst: BaseException?, exctb: TracebackType?
-    )
+    ) -> None
 
 class redirect_stdout[in out SupportsRedirectT: SupportsRedirect?](_RedirectStream[SupportsRedirectT]):
     """Context manager for temporarily redirecting stdout to another file.
@@ -407,7 +407,7 @@ class nullcontext[in out Element](AbstractContextManager[Element, None], Abstrac
     init(self: nullcontext[Element], enter_result: Element)
 
     override def __enter__(self) -> Element
-    override def __exit__(self, *exctype: Unused)
+    override def __exit__(self, *exctype: Unused) -> None
     override async def __aenter__(self) -> Element
     override async def __aexit__(self, *exctype: Unused) -> None
 
@@ -418,5 +418,5 @@ if sys.version_info >= (3, 11):
 
         path: T_fd_or_any_path
         init(self, path: T_fd_or_any_path)
-        override def __enter__(self)
-        override def __exit__(self, *excinfo: Unused)
+        override def __enter__(self) -> None
+        override def __exit__(self, *excinfo: Unused) -> None

@@ -296,6 +296,30 @@ def own(executor: Swallows):
     reveal_type(x)  # revealed: 1
 ```
 
+the managers of `contextlib` that swallow nothing are known to, so a function that returns from
+inside one has no other way out:
+
+```by
+from contextlib import chdir, closing, nullcontext, redirect_stderr, redirect_stdout
+from io import StringIO
+
+def closes(file: StringIO) -> int:
+    with closing(file):
+        return int(file.read())
+
+def nothing(text: str) -> int:
+    with nullcontext():
+        return int(text)
+
+def redirects(text: str) -> int:
+    with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+        return int(text)
+
+def changes_directory(text: str) -> int:
+    with chdir("/"):
+        return int(text)
+```
+
 ## a dependency is read as it was built
 
 a dependency says in its `by.typed` that it was built with the setting. one that doesn't say follows
