@@ -23,6 +23,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashSet;
 use ty_project::{Db, Project};
 use ty_python_semantic::SemanticModel;
+use ty_python_semantic::django_registry::settings::path_text;
 use ty_python_semantic::django_settings as settings_source;
 use ty_python_semantic::types::ide_support::module_value_file;
 
@@ -461,14 +462,14 @@ impl<'db> Settings<'db> {
             Value::File => Some(vec![file.path(self.db).as_system_path()?.to_path_buf()]),
             Value::Str(path) => {
                 let path = SystemPathBuf::from(path.as_str());
-                path.is_absolute().then(|| vec![path])
+                path.as_std_path().has_root().then(|| vec![path])
             }
             Value::Format(_) => self
                 .texts(file, value)?
                 .into_iter()
                 .map(|text| {
                     let path = SystemPathBuf::from(text.text);
-                    (text.absolute || path.is_absolute()).then_some(path)
+                    (text.absolute || path.as_std_path().has_root()).then_some(path)
                 })
                 .collect(),
             Value::Join(base, segments) => {
@@ -534,7 +535,7 @@ impl<'db> Settings<'db> {
     fn texts(&mut self, file: File, value: &Value) -> Option<Vec<Text>> {
         match value {
             Value::Str(text) => Some(vec![Text {
-                absolute: SystemPath::new(text.as_str()).is_absolute(),
+                absolute: SystemPath::new(text.as_str()).as_std_path().has_root(),
                 text: text.to_string(),
             }]),
             Value::Format(parts) => {
@@ -574,8 +575,8 @@ impl<'db> Settings<'db> {
                 .into_iter()
                 .map(|path| {
                     Some(Text {
-                        absolute: path.as_utf8_path().has_root(),
-                        text: path_text(path)?,
+                        absolute: path.as_std_path().has_root(),
+                        text: path_text(&path)?.to_string(),
                     })
                 })
                 .collect(),
@@ -651,14 +652,6 @@ pub(super) fn format_parts(fstring: &ast::ExprFString) -> Option<Vec<FormatPart<
         }
     }
     Some(parts)
-}
-
-/// the text `str()` gives a path, where pathlib and `os.path` give the same one:
-/// pathlib drops a trailing separator, a doubled one and a `.` segment, which
-/// `os.path` keeps
-pub(super) fn path_text(path: SystemPathBuf) -> Option<String> {
-    let folded: SystemPathBuf = path.components().collect();
-    (folded.as_str() == path.as_str()).then(|| path.into_string())
 }
 
 /// every settings module a script of the project names, or `None` where one can't be found

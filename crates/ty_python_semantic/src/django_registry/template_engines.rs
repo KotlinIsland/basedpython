@@ -228,7 +228,9 @@ fn absolute_path(value: &Value) -> Option<SystemPathBuf> {
         return None;
     };
     let path = SystemPath::new(path.as_str());
-    path.is_absolute().then(|| SystemPath::absolute(path, path))
+    path.as_std_path()
+        .has_root()
+        .then(|| SystemPath::absolute(path, path))
 }
 
 /// the directory `AppConfig` takes an app to live in: its package's, where the config gives no

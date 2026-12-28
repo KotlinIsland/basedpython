@@ -2162,10 +2162,17 @@ fn is_plain_format(fstring: &ast::ExprFString) -> bool {
 }
 
 /// the text `str()` gives a path, where pathlib and `os.path` write the same one: pathlib drops a
-/// trailing separator, a doubled one and a `.` segment, which `os.path` keeps
-fn path_text(path: &SystemPath) -> Option<&str> {
+/// trailing separator, a doubled one and a `.` segment, which `os.path` keeps. on windows pathlib
+/// also writes `/` as `\`, which names the same path
+pub fn path_text(path: &SystemPath) -> Option<&str> {
     let folded: SystemPathBuf = path.components().collect();
-    (folded.as_str() == path.as_str()).then(|| path.as_str())
+    let segments = |path: &SystemPath| -> Vec<String> {
+        path.as_str()
+            .split(std::path::is_separator)
+            .map(str::to_string)
+            .collect()
+    };
+    (segments(&folded) == segments(path)).then(|| path.as_str())
 }
 
 /// `slot` of `from`, a module run separately, as a value of `to`'s

@@ -34,7 +34,7 @@ use ty_python_core::definition::DefinitionKind;
 use ty_python_semantic::ProgramEnvironment;
 use ty_python_semantic::SemanticModel;
 use ty_python_semantic::django_registry::Settings;
-use ty_python_semantic::django_registry::settings::{Entry, Value};
+use ty_python_semantic::django_registry::settings::{Entry, Value, path_text};
 use ty_python_semantic::django_settings::{self as settings_source, SettingsNaming};
 use ty_python_semantic::types::ide_support::{
     ImportAliasResolution, ResolvedDefinition, definitions_for_attribute, definitions_for_name,
@@ -2417,7 +2417,7 @@ fn push_directory(value: &Value, root: &SystemPath, directories: &mut Vec<System
     if !directories.contains(&directory) {
         directories.push(directory);
     }
-    path.is_absolute()
+    path.as_std_path().has_root()
 }
 
 /// the settings module the project points `DJANGO_SETTINGS_MODULE` at
@@ -2644,7 +2644,7 @@ impl PathEvaluator {
                             text.push_str(literal.value.to_str());
                         }
                         FormatPart::Interpolated(expr) => {
-                            text.push_str(&settings::path_text(self.path(expr)?)?);
+                            text.push_str(path_text(&self.path(expr)?)?);
                         }
                     }
                 }
