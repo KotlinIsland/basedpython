@@ -32665,6 +32665,65 @@ fn init_writes_a_project_that_builds_and_runs() {
     assert_eq!(output_text(&output.stdout).trim(), "hello from basedpython");
 }
 
+/// in a git repository, what `by run`, an environment and `uv build` add to a new project is
+/// ignored, and a package in `src/` that shares a name with one of them is not
+#[test]
+fn init_writes_a_gitignore_for_what_is_generated() {
+    let dir = tempdir().expect("tempdir");
+    git_in(dir.path(), &["init", "--quiet"]);
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["init", "--name", "demo", "--no-sync", "--no-git-merge"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    assert!(output.status.success(), "{}", output_text(&output.stderr));
+
+    for generated in [
+        "build/src/demo/main.py",
+        "dist/demo-0.1.0.tar.gz",
+        ".venv/pyvenv.cfg",
+        "src/demo/__pycache__/helper.cpython-313.pyc",
+        "src/demo/build/__init__.by",
+        "src/demo/dist/__init__.by",
+    ] {
+        let path = dir.path().join(generated);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let untracked = git_in(dir.path(), &["ls-files", "--others", "--exclude-standard"]);
+    assert_eq!(
+        output_text(&untracked.stdout).lines().collect::<Vec<_>>(),
+        [
+            ".gitignore",
+            ".python-version",
+            "README.md",
+            "pyproject.toml",
+            "src/demo/build/__init__.by",
+            "src/demo/dist/__init__.by",
+            "src/demo/main.by",
+        ]
+    );
+}
+
+/// a `.gitignore` already in the directory is kept as it is
+#[test]
+fn init_leaves_an_existing_gitignore_alone() {
+    let dir = tempdir().expect("tempdir");
+    fs::write(dir.path().join(".gitignore"), "/mine\n").unwrap();
+    let output = by_command()
+        .env(EnvVars::BY_NO_PROJECT_SERVER, "1")
+        .args(["init", "--name", "demo", "--no-sync", "--no-git-merge"])
+        .current_dir(dir.path())
+        .output()
+        .expect("failed to spawn by");
+    assert!(output.status.success(), "{}", output_text(&output.stderr));
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        "/mine\n"
+    );
+}
+
 /// a directory holding only an executable `uv` that runs `script` in the directory it is run
 /// in, and a `PATH` that finds it first
 #[cfg(unix)]

@@ -48,6 +48,7 @@ by init my-library --lib
 ```text
 my-library/pyproject.toml
 my-library/.python-version
+my-library/.gitignore
 my-library/README.md
 my-library/src/my_library/__init__.by
 ```
@@ -59,6 +60,9 @@ module is a package even without an `__init__.by` (see
 
 the project has basedpython as a development dependency, so `uv run by` and `uv run buff` run the
 version its `uv.lock` pins
+
+the `.gitignore` covers `build/`, `dist/`, `.venv` and python's bytecode. one that is already in the
+directory is left as it is
 
 `by init` then runs `uv sync` in the new project. that creates a `.venv` with the
 python `.python-version` names, and installs the project and basedpython into it. it needs the network

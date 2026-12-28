@@ -225,6 +225,7 @@ fn scaffold(
         &format!("{python_version}\n"),
     )?;
     write_new(&root.join("README.md"), &format!("# {project_name}\n"))?;
+    write_new(&root.join(".gitignore"), GITIGNORE)?;
     // a directory holding a module is a package without an `__init__.by`, so an application's
     // `main.by` is enough. a library starts with nothing but the module importing it runs
     match kind {
@@ -299,6 +300,18 @@ fn report_next_steps(kind: ProjectKind) {
 const MAIN: &str = "\
 def main():
     print(\"hello from basedpython\")
+";
+
+/// What git leaves out of a new project: the python `by` writes, the distributions `uv build`
+/// makes, the project's environment and python's bytecode.
+///
+/// `by` passes over an ignored module too, so all but the bytecode are anchored to the project's
+/// root: `build/` would hide a package of that name in `src/`.
+const GITIGNORE: &str = "\
+/build/
+/dist/
+/.venv
+__pycache__/
 ";
 
 /// The package index that lists the wheels attached to basedpython's github releases. A
