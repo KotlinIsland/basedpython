@@ -53,7 +53,10 @@ class Overloaded:
 class Box[T]: ...
 
 class Labelled:
+    K = 7
     init(let n: int)
+    var z: (K: int, n: int) = (K=K, n=2)
+        get() = field
     var x: (a: int, b: list[int]) = (a=1, b=[])
         get() = field
     var y: object = Box[T=int]
@@ -63,6 +66,7 @@ one, other = Labelled(1), Labelled(2)
 one.x.b.append(1)
 assert (one.x.b, other.x.b, one.x.a, one.n) == ([1], [], 1, 1)
 assert str(one.y) == str(Box[int])
+assert (one.z.K, one.z.n) == (7, 2)
 
 NoConstructor().x.append(1)
 assert NoConstructor().x == []

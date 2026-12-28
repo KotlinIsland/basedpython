@@ -579,8 +579,8 @@ fn names_bound(value: &Expr) -> BTreeSet<&str> {
     bound.0
 }
 
-/// Whether `value` binds a name with `:=` in the scope it stands in, which one inside a lambda
-/// does not. A label shares the node of a `:=` and binds nothing, as in `A[T=int]` and the named
+/// Whether `value` binds a name with `:=` in the scope it stands in, which one in the body of a
+/// lambda does not. A label shares the node of a `:=` and binds nothing, as in `A[T=int]` and the named
 /// tuple `(x=1)`.
 fn binds_a_name(value: &Expr) -> bool {
     struct Bindings(bool);
@@ -595,7 +595,12 @@ fn binds_a_name(value: &Expr) -> bool {
                 {
                     self.0 = true;
                 }
-                Expr::Lambda(_) => {}
+                // the defaults run where the lambda is written
+                Expr::Lambda(lambda) => {
+                    if let Some(parameters) = &lambda.parameters {
+                        self.visit_parameters(parameters);
+                    }
+                }
                 _ => walk_expr(self, expr),
             }
         }
@@ -662,7 +667,10 @@ impl PropertiesPass<'_> {
         errors: &mut Vec<String>,
     ) -> (Vec<Fragment>, Option<Vec<Fragment>>) {
         let range = parenthesized_value_range(self.source, value.range(), written_before);
-        let reads = names_read(value);
+        let reads: Vec<_> = names_read(value)
+            .into_iter()
+            .filter(|name| !name.is_invalid()) // a label, `K` in `(K=1)`, reads nothing
+            .collect();
         // each member under the name the class body has it by. only the reads in the value are
         // the source's, which a lowering may wrap in a check
         let members: BTreeMap<&str, String> = reads
@@ -1733,15 +1741,17 @@ mod tests {
             );
             assert!(kept.is_ok(), "`{value}`: {kept:?}");
         }
-        let refused = crate::transpile(
-            "class A:\n    var x: object = (a=(k := 3), b=2)\n        get() = field\n",
-            &crate::Config::test_default(),
-        )
-        .unwrap_err();
-        assert!(
-            refused.contains("the property `x` cannot use `:=`"),
-            "{refused}"
-        );
+        for value in ["(a=(k := 3), b=2)", "(lambda f=(k := 3): f)()"] {
+            let refused = crate::transpile(
+                &format!("class A:\n    var x: object = {value}\n        get() = field\n"),
+                &crate::Config::test_default(),
+            )
+            .unwrap_err();
+            assert!(
+                refused.contains("the property `x` cannot use `:=`"),
+                "`{value}`: {refused}"
+            );
+        }
     }
 
     /// `private` renames the property to the `__x` python mangles, moves its
