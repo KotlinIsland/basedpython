@@ -113,7 +113,14 @@ fn an_editable_install_of_the_project_reads_exit_methods_by_its_setting() -> any
             "#,
         ),
         ("env/pyvenv.cfg", "home = ./\nversion = 3.13"),
-        ("env/bin/python", ""),
+        (
+            if cfg!(windows) {
+                "env/Scripts/python.exe"
+            } else {
+                "env/bin/python"
+            },
+            "",
+        ),
         ("py-src/own/by.typed", ""),
         (
             "py-src/own/__init__.py",
@@ -141,7 +148,11 @@ fn an_editable_install_of_the_project_reads_exit_methods_by_its_setting() -> any
     ])?;
     let source = case.root().join("py-src");
     case.write_file(
-        "env/lib/python3.13/site-packages/own.pth",
+        if cfg!(windows) {
+            "env/Lib/site-packages/own.pth"
+        } else {
+            "env/lib/python3.13/site-packages/own.pth"
+        },
         source.to_str().expect("the test directory is utf-8"),
     )?;
 

@@ -735,13 +735,8 @@ pub(crate) mod tests {
         )
     }
 
-    /// a directory of a jinja engine, spelled as an absolute path of the platform: on windows a path
-    /// without a drive is relative to the current one, so where such an engine loads from is unknown
-    pub(crate) const JINJA_DIRECTORY: &str = if cfg!(windows) {
-        "C:/src/jinja"
-    } else {
-        "/src/jinja"
-    };
+    /// a directory of a jinja engine
+    pub(crate) const JINJA_DIRECTORY: &str = "/src/jinja";
 
     pub(crate) const DJANGO_URL_CONF: &[(&str, &str)] = &[
         (

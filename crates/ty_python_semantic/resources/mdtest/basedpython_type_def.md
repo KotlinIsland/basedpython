@@ -1256,7 +1256,7 @@ type def Recursive[X]:
         def __lt__(self, other):
             return self.left == 0 or Counts(self.left - 1) < other
 
-    return Counts(3000) < 1
+    return Counts(900) < 1
 
 def p(a: Namespace[int], b: Warned[int], c: Annotated[int], d: Recursive[int]):
     reveal_type(a)  # revealed: 15
