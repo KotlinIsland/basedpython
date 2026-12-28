@@ -100,7 +100,6 @@ where
     let args = iter.into_iter().map(Into::into);
     let args =
         ruff_command_line::expand_args(args).context("Failed to read CLI arguments from file")?;
-    let args = Cli::parse_from(name_as_command(args));
 
     ruff_db::set_program_version(crate::version::version().to_string()).unwrap();
 
@@ -113,11 +112,14 @@ where
     // runs on a thread this codebase has sized for the job, wherever it is
     // dispatched to. a command does more per term than a check does, since it
     // lowers the expression as well as inferring it, and `STACK_SIZE` is sized to
-    // leave room for that
+    // leave room for that. the arguments are parsed there too: building the parser of
+    // every command takes more than 1 MiB of stack in an unoptimized build
     std::thread::scope(|scope| {
         let command = std::thread::Builder::new()
             .stack_size(STACK_SIZE)
-            .spawn_scoped(scope, || run_command(args.command))
+            .spawn_scoped(scope, || {
+                run_command(Cli::parse_from(name_as_command(args)).command)
+            })
             .context("failed to start the worker thread")?;
         match command.join() {
             Ok(status) => status,
