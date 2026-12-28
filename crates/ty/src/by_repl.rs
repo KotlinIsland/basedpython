@@ -76,6 +76,9 @@ const EDITOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// the connection: the session answers the interpreter nothing meanwhile
 const EDITOR_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// how long an editor has, on windows, to close its end of the connection once the session has ended
+const EDITOR_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// what `by repl` is given beyond what it checks the project with
 pub(crate) struct ReplFlags<'a> {
     /// `--python`: the interpreter, or the environment holding it
@@ -209,14 +212,17 @@ pub(crate) fn cmd_repl(
 /// the editor that listens for the session's events
 struct Editor {
     /// its connection, which each event the interpreter reports is passed on to
-    events: TcpStream,
+    ///
+    /// shared, never cloned: windows can refuse to shut down a clone of a connection made with a
+    /// timeout, as one that is not connected
+    events: Arc<TcpStream>,
     presence: Arc<Presence>,
 }
 
 impl Editor {
     fn new(events: TcpStream) -> Self {
         Self {
-            events,
+            events: Arc::new(events),
             presence: Arc::new(Presence(Mutex::new(EditorIs::There(None)))),
         }
     }
@@ -226,7 +232,7 @@ impl Editor {
         if self.presence.has_left() {
             return Ok(());
         }
-        match send_event(&mut self.events, event) {
+        match send_event(&self.events, event) {
             Err(_) if self.presence.has_left() => Ok(()),
             Err(error) if !is_transient(&error) && error.kind() != ErrorKind::TimedOut => {
                 self.presence.leave();
@@ -237,25 +243,25 @@ impl Editor {
     }
 }
 
-/// the thread that does what the editor asks for, which is told to end, and waited for briefly, when
-/// this is dropped
+/// the thread that does what the editor asks for, until its end of the connection closes
 ///
 /// windows resets a connection that a process ends while reading, and the editor then loses the
-/// events it has not read yet
+/// events it has not read yet. so there, dropping this says that no more events come, and gives the
+/// editor a while to read those it has and close its end
 struct Requests {
-    connection: TcpStream,
+    connection: Arc<TcpStream>,
     thread: JoinHandle<()>,
 }
 
 impl Requests {
     fn serve(editor: &Editor, interrupter: Interrupter) -> std::io::Result<Self> {
-        let connection = editor.events.try_clone()?;
-        let requests = connection.try_clone()?;
+        let connection = Arc::clone(&editor.events);
+        let requests = Arc::clone(&connection);
         let presence = Arc::clone(&editor.presence);
         let thread = std::thread::Builder::new()
             .name("by repl requests".to_owned())
             .spawn(move || {
-                serve_requests(BufReader::new(&requests), &interrupter);
+                serve_requests(BufReader::new(&*requests), &interrupter);
                 presence.leave();
                 // an event that waits for the editor to take it waits no longer
                 let _ = requests.shutdown(Shutdown::Write);
@@ -266,10 +272,13 @@ impl Requests {
 
 impl Drop for Requests {
     fn drop(&mut self) {
-        // a read that waits ends with this
-        let _ = self.connection.shutdown(Shutdown::Both);
-        // the thread can also be waiting to write to a standard error that nothing reads
-        let deadline = Instant::now() + Duration::from_secs(1);
+        if !cfg!(windows) {
+            return;
+        }
+        // not the reading half as well: windows can reset the connection for that, and a read that
+        // waits goes on waiting
+        let _ = self.connection.shutdown(Shutdown::Write);
+        let deadline = Instant::now() + EDITOR_CLOSE_TIMEOUT;
         while !self.thread.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -315,14 +324,14 @@ impl Presence {
 /// the editor's connection for the session's events, to `address`, with the token it set in
 /// `BY_REPL_EVENTS_TOKEN` sent on it
 fn connect_events(address: &EventsAddress) -> anyhow::Result<TcpStream> {
-    let mut stream = connect(address).with_context(|| {
+    let stream = connect(address).with_context(|| {
         format!("could not connect to `{address}`, where the editor listens for events")
     })?;
     // nothing follows an event soon that it could be sent together with
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(EDITOR_READ_TIMEOUT))?;
     let token = std::env::var(EnvVars::BY_REPL_EVENTS_TOKEN).ok();
-    send_event(&mut stream, &json!({ "token": token }))?;
+    send_event(&stream, &json!({ "token": token }))?;
     Ok(stream)
 }
 
@@ -340,7 +349,7 @@ fn connect(address: &EventsAddress) -> std::io::Result<TcpStream> {
 
 /// write `event` to the editor's connection whole: each piece of one written a piece at a time
 /// would be a packet of its own
-fn send_event(events: &mut TcpStream, event: &Value) -> std::io::Result<()> {
+fn send_event(mut events: &TcpStream, event: &Value) -> std::io::Result<()> {
     events.write_all(format!("{event}\n").as_bytes())
 }
 

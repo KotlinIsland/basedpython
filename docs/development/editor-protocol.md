@@ -4450,7 +4450,10 @@ under `experimental.repl` in its answer to `initialize`
         its `reading` is read all the same, and can be asked for too
 
     `finished` comes before the `reading` that follows it, and what the session printed before one
-    of these is in its pipes before it is sent. the connection closes when the session ends
+    of these is in its pipes before it is sent. the connection closes when the session ends. a
+    console reads to that close and then closes its end too, without waiting for the process to exit
+    first: on windows `by repl` waits up to 2 seconds for it before it exits, and what the console
+    has not read by then can be lost
 
     `input` is sent for every input that is given a number, in the order of the numbers, before
     anything is printed about the input and before its `finished`. a framed block is given one
