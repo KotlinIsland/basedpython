@@ -99,7 +99,8 @@ jobs:
 
   macos-x86_64:
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-build') }}
-    runs-on: ${{ github.repository == 'astral-sh/ruff' && 'namespace-profile-macos-15' || 'macos-15' }}
+    # github has too few of its arm machines at times, and a job that waits 15 minutes for one is cancelled
+    runs-on: ${{ github.repository == 'astral-sh/ruff' && 'namespace-profile-macos-15' || 'macos-26-intel' }}
     steps:
       # runner images from 20261207 ship `/etc/ssl/cert.pem` compressed and already patched, and
       # demudhra's `install -C` of a bundle it leaves unchanged empties a compressed one
