@@ -22,7 +22,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import dataclasses
 import json
 import pathlib
@@ -88,7 +87,7 @@ def crate_version_exists(crate: Crate, api_url: str) -> bool:
         headers={"User-Agent": USER_AGENT},
     )
     try:
-        with contextlib.closing(urllib.request.urlopen(request)) as response:
+        with urllib.request.urlopen(request) as response:
             if response.status == 200:
                 return True
             raise RuntimeError(
