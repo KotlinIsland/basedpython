@@ -23,6 +23,9 @@ env:
   # the released basedpython that transpiles the distribution's `.by` source: the build backend
   # each wheel is built with is held to it. it is one `build-system.requires` allows
   BASEDPYTHON_VERSION: "0.0.10"
+  # of its `manylinux2014_x86_64` wheel, since the workspace has uv refuse a build dependency with
+  # no hash
+  BASEDPYTHON_SHA256: "af7b405b760314b4c856934e8f241e2f9a3d5ba4b3884b611eba2ee3fdce9cc7"
 
 jobs:
   build:
@@ -49,8 +52,12 @@ jobs:
         env:
           # basedpython's own index, which has the betas that aren't on pypi
           UV_INDEX: "https://kotlinisland.github.io/basedpython/simple/"
+          # the workspace has uv skip a release less than a week old. the one build dependency is
+          # held to its hash, so a new basedpython can build this the day it is released
+          UV_EXCLUDE_NEWER: PT0S
         run: |
-          echo "basedpython==${BASEDPYTHON_VERSION}" > "$RUNNER_TEMP/build-constraints.txt"
+          echo "basedpython==${BASEDPYTHON_VERSION} --hash=sha256:${BASEDPYTHON_SHA256}" \
+            > "$RUNNER_TEMP/build-constraints.txt"
           UV_BUILD_CONSTRAINT="$RUNNER_TEMP/build-constraints.txt" \
             uvx --from "basedpython==${BASEDPYTHON_VERSION}" by build --wheels
       - name: Run the oldest and newest wheels
