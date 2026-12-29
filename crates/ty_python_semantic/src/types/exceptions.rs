@@ -462,11 +462,6 @@ fn manager_fates<'db>(
             .unwrap_or_else(ThrownFates::pass_through);
     }
 
-    // nothing is known of what a manager nothing is known about swallows
-    if manager.is_dynamic() {
-        return ThrownFates::unknown(db, env);
-    }
-
     let exit = if mode.is_async() {
         "__aexit__"
     } else {
@@ -484,10 +479,8 @@ fn manager_fates<'db>(
 
     match manager.exception_suppression(db, env, mode) {
         ExceptionSuppression::Always => ThrownFates::suppress_everything(db, env),
-        ExceptionSuppression::Possible | ExceptionSuppression::Unknown => {
-            ThrownFates::unknown(db, env)
-        }
-        ExceptionSuppression::Never => ThrownFates::pass_through(),
+        ExceptionSuppression::Possible => ThrownFates::unknown(db, env),
+        ExceptionSuppression::Never | ExceptionSuppression::Unknown => ThrownFates::pass_through(),
     }
 }
 

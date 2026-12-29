@@ -61,6 +61,7 @@ use crate::assumed::{body_contains, stop_offset};
 use crate::reachability::{analyze_pattern_predicate, is_non_terminal_call};
 use crate::semantic_model::{HasType, SemanticModel};
 use crate::types::context::ProgramEnvironment;
+use crate::types::context_manager::ExceptionSuppression;
 use crate::types::exceptions::{
     CallSolution, call_exceptions, constructed_exception, constructs_certainly, handler_catches,
     manager_may_swallow,
@@ -1199,14 +1200,12 @@ impl<'a, 'db> Walker<'a, 'db> {
                 }
                 manager => is_declared(manager),
             };
+            let mode = EvaluationMode::from_is_async(is_async);
             is_known
-                && manager_may_swallow(
-                    self.db,
-                    &self.env,
-                    ty,
-                    EvaluationMode::from_is_async(is_async),
-                )
-                .is_never()
+                // one whose exit method returns `Any` is only taken not to swallow
+                && ty.exception_suppression(self.db, &self.env, mode)
+                    != ExceptionSuppression::Unknown
+                && manager_may_swallow(self.db, &self.env, ty, mode).is_never()
         })
     }
 

@@ -1194,25 +1194,80 @@ def unknown_suppress(manager: suppress):
     reveal_type(x)  # revealed: 1
 ```
 
-So may a context manager nothing is known about, and one built from a generator that uses one:
+## a context manager of type `Any` swallows nothing
+
+Few context managers swallow exceptions, so one of type `Any` is taken not to, and a function that
+returns from inside it has no other way out. The value `urlopen` returns is one:
+
+```by
+from typing import Any
+from urllib.request import urlopen
+
+def fetch(url: str) -> bytes:
+    with urlopen(url) as response:
+        return response.read()
+
+def raises(manager: Any):
+    x = 1
+    with manager:
+        raise TypeError
+    reveal_type(x)  # revealed: Never
+
+async def asynchronous(manager: Any) -> int:
+    async with manager:
+        return int("1")
+```
+
+A context manager whose exit method returns `Any`, or whose class has a base of type `Any`, swallows
+nothing either:
+
+```by
+class ExitsWithAny:
+    def __enter__(self): ...
+    def __exit__(self, *_: object) -> Any: ...
+
+def make_base() -> Any:
+    return object
+
+Base = make_base()
+
+class Derived(Base): ...
+
+def exits_with_any(manager: ExitsWithAny) -> int:
+    with manager:
+        return int("1")
+
+def derived(manager: Derived) -> int:
+    with manager:
+        return int("1")
+```
+
+A union still swallows what its other members do:
+
+```by
+class Swallows:
+    def __enter__(self): ...
+    def __exit__(self, *_: object) -> bool:
+        return True
+
+# error: [invalid-implicit-return]
+def either(manager: Any | Swallows) -> int:
+    with manager:
+        return int("1")
+```
+
+A context manager built from a generator that uses one of type `Any` swallows nothing either:
 
 ```by
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any
-
-def unknown(manager: Any):
-    x = 1
-    with manager:
-        raise TypeError
-    reveal_type(x)  # revealed: 1
 
 @contextmanager
 def wraps(manager: Any) -> Generator[None]:
     with manager:
         yield
 
-reveal_type(wraps)  # revealed: (manager: Any) -> _GeneratorContextManager[None, None, None, Never, BaseException, Never]
+reveal_type(wraps)  # revealed: (manager: Any) -> _GeneratorContextManager[None, None, None, Never, Never, Never]
 ```
 
 ## a function that hands back a generator does not say what that generator does

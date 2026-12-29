@@ -1751,7 +1751,7 @@ be truthy. This is a basedpython feature.
 
 Python swallows the exception in flight when `__exit__` returns something truthy, so a
 return type that is always truthy always swallows, one that is always falsy never does, and
-any other may:
+any other may. `Any` is taken to swallow nothing:
 
 ```python
 class Ignore:
@@ -4631,7 +4631,7 @@ be truthy. This is a basedpython feature.
 
 Python swallows the exception in flight when `__exit__` returns something truthy, so a
 return type that is always truthy always swallows, one that is always falsy never does, and
-any other may:
+any other may. `Any` is taken to swallow nothing:
 
 ```python
 class Ignore:

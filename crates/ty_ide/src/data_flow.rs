@@ -3319,6 +3319,11 @@ def f(manager: Manager):
             )
         };
         assert_eq!(endings(&with(""), Vec::new()), NOTHING);
+        // nothing is known about one that returns `Any`, which is only taken not to swallow
+        for returns in [" -> Any", " -> Any | None"] {
+            let source = format!("from typing import Any\n{}", with(returns));
+            assert_eq!(endings(&source, Vec::new()), NOTHING, "{returns}");
+        }
         assert_eq!(
             endings(&with(" -> None"), Vec::new()),
             ["raise ValueError: will raise"]

@@ -267,7 +267,10 @@ without a guard, the return type says what an exit method suppresses:
 | ------------------------------- | ------------------ |
 | always true, such as `True`     | everything         |
 | always false: `None` or `False` | nothing            |
+| `Any`                           | nothing            |
 | any other: `bool` or `bool?`    | it may, or may not |
+
+a manager of type `Any` suppresses nothing either
 
 ```by
 class Ignore:

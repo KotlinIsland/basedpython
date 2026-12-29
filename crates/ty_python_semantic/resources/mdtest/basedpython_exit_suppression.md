@@ -43,6 +43,72 @@ def f(
     reveal_type(x)  # revealed: 1
 ```
 
+## `Any` swallows nothing
+
+few exit methods swallow anything, so one that returns `Any` is taken not to. a union that has `Any`
+in it swallows what its other members do:
+
+```by
+from typing import Any
+
+type Alias = Any
+
+class Manager[Result]:
+    def __enter__(self): ...
+    def __exit__(self, *_: object) -> Result:
+        raise NotImplementedError
+
+    async def __aenter__(self): ...
+    async def __aexit__(self, *_: object) -> Result:
+        raise NotImplementedError
+
+class ExitsWithAlias:
+    def __enter__(self): ...
+    def __exit__(self, *_: object) -> Alias: ...
+
+def f(manager: Manager[Any]) -> int:
+    with manager:
+        return int("1")
+
+async def asynchronous(manager: Manager[Any]) -> int:
+    async with manager:
+        return int("1")
+
+def alias(manager: ExitsWithAlias) -> int:
+    with manager:
+        return int("1")
+
+def optional(manager: Manager[Any?]) -> int:
+    with manager:
+        return int("1")
+
+# error: [invalid-implicit-return]
+def may_be_bool(manager: Manager[Any | bool]) -> int:
+    with manager:
+        return int("1")
+
+# error: [invalid-implicit-return]
+def may_be_true(manager: Manager[Any | True]) -> int:
+    with manager:
+        return int("1")
+```
+
+an exit method that hands the exception to another manager, one of type `Any`, returns `Any | None`:
+
+```by
+class Forwards:
+    let inner: Any = None
+
+    def __enter__(self): ...
+    def __exit__(self, *args: object):
+        if self.inner:
+            return self.inner.__exit__(*args)
+
+def forwards(manager: Forwards) -> int:
+    with manager:
+        return int("1")
+```
+
 ## a return type that is always falsy swallows nothing
 
 ```by

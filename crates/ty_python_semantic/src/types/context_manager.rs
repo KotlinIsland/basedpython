@@ -21,7 +21,8 @@ pub(crate) enum ExceptionSuppression {
     Possible,
     /// Every exception escapes.
     Never,
-    /// Nothing is known about what the exit method returns.
+    /// Every exception is taken to escape, though nothing is known about what the exit method
+    /// returns.
     Unknown,
 }
 
@@ -47,8 +48,20 @@ fn exit_result_suppression<'db>(
     declared_in: Option<ProgramFile<'db>>,
     result: Type<'db>,
 ) -> ExceptionSuppression {
+    let result = result.resolve_type_alias(db);
     if result.is_dynamic() {
         return ExceptionSuppression::Unknown;
+    }
+    // each member of `Any | None` is read on its own, so the `Any` in it swallows nothing
+    if let Type::Union(union) = result
+        && reads_exits_by_truthiness(db, declared_in)
+    {
+        return union
+            .elements(db)
+            .iter()
+            .map(|&element| exit_result_suppression(db, env, declared_in, element))
+            .reduce(ExceptionSuppression::join)
+            .unwrap_or(ExceptionSuppression::Never);
     }
     match result.bool(db, env) {
         Truthiness::AlwaysTrue
@@ -145,7 +158,8 @@ impl<'db> Type<'db> {
     /// by the return type of its exit method.
     ///
     /// basedpython: an exit method suppresses the exception when it returns something truthy, and
-    /// that is how its return type is read where [`reads_exits_by_truthiness`] holds.
+    /// that is how its return type is read where [`reads_exits_by_truthiness`] holds. `Any` is
+    /// taken not to be truthy, since few exit methods suppress anything.
     ///
     /// Elsewhere this follows the [typing specification]: only exit methods returning exactly
     /// `bool` or `Literal[True]` are considered suppressing; `bool | None` and `Any` are not. This
